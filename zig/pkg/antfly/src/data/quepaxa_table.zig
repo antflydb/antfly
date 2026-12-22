@@ -507,7 +507,7 @@ pub const TableHost = struct {
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const proof = expected.proof.quepaxa orelse return error.InvalidTimelineOwner;
-        if (entry.generation != proof.mount_generation) return error.PrefixChanged;
+        if (entry.generation != proof.mount_generation) return error.SqlRelationOwnerChanged;
         const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
         return submit(entry.work.ptr, self.alloc, &read, &expected, action);
     }
@@ -968,22 +968,35 @@ pub const TableHost = struct {
 
     fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const fence = try forwardedFence(authority, group, req, hop, request);
+        if (fence.statement_timeline != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+        const batch = if (request.batch_identity) |identity|
+            self.batchIdentified(a, fence, table, req, request.cancellation, identity.id)
+        else
+            self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, request.cancellation);
+        return forwardedResult(batch);
+    }
+
+    pub fn forwardedFence(authority: group_ops.RoutedBatchAuthority, group: u64, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) !metadata.CatalogRouteFence {
         if (req.sql_lock != null) return error.InvalidBatchRequest;
         const context = try request.platformDeadline();
         var fence = switch (authority) {
             .catalog => |route| route,
             else => return error.InvalidBatchRequest,
         };
-        if (fence.route.group_id != group or fence.statement_timeline != null or fence.route.execution != .raft or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+        if (fence.route.group_id != group or fence.route.execution != .raft) return error.TopologyChanged;
         if (hop.remaining_ms == 0) return error.DeadlineExceeded;
         const admission = try (operation.RequestContext{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation }).platformDeadline();
         const hop_deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, hop.remaining_ms) * std.time.ns_per_ms;
         fence.admission_deadline_ns = @min(hop_deadline, admission.deadline_ns orelse hop_deadline, context.deadline_ns orelse hop_deadline);
         fence.admission_deadline_io = null;
-        const batch = if (request.batch_identity) |identity| result: {
-            if (identity.group != group) return error.TopologyChanged;
-            break :result self.batchIdentified(a, fence, table, req, context.cancellation, identity.id);
-        } else self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation);
+        if (fence.protocol == metadata.CatalogRouteFence.decision_protocol and
+            (req.transaction == null or req.transaction.? != .resolve or request.batch_identity != null)) return error.TopologyChanged;
+        if (request.batch_identity) |identity| if (identity.group != group) return error.TopologyChanged;
+        return fence;
+    }
+
+    pub fn forwardedResult(batch: anyerror!void) !?void {
         batch catch |err| return switch (err) {
             // Read repair and profile activation precede the caller's row.
             // The mount wraps uncertainty from the row proposal separately.
@@ -1585,7 +1598,26 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var capture: Capture = .{ .mount = self, .request = read, .captured = captured };
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture });
+            // The quorum read may learn committed slots on a cold voter.
+            // Let local apply obtain its writer outside the peer lock and
+            // recapture the entire proof within the original read budget.
+            const warm_deadline = @min(read.deadline_ns, @import("antfly_platform").time.monotonicNs() +| (quorum.clock.deadline_ns.? -| quorum.clock.nowNs()));
+            while (true) {
+                _ = quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture }) catch |err| switch (err) {
+                    error.StatementOwnerNotResident => {
+                        _ = try quorum.nextWait();
+                        try read.owner.warmStatementOwner(fence.route.group_id, read.table, read.descriptor, warm_deadline, read.cancellation);
+                        continue;
+                    },
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        _ = try quorum.nextWait();
+                        try self.peer.io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
             return capture.cut;
         }
 

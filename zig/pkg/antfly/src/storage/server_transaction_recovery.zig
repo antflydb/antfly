@@ -51,8 +51,10 @@ fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, conf
             const pending = try manager.readRecoveryPending(alloc, txn);
             defer pending.deinit(alloc);
             const context = config.resolver_ctx orelse return error.MissingParticipantResolver;
-            const is_owner = config.owns_recovery_fn orelse return error.MissingReplicatedRecoveryHooks;
-            if (!is_owner(context, pending.members[0])) return false;
+            if (!config.timeline_enqueue_only) {
+                const is_owner = config.owns_recovery_fn orelse return error.MissingReplicatedRecoveryHooks;
+                if (!is_owner(context, pending.members[0])) return false;
+            }
             summary.notification_attempts += 1;
             submit(context, authority.owner, txn.txn_id, pending) catch |err| {
                 summary.notification_failures += 1;
@@ -73,7 +75,12 @@ fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, conf
     // launch a redundant leader probe for every retained transaction. Leave
     // the record in the normal scan so GC can resume after a restart.
     if (decision.retired and decision.resolutionTimestamp() >= retry_cut) return true;
-    const scope = RecordScope.open(config, decision.participants[0], summary) orelse return false;
+    // A drained mounted group cannot issue a fresh legacy work claim.
+    // Queueing a hint requires no such claim and never proves completion.
+    const scope = if (config.timeline_enqueue_only)
+        RecordScope{ .config = config }
+    else
+        RecordScope.open(config, decision.participants[0], summary) orelse return false;
     defer scope.deinit();
     const ctx = scope.config.resolver_ctx orelse return error.MissingParticipantResolver;
     summary.notification_attempts += 1;
@@ -81,6 +88,7 @@ fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, conf
         summary.notification_failures += 1;
         return err;
     };
+    if (config.timeline_enqueue_only) return false;
     if (done) summary.notification_successes += 1;
     return done;
 }
@@ -490,6 +498,7 @@ test "transaction recovery never sends a timeline abort through a version-only r
         legacy: usize = 0,
         delivered: usize = 0,
         hints: usize = 0,
+        legacy_owner: bool = true,
         saturated: bool = false,
         fn hint(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, key: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -499,8 +508,12 @@ test "transaction recovery never sends a timeline abort through a version-only r
             try std.testing.expectEqualStrings("B", state.members[1]);
             self.hints += 1;
         }
-        fn owns(_: *anyopaque, locator: []const u8) bool {
-            return std.mem.eql(u8, locator, "A");
+        fn owns(ptr: *anyopaque, locator: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.legacy_owner and std.mem.eql(u8, locator, "A");
+        }
+        fn unavailable(_: *anyopaque, _: []const u8) !?@import("server_transaction_recovery_contract.zig").Scope {
+            return null;
         }
         fn old(ptr: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -531,6 +544,10 @@ test "transaction recovery never sends a timeline abort through a version-only r
     cfg.recover_pending_fn = Recorder.hint;
     _ = try runRecoveryPageWithConfig(a, store, cfg, 101, null, 1);
     try std.testing.expectEqual(0, recorder.hints);
+    recorder.legacy_owner = false;
+    _ = try runRecoveryPageWithConfig(a, store, cfg, 102, null, 1);
+    try std.testing.expectEqual(0, recorder.hints);
+    cfg.timeline_enqueue_only = true;
     const expired = try runRecoveryPageWithConfig(a, store, cfg, 102, null, 1);
     try std.testing.expectEqual(1, recorder.hints);
     try std.testing.expectEqual(1, expired.recovery.deferred_unresolved);
@@ -546,6 +563,11 @@ test "transaction recovery never sends a timeline abort through a version-only r
     const missing = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
     try std.testing.expectEqual(1, missing.recovery.deferred_unresolved);
     cfg.recover_timeline_fn = Recorder.deliver;
+    cfg.open_scope_fn = Recorder.unavailable;
+    cfg.timeline_enqueue_only = false;
+    _ = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(0, recorder.delivered);
+    cfg.timeline_enqueue_only = true;
     recorder.saturated = true;
     const cursor: transactions_mod.TxnId = @splat(10);
     const blocked = try runRecoveryPageWithConfig(a, store, cfg, 500, cursor, 1);
@@ -553,6 +575,14 @@ test "transaction recovery never sends a timeline abort through a version-only r
     try std.testing.expectEqual(1, blocked.recovery.deferred_unresolved);
     try std.testing.expectEqual(0, recorder.delivered);
     recorder.saturated = false;
+    const queued = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(0, queued.notification_successes);
+    try std.testing.expectEqual(1, queued.recovery.deferred_unresolved);
+    try std.testing.expectEqual(1, recorder.delivered);
+    recorder.delivered = 0;
+    recorder.legacy_owner = true;
+    cfg.open_scope_fn = null;
+    cfg.timeline_enqueue_only = false;
     const delivered = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
     try std.testing.expectEqual(1, delivered.notification_successes);
     try std.testing.expectEqual(1, recorder.delivered);

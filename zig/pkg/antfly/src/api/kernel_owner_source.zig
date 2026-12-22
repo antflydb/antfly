@@ -10564,15 +10564,27 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// for both probes, never across peer I/O or proposal serialization.
     pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join };
+        var lease = try self.acquireStatementOwner(group, table, descriptor, controls);
+        defer lease.deinit();
+        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+    }
+
+    fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls) !Lease {
         try controls.check();
         var lease = try self.acquireWithControls(group, table, controls);
-        defer lease.deinit();
-        {
-            lock(&self.mutex.state);
-            defer self.mutex.unlock();
-            if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
-        }
-        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+        errdefer lease.deinit();
+        lock(&self.mutex.state);
+        defer self.mutex.unlock();
+        if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
+        return lease;
+    }
+
+    /// A cold quorum voter can replay into a historical apply owner.
+    /// Join current residency outside the peer mutex. No observation made
+    /// here can be used as a quorum proof.
+    pub fn warmStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64, cancellation: db_types.CancellationToken) !void {
+        var lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation });
+        lease.deinit();
     }
 
     /// A quorum snapshot callback holds the peer mutex. It must never
@@ -10580,7 +10592,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub fn observeResidentStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline };
         try controls.check();
-        var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StorageReadTemporarilyUnavailable;
+        var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StatementOwnerNotResident;
         defer lease.deinit();
         return observeLeasedStatement(&lease, group, table, lineage, id, controls);
     }

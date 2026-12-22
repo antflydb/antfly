@@ -643,6 +643,7 @@ pub const StorageOwnerTransactionRecovery = struct {
             .cutoff_ns = self.config.cutoff_ns,
             .resolver_ctx = self,
             .resolve_participant_fn = resolveParticipant,
+            .timeline_enqueue_only = self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0,
             .recover_pending_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueuePending else null,
             .recover_timeline_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueueTimeline else null,
             .resolve_external_participant_fn = if (self.config.resolve_external_participant_fn != null) resolveExternalParticipant else null,

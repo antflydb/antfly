@@ -41,6 +41,10 @@ pub const Config = struct {
     clock: platform_clock.Clock = platform_clock.Clock.real(),
     resolver_ctx: ?*anyopaque = null,
     resolve_participant_fn: ?ResolveParticipantFn = null,
+    /// The storage bridge only enqueues copied observations. The job
+    /// revalidates its own consensus authority before any mutation. Direct
+    /// resolvers must still acquire their original recovery scope.
+    timeline_enqueue_only: bool = false,
     /// Expiration is a hint only. The current leader must recheck the
     /// pending identity and timeout under proposal admission before abort.
     recover_pending_fn: ?*const fn (

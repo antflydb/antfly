@@ -436,6 +436,7 @@ const DataRaftBatchRoute = struct {
     /// Local structural commands must not be forwarded into a successor term.
     required_local_term: ?u64 = null,
     // Private to local maintenance. Never serialize or forward timeout authority.
+    forwarded_participant_only: bool = false,
     expired_coordinator: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
     allow_remote_forward: bool = true,
     fail_on_remote_leader: bool = false,
@@ -7629,7 +7630,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards != null) transaction_recovery.scope_port = .{ .ptr = self, .open = QuePaxaRecoveryScope.open };
         _ = owner_source.withTransactionRecoverySource(transaction_recovery);
         owner_source.completion_recovery = .{ .ptr = self, .enqueue_fn = enqueueCompletionRecovery };
-        _ = owner_source.withTimelineRecovery(.{ .ptr = self, .submit = enqueueTimelineRecovery, .cancelled = &self.background_jobs_shutdown });
+        _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
@@ -8199,6 +8200,7 @@ pub const DataServer = struct {
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             const deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
             const group = job.decision.groups[0];
+            if (!try server.acceptsTimelineHint(group)) return error.NotLeader;
             const fence = try server.statementGroupFence(server.alloc, job.table, group, deadline);
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
@@ -8231,7 +8233,7 @@ pub const DataServer = struct {
                     return server.submitMountedStatementBatch(mounted, server.alloc, fence, job.table, .{
                         .sync_level = .write,
                         .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
-                    }, .fromAtomic(&server.background_jobs_shutdown), null, .{ .deadline = driver.peers.deadline, .expired = &job.decision });
+                    }, .fromAtomic(&server.background_jobs_shutdown), null, .{ .recovery = .{ .driver = &driver, .deadline = driver.peers.deadline, .expired = &job.decision } });
                 }
                 // Only Raft apply makes this a decision. A later scan reads
                 // the outcome and resumes delivery, including lost replies.
@@ -8252,11 +8254,24 @@ pub const DataServer = struct {
         }
     };
 
+    // A hint is advisory. Avoid taking a legacy work claim from a drained
+    // voter. Each job proves its exact mounted prefix or Raft leadership
+    // independently and must still pass ordered mutation admission.
+    fn acceptsTimelineHint(self: *DataServer, group: u64) !bool {
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => return true,
+            .unavailable => return false,
+            .raft => {},
+        };
+        if (self.group_leadership_source) |leadership| return leadership.isLocalLeader(group);
+        return self.data_raft != null;
+    }
+
     // The callback can run while native maintenance holds a lease. Copy a
     // bounded hint only. Concurrent scans retry collisions on their next pass.
-    pub fn enqueueTimelineRecoveryForTest(self: *DataServer, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
-        try enqueueTimelineRecovery(self, table, id, lineage, incarnation, decision, 0);
+    pub fn timelineRecoveryPort(self: *DataServer) antfly.public_api.ProvisionedKernelOwnerSource.TimelineRecovery {
+        return .{ .ptr = self, .submit = enqueueTimelineRecovery, .cancelled = &self.background_jobs_shutdown };
     }
 
     fn enqueueTimelineRecovery(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult, retry_cut: u64) anyerror!void {
@@ -8265,6 +8280,7 @@ pub const DataServer = struct {
         const runtime = self.backend_runtime orelse return error.ResourceBudgetExceeded;
         if (runtime.durable_jobs.executesInline()) return error.ResourceBudgetExceeded;
         try decision.validate(decision.groups[0]);
+        if (!try self.acceptsTimelineHint(decision.groups[0])) return;
         const pending = decision.phase == .begun or decision.phase == .prepared;
         if (pending and (decision.created_at == 0 or retry_cut != 0)) return error.InvalidTimelineDecision;
         if (table.len == 0 or table.len > 1024 or decision.ordinal != 0 or (!pending and decision.phase != .committed and decision.phase != .aborted))
@@ -8313,6 +8329,7 @@ pub const DataServer = struct {
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (platform_time.monotonicNs() >= self.peers.deadline) return error.Timeout;
+            if (server.hotStandbyWriteGate()) |gate| try gate.check();
             if (self.proof.quepaxa != null) {
                 // The cursor can advance past its own seal and retire entries.
                 // Require a fresh quorum to attest the original mounted prefix.
@@ -8379,7 +8396,7 @@ pub const DataServer = struct {
             };
             try self.check();
             if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, .fromAtomic(&job.server.background_jobs_shutdown), null, .{ .deadline = self.peers.deadline }),
+                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, .fromAtomic(&job.server.background_jobs_shutdown), null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
                 .unavailable => return error.ReadUnavailable,
                 .raft => {},
             };
@@ -8547,6 +8564,10 @@ pub const DataServer = struct {
                 else
                     try planner.collect(id, resolve.status == .committed, resolve.commit_version, held, peers);
             } else if (txn == .cleanup) {
+                // A remote participant can independently verify its retired
+                // coordinator. Only the recovery driver can purge the final
+                // decision after all other participants have disappeared.
+                if (route.forwarded_participant_only and held.ordinal == 0) return error.ShardWorkChanged;
                 const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
                 const cutoff = @min(txn.cleanup.cutoff_timestamp, txn.cleanup.retained_cutoff_timestamp);
                 const now = limits.clock.nowRealtimeNs();
@@ -21096,6 +21117,16 @@ pub const DataServer = struct {
         return next;
     }
 
+    const MountedAdmission = union(enum) {
+        ordinary,
+        forwarded_catalog,
+        recovery: struct {
+            driver: *TimelineRecoveryDriver,
+            deadline: u64,
+            expired: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
+        },
+    };
+
     fn submitMountedStatementBatch(
         self: *DataServer,
         mounted: *@import("quepaxa_table.zig").TableHost,
@@ -21105,15 +21136,13 @@ pub const DataServer = struct {
         incoming: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         id: ?u128,
-        recovery: ?struct {
-            deadline: u64,
-            expired: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
-        },
+        authority: MountedAdmission,
     ) !void {
         var req = incoming;
         req.seed_report = null;
         if (req.transaction) |txn| {
-            if (txn == .cleanup and recovery == null) return error.ShardWorkChanged;
+            if (txn == .cleanup and authority != .recovery and
+                (authority != .forwarded_catalog or id != null or req.sync_level != .write)) return error.ShardWorkChanged;
         }
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         try fence.validate();
@@ -21123,6 +21152,7 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const group = fence.route.group_id;
         const now = owner.catalog.budget(null).nowNs();
+        const recovery = if (authority == .recovery) authority.recovery else null;
         const allowance = if (recovery) |operation| operation.deadline -| platform_time.monotonicNs() else 5 * std.time.ns_per_s;
         const until = @min(owner.catalog.routeFenceDeadline(fence) orelse std.math.maxInt(u64), now +| allowance);
         const remaining = until -| now;
@@ -21141,9 +21171,21 @@ pub const DataServer = struct {
                 .visibility_cancellation = cancellation,
                 .write_route_fence = fence,
                 .allow_remote_forward = false,
+                .forwarded_participant_only = authority == .forwarded_catalog,
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
             }, deadline)) orelse return;
-            if (input.before.quepaxa == null) return error.ReadUnavailable;
+            const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
+            if (recovery) |operation| {
+                // Decision fanout can overlap a remount. Validate the original
+                // coordinator cursor after sampling on every proposal attempt.
+                const driver = operation.driver;
+                if (group == driver.job.decision.groups[0]) {
+                    const prior = driver.proof.quepaxa orelse return error.SqlRelationOwnerChanged;
+                    if (prior.mount_generation != prefix.mount_generation or prior.configuration != prefix.configuration or
+                        !std.meta.eql(prior.incarnation, prefix.incarnation)) return error.SqlRelationOwnerChanged;
+                }
+                try driver.checkOnce();
+            }
             const shards = self.quepaxa_shards orelse return error.ReadUnavailable;
             switch (shards.route(group)) {
                 .mounted => |current| if (current != mounted) return error.ReadUnavailable,
@@ -21198,7 +21240,7 @@ pub const DataServer = struct {
         }
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
             .mounted => |table_host| return if (fence.statement_timeline != null)
-                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, null, null)
+                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, null, .ordinary)
             else
                 table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
@@ -21228,7 +21270,7 @@ pub const DataServer = struct {
         if (fence.route.execution != .raft) return error.IdentifiedBatchUnsupported;
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
             .mounted => |table_host| return if (fence.statement_timeline != null)
-                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, id, null)
+                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, id, .ordinary)
             else
                 table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
@@ -21745,6 +21787,28 @@ pub const DataServer = struct {
                 if (authority == .transaction and req.sql_lock != null) {
                     try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, forwarding, request);
                     return {};
+                }
+                const Mounted = @import("quepaxa_table.zig").TableHost;
+                if (authority == .catalog and authority.catalog.statement_timeline != null) {
+                    const bounded = try Mounted.forwardedFence(authority, group_id, req, forwarding, request);
+                    const id = if (request.batch_identity) |identity| identity.id else null;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, bounded, table_name, req, request.cancellation, id, .forwarded_catalog));
+                }
+                if (authority == .transaction and req.transaction != null and request.batch_identity == null and req.restore_staging_scope == null) {
+                    // The authenticated private 2PC lane may arrive without a
+                    // catalog header. Never replace a supplied route here.
+                    const context = try request.platformDeadline();
+                    const until = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms);
+                    if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
+                    const source = self.write_source.catalog;
+                    var budget = source.budget(null);
+                    budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = until });
+                    budget.cancellation = context.cancellation;
+                    var bounded = try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
+                    if (bounded.statement_timeline == null) return error.InvalidBatchRequest;
+                    bounded.admission_deadline_ns = until;
+                    bounded.admission_deadline_io = null;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, bounded, table_name, req, context.cancellation, null, .ordinary));
                 }
                 if (!forwarded_backup_control)
                     return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request);
@@ -23842,6 +23906,10 @@ pub const DataServer = struct {
                 var bounded = fence;
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
                 bounded.admission_deadline_io = budget.io;
+                if (bounded.statement_timeline != null) {
+                    if (bounded.route.group_id != group_id or incoming_req.transaction == null or route.write_identity != null) return error.InvalidBatchRequest;
+                    return self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, .ordinary);
+                }
                 return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);
             },
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
@@ -53906,7 +53974,21 @@ fn consumerTests() type {
             }
             // Only completed state-machine application advances readiness,
             // even though Raft persistence already advertised applied=10.
+            apply_sm.read_barriers.noteDelivered(7, 10);
+            const lag = apply_sm.read_barriers.progress(7);
+            try std.testing.expect(DataServer.recoveredReadProgress(lag, 10, state.completedAppliedIndex()).?.behind());
             try state.setAppliedIndex(10);
+            // Lose the completion callback after durable installation. The
+            // reopened cursor must admit proof capture without making any
+            // pending read ready on the strength of a scheduling hint.
+            state.deinit();
+            state_open = false;
+            state = try antfly.raft.storage.PersistentReplicaState.init(alloc, layout);
+            state_open = true;
+            try std.testing.expect(!DataServer.recoveredReadProgress(lag, 10, state.completedAppliedIndex()).?.behind());
+            try std.testing.expect(apply_sm.read_barriers.progress(7).behind());
+            try std.testing.expect(!apply_sm.read_barriers.takeCompleted(read.token));
+            try std.testing.expectEqual(RaftTableApplyStateMachine.ReadBarrierState.pending, apply_sm.readBarrierState(txn));
             try apply_sm.read_barriers.noteApplied(7, state.completedAppliedIndex());
             const certified = (try prefix.qualify(apply_sm.read_barriers.incarnation, 1, 2, true, 10, apply_sm.read_barriers.appliedIndex(7))).?;
             try std.testing.expectEqual(@as(u64, 10), certified.applied_index);

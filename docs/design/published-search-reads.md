@@ -75,6 +75,36 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
+### December 21 recovery and restore gates
+
+- [ ] Interrupt a two-group QuePaxa decision before participant completion.
+  Isolate the original voter, invalidate its replacement's first proof by
+  remounting and require a durable owner scan to wake a fresh dispatcher.
+  Both rows must be visible at one logical time and both decisions retired.
+  Run 1157 stopped during cold observation with `RaftApplyWriterUnavailable`.
+  A retry may reacquire the whole read proof within the original deadline.
+  It must never replay an ambiguous proposal. Run 1158 then exposed
+  a nonresident owner after replay. Run 1159 passed all 17 mounted tests
+  with zero skips and leaks after joining residency outside the peer
+  mutex and recapturing the complete quorum proof. The two groups shared
+  a three-voter placement. The linked scanner supplied the decision and
+  the fixture released the copied hint into a replacement dispatcher's
+  durable job lane. The forwarded writer rejected headerless cleanup
+  and coordinator deletion, accepted eligible follower purge and allowed
+  the recovery driver to remove the coordinator last.
+- [ ] Require all three native scoped artifact restore variants to seal
+  after projection replay. Run 1157 passed 89 of 92 server database tests.
+  ANN publication observed zero explicit vectors while the shared artifact
+  plane already contained one. Run 1158 with the restore change in
+  `3c092c074b` passed all 92 server tests, including each failing case,
+  with no leaks reported. Ordinary writes still wait for publication.
+  Hidden staging pages wait for replay and the final restore seal checks
+  complete vector coverage before publication. Repeat on the backport.
+- [ ] Exercise remote completion and retention expiry on disjoint voter
+  sets. A co-located two-group test cannot establish network delivery.
+  Retain the mounted activation gate until recovery, placement changes
+  and rollback are qualified.
+
 ### December 20 independent Raft progress
 
 Run 839 established a 7.384 s driver hold during a 7.383 s participant
