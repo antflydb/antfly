@@ -349,6 +349,33 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
             const unfenced = try record.encode(a, .{ .changes = &.{.{ .key = key, .expected = null, .value = row }} });
             defer a.free(unfenced);
             try std.testing.expectError(error.NotLeader, group.propose(101, .{ .apply_transaction_sessions = unfenced }));
+            // Hold the quorum mutex past each deadline. The outer watchdog
+            // releases it even if a regression leaves the caller blocked.
+            {
+                const Probe = struct {
+                    fn run(host: sessions.Host, bytes: []const u8, term: u64, done: *std.Io.Event) !void {
+                        defer done.set(std.testing.io);
+                        const clock = @import("antfly_platform").time;
+                        const budget = 50 * std.time.ns_per_ms;
+                        try std.testing.expectError(error.DeadlineExceeded, host.term(host.ptr, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expectError(error.DeadlineExceeded, host.controlled_read.?(host.ptr, std.testing.allocator, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        var sent = false;
+                        try std.testing.expectError(error.DeadlineExceeded, host.propose(host.ptr, bytes, term, &sent, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expect(!sent);
+                    }
+                };
+                var done: std.Io.Event = .unset;
+                try group.peer.mutex.lock(io);
+                var probe = io.concurrent(Probe.run, .{ session_host, unfenced, owner.generation, &done }) catch |err| {
+                    group.peer.mutex.unlock(io);
+                    return err;
+                };
+                const result = done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+                group.peer.mutex.unlock(io);
+                try probe.await(io);
+                try result;
+                try std.testing.expectEqual(activated.index, try group.readBarrier());
+            }
             // Changing the work generation does not change the consensus epoch.
             // A writer holding the old generation must not submit a session.
             {

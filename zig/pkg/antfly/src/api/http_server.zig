@@ -1923,6 +1923,9 @@ pub const ApiHttpServerConfig = struct {
     /// reservations, so the writer can verify the sealed execution plan.
     sql_catalog_session_authority: bool = false,
     session_maintenance_local_only: bool = false,
+    /// A catalog issuer without general SQL command authority may only
+    /// renew leases and expire sessions while its assignment is ready.
+    session_cleanup_generation: ?*const std.atomic.Value(u64) = null,
     publication_capture_driver: ?@import("logical_replication_capture_worker.zig").Driver = null,
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
@@ -8729,9 +8732,11 @@ pub const ApiHttpServer = struct {
     const SessionMaintenanceWork = struct {
         server: *ApiHttpServer,
         locks_only: bool = false,
+        cleanup_generation: ?u64 = null,
 
         fn run(ptr: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cleanup_generation) |generation| return self.server.runCatalogSessionCleanup(generation);
             if (self.locks_only) return self.server.runSqlLockMaintenanceOnce();
             try self.server.runSessionMaintenanceOnce();
         }
@@ -8743,34 +8748,47 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    fn runCatalogSessionCleanup(self: *ApiHttpServer, generation: u64) !void {
+        const ready = self.cfg.session_cleanup_generation orelse return;
+        if (generation == 0 or ready.load(.acquire) != generation) return;
+        // The generation suppresses stale wakeups. Each transaction still
+        // proves ownership through the replicated store before publication.
+        try self.maybeRenewOwnedSessionLeases();
+        if (ready.load(.acquire) != generation) return;
+        try self.maybeCleanupExpiredSessions();
+    }
+
     pub fn scheduleSessionMaintenance(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
-        if (!self.cfg.session_maintenance_local_only) try self.scheduleLakeArtifactCollection();
+        const cleanup_generation = if (self.cfg.session_cleanup_generation) |ready| ready.load(.acquire) else null;
+        if (cleanup_generation == 0) return;
+        if (cleanup_generation == null and !self.cfg.session_maintenance_local_only) try self.scheduleLakeArtifactCollection();
         // The data runtime can complete many rounds per second. Rate-limit
         // submission before allocating work so an idle server does not churn
         // cleanup jobs. The worker's per-task clocks retain the configured
         // cleanup and lease-renewal cadence. Reserve zero for a server
         // that has never scheduled maintenance.
         const now_ns = self.apiMonotonicNs() +| 1;
-        const pending_locks = self.sql_lock_work_pending.load(.acquire);
+        const pending_locks = cleanup_generation == null and self.sql_lock_work_pending.load(.acquire);
         const min_schedule_interval_ns: u64 = if (pending_locks) 100 * std.time.ns_per_ms else std.time.ns_per_s;
         const previous_ns = self.last_session_maintenance_schedule_ns.load(.acquire);
         if (previous_ns != 0 and now_ns -| previous_ns < min_schedule_interval_ns) return;
         if (self.last_session_maintenance_schedule_ns.cmpxchgStrong(previous_ns, now_ns, .acq_rel, .acquire) != null) return;
         // Upkeep admission failures must not suppress independent transaction
         // recovery. Scoped requests still require successful upkeep admission.
-        self.maybeStartSqlCommandUpkeep();
+        if (cleanup_generation == null) self.maybeStartSqlCommandUpkeep();
         const previous_full = self.last_full_session_maintenance_schedule_ns.load(.acquire);
         const locks_only = pending_locks and previous_full != 0 and now_ns -| previous_full < std.time.ns_per_s;
         if (!locks_only) self.last_full_session_maintenance_schedule_ns.store(now_ns, .release);
-        const runtime = self.cfg.backend_runtime orelse return if (locks_only) self.runSqlLockMaintenanceOnce() else self.runSessionMaintenanceOnce();
-        if (runtime.threaded_jobs == null or self.session_maintenance_owner_id == 0) return if (locks_only) self.runSqlLockMaintenanceOnce() else self.runSessionMaintenanceOnce();
+        var job = SessionMaintenanceWork{ .server = self, .locks_only = locks_only, .cleanup_generation = cleanup_generation };
+        const runtime = self.cfg.backend_runtime orelse return SessionMaintenanceWork.run(&job);
+        if (runtime.threaded_jobs == null or self.session_maintenance_owner_id == 0) return SessionMaintenanceWork.run(&job);
         if (self.session_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
         const work = self.alloc.create(SessionMaintenanceWork) catch |err| {
             self.session_maintenance_in_flight.store(false, .release);
             return err;
         };
-        work.* = .{ .server = self, .locks_only = locks_only };
+        work.* = job;
         runtime.durable_jobs.submit(.{
             .owner_id = self.session_maintenance_owner_id,
             .class = .cleanup,
@@ -54882,7 +54900,7 @@ test "api session maintenance recovers crash window after durable 2pc commit" {
         acknowledge_calls: usize = 0,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{
                 .batch = batch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -54896,10 +54914,12 @@ test "api session maintenance recovers crash window after durable 2pc commit" {
             _: std.mem.Allocator,
             _: db_mod.types.TxnId,
             _: u64,
-            _: []const distributed_txn.TableCommitRequest,
+            tables: []const distributed_txn.TableCommitRequest,
             _: db_mod.types.SyncLevel,
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(usize, 1), tables.len);
+            try std.testing.expect(tables[0].source_producer != .unlabelled);
             self.commit_calls += 1;
             if (self.commit_calls == 1) self.durable.?.fail_writes_for_test = true;
             return .{ .committed = .{
@@ -54996,7 +55016,7 @@ test "api session maintenance skips live commit execution and acknowledgement" {
         acknowledge_calls: usize = 0,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{
                 .batch = batch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -55010,10 +55030,12 @@ test "api session maintenance skips live commit execution and acknowledgement" {
             _: std.mem.Allocator,
             _: db_mod.types.TxnId,
             _: u64,
-            _: []const distributed_txn.TableCommitRequest,
+            tables: []const distributed_txn.TableCommitRequest,
             _: db_mod.types.SyncLevel,
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(usize, 1), tables.len);
+            try std.testing.expect(tables[0].source_producer != .unlabelled);
             self.commit_calls += 1;
             // Force maintenance into the interval after the recovery index is
             // durable but before the foreground coordinator has completed.
@@ -55291,6 +55313,24 @@ test "api http server enforces session adoption timeout when configured" {
     defer server.deinit();
 
     try std.testing.expect(!(try server.tryAdoptSession(session.txn_id)));
+}
+
+test "api session maintenance skips revoked catalog wakeups and resumes on the current generation" {
+    var ready = std.atomic.Value(u64).init(0);
+    var server = ApiHttpServer.init(std.testing.allocator, .{
+        .session_cleanup_generation = &ready,
+        .session_ttl_ns = std.time.ns_per_s,
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 0), server.last_session_maintenance_schedule_ns.load(.acquire));
+    ready.store(2, .release);
+    var stale = ApiHttpServer.SessionMaintenanceWork{ .server = &server, .cleanup_generation = 1 };
+    try ApiHttpServer.SessionMaintenanceWork.run(&stale);
+    try std.testing.expectEqual(@as(u64, 0), server.last_session_cleanup_ns.load(.acquire));
+    try server.scheduleSessionMaintenance();
+    try std.testing.expect(server.last_session_cleanup_ns.load(.acquire) != 0);
+    try std.testing.expect(server.last_session_lease_renew_ns.load(.acquire) != 0);
 }
 
 test "api session maintenance schedules on the shared executor clock" {

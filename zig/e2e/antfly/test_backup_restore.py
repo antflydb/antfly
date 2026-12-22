@@ -6568,6 +6568,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             marker = secrets.token_hex(32)
             aborted = secrets.token_hex(32)
+            pending = secrets.token_hex(32)
             with cluster.connect() as db:
                 psycopg = pytest.importorskip("psycopg")
 
@@ -6618,13 +6619,27 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                             rings[role],
                             role,
                         )
-                    _assert_markers_absent(replica, [marker.encode(), aborted.encode()])
+                    _assert_markers_absent(
+                        replica, [marker.encode(), aborted.encode(), pending.encode()]
+                    )
 
-            cluster.restart_cold_majority(
-                metadata=True,
-                voters=tuple(index for index in range(3) if index != owner),
-                inspect_stopped=inspect,
-            )
+            # Crash the issuer while a client can still see its private write.
+            # Closing the connection first would exercise graceful rollback.
+            interrupted = cluster.connect()
+            try:
+                interrupted.execute("BEGIN")
+                interrupted.execute(f"INSERT INTO session_seed VALUES (3, '{pending}')")
+                assert interrupted.execute(
+                    "SELECT note FROM session_seed WHERE id = 3"
+                ).fetchall() == [(pending,)]
+                assert cluster.quepaxa_metadata_work_owner_once() == owner
+                cluster.restart_cold_majority(
+                    metadata=True,
+                    voters=tuple(index for index in range(3) if index != owner),
+                    inspect_stopped=inspect,
+                )
+            finally:
+                interrupted.close()
             with cluster.connect() as db:
                 assert cluster.quepaxa_metadata_work_owner_once() != owner
                 db.execute("BEGIN")
@@ -6632,6 +6647,15 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                     (marker,)
                 ]
                 db.execute("COMMIT")
+                # An abandoned write must not leave the primary key unusable.
+                replacement = secrets.token_hex(32)
+                db.execute("BEGIN")
+                db.execute(f"INSERT INTO session_seed VALUES (3, '{replacement}')")
+                db.execute("COMMIT")
+            with cluster.connect() as db:
+                assert db.execute(
+                    "SELECT note FROM session_seed WHERE id = 3"
+                ).fetchall() == [(replacement,)]
         finally:
             cluster.stop()
     record_volume_evidence(request)

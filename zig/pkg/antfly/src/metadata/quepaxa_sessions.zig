@@ -21,6 +21,8 @@ const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
 const Read = local.storage_backend_erased.ReadTxn;
 const Host = @import("transaction_session_store.zig").Host;
+const runCatalogRequest = @import("quepaxa_catalog_http.zig").runCatalogRequest;
+const WorkToken = @import("job_state.zig").WorkToken;
 const records = @import("transaction_session_record.zig");
 
 pub fn host(group: anytype) Host {
@@ -37,7 +39,9 @@ pub fn host(group: anytype) Host {
         fn readControlled(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Read {
             const catalog = cast(raw);
             try context.ensureActive();
-            const owner = try catalog.acquireWork();
+            // Only the token crosses the cancellation boundary. A read
+            // transaction must always have an owner to release its snapshot.
+            const owner = try runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog});
             try context.ensureActive();
             var txn = try catalog.store.openSessionRead(a, owner.group);
             errdefer txn.abort();
@@ -50,7 +54,8 @@ pub fn host(group: anytype) Host {
 
         fn term(raw: *anyopaque, context: Context) !?u64 {
             try context.ensureActive();
-            const owner = cast(raw).acquireWork() catch |err| switch (err) {
+            const catalog = cast(raw);
+            const owner = runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog}) catch |err| switch (err) {
                 error.NotLeader => return null,
                 else => return err,
             };
@@ -60,6 +65,12 @@ pub fn host(group: anytype) Host {
 
         fn propose(raw: *anyopaque, bytes: []const u8, generation: u64, submitted: *bool, context: Context) !bool {
             const catalog = cast(raw);
+            // Join the task before the caller inspects submitted or releases
+            // bytes. A timeout after dispatch must retain its unknown outcome.
+            return runCatalogRequest(bool, catalog, context, publishAndObserve, .{ catalog, bytes, generation, submitted, context });
+        }
+
+        fn publishAndObserve(catalog: *Group, bytes: []const u8, generation: u64, submitted: *bool, context: Context) !bool {
             const a = catalog.peer.alloc;
             const entropy: std.Random.IoSource = .{ .io = catalog.peer.io };
             const id = entropy.interface().int(u128) | 1;

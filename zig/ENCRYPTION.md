@@ -11310,13 +11310,27 @@ conditional write. If a later result has replaced that slot, the caller
 must resolve the unknown outcome. Activation must cover the current
 membership and the transaction session decoder, including compact frames.
 
-The linked voter test checks lost ownership, conflicting writes and
-encrypted restart. The cluster case `test_encrypted_quepaxa_metadata_sessions`
-rolls back one insert and commits another through pgwire. It checks all
-three stopped metadata WALs and projections for plaintext markers,
-authenticates the directory keys and reads from a cold quorum excluding
-the original issuer. This checks a new session after failover. It does
-not establish resumption of an in-flight connection.
+The session adapter applies request deadlines to quorum reads, publication
+and receipt observation. It joins cancelled work before returning the
+submission flag to the caller. A timeout after submission can still mean
+the write committed. The linked voter test holds the quorum lock across
+deadlines and checks that a timed-out proposal never dispatched. It also
+checks lost ownership, conflicting writes and encrypted restart.
+
+The ready catalog owner schedules lease renewal and session expiry. Queued
+cleanup checks its assignment generation again before running. The store
+independently checks quorum ownership for reads and publications. This
+worker has no general SQL command or replication maintenance authority.
+
+The cluster case `test_encrypted_quepaxa_metadata_sessions` rolls back one
+insert, commits another and reads a third private insert through pgwire.
+It crashes the metadata nodes before the third transaction completes,
+checks all three stopped WALs and projections for plaintext markers and
+authenticates the directory keys. A new transaction on a cold quorum
+excluding the original issuer must see only the committed row. The new
+owner must accept a replacement at the abandoned key and a separate
+connection must read it back. This does not establish physical reclamation
+of abandoned sessions or resumption of an in-flight connection.
 
 The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
 starts with a native checkpoint containing paired current and historical

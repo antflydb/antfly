@@ -99,6 +99,7 @@ pub fn Runtime(comptime Group: type) type {
             if (cfg.session_store == null and cfg.session_store_path == null) {
                 self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
                 self.sessions.?.attach(&cfg);
+                cfg.session_cleanup_generation = &self.ready_generation;
             }
             errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
             cfg.session_router = self.issuers.withNodeResolver(issuerUri);
@@ -195,6 +196,9 @@ pub fn Runtime(comptime Group: type) type {
             }
             self.active_generation.store(owner.generation, .release);
             self.ready_generation.store(owner.generation, .release);
+            if (self.sessions != null) self.api.scheduleSessionMaintenance() catch |err| {
+                std.log.warn("QuePaxa session cleanup deferred err={s}", .{@errorName(err)});
+            };
             try self.api.pollRestoreJobsOnce();
         }
 
