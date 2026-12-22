@@ -1491,15 +1491,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// copy, or the private tensor an unmirrored slot builds from F32 data.
     /// Native dense or quantized bytes may be bound without a copy, so that
     /// binding ends with the request's weight handle.
-    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
+    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool, scoped_unmirrored: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
         if (buf.owned or buf.lazy_entry == null) return null;
         // Unmirrored slots on the provider are opt-in: request-scoped slot
         // accounting (GLiNER, Whisper's prepared schedule) expects them on
-        // the request.
+        // the request. A dense linear scope opts its own slots in.
         const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
-            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
+            buf.runtime_quantized_storage == null and (scoped_unmirrored or getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS")));
         return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
@@ -1883,6 +1883,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     require_f32_linears: bool = false,
     prefer_vendor_batched_f32: bool = false,
     prefer_lossless_f16_linears: bool = false,
+    /// Set inside a dense linear scope: the scope's unmirrored slots of
+    /// immutable model weights stay on the shared provider, so the next
+    /// request reuses them instead of converting and uploading them again.
+    dense_scope_provider_slots: bool = false,
     require_prepared_vision: bool = false,
     require_qwen_vision_resident: bool = false,
     embedding_stage_suspended: bool = false,
@@ -7854,8 +7858,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Slots for values that outlive the request stay on the shared
         // provider, so the next request reuses the prepared (and mirrored)
         // weight instead of rebuilding it.
-        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror);
-        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror);
+        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror, self.dense_scope_provider_slots);
+        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror, self.dense_scope_provider_slots);
         const projector_key: ?MetalNativeProvider.ProjectorSlotKey = if (preparation_scope == 0 and self.shared_provider_lease_io != null and
             weight_identity != null and bias_identity != null)
             .{
@@ -24334,9 +24338,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         receiver: *MetalCompute,
         previous_mps: bool,
         previous_lossless: bool,
+        previous_provider_slots: bool,
 
         pub fn deinit(self: DenseLinearScope) void {
             self.receiver.prefer_lossless_f16_linears = self.previous_lossless;
+            self.receiver.dense_scope_provider_slots = self.previous_provider_slots;
             _ = metal_runtime.antfly_metal_swap_dense_mps_linear_preference(self.receiver.provider_impl.raw_decode_runtime, self.previous_mps);
         }
     };
@@ -24347,11 +24353,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const previous = self.prefer_lossless_f16_linears;
+        const previous_provider_slots = self.dense_scope_provider_slots;
         self.prefer_lossless_f16_linears = prefer_lossless_f16;
+        self.dense_scope_provider_slots = !getenvBool("ANTFLY_METAL_DISABLE_DENSE_SCOPE_PROVIDER_SLOTS");
         return .{
             .receiver = self,
             .previous_mps = metal_runtime.antfly_metal_swap_dense_mps_linear_preference(runtime, true),
             .previous_lossless = previous,
+            .previous_provider_slots = previous_provider_slots,
         };
     }
 
