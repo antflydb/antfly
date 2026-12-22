@@ -36,6 +36,8 @@ pub const TestAllocator = struct {
 pub const FreeLockProbe = struct {
     backing: std.mem.Allocator,
     mutex: ?*std.atomic.Mutex = null,
+    charge: ?*const u64 = null,
+    charge_at_free: u64 = 0,
     frees: usize = 0,
     blocked: bool = false,
 
@@ -59,6 +61,7 @@ pub const FreeLockProbe = struct {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         if (self.mutex) |mutex| {
             self.frees += 1;
+            if (self.charge) |current| self.charge_at_free = current.*;
             if (mutex.tryLock()) mutex.unlock() else self.blocked = true;
         }
         self.backing.rawFree(memory, alignment, ra);

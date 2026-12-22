@@ -47036,6 +47036,10 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         var txn = try store.beginReadTxn();
         defer txn.abort();
         try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &points, false);
+        // Opening the cursor after publication must still read the same
+        // transaction as the earlier point lookups.
+        try store.delete(writes[55].key);
+        try store.put(writes[57].key, "x");
         try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &ranges, true);
         try std.testing.expectEqualSlices(u64, &points, &ranges);
         var repeated = ordinals;
@@ -47044,13 +47048,15 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated));
         try std.testing.expectEqual(points[20], ranges[21]);
         var sparse = ordinals;
+        sparse[n - 1] = sparse[0] + 2 * n - 1;
+        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse));
+        try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &sparse, &ranges, true);
+        try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
         sparse[n - 1] = sparse[0] + 2 * n;
         try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse));
     }
-    try store.delete(writes[55].key);
     // An earlier missing mapping takes precedence over a later malformed
     // value, just as it does in the positional point-read decoder.
-    try store.put(writes[57].key, "x");
     {
         var txn = try store.beginReadTxn();
         defer txn.abort();
