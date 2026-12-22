@@ -7015,6 +7015,11 @@ pub const DB = struct {
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *DB) ?u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("nextLsmMaintenanceWakeDelayNsBestEffort", .{self}) catch @panic("incompatible storage owner");
         var delay_ns = self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort();
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.nextTrimDelayNs()) |candidate| {
+                delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
+            }
+        }
         if (self.core.index_manager.nextLsmMaintenanceWakeDelayNsBestEffort()) |candidate| {
             delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         }

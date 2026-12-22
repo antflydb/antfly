@@ -8295,7 +8295,7 @@ The shared passage loader interleaves tenant and public copies. A
 consecutive-only test can overstate the benefit. This fixture measures
 mapping cost in isolation. It does not establish the distribution of
 authorized ordinals, physical I/O, or HTTP latency on the retained corpus.
-The selector remains off by default. Keep it off during the separate
+Set `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` during the separate
 posting refill and memory reclamation trial.
 
 A second local check ran both PR trees under heavier concurrent

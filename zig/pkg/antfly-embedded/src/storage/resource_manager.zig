@@ -1493,7 +1493,8 @@ pub const ResourceManager = struct {
     dense_scan_rotation: bool = false,
     post_ingest_reclaim: bool = true,
     trim_lock: std.atomic.Mutex = .unlocked,
-    trimmed_write_epoch: u64 = 0,
+    trimmed_write_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    trim_resume_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_timed_scan_rotation: bool = false,
     dense_scan_windows: bool = false,
     dense_phase_admission: bool = false,
@@ -1979,6 +1980,23 @@ pub const ResourceManager = struct {
 
     const trim_step_bytes = 16 * 1024 * 1024;
 
+    const trim_idle_ns = 2 * std.time.ns_per_s;
+    const trim_retry_ns = 100 * std.time.ns_per_ms;
+    const trim_chunk_bytes = 256 * 1024;
+
+    // Cache pressure can outlive all physical LSM debt. Keep the scheduler
+    // armed until the manager finishes this write epoch. Status polls never
+    // take the trim lock or touch the owner registry.
+    pub fn nextTrimDelayNs(self: *const ResourceManager) ?u64 {
+        if (!self.post_ingest_reclaim or self.physical_maintenance_stopping.load(.acquire)) return null;
+        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        if (epoch == 0 or self.trimmed_write_epoch.load(.acquire) >= epoch) return null;
+        const due = @max(epoch +| trim_idle_ns, self.trim_resume_ns.load(.acquire));
+        const now = platform_time.monotonicNs();
+        if (now < due) return due - now;
+        return if (self.trimBusy(epoch)) trim_retry_ns else 0;
+    }
+
     /// One manager owns the budgets for all its indexes. Trim retained scratch
     /// before node caches, only after writes have quiesced, outside DB admission.
     /// A new write re-arms the pass. Never force an active lease to be returned.
@@ -1989,36 +2007,36 @@ pub const ResourceManager = struct {
 
     fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
         const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
-        if (epoch == 0 or now -| epoch < 2 * std.time.ns_per_s or !self.trim_lock.tryLock()) return 0;
+        if (epoch == 0 or now -| epoch < trim_idle_ns or
+            self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
         defer self.trim_lock.unlock();
-        if (self.trimmed_write_epoch >= epoch or self.trimBusy(epoch)) return 0;
+        if (self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or self.trimBusy(epoch)) return 0;
+        // A shared manager can be polled through many DBs in one round.
+        self.trim_resume_ns.store(now +| trim_retry_ns, .release);
         var freed: u64 = 0;
         for ([_]Slice{ .dense_search_working_set, .hbc_node_metadata_cache, .lsm_block_table_cache }) |slice| {
             if (self.trimBusy(epoch)) return freed;
-            lockAtomic(&self.mutex);
-            const state = &self.slices[sliceIndex(slice)];
-            const used = state.used_bytes;
-            const excess = self.idleExcessLocked(slice);
-            self.mutex.unlock();
-            if (excess == 0) continue;
-            const bytes = self.reclaimToTarget(slice, 0, .{ .epoch = epoch, .floor = used -| (trim_step_bytes - freed) });
-            freed +|= bytes;
+            // Pass the remaining budget directly. A floor derived from an
+            // earlier usage sample could grow the target on a concurrent charge.
+            freed +|= self.reclaimToTarget(slice, 0, .{ .epoch = epoch, .limit = trim_step_bytes - freed });
             // Reclaimers can free an indivisible object larger than requested.
             // Continue in a later turn only if this one made progress.
             if (freed >= trim_step_bytes) return freed;
         }
-        if (!self.trimBusy(epoch)) self.trimmed_write_epoch = epoch;
+        if (!self.trimBusy(epoch)) self.trimmed_write_epoch.store(epoch, .release);
         return freed;
     }
 
-    fn trimBusy(self: *ResourceManager, epoch: u64) bool {
+    fn trimBusy(self: *const ResourceManager, epoch: u64) bool {
         return self.physical_maintenance_stopping.load(.acquire) or
             self.foreground_write_quiet_until_ns.load(.acquire) != epoch or
             self.maintenancePressure() != .idle or
             self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
     }
 
-    const Trim = struct { epoch: u64, floor: u64 };
+    const Trim = struct { epoch: u64, limit: u64 };
 
     // The host ledger is authoritative for aggregate pressure. In particular,
     // logical slice usage includes mappings which must not be counted twice.
@@ -2035,8 +2053,24 @@ pub const ResourceManager = struct {
         const guard = trim orelse return self.allocationReclaimDebt(requester, additional_bytes);
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const excess = @min(self.idleExcessLocked(requester), self.slices[sliceIndex(requester)].used_bytes -| guard.floor);
+        const excess = @min(self.idleExcessLocked(requester), guard.limit);
         return .{ .total = excess, .slice = excess };
+    }
+
+    // Keep exclusive cache holds short. Each callback drops its owner
+    // lock before we check for foreground traffic and remeasure pressure.
+    // The registry pins the owner throughout this bounded invocation.
+    fn trimOwner(self: *ResourceManager, invocation: ReclaimerInvocation, slice: Slice, target: u64, guard: Trim) u64 {
+        var released: u64 = 0;
+        var remaining = target;
+        while (remaining != 0 and !self.trimBusy(guard.epoch)) {
+            const chunk = @min(remaining, trim_chunk_bytes);
+            const bytes = invocation.reclaim(invocation.context, chunk);
+            released +|= bytes;
+            if (bytes < chunk or released >= target) break;
+            remaining = @min(target - released, self.reclaimDebt(slice, 0, guard).total);
+        }
+        return released;
     }
 
     fn reclaimToTarget(self: *ResourceManager, requester: Slice, additional_bytes: u64, trim: ?Trim) u64 {
@@ -2100,9 +2134,6 @@ pub const ResourceManager = struct {
                 self.reclaimer_mutex.unlock();
 
                 for (0..scan_len) |offset| {
-                    if (trim) |guard| {
-                        if (self.trimBusy(guard.epoch)) break;
-                    }
                     lockAtomic(&self.reclaimer_mutex);
                     const index = (start_cursor + offset) % scan_len;
                     const slot = &self.reclaimers.items[index];
@@ -2131,9 +2162,14 @@ pub const ResourceManager = struct {
                     remaining_weight -|= invocation.weight;
                     self.reclaimer_mutex.unlock();
 
-                    reclaimed +|= invocation.reclaim(invocation.context, fair_target);
+                    reclaimed +|= if (trim) |guard|
+                        self.trimOwner(invocation, requester, fair_target, guard)
+                    else
+                        invocation.reclaim(invocation.context, fair_target);
                     self.releaseReclaimerInvocation(invocation);
-                    if (trim != null and reclaimed >= targets.total) break;
+                    if (trim) |guard| {
+                        if (reclaimed >= targets.total or self.trimBusy(guard.epoch)) break;
+                    }
                     debt = self.reclaimDebt(requester, additional_bytes, trim);
                     if (debt.total == 0) break;
                 }
@@ -6367,7 +6403,7 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     var writer = manager.beginForegroundWrite();
     writer.release();
     const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
-    const later = epoch + 3 * std.time.ns_per_s;
+    var later = epoch + 3 * std.time.ns_per_s;
     manager.foreground_write_quiet_until_ns.store(1, .release);
     try std.testing.expectEqual(0, manager.trimAfterIngestAt(2));
     writer = manager.beginForegroundWrite();
@@ -6375,7 +6411,10 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     writer.release();
     manager.foreground_write_quiet_until_ns.store(1, .release);
     try std.testing.expectEqual(step, manager.trimAfterIngestAt(later));
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    later += ResourceManager.trim_retry_ns;
     try std.testing.expectEqual(11, manager.trimAfterIngestAt(later));
+    later += ResourceManager.trim_retry_ns;
     try std.testing.expectEqual(step, a.bytes);
     try std.testing.expectEqual(0, b.bytes);
     manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, 17);
@@ -6383,6 +6422,75 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.foreground_write_quiet_until_ns.store(2, .release);
     try std.testing.expectEqual(17, manager.trimAfterIngestAt(later));
     manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
+}
+
+test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        calls: usize = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.manager.observeUsage(.dense_search_working_set, &self.accounted, self.accounted - target);
+            var write = self.manager.beginForegroundWrite();
+            write.release();
+            return target;
+        }
+    };
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = ResourceManager.trim_step_bytes } });
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    const chunk = ResourceManager.trim_chunk_bytes;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimer(.dense_search_working_set, &owner, Owner.trim);
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 3 * chunk);
+    defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.nextTrimDelayNs().?);
+    try std.testing.expectEqual(chunk, manager.trimAfterIngest());
+    try std.testing.expectEqual(1, owner.calls);
+    try std.testing.expect(manager.nextTrimDelayNs().? > 0);
+    manager.post_ingest_reclaim = false;
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim shares a fixed budget across slices despite concurrent charges" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        slice: Slice,
+        bytes: u64 = 0,
+        released: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const amount = @min(target, self.bytes);
+            self.released += amount;
+            self.manager.observeUsage(self.slice, &self.bytes, self.bytes - amount);
+            // A competing allocation replaces each released cache block.
+            if (self.slice == .lsm_block_table_cache)
+                self.manager.observeUsage(self.slice, &self.bytes, self.bytes + amount);
+            return amount;
+        }
+    };
+    const step = ResourceManager.trim_step_bytes;
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = 4 * step } });
+    defer manager.deinit(std.testing.allocator);
+    var scratch = Owner{ .manager = &manager, .slice = .dense_search_working_set };
+    var cache = Owner{ .manager = &manager, .slice = .lsm_block_table_cache };
+    const a = try manager.registerReclaimer(scratch.slice, &scratch, Owner.trim);
+    defer manager.unregisterReclaimer(a);
+    const b = try manager.registerReclaimer(cache.slice, &cache, Owner.trim);
+    defer manager.unregisterReclaimer(b);
+    manager.observeUsage(scratch.slice, &scratch.bytes, step / 4);
+    defer manager.observeUsage(scratch.slice, &scratch.bytes, 0);
+    manager.observeUsage(cache.slice, &cache.bytes, 2 * step);
+    defer manager.observeUsage(cache.slice, &cache.bytes, 0);
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(step / 4, scratch.released);
+    try std.testing.expectEqual(3 * step / 4, cache.released);
 }
 
 test "post-ingest trim follows aggregate debt even below individual soft limits" {

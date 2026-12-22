@@ -151,7 +151,7 @@ const PostingReadPolicy = struct {
     }
 };
 
-test "ordered posting refill defaults on for Linux and sampling stays opt-in" {
+test "checkpoint patch window ordered posting refill defaults on for Linux and sampling stays opt-in" {
     const perf = @import("dense_perf_experiments.zig");
     const policy = PostingReadPolicy.current();
     const refill = builtin.os.tag == .linux and (perf.enabledOverride("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS") orelse true);
@@ -11511,31 +11511,46 @@ pub const HBCIndex = struct {
         return self.flat_centroid_directory_bytes_accounted;
     }
 
+    // Only detach the cache's last reference. Evicting a borrowed directory
+    // would save no memory and force another query to rebuild it. The owner
+    // lock protects acquisition, and teardown runs outside the lock.
+    fn detachIdleRoutingDirectory(slot: *?*vectorindex_spfresh_index.FlatCentroidDirectory) ?*vectorindex_spfresh_index.FlatCentroidDirectory {
+        const directory = slot.* orelse return null;
+        if (directory.ref_count.load(.acquire) != 1) return null;
+        slot.* = null;
+        return directory;
+    }
+
     fn reclaimFlatCentroidDirectoryForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *HBCIndex = @ptrCast(@alignCast(context));
         if (target_bytes == 0) return 0;
-        const before = self.flatCentroidDirectoryAccountedBytes();
-        var stale_global: ?*vectorindex_spfresh_index.FlatCentroidDirectory = null;
+        var released: u64 = 0;
         if (self.flat_centroid_mu.tryLock()) {
-            stale_global = self.flat_centroid_directory;
-            self.flat_centroid_directory = null;
+            const stale = detachIdleRoutingDirectory(&self.flat_centroid_directory);
             self.flat_centroid_mu.unlock();
-        }
-        if (stale_global) |directory| directory.release(self.alloc);
-
-        // Native SearchViews own their routing cache. Reclaim the current
-        // generation's owner reference as well; an active query's retained
-        // reference remains valid and releases naturally after the scan.
-        if (self.retainCurrentExperimentalPostingReadGeneration()) |generation| {
-            if (generation.routing_mu.tryLock()) {
-                const stale_generation = generation.routing_directory;
-                generation.routing_directory = null;
-                generation.routing_mu.unlock();
-                if (stale_generation) |directory| directory.release(self.alloc);
+            if (stale) |directory| {
+                released = directory.accounted_bytes;
+                directory.release(self.alloc);
+                if (released >= target_bytes) return released;
             }
-            generation.release();
         }
-        return before -| self.flatCentroidDirectoryAccountedBytes();
+
+        // Keep the generation pinned through teardown without queuing
+        // behind publication or holding the publication lock during free.
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return released;
+        const current = self.experimental_posting_read_generation;
+        if (current) |generation| generation.retain();
+        self.experimental_posting_read_generation_mu.unlock();
+        const generation = current orelse return released;
+        defer generation.release();
+        if (!generation.routing_mu.tryLock()) return released;
+        const stale = detachIdleRoutingDirectory(&generation.routing_directory);
+        generation.routing_mu.unlock();
+        if (stale) |directory| {
+            released +|= directory.accounted_bytes;
+            directory.release(self.alloc);
+        }
+        return released;
     }
 
     fn reclaimSearchWorkspaceForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
@@ -23610,8 +23625,7 @@ pub const HBCIndex = struct {
         return hint;
     }
 
-    // mincore per leaf costs two syscalls per posting on a warm flat
-    // search. Check the first four verified leaves and every sixteenth
+    // With sampling enabled, check the first four verified leaves and every sixteenth
     // thereafter. A miss restores full probing for this pass. No sample
     // can suppress a first verification, alter selection or grant access.
     const RefillProbe = struct {
@@ -23641,6 +23655,10 @@ pub const HBCIndex = struct {
     };
 
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        return self.loadPlannedLeafScanView(txn, node_id, handle, false);
+    }
+
+    pub fn loadPlannedLeafScanView(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle, refill_checked: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
@@ -23652,7 +23670,7 @@ pub const HBCIndex = struct {
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
             const probe = RefillProbe.init(txn, directory.sample_refill, false);
-            var hint = if (probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
+            var hint = if (!refill_checked and probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
             if (hint.bytes != 0) probe.miss();
             errdefer hint.release();
             const view = try directory.getSearchAt(handle.entry_index, node_id, &lease);
@@ -24921,6 +24939,7 @@ pub const HBCIndex = struct {
     ) !u64 {
         if (builtin.is_test) probe.shared_hint = false;
         probe.adjacent_span = .{};
+        probe.refill_checked = false;
         const selection = try generation.selectLeafScan(probe.posting_id);
         probe.native_scan_handle = if (selection) |scan| scan.handle else null;
         probe.native_scan_resolved = true;
@@ -25167,7 +25186,7 @@ pub const HBCIndex = struct {
 
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
-    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, probes: []vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
@@ -25176,17 +25195,35 @@ pub const HBCIndex = struct {
         const count = dir.pending.len;
         if (root.retained_segments.len == 0 or
             !vectorindex_quantized_directory.VerifiedReader.acceptsFlatPlan(count, probes.len, dir.refill_evicted)) return;
+        // A single miss uses ordinary per-leaf advice. Avoid allocating
+        // and clearing a directory-sized bitmap until a distinct second miss.
+        var first_selected: ?usize = null;
         var selected: ?std.DynamicBitSetUnmanaged = null;
         defer if (selected) |*bits| bits.deinit(self.alloc);
-        for (probes) |probe| {
+        const cadence = RefillProbe.init(txn, dir.sample_refill, true);
+        for (probes, 0..) |*probe, i| {
+            if (i % 64 == 0) try vectorindex_search_types.checkCancelled(req);
             const handle = probe.native_scan_handle orelse continue;
             if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index)) continue;
-            const cadence = RefillProbe.init(txn, dir.sample_refill, true);
             if (!dir.canGroupColdEntry(handle.entry_index)) {
-                if (!dir.refill_evicted or !cadence.sample() or !dir.wantsOrderedRead(handle.entry_index)) continue;
+                if (!dir.refill_evicted or !cadence.sample()) continue;
+                if (!dir.wantsOrderedRead(handle.entry_index)) {
+                    // Avoid a second mincore syscall on a warm posting.
+                    // Misses retain per-leaf advice if the plan falls back.
+                    probe.refill_checked = true;
+                    continue;
+                }
                 cadence.miss();
             }
-            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            if (selected == null) {
+                const first = first_selected orelse {
+                    first_selected = handle.entry_index;
+                    continue;
+                };
+                if (first == handle.entry_index) continue;
+                selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+                selected.?.set(first);
+            }
             selected.?.set(handle.entry_index);
         }
         if (selected == null) return;
@@ -30513,6 +30550,24 @@ test "native flat admission sums authenticated selected leaf costs" {
     const generation = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
     idx.installExperimentalPostingReadGeneration(generation);
 
+    {
+        const routing = try alloc.create(vectorindex_spfresh_index.FlatCentroidDirectory);
+        routing.* = .{};
+        generation.routing_directory = routing;
+        {
+            try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+            defer idx.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expectEqual(0, HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1));
+            try std.testing.expectEqual(routing, generation.routing_directory.?);
+        }
+        routing.retain();
+        try std.testing.expectEqual(0, HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1));
+        try std.testing.expectEqual(routing, generation.routing_directory.?);
+        routing.release(alloc);
+        _ = HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1);
+        try std.testing.expect(generation.routing_directory == null);
+    }
+
     var probes = [_]vectorindex_search_types.FlatCentroidProbe{
         .{ .posting_id = 11, .distance = 0, .error_bound = 0 },
         .{ .posting_id = 22, .distance = 1, .error_bound = 0 },
@@ -30542,6 +30597,16 @@ test "native flat admission sums authenticated selected leaf costs" {
         try std.testing.expectEqual(@as(u64, 72), stats.peak_active_bytes);
         try std.testing.expectEqual(@as(u64, 1), stats.admissions);
         try std.testing.expect(probes[0].native_scan_resolved);
+        if (builtin.os.tag == .linux) {
+            const dir = &state.quantized_directory.?;
+            try dir.enableOrderedReads();
+            dir.refill_evicted = true;
+            admission.ordered_flat_reads = true;
+            _ = try dir.getAt(1, 22);
+            try idx.readAdmittedFlatPostings(&admission, &txn, &probes, .{ .query = &.{ 0, 0 }, .k = 1 });
+            try std.testing.expect(!probes[0].refill_checked);
+            try std.testing.expect(probes[1].refill_checked);
+        }
         const handle = probes[0].native_scan_handle.?;
         const scan = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
         defer scan.lease.release();
@@ -30633,11 +30698,13 @@ test "native flat admission sums authenticated selected leaf costs" {
         defer resource_manager.dense_scan_windows = false;
         const request = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
         var broad: [64]vectorindex_search_types.FlatCentroidProbe = @splat(probes[0]);
+        broad[0].refill_checked = true;
         var flat = try idx.acquireSearchAdmission(9, 3, request);
         defer idx.releaseSearchAdmission(&flat);
         var flat_txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&flat, false);
         defer flat_txn.abort();
         try idx.finalizeFlatSearchAdmission(&flat, &flat_txn, &broad, request);
+        try std.testing.expect(!broad[0].refill_checked);
         try std.testing.expectEqual(1024, flat.selected_scan_bytes);
         try std.testing.expectEqual(256, flat.bandwidth.bytes);
         flat.bandwidth.release();
