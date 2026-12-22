@@ -2672,11 +2672,12 @@ fn serverGenerateTimingEnabled() bool {
 fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
-    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
+    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
         model,
         transcript.duration_ms,
         timing.mel_ns / std.time.ns_per_ms,
         timing.encoder_ns / std.time.ns_per_ms,
+        timing.setup_ns / std.time.ns_per_ms,
         timing.prefill_ns / std.time.ns_per_ms,
         timing.decode_ns / std.time.ns_per_ms,
         timing.decode_steps,

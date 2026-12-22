@@ -101,6 +101,9 @@ pub const TimedSegment = struct {
 pub const Timing = struct {
     mel_ns: u64 = 0,
     encoder_ns: u64 = 0,
+    /// Decoder construction and teardown around an attempt: weight and
+    /// schedule preparation, the cross-attention cache fill and its release.
+    setup_ns: u64 = 0,
     /// Initial decoder prompt pass and any remaining forced-prompt steps.
     prefill_ns: u64 = 0,
     /// Generated tokens after the prompt.
@@ -113,6 +116,7 @@ pub const Timing = struct {
     pub fn add(self: *Timing, other: Timing) void {
         self.mel_ns += other.mel_ns;
         self.encoder_ns += other.encoder_ns;
+        self.setup_ns += other.setup_ns;
         self.prefill_ns += other.prefill_ns;
         self.decode_ns += other.decode_ns;
         self.decode_steps += other.decode_steps;
@@ -710,8 +714,14 @@ pub const TranscriptionPipeline = struct {
         // exact same operation as later iterations. Dynamic slots stay pending.
         whisper_prompt.appendKnownForced(dec_ids, &dec_len, forced, &forced_index, offset);
         const initial_query_rows: ?usize = if (dec_len < max_len and !(dec_len >= prompt_end and self.output_token_budget.remaining == 0)) dec_len else null;
+        const setup_started = platform.time.monotonicNs();
         var decoder_runtime = try self.prepareDecoder(&input.encoder, if (input.source) |*source| source else null, enc_seq_len, enc_mask, initial_query_rows, waiter);
-        defer decoder_runtime.deinit();
+        timing.setup_ns += platform.time.monotonicNs() -| setup_started;
+        defer {
+            const teardown_started = platform.time.monotonicNs();
+            decoder_runtime.deinit();
+            timing.setup_ns += platform.time.monotonicNs() -| teardown_started;
+        }
         if (self.memory_trace_model_key) |key| {
             const held: @import("../runtime/tier/memory.zig").AdmissionAmounts =
                 if (decoder_runtime.nativeDecoder()) |native| native.admittedRunAmounts() catch .{} else .{};
