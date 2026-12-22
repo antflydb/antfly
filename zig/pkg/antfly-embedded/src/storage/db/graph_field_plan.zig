@@ -124,7 +124,7 @@ pub fn appendGraphFieldTargets(
     }
 }
 
-fn appendOwnedGraphFieldWrite(
+pub fn appendOwnedGraphFieldWrite(
     alloc: Allocator,
     writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
     index_name: []const u8,

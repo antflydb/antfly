@@ -78773,6 +78773,8 @@ fn applySplitGraphArtifactsStreaming(
         initialized_buffers: usize = 0,
         indexes_by_name: std.StringHashMapUnmanaged(usize) = .empty,
         pending_writes: usize = 0,
+        store: *docstore_mod.DocStore,
+        field_indexes: std.ArrayListUnmanaged(usize) = .empty,
 
         fn initBuffers(state: *@This()) !void {
             if (state.dest_indexes.graph_indexes.items.len == 0) return;
@@ -78783,6 +78785,14 @@ fn applySplitGraphArtifactsStreaming(
                 const slot = try state.indexes_by_name.getOrPut(state.alloc, entry.config.name);
                 if (slot.found_existing) return error.InvalidIndexConfig;
                 slot.value_ptr.* = i;
+                // Only ordinary adjacency can be reconstructed from a row
+                // alone. Timed and constrained edges have separate admission.
+                if (entry.ttl_duration_ns != 0 or entry.artifact_sources.len != 0) continue;
+                var has_fields = false;
+                for (entry.edge_type_configs) |edge| {
+                    if (edge.topology != .graph) break;
+                    has_fields = has_fields or edge.field_name != null;
+                } else if (has_fields) try state.field_indexes.append(state.alloc, i);
             }
         }
 
@@ -78790,6 +78800,7 @@ fn applySplitGraphArtifactsStreaming(
             for (state.buffers[0..state.initialized_buffers]) |*buffer| buffer.deinit(state.alloc);
             if (state.buffers.len > 0) state.alloc.free(state.buffers);
             state.indexes_by_name.deinit(state.alloc);
+            state.field_indexes.deinit(state.alloc);
         }
 
         fn flush(state: *@This()) !void {
@@ -78846,8 +78857,43 @@ fn applySplitGraphArtifactsStreaming(
             state.pending_writes += 1;
         }
 
+        // A field that predates index creation has no durable edge key.
+        // Use the existing scan and mutation budget. An authored artifact
+        // takes precedence and will be visited by the same range scan.
+        fn appendMissingFields(state: *@This(), key: []const u8, value: []const u8) !void {
+            const fields = @import("graph_field_plan.zig");
+            var arena = std.heap.ArenaAllocator.init(state.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const source = (try internal_keys.decodeStoredDocumentRowKeyAlloc(a, key)) orelse return;
+            const json = try state.dest_indexes.materializeStoredValueAlloc(a, key, value);
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+            if (root != .object) return;
+            var read: ?docstore_mod.DocStore.Txn = null;
+            defer if (read) |*txn| txn.abort();
+            for (state.field_indexes.items) |i| {
+                const buffer = &state.buffers[i];
+                for (state.dest_indexes.graph_indexes.items[i].edge_type_configs) |edge| {
+                    const field = edge.field_name orelse continue;
+                    var targets: std.ArrayListUnmanaged([]u8) = .empty;
+                    try fields.appendGraphFieldTargets(a, &targets, root.object, field);
+                    for (targets.items) |target| {
+                        if (read == null) read = try state.store.beginReadTxn();
+                        const artifact = try internal_keys.graphEdgeArtifactKeyAlloc(state.alloc, source, buffer.index_name, edge.name, target);
+                        defer state.alloc.free(artifact);
+                        if (try read.?.contains(artifact)) continue;
+                        try fields.appendOwnedGraphFieldWrite(state.alloc, &buffer.writes, buffer.index_name, source, target, edge.name);
+                        state.pending_writes += 1;
+                        if (state.pending_writes >= state.batch_size) try state.flush();
+                    }
+                }
+            }
+        }
+
         fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
             const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
+            if (state.field_indexes.items.len != 0 and internal_keys.isStoredDocumentRowKey(key))
+                try state.appendMissingFields(key, value);
             if (!internal_keys.isGraphEdgeArtifactKey(key)) return .@"continue";
             const parsed = (try internal_keys.parseGraphEdgeArtifactKeyAlloc(state.alloc, key)) orelse return .@"continue";
             defer {
@@ -78870,6 +78916,7 @@ fn applySplitGraphArtifactsStreaming(
     var state = ScanState{
         .alloc = alloc,
         .dest_indexes = dest_indexes,
+        .store = dest_store,
         .batch_size = effective_batch_size,
     };
     defer state.deinit();
@@ -112200,6 +112247,39 @@ test "db index repair rebuilds full text after quarantined root recreation" {
     defer after.deinit();
     try std.testing.expectEqual(@as(u32, 1), after.total_hits);
     try std.testing.expectEqualStrings("doc:a", after.hits[0].id);
+}
+
+test "db graph repair backfills field contributions in a portable range without source artifacts" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("graph-portable-field");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"ref\":[\"x\",\"y\",\"x\"]}" },
+        .{ .key = "b", .value = "{\"ref\":\"z\"}" },
+    } });
+    try db.addIndex(.{ .name = "links", .kind = .graph, .config_json = "{\"edge_types\":[{\"name\":\"parent\",\"field\":\"ref\"},{\"name\":\"cites\"}]}" });
+    const graph = db.core.index_manager.graphIndex("links").?;
+    for (0..2) |_| {
+        try applySplitGraphArtifactsStreaming(a, db.core.store, db.core.index_manager, "a", "b", 1);
+        const edges = try db.getEdges(a, "links", "a", "parent", .out);
+        defer graph_mod.GraphIndex.freeEdges(a, edges);
+        try std.testing.expectEqual(@as(usize, 2), edges.len);
+        for ([_][]const u8{ "x", "y" }) |target| {
+            const reverse = try db.getEdges(a, "links", target, "parent", .in);
+            defer graph_mod.GraphIndex.freeEdges(a, reverse);
+            try std.testing.expectEqual(@as(usize, 1), reverse.len);
+            const key = try internal_keys.graphEdgeArtifactKeyAlloc(a, "a", graph.config.name, "parent", target);
+            defer a.free(key);
+            var txn = try db.core.store.beginReadTxn();
+            defer txn.abort();
+            try std.testing.expectError(error.NotFound, txn.get(key));
+        }
+        const outside = try db.getEdges(a, "links", "b", "parent", .out);
+        defer graph_mod.GraphIndex.freeEdges(a, outside);
+        try std.testing.expectEqual(@as(usize, 0), outside.len);
+    }
 }
 
 test "db index repair streams graph artifact rebuild in batches" {
