@@ -102,6 +102,50 @@ class ComparisonTests(unittest.TestCase):
                 ["quepaxa" if item == "raft" else item for item in raft], quepaxa
             )
 
+    def test_longer_trials_require_the_full_history_and_cold_count(self):
+        command = arguments("antfly", "raft", "contended", 150)
+        offset = command.index("--mixed-rows")
+        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+        measured = {
+            "phase": "steady",
+            "data_backend": "raft",
+            "metadata_backend": "raft",
+            "default_full_text": True,
+            "full_text_indexes": ["full_text_index_v0"],
+            "clients": 16,
+            "pairs_per_client": 150,
+            "voter_resources": {"samples": 2},
+            "write_admission_limit_override": 32,
+            "read_voters": 2,
+            "read_concurrency_limit": 8,
+            "updates": {"count": 2400},
+            "strong_reads": {"count": 2400},
+            "catalog_creates": {"count": 16, "verified_exact_receipt": True},
+            "writers_per_key": 16,
+            "counter_history_verified": True,
+        }
+        data = {
+            "phase": "cold_majority",
+            "recovered_counters": 1,
+            "verified_increments": 2400,
+            "verified_voters": 2,
+        }
+        catalog = {
+            "phase": "cold_metadata_majority",
+            "verified_catalog_creates": 17,
+            "verified_catalog_receipts": 17,
+            "verified_receipt_endpoints": 2,
+        }
+        verify([measured, data, catalog], "raft", "contended", 150)
+        for record, field, short in (
+            (data, "verified_increments", 2399),
+            (measured, "updates", {"count": 400}),
+            (measured, "strong_reads", {"count": 2399}),
+            (measured, "counter_history_verified", False),
+        ):
+            with patch.dict(record, {field: short}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "raft", "contended", 150)
+
     def test_contended_updates_require_per_writer_progress_and_atomic_labels(self):
         self.assertIn("--mixed-contended", arguments("antfly", "raft", "contended"))
         self.assertNotIn("--mixed-contended", arguments("antfly", "raft", "steady"))

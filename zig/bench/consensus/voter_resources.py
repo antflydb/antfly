@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sample only the data and catalog processes in a hosted workload."""
 
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -139,16 +140,27 @@ def sample_voters(groups):
             sample()
 
     result = {}
+    # psutil keeps a separate baseline per calling thread.
+    psutil.cpu_percent()
     begin = monotonic_ns()
     sample()
     if len(samples.initial) != sum(map(len, handles.values())):
         raise RuntimeError("Expected every voter to be live before measurement")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        monitor = pool.submit(poll)
-        try:
-            yield result
-        finally:
-            done.set()
-        monitor.result()
-    sample()
-    result["voter_resources"] = samples.summary(monotonic_ns() - begin)
+    failed = True
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            monitor = pool.submit(poll)
+            try:
+                yield result
+            finally:
+                done.set()
+            monitor.result()
+        failed = False
+    finally:
+        sample()
+        summary = samples.summary(monotonic_ns() - begin)
+        summary["host_busy_percent"] = psutil.cpu_percent()
+        summary["host_logical_cpus"] = psutil.cpu_count()
+        result["voter_resources"] = summary
+        if failed:
+            print("Interrupted workload:", json.dumps(summary), file=sys.stderr)

@@ -698,8 +698,14 @@ uv run --no-project --with psutil python bench/consensus/hosted_failover_compari
   zig-out/bin/antfly .zig-cache/paired-failover
 ```
 
-Each trial uses 16 clients and 25 indexed writes and strong reads per
-client. The two steady workloads and the metadata fault trial also create
+By default each trial uses 16 clients and 25 indexed writes and strong reads
+per client. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
+only the shared-key workload with 2,400 increments and 2,400 strong reads
+per trial. The driver alternates engine order and verifies the requested
+counts after restart. The sampler reports host CPU utilization over the
+same interval as voter sampling. This includes the clients and unrelated
+processes. Failed workloads emit resource diagnostics to the trial log.
+The two steady workloads and the metadata fault trial also create
 16 sequences and verify all 17 catalog receipts including setup.
 
 The contended profile adds `--mixed-contended` to the steady command. All
@@ -708,11 +714,11 @@ and a writer-specific counter together, then sets the writer ID and search
 label. Each strong read must include the client's latest increment, preserve
 every contribution that client has seen, and match the sum and last writer's
 label. After timing ends, the checker orders all snapshots by total count
-and verifies that the 400 increments and 400 reads admit a single order
+and verifies that all increments and reads admit a single order
 consistent with their invocation and response times. It checks the indexed
 last writer at each prefix. This covers the counter history only. Catalog
 operations and index queries are checked separately.
-Both cold data voters must recover exactly 25 increments per writer
+Both cold data voters must recover every increment from each writer
 and the final index entries. The extra fields add work, so compare backends
 within this profile. The independent workload still uses one document per
 client.
@@ -754,6 +760,38 @@ In the second pairing the batched build had higher write and read p99.
 
 * Earlier SHA-256 `99f6744cfccd40049fa4f0df8ee19b419e60bc6ad9b3212dc54f88ceaca06607`
 * Batched SHA-256 `269c7c14fa04ef8be1bb1aba3778cb64c504a93657d7503d3989c71df1bffe0f`
+
+#### Extended hot-key trials, December 22
+
+All [eight trials](results/hosted-hot-key-2026-12-22-macos-arm64.jsonl) passed
+with the same stripped macOS arm64 ReleaseFast executable as the dispatch
+trials below. Each trial ran 150 pairs per client. The driver checked the
+history of 2,400 increments and 2,400 strong reads, then verified the counter,
+index and 17 catalog receipts on cold majorities. Raft ran first in rounds
+one and three. Columns list rounds one through four in order.
+
+| Metric | Raft | QuePaxa |
+|---|---:|---:|
+| Mixed operations/s | 240 / 422 / 429 / 489 | 456 / 291 / 455 / 503 |
+| Write p99 (ms) | 359 / 138 / 115 / 120 | 132 / 453 / 109 / 92 |
+| Strong read p99 (ms) | 412 / 101 / 96 / 95 | 110 / 381 / 116 / 90 |
+| Strong read retries | 304 / 257 / 259 / 292 | 0 / 0 / 0 / 0 |
+| Sampled voter CPU (s) | 58.5 / 52.3 / 52.0 / 52.5 | 38.9 / 49.7 / 36.9 / 38.7 |
+| Sampled peak RSS (MiB) | 721 / 713 / 1757 / 1740 | 1229 / 1032 / 1314 / 2852 |
+| Sampled disk writes (MiB) | 655 / 638 / 659 / 647 | 290 / 317 / 279 / 289 |
+| Host CPU busy (%) | 82.7 / 97.2 / 96.4 / 94.9 | 94.7 / 96.4 / 93.0 / 96.3 |
+
+Median throughput was 455 mixed operations/s for QuePaxa and 426 for Raft.
+QuePaxa used less voter CPU time and wrote fewer bytes in every round.
+Its peak RSS was higher in three rounds. The 14-core host ran other jobs
+throughout. The throughput and latency rankings varied by round.
+
+Two earlier attempts stopped before completing four rounds. A QuePaxa
+strong read timed out during round one. In the next attempt Raft returned
+HTTP 409 with an unknown write outcome during round two. A metadata voter
+also logged a 4.2-second persistence delay. The driver did not retry the
+uncertain increment. The completed run kept the same deadlines and started
+from fresh clusters. The table excludes both incomplete runs.
 
 #### Dispatch and recovery, December 22
 

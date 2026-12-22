@@ -18,7 +18,7 @@ def digest(binary):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def arguments(binary, engine, profile):
+def arguments(binary, engine, profile, pairs=25):
     args = [
         sys.executable,
         "-u",
@@ -32,7 +32,7 @@ def arguments(binary, engine, profile):
         engine,
         "--mixed-rows",
         "16",
-        "25",
+        str(pairs),
         "--mixed-resources",
         "--mixed-default-full-text",
         "--mixed-write-admission-limit",
@@ -56,7 +56,9 @@ def arguments(binary, engine, profile):
     return args
 
 
-def verify(rows, engine, profile):
+def verify(rows, engine, profile, pairs=25):
+    expected_operations = 16 * pairs
+
     def phase(name):
         (row,) = [item for item in rows if item.get("phase") == name]
         for role in ("data_backend", "metadata_backend"):
@@ -77,8 +79,8 @@ def verify(rows, engine, profile):
         cold = phase("public_voter_crash_cold_verification")
         acknowledged = measured["acknowledged_write_latency"]["count"]
         if not (
-            measured["writes_per_client"] == 25
-            and measured["strong_read_latency"]["count"] == 400
+            measured["writes_per_client"] == pairs
+            and measured["strong_read_latency"]["count"] == expected_operations
             and measured["write_attempts_in_flight_at_crash"] > 0
             and measured["pre_crash_acknowledged"] > 0
             and measured["post_crash_dispatched_and_acknowledged"] > 0
@@ -87,7 +89,7 @@ def verify(rows, engine, profile):
             and acknowledged
             + cold["unacknowledged_present"]
             + cold["unacknowledged_absent"]
-            == 400
+            == expected_operations
         ):
             raise ValueError("Incomplete recovery after data voter loss")
         return
@@ -101,17 +103,19 @@ def verify(rows, engine, profile):
     catalog = phase("cold_metadata_majority")
     # Setup creates one additional sequence before the timed workload.
     if not (
-        measured["pairs_per_client"] == 25
+        measured["pairs_per_client"] == pairs
         and measured["write_admission_limit_override"] == 32
         and measured["read_voters"] == 2
         and measured["read_concurrency_limit"] == 8
-        and measured["updates"]["count"] == measured["strong_reads"]["count"] == 400
+        and measured["updates"]["count"]
+        == measured["strong_reads"]["count"]
+        == expected_operations
         and measured["catalog_creates"]["count"] == 16
         and measured["catalog_creates"]["verified_exact_receipt"]
         and measured["writers_per_key"] == (16 if profile == "contended" else 1)
         and measured["counter_history_verified"] == (profile == "contended")
         and data["recovered_counters"] == (1 if profile == "contended" else 16)
-        and data["verified_increments"] == 400
+        and data["verified_increments"] == expected_operations
         and data["verified_voters"] == 2
         and catalog["verified_catalog_creates"]
         == catalog["verified_catalog_receipts"]
@@ -152,7 +156,12 @@ def main():
         "output", type=Path, help="New directory for trial logs and report"
     )
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--profile", choices=PROFILES, help="Run one matched profile")
+    parser.add_argument("--pairs-per-client", type=int, default=25)
     options = parser.parse_args()
+    if options.pairs_per_client < 1:
+        parser.error("Expected at least one write/read pair per client")
+    profiles = (options.profile,) if options.profile else PROFILES
     binary = options.binary.resolve(strict=True)
     if binary.name != "antfly" or options.rounds < 1:
         parser.error("Expected the combined antfly binary and at least one round")
@@ -162,14 +171,14 @@ def main():
     trials = []
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
-        for profile in PROFILES:
+        for profile in profiles:
             for engine in engines:
                 label = f"{repeat + 1}-{profile}-{engine}"
                 print(label, flush=True)
                 if digest(binary) != expected:
                     raise ValueError("Server executable changed between trials")
                 log = output / f"{label}.log"
-                command = arguments(binary, engine, profile)
+                command = arguments(binary, engine, profile, options.pairs_per_client)
                 with (
                     tempfile.TemporaryDirectory(dir=output) as root,
                     log.open("w") as stream,
@@ -188,7 +197,7 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                verify(rows, engine, profile)
+                verify(rows, engine, profile, options.pairs_per_client)
                 trials.append(
                     {
                         "label": label,

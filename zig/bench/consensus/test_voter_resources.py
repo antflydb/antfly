@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checks for sampling voters across the public workload's failure cut."""
 
+import io
+import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 
 from hosted_agent_recovery import server_command
 from voter_resources import VoterSamples, sample_voters
@@ -65,6 +69,22 @@ class VoterResourceTests(unittest.TestCase):
         with sample_voters(None) as metrics:
             pass
         self.assertEqual(metrics, {})
+
+    @unittest.skipUnless(find_spec("psutil"), "optional voter resource dependency")
+    def test_interrupted_workload_preserves_exception_and_host_sample(self):
+        diagnostics = io.StringIO()
+        voters = {"data": {1: SimpleNamespace(pid=os.getpid())}}
+        with (
+            redirect_stderr(diagnostics),
+            self.assertRaisesRegex(TimeoutError, "read"),
+            sample_voters(voters) as metrics,
+        ):
+            raise TimeoutError("read")
+        result = metrics["voter_resources"]
+        self.assertGreaterEqual(result["samples"], 2)
+        self.assertIn("Interrupted workload:", diagnostics.getvalue())
+        self.assertTrue(0 <= result["host_busy_percent"] <= 100)
+        self.assertGreater(result["host_logical_cpus"], 0)
 
     @unittest.skipUnless(find_spec("psutil"), "optional voter resource dependency")
     def test_process_removed_during_measurement(self):
