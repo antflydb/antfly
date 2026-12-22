@@ -617,7 +617,11 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
                 profile.native_adjacent_leaf_hints += 1;
                 profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
             }
-            return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
+            const loaded = if (comptime @hasDecl(childType(@TypeOf(self)), "loadPlannedLeafScanView"))
+                self.loadPlannedLeafScanView(txn, probe.posting_id, handle, probe.refill_checked)
+            else
+                self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle);
+            return loaded catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
                     return null;
@@ -4761,12 +4765,9 @@ fn scoreLeafMemberIds(
     else
         false;
     if (!direct_native_scoring) {
-        try scratch.ensureVectorFetchCapacity(self.alloc, member_ids.len);
-    } else if (borrow_ids and !direct_no_copy) {
-        // The row lease pins IDs in scoring order. Keep the array kernel
-        // and its whole-leaf refinement pass, but grow only the two score
-        // columns. Neither a position map nor an exact decode is needed.
-        try scratch.ensureScoreCapacity(self.alloc, member_ids.len);
+        // Borrowed IDs have no relationship to the capacity of the last
+        // cached workspace. A pressure trim can drop any oversized plane.
+        try scratch.ensureLeafSelectionCapacity(self.alloc, member_ids.len, req.filter_prefix.len > 0 or req.key_predicate != null);
     }
     // Native unfiltered scoring consumes the leased IDs and identity row
     // order directly. Do not write two scratch arrays for every routed vector
@@ -4935,6 +4936,7 @@ fn scoreLeafMemberIds(
                 .cosine => exact_query_measure,
                 .l2_squared => 0,
             };
+            try scratch.ensureScoreCapacity(self.alloc, filtered_count);
             const distances = scratch.distances[0..filtered_count];
             const error_bounds = scratch.error_bounds[0..filtered_count];
             for (original_positions, 0..) |original_position, i| {
@@ -5016,6 +5018,7 @@ fn scoreLeafMemberIds(
         if (quantized) |quantized_set| {
             profile.approx_leaves_scored += 1;
             const count = member_ids.len;
+            try scratch.ensureScoreCapacity(self.alloc, count);
             const distances = scratch.distances[0..count];
             const error_bounds = scratch.error_bounds[0..count];
             const scored_count = blk: {
@@ -5102,6 +5105,8 @@ fn scoreLeafMemberIds(
         }
     }
 
+    // Only an authoritative fetch needs the wide float32 decode buffer.
+    try scratch.ensureVectorFetchCapacity(self.alloc, scoring_member_ids.len);
     const fetch_member_ids = scratch.vector_ids[0..scoring_member_ids.len];
     // Complete coverage still observes every posting and validates its members.
     // A deterministic projection interval can nevertheless prove that a member

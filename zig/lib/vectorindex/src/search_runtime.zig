@@ -239,6 +239,17 @@ pub const SearchScratch = struct {
         try self.grow(alloc, std.meta.Child(@TypeOf(self.member_ids)), &self.member_ids, needed);
     }
 
+    /// Selection can operate directly on a native posting. Only the selected
+    /// IDs and positions are needed until a predicate requests key lookups.
+    pub fn ensureLeafSelectionCapacity(self: *SearchScratch, alloc: Allocator, needed: usize, needs_keys: bool) !void {
+        try self.ensureMemberIdCapacity(alloc, needed);
+        try self.grow(alloc, usize, &self.positions, needed);
+        if (needs_keys) {
+            try self.grow(alloc, ?[]const u8, &self.metadata, needed);
+            try self.ensureLookupCapacity(alloc, needed);
+        }
+    }
+
     pub fn ensureVectorIdCapacity(self: *SearchScratch, alloc: Allocator, needed: usize) !void {
         try self.grow(alloc, std.meta.Child(@TypeOf(self.vector_ids)), &self.vector_ids, needed);
     }
@@ -279,45 +290,56 @@ pub const SearchScratch = struct {
         target_bytes: u64,
         max_candidates: usize,
     ) u64 {
-        if (target_bytes == 0) return 0;
-        var reclaimed: u64 = 0;
-        std.debug.assert(!self.global_subgroups.active);
-        reclaimed += self.global_subgroups.bytes();
-        self.global_subgroups.deinit(alloc);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(search_types.FlatCentroidProbe, alloc, &self.flat_probes, 0);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(search_types.FlatCentroidProbe, alloc, &self.flat_probe_merge, 0);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(CoverageMember, alloc, &self.coverage_members, 0);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(usize, alloc, &self.coverage_visited_words, 0);
-        if (reclaimed >= target_bytes) return reclaimed;
+        var retired: SearchScratch = undefined;
+        const bytes_released = self.detachRetainedWorkspace(&retired, target_bytes, max_candidates);
+        if (bytes_released != 0) retired.deinit(alloc);
+        return bytes_released;
+    }
 
-        const baseline_vector_values = std.math.mul(usize, self.dims, max_candidates) catch std.math.maxInt(usize);
-        reclaimed +|= freeSliceAboveRetainedCapacity(f32, alloc, &self.vector_batch, baseline_vector_values);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(usize, alloc, &self.positions, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(u64, alloc, &self.vector_ids, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(?[]const u8, alloc, &self.metadata, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(RerankLookup, alloc, &self.lookups, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity([]const u8, alloc, &self.key_views, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(?[]const u8, alloc, &self.values, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity([]const f32, alloc, &self.vector_views, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(?search_results.BoundedProjection, alloc, &self.bounded_projections, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(f32, alloc, &self.distances, max_candidates);
-        if (reclaimed >= target_bytes) return reclaimed;
-        reclaimed +|= freeSliceAboveRetainedCapacity(f32, alloc, &self.error_bounds, max_candidates);
-        reclaimed +|= freeSliceAboveRetainedCapacity(f32, alloc, &self.score_bounds, max_candidates * 2);
-        return reclaimed;
+    /// Move whole allocations under the pool lock. The caller owns a
+    /// deinit-only scratch when this returns a nonzero byte count.
+    pub fn detachRetainedWorkspace(
+        self: *SearchScratch,
+        retired: *SearchScratch,
+        target_bytes: u64,
+        max_candidates: usize,
+    ) u64 {
+        if (target_bytes == 0) return 0;
+        std.debug.assert(!self.global_subgroups.active);
+        retired.* = std.mem.zeroes(SearchScratch);
+        var released = self.global_subgroups.bytes();
+        retired.global_subgroups = self.global_subgroups;
+        self.global_subgroups = .{};
+        const retained = .{
+            .flat_probes = 0,
+            .flat_probe_merge = 0,
+            .coverage_members = 0,
+            .coverage_visited_words = 0,
+            .vector_batch = self.dims *| max_candidates,
+            .member_ids = max_candidates,
+            .flags = max_candidates,
+            .positions = max_candidates,
+            .vector_ids = max_candidates,
+            .metadata = max_candidates,
+            .lookups = max_candidates,
+            .key_views = max_candidates,
+            .values = max_candidates,
+            .vector_views = max_candidates,
+            .bounded_projections = max_candidates,
+            .distances = max_candidates,
+            .error_bounds = max_candidates,
+            .score_bounds = max_candidates *| 2,
+        };
+        inline for (@typeInfo(@TypeOf(retained)).@"struct".field_names) |name| {
+            if (released >= target_bytes) break;
+            const values = &@field(self, name);
+            if (values.len > @field(retained, name)) {
+                released += byteLen(values.*);
+                @field(retired, name) = values.*;
+                values.* = &.{};
+            }
+        }
+        return released;
     }
 
     pub fn projectedBytesForExhaustiveCoverage(
@@ -442,19 +464,6 @@ fn addSliceGrowthBytes(comptime T: type, current_bytes: u64, current_len: usize,
     const growth_len = needed - current_len;
     const growth_bytes = std.math.mul(u64, @intCast(growth_len), @sizeOf(T)) catch return error.OutOfMemory;
     return std.math.add(u64, current_bytes, growth_bytes) catch return error.OutOfMemory;
-}
-
-fn freeSliceAboveRetainedCapacity(
-    comptime T: type,
-    alloc: Allocator,
-    values: *[]T,
-    retained_capacity: usize,
-) u64 {
-    if (values.len <= retained_capacity) return 0;
-    const reclaimed = byteLen(values.*);
-    alloc.free(values.*);
-    values.* = &.{};
-    return reclaimed;
 }
 
 test "SearchScratch grows error bounds with vector fetch capacity" {
@@ -582,6 +591,30 @@ test "SearchScratch pressure reclaim preserves bounded hot workspace" {
     try std.testing.expectEqual(@as(usize, 8), scratch.transformed_query.len);
     try std.testing.expectEqual(@as(usize, 4), scratch.member_ids.len);
     try std.testing.expectEqual(@as(usize, 4), scratch.flags.len);
+}
+
+test "SearchScratch trims oversized member and rerank buffers one allocation at a time" {
+    const alloc = std.testing.allocator;
+    var scratch = try SearchScratch.init(alloc, 8, 4, 4);
+    defer scratch.deinit(alloc);
+    try scratch.ensureMemberIdCapacity(alloc, 128);
+    try scratch.ensureRerankCapacity(alloc, 128);
+    const before = scratch.bytes();
+    var released: u64 = 0;
+    while (true) {
+        const had_error_bounds = scratch.error_bounds.len != 0;
+        const bytes = scratch.reclaimRetainedWorkspace(alloc, 1, 4);
+        if (bytes == 0) break;
+        if (had_error_bounds and scratch.error_bounds.len == 0)
+            try std.testing.expectEqual(128 * @sizeOf(f32), bytes);
+        released += bytes;
+    }
+    try std.testing.expectEqual(before - scratch.bytes(), released);
+    try std.testing.expectEqual(0, scratch.member_ids.len);
+    try std.testing.expectEqual(0, scratch.flags.len);
+    try scratch.ensureMemberIdCapacity(alloc, 128);
+    try scratch.ensureRerankCapacity(alloc, 128);
+    try std.testing.expectEqual(before, scratch.bytes());
 }
 
 fn estimateScratchBytes(scratch: *const quantizer.RaBitQuantizer.EstimateScratch) u64 {

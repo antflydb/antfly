@@ -332,7 +332,9 @@ pub const Cache = struct {
         }
         const old_manager = self.resource_manager;
         const old_reclaimer = self.reclaimer_identity;
-        const current_bytes: u64 = @intCast(self.currentBytes());
+        // The ledger includes detached payloads being freed outside the
+        // locks and admissions that have not yet linked their entries.
+        const current_bytes: u64 = if (old_manager != null) self.resource_accounted_bytes else @intCast(self.currentBytes());
         if (old_manager == null or old_manager.? != resource_manager) {
             if (old_manager) |manager| {
                 manager.observeUsage(.lsm_block_table_cache, &self.resource_accounted_bytes, 0);
@@ -346,10 +348,11 @@ pub const Cache = struct {
         if (locked) self.resource_accounting_mutex.unlock();
 
         if (old_manager) |manager| manager.unregisterReclaimer(old_reclaimer);
-        const identity = resource_manager.registerReclaimer(
+        const identity = resource_manager.registerReclaimerWithOptions(
             .lsm_block_table_cache,
             self,
             reclaimForResourceManager,
+            .{ .trim = trimIdleEntries },
         ) catch return;
         const store_locked = lockAtomic(&self.resource_accounting_mutex);
         if (self.resource_manager == resource_manager and self.reclaimer_identity == 0) {
@@ -377,6 +380,34 @@ pub const Cache = struct {
             if (!self.tryEvictOneAccountingLocked()) break;
         }
         return @intCast(before -| self.currentBytes());
+    }
+
+    fn trimIdleEntries(context: *anyopaque, target: u64) u64 {
+        const self: *Cache = @ptrCast(@alignCast(context));
+        if (target == 0 or !self.resource_accounting_mutex.tryLock()) return 0;
+        // Take at most one entry per shard in the cheapest available
+        // class. The manager checks for foreground work between batches.
+        var retired: [default_shard_count]*Entry = undefined;
+        var count: usize = 0;
+        var bytes: usize = 0;
+        const start = self.evict_cursor.fetchAdd(1, .monotonic);
+        for (0..priority_count) |priority| {
+            for (0..self.shards.len) |offset| {
+                const shard = &self.shards[(start +% offset) % self.shards.len];
+                const entry = self.tryTakeForReclaim(shard, priority, true) orelse continue;
+                retired[count] = entry;
+                count += 1;
+                bytes += entry.byte_cost;
+                if (bytes >= target) break;
+            }
+            if (count != 0) break;
+        }
+        self.resource_accounting_mutex.unlock();
+        // Unregister drains this callback. Keep the complete charge
+        // until the final path, table or run state has been freed.
+        for (retired[0..count]) |entry| self.destroyEntry(entry);
+        self.releaseResourceBytes(bytes);
+        return bytes;
     }
 
     pub fn snapshotStats(self: *const Cache) Stats {
@@ -888,31 +919,56 @@ pub const Cache = struct {
         const start = self.evict_cursor.fetchAdd(1, .monotonic);
         for (0..priority_count) |priority| {
             for (0..self.shards.len) |offset| {
-                const shard = &self.shards[(start + offset) % self.shards.len];
-                if (!shard.mutex.tryLock()) continue;
-
-                var current = shard.lru_heads[priority];
-                while (current) |entry| {
-                    if (entry.ref_count == 0) {
-                        const byte_cost = self.detachEntryLocked(shard, entry);
-                        shard.mutex.unlock();
-                        self.releaseResourceBytesAccountingLocked(byte_cost);
-                        return true;
-                    }
-                    current = entry.lru_next;
-                }
-                shard.mutex.unlock();
+                const shard = &self.shards[(start +% offset) % self.shards.len];
+                const entry = self.tryTakeForReclaim(shard, priority, false) orelse continue;
+                const byte_cost = entry.byte_cost;
+                self.destroyEntry(entry);
+                self.releaseResourceBytesAccountingLocked(byte_cost);
+                return true;
             }
         }
         return false;
     }
 
+    const idle_scan_limit = 64;
+
+    fn tryTakeForReclaim(self: *Cache, shard: *Shard, priority: usize, comptime idle: bool) ?*Entry {
+        if (!shard.mutex.tryLock()) return null;
+        defer shard.mutex.unlock();
+        var current = shard.lru_heads[priority];
+        var inspected: usize = 0;
+        while (current) |entry| : (current = entry.lru_next) {
+            if (idle and inspected == idle_scan_limit) {
+                // Rotate the pinned prefix in constant time so the next
+                // sample advances. Release always retouches a lease, so
+                // this preserves the order of every evictable entry.
+                const head = shard.lru_heads[priority].?;
+                const tail = shard.lru_tails[priority].?;
+                const last = entry.lru_prev.?;
+                last.lru_next = null;
+                shard.lru_tails[priority] = last;
+                entry.lru_prev = null;
+                shard.lru_heads[priority] = entry;
+                tail.lru_next = head;
+                head.lru_prev = tail;
+                break;
+            }
+            inspected += 1;
+            if (entry.ref_count != 0) continue;
+            self.detachEntryLocked(shard, entry);
+            return entry;
+        }
+        return null;
+    }
+
     fn removeEntryLocked(self: *Cache, shard: *Shard, entry: *Entry) void {
-        const byte_cost = self.detachEntryLocked(shard, entry);
+        const byte_cost = entry.byte_cost;
+        self.detachEntryLocked(shard, entry);
+        self.destroyEntry(entry);
         self.releaseResourceBytes(byte_cost);
     }
 
-    fn detachEntryLocked(self: *Cache, shard: *Shard, entry: *Entry) usize {
+    fn detachEntryLocked(self: *Cache, shard: *Shard, entry: *Entry) void {
         _ = shard.entries.fetchRemoveAdapted(entry.key(), KeyContext{}) orelse unreachable;
         std.debug.assert(entry.ref_count == 0);
         self.unlinkEntryLocked(shard, entry);
@@ -924,10 +980,11 @@ pub const Cache = struct {
         }
         _ = self.entry_count.fetchSub(1, .monotonic);
         self.bumpEviction(entry.kind);
-        const byte_cost = entry.byte_cost;
+    }
+
+    fn destroyEntry(self: *Cache, entry: *Entry) void {
         entry.deinit(self.allocator);
         self.allocator.destroy(entry);
-        return byte_cost;
     }
 
     fn isDataBlockKind(kind: Kind) bool {
@@ -1610,11 +1667,16 @@ test "cache transfers existing usage when resource manager changes" {
     const bytes: u64 = @intCast(cache.currentBytes());
     try std.testing.expect(bytes > 0);
 
+    // A pending insert already owns its charge before linking a shard.
+    const pending = 37;
+    try std.testing.expect(cache.admitResourceGrowth(pending));
     cache.attachResourceManager(&second_manager);
     try std.testing.expectEqual(
         @as(u64, 0),
         first_manager.sliceStats(.lsm_block_table_cache).used_bytes,
     );
+    try std.testing.expectEqual(bytes + pending, second_manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    cache.releaseResourceBytes(pending);
     try std.testing.expectEqual(
         bytes,
         second_manager.sliceStats(.lsm_block_table_cache).used_bytes,
@@ -1643,6 +1705,63 @@ test "shared LSM cache yields to foreground aggregate admission" {
     try std.testing.expectEqual(@as(u64, 1000), resource_manager.snapshot().memory.used_bytes);
 }
 
+test "shared LSM resource reclaimer drops both locks before idle frees" {
+    var probe: @import("../test_allocator.zig").FreeLockProbe = .{ .backing = std.testing.allocator };
+    const alloc = probe.allocator();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(alloc);
+    manager.post_ingest_reclaim = true;
+    var cache = Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    cache.attachResourceManager(&manager);
+    var pinned = try cache.putRunTableBlock("path", 1, 1, 0, 4, try alloc.dupe(u8, "live"));
+    defer pinned.release();
+    const pinned_bytes = cache.currentBytes();
+    const shard = cache.shardForKey(pinned.entry.key());
+    var offset: u64 = 4;
+    while (cache.shardForBlock("path", 1, 1, .run_table_block, offset, 4) != shard) offset += 4;
+    for ([_]*std.atomic.Mutex{ &shard.mutex, &cache.resource_accounting_mutex }, 1..) |mutex, epoch| {
+        var neighbor = try cache.putRunTableBlock("path", 1, 1, offset, 4, try alloc.dupe(u8, "cold"));
+        neighbor.release();
+        const before = cache.resource_accounted_bytes;
+        manager.foreground_write_quiet_until_ns.store(epoch, .release);
+        manager.trim_resume_ns.store(0, .release);
+        probe.mutex = mutex;
+        probe.charge = &cache.resource_accounted_bytes;
+        try std.testing.expectEqual(before - pinned_bytes, manager.trimAfterIngest());
+        try probe.expectUnlocked();
+        try std.testing.expectEqual(before, probe.charge_at_free);
+        try std.testing.expectEqual(pinned_bytes, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+        try std.testing.expectEqual(pinned.entry, shard.path_heads.get("path").?);
+        try std.testing.expectEqualStrings("live", pinned.runTableBlock());
+    }
+}
+
+test "shared LSM resource reclaimer advances past a bounded sample of pinned entries" {
+    const alloc = std.testing.allocator;
+    var cache = Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    var pinned: [Cache.idle_scan_limit]Handle = undefined;
+    var live: usize = 0;
+    defer for (pinned[0..live]) |*handle| handle.release();
+    var offset: u64 = 0;
+    for (0..pinned.len + 1) |i| {
+        while (cache.shardForBlock("path", 1, 1, .run_table_block, offset, 4) != &cache.shards[0]) offset += 4;
+        var handle = try cache.putRunTableBlock("path", 1, 1, offset, 4, try alloc.dupe(u8, "data"));
+        offset += 4;
+        if (i == pinned.len) {
+            handle.release();
+        } else {
+            pinned[i] = handle;
+            live += 1;
+        }
+    }
+    try std.testing.expectEqual(0, Cache.trimIdleEntries(&cache, 1));
+    try std.testing.expect(Cache.trimIdleEntries(&cache, 1) > 0);
+    try std.testing.expectEqual(pinned.len, cache.entryCount());
+    for (&pinned) |*handle| try std.testing.expectEqualStrings("data", handle.runTableBlock());
+}
+
 test "shared LSM resource reclaimer never waits for active accounting" {
     const allocator = std.testing.allocator;
     var resource_manager = resource_manager_mod.ResourceManager.init(.{});
@@ -1662,6 +1781,7 @@ test "shared LSM resource reclaimer never waits for active accounting" {
     {
         defer cache.resource_accounting_mutex.unlock();
         try std.testing.expectEqual(@as(u64, 0), Cache.reclaimForResourceManager(&cache, bytes));
+        try std.testing.expectEqual(0, Cache.trimIdleEntries(&cache, bytes));
     }
 
     try std.testing.expectEqual(bytes, Cache.reclaimForResourceManager(&cache, bytes));

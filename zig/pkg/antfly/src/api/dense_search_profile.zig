@@ -22,6 +22,11 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
     return .{
         .total_ns = profile.total_ns,
         .index_lookup_ns = profile.index_lookup_ns,
+        .constraint_ns = profile.constraint_ns,
+        .constraint_docs_ns = profile.constraint_docs_ns,
+        .constraint_ordinals_ns = profile.constraint_ordinals_ns,
+        .constraint_keys_ns = profile.constraint_keys_ns,
+        .constraint_intersect_ns = profile.constraint_intersect_ns,
         .hbc_search_ns = profile.hbc_search_ns,
         .hbc_index_search_ns = profile.hbc_index_search_ns,
         .hbc_setup_ns = profile.hbc_setup_ns,

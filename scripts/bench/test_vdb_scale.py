@@ -714,6 +714,14 @@ class ScaleTests(unittest.TestCase):
                 target["flags"],
                 ref["flags"] + ["-e", "ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1"],
             )
+            control = deepcopy(ref)
+            control_arm = arm.replace("refill", "no_refill")
+            control.update(arm=control_arm, flags=arm_args(control_arm))
+            self.assertEqual(
+                control["flags"],
+                ref["flags"] + ["-e", "ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0"],
+            )
+            scan_comparison([ref, control], "8:0")
             report = scan_comparison([ref, target], "8:0")
             self.assertFalse(report["arms"][arm]["after"]["observed_reuse"])
             target["flags"] = ref["flags"]

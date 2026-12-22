@@ -1572,11 +1572,13 @@ pub const VerifiedReader = struct {
             try source.check();
             const observed = self.epoch.load(.acquire);
             var progress = false;
+            // Skip unset words, including the tail of a sparse selection. The
+            // iterator may have cached bits consumed by the previous extent.
             var pos = next_selected;
-            while (pos < self.pending.len) {
-                const first = pos;
-                pos += 1;
-                if (!selected.isSet(first)) continue;
+            var remaining = selected.iterator(.{});
+            while (remaining.next()) |first| {
+                if (first < pos) continue;
+                pos = first + 1;
                 if (!self.wantsOrderedRead(first)) {
                     selected.unset(first);
                     progress = true;
@@ -1768,6 +1770,18 @@ pub const VerifiedReader = struct {
         if (self.hot.limit == 0 or index >= self.verification.len) return false;
         const slots = self.hot.slots.load(.acquire) orelse return false;
         return slots[index].phase.load(.acquire) == .ready;
+    }
+
+    /// The usual dense frontier amortizes planning over many adjacent leaves.
+    /// On a large, partly evicted index a filtered query can still touch dozens
+    /// of nonadjacent leaves. A positional read per selected leaf avoids a
+    /// separate synchronous fault for each 4 KiB page of a verified entry.
+    pub fn acceptsFlatPlan(count: usize, probes: usize, refill: bool) bool {
+        if (count == 0 or probes < 2) return false;
+        if (count <= probes *| 8) return true;
+        // Bound the extra selection bitmap to 64 KiB. Smaller requests retain
+        // per-leaf advice and never queue for an ordered-read worker.
+        return refill and probes >= 16 and count <= 64 * 1024 * 8;
     }
 
     pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
@@ -2024,6 +2038,11 @@ pub const HotRows = struct {
         return .{ .lease = lease, .member_ids = slot.value.rows.members, .row_snapshot = slot.value.rows.snapshot, .quantized = .{ .rabit = .{} } };
     }
 };
+
+/// Includes cached row images and reservations across live generations.
+pub fn hotLeafBytes() usize {
+    return HotLeaves.used.bytes.load(.monotonic);
+}
 
 const HotLeaves = struct {
     const Payload = union(enum) {
@@ -3950,4 +3969,17 @@ fn seedHotLeaves(cache: *HotLeaves, count: usize, bytes: usize) ![]HotLeaves.Slo
         lease.release();
     }
     return cache.slots.load(.acquire).?[0..count];
+}
+
+test "ordered posting refill admits bounded sparse frontiers without changing dense admission" {
+    const plan = VerifiedReader.acceptsFlatPlan;
+    try std.testing.expect(!plan(0, 64, true));
+    try std.testing.expect(!plan(25000, 1, true));
+    try std.testing.expect(!plan(25000, 15, true));
+    try std.testing.expect(!plan(25000, 512, false));
+    try std.testing.expect(plan(25000, 512, true));
+    try std.testing.expect(plan(524288, 16, true));
+    try std.testing.expect(!plan(524289, 16, true));
+    try std.testing.expect(plan(16, 2, false));
+    try std.testing.expect(plan(16, 2, true));
 }
