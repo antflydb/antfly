@@ -28075,7 +28075,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         var result = try cached.db.repairArtifactIssuesWithRequestOptions(alloc, req, options);
         errdefer result.deinit(alloc);
         if (result.scanned > 0 and !result.observed_only) {
-            try drainManagedDbBeforeClose(cached.db);
+            // The maintenance owner advances deferred intents and queued
+            // provider retries. Draining here can complete a repair inline
+            // or wait through unrelated backoff before returning its ticket.
+            if (!options.defer_durable_index_repair_execution) try drainManagedDbBeforeClose(cached.db);
             self.invalidateManagedCache(table_name);
         }
         return result;
@@ -61780,6 +61783,10 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.root_generation);
         }
 
+        test "hosted repair defers work without draining replay on a resumed page" {
+            try runHostedRepairObservationFixture(.deferred);
+        }
+
         test "hosted repair observes a real terminal shard without dispatching it" {
             try runHostedRepairObservationFixture(.terminal);
         }
@@ -61788,7 +61795,7 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.parked_documents);
         }
 
-        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents }) !void {
+        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents, deferred }) !void {
             const alloc = std.testing.allocator;
 
             var tmp = std.testing.tmpDir(.{});
@@ -61827,7 +61834,7 @@ fn implementationTests() type {
                             .table_id = 7,
                             .name = "docs",
                             .placement_role = "data",
-                            .indexes_json = if (scenario == .terminal) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
+                            .indexes_json = if (scenario == .terminal or scenario == .deferred) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
                         }})[0..]),
                         .ranges = if (scenario == .parked_documents)
                             @constCast((&[_]metadata_table_manager.RangeRecord{
@@ -61977,6 +61984,46 @@ fn implementationTests() type {
                 return;
             }
 
+            if (scenario == .deferred) {
+                // A parked page reuses the current writer. Disable background
+                // progress so only a foreground drain can consume this write.
+                var runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{
+                    .backend = .manual,
+                    .filesystem_io = std.testing.io,
+                });
+                defer runtime.deinit();
+                defer closeHostedManagedDbCacheForRoot(replica_root_dir);
+                _ = source.withBackendRuntime(runtime.ptr());
+                const cache = try hostedManagedDbCacheForRoot(replica_root_dir);
+                var writer = try source.getOrOpenCachedDbMode(cache, path, 7001, "docs", .default);
+                defer writer.deinit(cache.write_cache.alloc);
+                try writer.db.batch(.{
+                    .writes = &.{.{ .key = "doc", .value = "{\"body\":\"pending\"}" }},
+                    .sync_level = .write,
+                });
+                const target = writer.db.core.nextDerivedSequence();
+                const before = writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker;
+                if (before >= target) return error.ExpectedPendingReplay;
+
+                var dispatched = (try source.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", .{
+                    .target = .index,
+                    .index_name = "text",
+                    .operator_initiated = true,
+                    .force = true,
+                    .repair_job_id = 1,
+                    .repair_job_created_at_ms = 1,
+                    .resume_document_repair = true,
+                }, .{ .defer_durable_index_repair_execution = true })).?;
+                defer dispatched.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, 1), dispatched.in_progress);
+                try std.testing.expectEqual(before, writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker);
+                if (!try writer.db.hasPendingIndexRepairIntents(alloc)) return error.DeferredRepairRanInline;
+
+                try writer.db.runUntilIdle();
+                if ((writer.db.executor.appliedSequence("text") orelse 0) < target) return error.ReplayDidNotAdvance;
+                return;
+            }
+
             if (scenario == .terminal) {
                 const table = source.source();
                 const request: db_mod.types.ArtifactRepairRunRequest = .{
@@ -61999,7 +62046,7 @@ fn implementationTests() type {
                     const checkpoint = writer.db.async_context.index_repair_checkpoint.?;
                     var state = try repair_state.loadAt(alloc, checkpoint);
                     defer state.deinit(alloc);
-                    const existing = state.entries.items[state.findIndex("text").?];
+                    const existing = state.entries.items[state.findIndex("text") orelse return error.DeferredRepairRanInline];
                     const old = existing.intent;
                     var terminal = existing;
                     terminal.intent.phase = .terminal;
