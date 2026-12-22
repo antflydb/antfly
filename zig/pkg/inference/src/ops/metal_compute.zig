@@ -28979,7 +28979,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                 .kv_position_offset = attention.kv_position_offset,
                                 .sliding_window = attention.sliding_window,
                             };
-                            if (activePagedSlotAttentionDeferredEnabled(on_frame or self.data.a4b_inference != null or self.qwen35_ocr_deferred_attention)) {
+                            // A multi-row prefill joins the active frame: waiting for
+                            // each layer's command buffer left the GPU idle between
+                            // layers (about 1.5 ms of every 13.6 ms Qwen3 layer at
+                            // 3,600 tokens). A consumer that needs the rows on the
+                            // host drains the frame itself.
+                            if (activePagedSlotAttentionDeferredEnabled(on_frame or attention.query_sequence_len > 1 or self.data.a4b_inference != null or self.qwen35_ocr_deferred_attention)) {
                                 if (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(
                                     self.provider_impl,
                                     slot_request,
