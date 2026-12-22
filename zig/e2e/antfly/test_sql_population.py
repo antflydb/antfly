@@ -83,6 +83,17 @@ def test_population_and_lock_ownership_survive_cold_majorities(
 
 
 def _population_and_lock_ownership(server, client, api_url, restore_url, restart):
+    def close_connection(identifier):
+        # Retirement can contact several catalog and data owners. Use the
+        # foreground SQL budget and leave transport time for its one reply.
+        # An interrupted close has an unknown outcome and must not be replayed.
+        closed = client.delete(
+            api_url + "/sql/connections/" + identifier,
+            headers={"x-antfly-timeout-ms": "30000"},
+            timeout=35,
+        )
+        assert closed.status_code in (200, 204), closed.text
+
     def sql(statement, connection=None):
         if connection is None and statement.startswith("SELECT "):
             return execute_distributed_sql(
@@ -330,10 +341,7 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
     )
     sql("LOCK TABLE archived_records IN SHARE MODE", prepared_connection)
     sql("PREPARE TRANSACTION 'process_lock_custody'", prepared_connection)
-    closed_source = client.delete(
-        api_url + "/sql/connections/" + prepared_connection, timeout=10
-    )
-    assert closed_source.status_code in (200, 204), closed_source.text
+    close_connection(prepared_connection)
     sql("SELECT pg_advisory_lock(432109)", connection)
     assert sql("SELECT pg_try_advisory_lock(432109)", other)["rows"] == [[False]]
     restart()
@@ -362,8 +370,7 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
     assert sql("SELECT pg_try_advisory_lock(432109)", other)["rows"] == [[True]]
     sql("SELECT pg_advisory_unlock_all()", other)
     for identifier in (connection, other):
-        closed = client.delete(api_url + "/sql/connections/" + identifier, timeout=10)
-        assert closed.status_code in (200, 204), closed.text
+        close_connection(identifier)
 
 
 @pytest.fixture

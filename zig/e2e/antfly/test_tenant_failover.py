@@ -382,6 +382,14 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant
             },
             timeout=6,
         )
+        # This POST only observes the committed policy. A voter can briefly
+        # lack a consistent snapshot while publication advances. Keep polling
+        # under the existing deadline without reissuing any policy DDL.
+        if (
+            response.status_code == 503
+            and response.text == "MetadataSnapshotUnavailable"
+        ):
+            return None
         assert response.ok, (response.status_code, response.text[:200])
         stamp = response.json()
         if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
