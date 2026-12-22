@@ -158,6 +158,20 @@ in query plan or competing activity, and repeat on a dedicated host if
 conditions differ. The native proof and retirement checks in the release
 ladder remain independently required.
 
+- [ ] Require a materialized temporal query before, during and after
+  replacement, with exact final scan agreement. For migrated tables,
+  require complete caught-up shard sets at rest, an advancing statement
+  time, at least one advancing revision and no regressions. Balanced
+  rotations alone cannot distinguish stale answers from current ones.
+- [ ] Use `--reader-period-ms 3000 --size medium` for a separate
+  fixed-cadence diagnostic. Compare scheduled, completed and missed
+  slots alongside writer duration. Missed slots mean actual demand
+  differed. Saturated runs remain the release gate.
+- [ ] Allow up to five minutes before each release arm for comparable
+  host load. Review the recorded memory and swap samples, workload
+  completion and both orders of paired latency measurements. A complete
+  manifest still requires explicit performance review.
+
 #### Diagnostic evidence, December 22
 
 - [x] Run 1350 passed both descriptor tests. Run 1355 passed both

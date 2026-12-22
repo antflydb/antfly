@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +33,24 @@ ARMS = ("upstream", "off", "migrate")
 
 def git(path, *args):
     return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+
+def host_sample():
+    sample = dict(load=os.getloadavg())
+    if sys.platform == "darwin":
+        for key, cmd in (
+            ("swap", ["sysctl", "-n", "vm.swapusage"]),
+            ("memory", ["vm_stat"]),
+        ):
+            sample[key] = subprocess.check_output(cmd, text=True).strip()
+    elif Path("/proc/meminfo").exists():
+        sample["memory"] = Path("/proc/meminfo").read_text()
+    return sample
+
+
+def comparable(load, previous, cpus):
+    loads = [*previous, load]
+    return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
 
 
 def main():
@@ -47,7 +66,15 @@ def main():
     parser.add_argument(
         "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
     )
+    parser.add_argument(
+        "--reader-period-ms",
+        type=int,
+        default=0,
+        help="diagnostic per-reader cadence, zero for saturation",
+    )
     args = parser.parse_args()
+    if args.reader_period_ms < 0 or (args.size == "release" and args.reader_period_ms):
+        parser.error("Only diagnostic runs support a positive reader period")
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
@@ -75,6 +102,8 @@ def main():
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
         binaries={},
         runs=[],
+        reader_period_ms=args.reader_period_ms,
+        performance_review="pending",
     )
 
     def save():
@@ -151,15 +180,30 @@ def main():
             continue
         dest = output / arm
         report = dest / f"{index}.json"
-        run = dict(arm=arm, index=index, pre_load=os.getloadavg())
+        start = time.monotonic()
+        previous = [r["pre_load"][0] for r in manifest["runs"]]
+        sample = host_sample()
+        if args.size == "release":
+            while not comparable(sample["load"][0], previous, os.cpu_count()):
+                if time.monotonic() - start >= 300:
+                    manifest.update(complete=False, busy_before=arm, host_sample=sample)
+                    save()
+                    print("No comparable host load before", arm, flush=True)
+                    return 1
+                time.sleep(5)
+                sample = host_sample()
+        run = dict(
+            arm=arm,
+            index=index,
+            pre_load=sample["load"],
+            before=sample,
+            idle_wait_s=time.monotonic() - start,
+        )
         run["free_bytes"] = shutil.disk_usage(tempfile.gettempdir()).free
         if run["free_bytes"] < 20 << 30:
             print("Insufficient fixture disk headroom before", arm, flush=True)
             failed = True
             break
-        if args.size == "release" and run["pre_load"][0] > os.cpu_count() / 2:
-            print("Host busy before", arm, run["pre_load"], flush=True)
-            failed = True
         print("Measuring", arm, index, flush=True)
         with (dest / f"{index}.log").open("w") as log:
             proc = subprocess.run(
@@ -179,13 +223,15 @@ def main():
                     ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
                     ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
                     ANTFLY_COMPARISON_ARM=arm,
+                    ANTFLY_READER_PERIOD_MS=str(args.reader_period_ms),
                     ANTFLY_COMPARISON_SIZE=args.size,
                     ANTFLY_COMPARISON_REPORT=str(report),
                 ),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
-        run.update(exit_code=proc.returncode, post_load=os.getloadavg())
+        after = host_sample()
+        run.update(exit_code=proc.returncode, post_load=after["load"], after=after)
         if report.exists():
             metrics = json.loads(report.read_text())
             run["metrics"] = metrics

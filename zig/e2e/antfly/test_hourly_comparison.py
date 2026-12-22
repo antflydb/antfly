@@ -59,7 +59,7 @@ def test_comparison_rejects_disk_pressure(monkeypatch):
         require_disk_headroom(".")
 
 
-def check_read(response, expected, active, exact, routes=None):
+def check_read(response, expected, active, exact, routes=None, *, proof=None, shards=0):
     if response.status_code != 200:
         return f"http_{response.status_code}"
     payload = response.json()
@@ -82,9 +82,54 @@ def check_read(response, expected, active, exact, routes=None):
         return "missing_timeline_token"
     if exact and not str(route).startswith("scan"):
         return "unexpected_exact_route"
+    if proof is not None:
+        proof["route"] = route
+        if not exact and route != "materialized_temporal":
+            return "missing_materialization"
+        if active:
+            observations = result.get("shard_reads") or []
+            revisions = {}
+            for row in observations:
+                group = row["group_id"]
+                rev = row["consistency"]["read_revision"]
+                freshness = row["freshness"]
+                if (
+                    group in revisions
+                    or not freshness["caught_up"]
+                    or rev != freshness["target_revision"]
+                ):
+                    return "invalid_quiet_cut"
+                revisions[group] = rev
+            if len(revisions) != shards:
+                return "incomplete_cut"
+            proof.update(
+                revisions=revisions, instant=int(profile["statement_read_time"])
+            )
     if routes is not None:
         routes[route or "unreported"] += 1
     return "ok"
+
+
+def advanced(initial, final, exact):
+    before, after = initial["revisions"], final["revisions"]
+    return (
+        before.keys() == after.keys()
+        and after == exact["revisions"]
+        and initial["instant"] < final["instant"]
+        and all(before[g] <= after[g] for g in before)
+        and any(before[g] < after[g] for g in before)
+    )
+
+
+def test_balanced_histogram_requires_progress_and_same_final_versions():
+    first = dict(revisions={1: 2, 2: 7}, instant=3)
+    last = dict(revisions={1: 3, 2: 7}, instant=4)
+    assert advanced(first, last, last)
+    assert not advanced(first, dict(first, instant=4), first)
+    assert not advanced(first, last, first)
+    for revisions in ({1: 3}, {1: 3, 2: 6}, {1: 3, 3: 7}):
+        bad = dict(last, revisions=revisions)
+        assert not advanced(first, bad, bad)
 
 
 def test_control_rejects_torn_bins_and_wrong_mode():
@@ -179,9 +224,27 @@ def test_hourly_comparison(stateful_api):
     for start in range(0, rows, 5000):
         write(range(start, min(start + 5000, rows)), 0)
 
-    ready = Barrier(5, timeout=60)
+    period = int(os.getenv("ANTFLY_READER_PERIOD_MS", "0")) * 1000000
+    clock = []
+    ready = Barrier(5, timeout=60, action=lambda: clock.append(time.monotonic_ns()))
     stop = Event()
     queries = [hourly_query(hours, "h", 0, True, exact) for exact in (False, True)]
+
+    # Balanced replacements leave bucket totals unchanged. Measure a quiet
+    # cut on either side of the timed workload, including the forced scan.
+    cuts = [{}, {}, {}]
+
+    def quiet(index, exact=False):
+        return check_read(
+            api.s.post(url, json=queries[exact], timeout=180),
+            expected,
+            active,
+            exact,
+            proof=cuts[index],
+            shards=shards,
+        )
+
+    initial = quiet(0)
 
     def reader(index):
         exact = index == 3
@@ -191,7 +254,15 @@ def test_hourly_comparison(stateful_api):
             client.headers.update(api.s.headers)
             client.cookies.update(api.s.cookies)
             ready.wait()
+            slot = 0
             while not stop.is_set():
+                if period:
+                    delay = clock[0] + slot * period - time.monotonic_ns()
+                    if stop.wait(max(delay, 0) / 1e9):
+                        break
+                    # Skip overdue slots. A stalled reader must never create
+                    # a burst of catch-up traffic against a recovering owner.
+                    slot = (time.monotonic_ns() - clock[0]) // period + 1
                 started = time.monotonic_ns()
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
@@ -238,6 +309,7 @@ def test_hourly_comparison(stateful_api):
                     sample(i + 1)
         finally:
             stop.set()
+            clock.append(time.monotonic_ns())
     seconds = time.monotonic() - start
     normal, scan, outcomes = Counter(), Counter(), Counter()
     route_counts = []
@@ -246,15 +318,13 @@ def test_hourly_comparison(stateful_api):
         route_counts.append(routes)
         (scan if i == 3 else normal).update(times)
         outcomes.update(counts)
-    final = (
-        []
-        if stopped
-        else [
-            check_read(api.s.post(url, json=q, timeout=180), expected, active, bool(i))
-            for i, q in enumerate(queries)
-        ]
-    )
+    final = [] if stopped else [quiet(1), quiet(2, True)]
+    scheduled = 4 * ((clock[1] - clock[0] + period - 1) // period) if period else None
     report = dict(
+        scheduled=scheduled,
+        completed=outcomes.total(),
+        missed=scheduled - outcomes.total() if period else None,
+        writer_seconds=(clock[1] - clock[0]) / 1e9,
         arm=arm,
         rows=rows,
         shards=shards,
@@ -266,6 +336,8 @@ def test_hourly_comparison(stateful_api):
         stopped=stopped,
         outcomes=outcomes,
         routes=route_counts,
+        initial=initial,
+        cuts=cuts,
         final=final,
         seconds=seconds,
         reads_s=sum(outcomes.values()) / seconds,
@@ -282,4 +354,8 @@ def test_hourly_comparison(stateful_api):
         json.dumps(report, indent=2)
     )
     assert startup_failure is None and stopped is None and all(route_counts), report
+    assert initial == "ok" and any(
+        r["materialized_temporal"] for r in route_counts[:3]
+    ), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
+    assert not active or advanced(*cuts), report
