@@ -22157,7 +22157,7 @@ pub const DB = struct {
             // to this durable bounded owner. Append one primary-store page,
             // then publish its cursor. A crash before the cursor repeats an
             // idempotent page; a crash after it can never skip source rows.
-            const artifact_names = try self.core.index_manager.artifactProducerNamesForIndexAlloc(
+            const artifact_names = try self.replayProducerNamesForIndexAlloc(
                 alloc,
                 entry.intent.index_name,
             );
@@ -41209,7 +41209,7 @@ pub const DB = struct {
                 // the write-capability barrier is released, so DDL remains
                 // O(groups) rather than O(corpus).
                 const refs = if (cfg.kind == .full_text or cfg.kind == .graph) blk: {
-                    const path = try self.core.index_manager.artifactProducerNamesForIndexAlloc(self.alloc, cfg.name);
+                    const path = try self.replayProducerNamesForIndexAlloc(self.alloc, cfg.name);
                     defer {
                         for (path) |name| self.alloc.free(name);
                         self.alloc.free(path);
@@ -49097,6 +49097,13 @@ pub const DB = struct {
         }
     };
 
+    fn replayProducerNamesForIndexAlloc(self: *DB, a: Allocator, index: []const u8) ![][]u8 {
+        const manager = self.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        return manager.artifactProducerNamesForIndexAlloc(a, index);
+    }
+
     const ReceiptReplayRow = struct {
         // A row borrows each missing source's prerequisite path from the
         // page. Multiple missing sources may share the same upstream asset.
@@ -49110,15 +49117,13 @@ pub const DB = struct {
 
     /// Pin one recipe and read cut per bounded page, never across journal
     /// publication or inference. Ordinary catalog builds still need all rows.
-    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, writes: []const types.BatchWrite) ![]ReceiptReplayRow {
+    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, writes: []const types.BatchWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) ![]ReceiptReplayRow {
         const manager = self.core.index_manager;
-        var plan = try manager.acquireWritePlanSnapshot();
-        defer plan.release();
         const readiness = @import("artifact_producer_readiness.zig");
         const generation, const sources, const paths = blk: {
             manager.catalog_mutex.lockShared();
             defer manager.catalog_mutex.unlockShared();
-            if (manager.writePlanGeneration() != plan.generation()) return error.EnrichmentSourceChanged;
+            if (manager.writePlanGeneration() != plan.generation) return error.EnrichmentSourceChanged;
             const sources = try manager.artifactSourceNamesForIndexAlloc(a, index);
             if (sources.len == 0) return error.ArtifactCatalogDrift;
             const paths = try a.alloc([]const []const u8, sources.len);
@@ -49126,7 +49131,7 @@ pub const DB = struct {
             break :blk .{ manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound, sources, paths };
         };
         const scopes = try a.alloc([]const u8, sources.len);
-        for (sources, scopes) |source, *scope| scope.* = try readiness.localScopeAllocWithBudget(a, index, source, plan.plan(), null);
+        for (sources, scopes) |source, *scope| scope.* = try readiness.localScopeAllocWithBudget(a, index, source, plan, null);
         const rows = try a.alloc(ReceiptReplayRow, writes.len);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
@@ -49168,14 +49173,17 @@ pub const DB = struct {
 
         var page = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
         defer page.deinit();
-        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, page.allocator(), index, replay_batch.writes) else null;
+        var pin = if (options.scope_producers or options.receipt_index != null) try self.core.index_manager.acquireWritePlanSnapshot() else null;
+        defer if (pin) |*view| view.release();
+        const plan = if (pin) |view| view.plan() else null;
+        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, page.allocator(), index, replay_batch.writes, plan.?) else null;
         var pending_batch = derived_types.DerivedBatch{};
         defer derived_types.deinitDerivedBatch(self.alloc, &pending_batch);
         try appendGeneratedEnrichments(self, &pending_batch, .{
             .writes = replay_batch.writes,
             .sync_level = .write,
-        }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered, recovery, options.scope_producers or options.receipt_index != null);
-        if (options.scope_producers or options.receipt_index != null)
+        }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered, recovery, plan);
+        if (plan != null)
             try change_journal_mod.scopeProducerReplay(self.alloc, &pending_batch, options.receipt_index);
         var target_sequence: u64 = 0;
         if (pending_batch.generated_enrichment_refs.len != 0) {
@@ -49230,10 +49238,12 @@ pub const DB = struct {
 
             var pending_batch = derived_types.DerivedBatch{};
             defer derived_types.deinitDerivedBatch(self.alloc, &pending_batch);
+            var pin = if (scope_producers) try self.core.index_manager.acquireWritePlanSnapshot() else null;
+            defer if (pin) |*view| view.release();
             try appendGeneratedEnrichments(self, &pending_batch, .{
                 .writes = replay_batch.writes,
                 .sync_level = .write,
-            }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered, null, scope_producers);
+            }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered, null, if (pin) |view| view.plan() else null);
             if (scope_producers) try change_journal_mod.scopeProducerReplay(self.alloc, &pending_batch, null);
             if (pending_batch.generated_enrichment_refs.len != 0) {
                 generated_ref_count += pending_batch.generated_enrichment_refs.len;
@@ -69082,7 +69092,7 @@ fn appendGeneratedEnrichments(
     force_generated_artifact_names: []const []const u8,
     skip_terminally_covered: bool,
     recovery: ?[]const DB.ReceiptReplayRow,
-    scope_producers: bool,
+    snapshot: ?*const index_manager_mod.IndexManager.WritePlanSnapshot,
 ) !void {
     var planned = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRef).empty;
     errdefer {
@@ -69090,50 +69100,19 @@ fn appendGeneratedEnrichments(
         planned.deinit(self.alloc);
     }
 
-    var snapshot = if (scope_producers) try self.core.index_manager.acquireWritePlanSnapshot() else null;
-    defer if (snapshot) |*view| view.release();
+    const manager = self.core.index_manager;
     for (req.writes, 0..) |write, i| {
         if (recovery) |rows| if (rows[i].paths.items.len == 0) continue;
-        const cleaned = (try extracted[i].logicalJson()) orelse continue;
-        var explicit_dense = std.ArrayListUnmanaged(types.EnrichmentDenseEmbeddingWrite).empty;
-        defer {
-            for (explicit_dense.items) |*embedding| embedding.deinit(self.alloc);
-            explicit_dense.deinit(self.alloc);
-        }
-        for (extracted[i].dense_embeddings) |embedding| {
-            try appendClonedExplicitDenseEmbedding(
-                self.alloc,
-                &explicit_dense,
-                embedding.index_name,
-                embedding.doc_key,
-                embedding.vector,
-            );
-        }
-        var explicit_sparse = std.ArrayListUnmanaged(types.EnrichmentSparseEmbeddingWrite).empty;
-        defer {
-            for (explicit_sparse.items) |*embedding| embedding.deinit(self.alloc);
-            explicit_sparse.deinit(self.alloc);
-        }
-        for (extracted[i].sparse_embeddings) |embedding| {
-            try appendClonedExplicitSparseEmbedding(
-                self.alloc,
-                &explicit_sparse,
-                embedding.index_name,
-                embedding.doc_key,
-                embedding.indices,
-                embedding.values,
-            );
-        }
-        const generated = try self.core.planGeneratedEnrichments(
-            self.alloc,
-            write.key,
-            cleaned,
-            explicit_dense.items,
-            explicit_sparse.items,
-        );
-        defer enrichment_types.deinitGeneratedRequests(self.alloc, generated);
-        for (generated) |request| {
-            if (scope_producers) {
+        if (snapshot) |view| {
+            // Text and graph scans only need artifact references. The pinned
+            // templates already include all producers and dependencies. No
+            // per-row vector parsing or live catalog walk is needed here.
+            if (!extracted[i].hasDocument()) continue;
+            for (view.generated_templates) |template| {
+                if (template.kind != .asset and template.kind != .chunk_text) continue;
+                if (!enrichment_types.appliesToDocument(template, write.key)) continue;
+                var request = template;
+                request.doc_key = write.key;
                 // An embedding's input may be in the path without its output.
                 // Neither a sibling nor its terminal vector coverage belongs here.
                 const output = enrichment_types.generatedOutputName(request);
@@ -69143,7 +69122,7 @@ fn appendGeneratedEnrichments(
                 // their names in the journal so a reused parent can distinguish
                 // a missing child from an unrelated registered sibling.
                 if (request.kind == .asset) {
-                    const plan = if (snapshot.?.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                    const plan = if (view.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
                     for (force_generated_artifact_names) |name| {
                         const child = plan.unit_children.get(name) orelse continue;
                         if (!std.mem.eql(u8, plan.nodes[child].upstream, output)) continue;
@@ -69157,23 +69136,38 @@ fn appendGeneratedEnrichments(
                         });
                     }
                 }
-            } else {
-                if (!generatedRequestMatchesForcedArtifact(force_generated_artifact_names, request)) continue;
-                if (skip_terminally_covered and try generatedRequestHasTerminalCoverage(self, request)) continue;
+                try appendGeneratedEnrichmentRef(self.alloc, &planned, request);
             }
+            continue;
+        }
+        const cleaned = (try extracted[i].logicalJson()) orelse continue;
+        const generated = blk: {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            break :blk try manager.planGeneratedEnrichments(self.alloc, write.key, cleaned, extracted[i].dense_embeddings, extracted[i].sparse_embeddings);
+        };
+        defer enrichment_types.deinitGeneratedRequests(self.alloc, generated);
+        for (generated) |request| {
+            if (!generatedRequestMatchesForcedArtifact(force_generated_artifact_names, request)) continue;
+            if (skip_terminally_covered and try generatedRequestHasTerminalCoverage(self, request)) continue;
             try appendGeneratedEnrichmentRef(self.alloc, &planned, request);
         }
     }
-
+    if (snapshot) |view| if (view.generation != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
     batch.generated_enrichment_refs = try planned.toOwnedSlice(self.alloc);
 }
 
 fn generatedRequestHasTerminalCoverage(self: *DB, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
-    const index_names = switch (request.kind) {
-        .dense_embedding => try self.core.index_manager.denseIndexesForEmbedding(self.alloc, requestEmbeddingName(request), request.expected_dims),
-        .sparse_embedding => try self.core.index_manager.sparseIndexesForEmbedding(self.alloc, requestEmbeddingName(request)),
-        .chunk_text => try self.core.index_manager.vectorIndexesForChunk(self.alloc, requestArtifactName(request)),
-        .asset => try self.core.index_manager.vectorIndexesDependingOnArtifact(self.alloc, requestArtifactName(request)),
+    const manager = self.core.index_manager;
+    const index_names = blk: {
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        break :blk switch (request.kind) {
+            .dense_embedding => try self.core.index_manager.denseIndexesForEmbedding(self.alloc, requestEmbeddingName(request), request.expected_dims),
+            .sparse_embedding => try self.core.index_manager.sparseIndexesForEmbedding(self.alloc, requestEmbeddingName(request)),
+            .chunk_text => try self.core.index_manager.vectorIndexesForChunk(self.alloc, requestArtifactName(request)),
+            .asset => try self.core.index_manager.vectorIndexesDependingOnArtifact(self.alloc, requestArtifactName(request)),
+        };
     };
     defer {
         for (index_names) |index_name| self.alloc.free(index_name);
@@ -134591,6 +134585,191 @@ test "producer readiness local receipt migration adds only the requested chunks 
         defer issues.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), issues.issues.len);
     }
+}
+
+test "producer readiness local receipt migration fences a chunker replacement at publication" {
+    const a = std.testing.allocator;
+    const E = enrichment_runtime_mod;
+    const Swap = struct {
+        db: *DB,
+        before: bool,
+        previous: E.GeneratedRecordWriter,
+        ctx: *anyopaque,
+        fired: bool = false,
+        rejected: bool = false,
+        fn change(self: *@This()) !void {
+            _ = try self.db.upsertEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0,\"min_chars\":16}}" });
+        }
+        fn write(ptr: *anyopaque, batch: derived_types.DerivedBatch, promotions: []const E.GeneratedArtifactPromotion, deletes: []const []const u8, guards: []const E.GeneratedSourceGuard, fence: ?E.GeneratedWriteFence) !E.GeneratedRecordCommit {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fired or promotions.len == 0) return self.previous(self.ctx, batch, promotions, deletes, guards, fence);
+            self.fired = true;
+            if (self.before) try self.change();
+            const result = self.previous(self.ctx, batch, promotions, deletes, guards, fence) catch |err| {
+                self.rejected = err == error.EnrichmentSourceChanged;
+                return err;
+            };
+            if (!self.before) try self.change();
+            return result;
+        }
+    };
+    for ([_]bool{ false, true }) |before| {
+        var directory = try TestDirectory.init("db");
+        defer directory.cleanup();
+        var db = try DB.open(a, directory.path(), .{
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .ttl_cleanup = .{ .enabled = false },
+            .enrichment = .{ .enable_without_producers = true },
+        });
+        defer db.close();
+        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+            \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        });
+        try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+        try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        try db.addEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+        const job = (try db.admitManagedIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"late\"}]}" })) orelse return error.NoCatalogRepair;
+        _ = try db.advanceIndexRepairIntent(a, job, .{});
+        const runtime = db.enrichment_runtime.?;
+        var swap = Swap{ .db = &db, .before = before, .previous = runtime.write_fn, .ctx = runtime.write_ctx };
+        runtime.write_fn = Swap.write;
+        runtime.write_ctx = &swap;
+        defer {
+            runtime.write_fn = swap.previous;
+            runtime.write_ctx = swap.ctx;
+        }
+        db.runUntilIdle() catch |err| switch (err) {
+            error.EnrichmentSourceChanged, error.EnrichmentWorkerFailed => {},
+            else => return err,
+        };
+        if (!swap.fired) return error.DidNotReachWriter;
+        if (before) {
+            if (!swap.rejected) return error.PublishedSupersededRecipe;
+            try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "late"));
+        } else {
+            var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer plan.release();
+            const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(a, "text", "late", plan.plan());
+            defer a.free(scope);
+            const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, scope, db.core.index_manager.coverageGenerationForIndex("text").?, "early");
+            defer a.free(marker);
+            const value = try db.core.getStoreValue(a, marker);
+            defer if (value) |bytes| a.free(bytes);
+            if (value) |bytes| if (std.mem.eql(u8, "produced", bytes)) return error.CreditedReplacementRecipe;
+        }
+    }
+}
+
+test "producer readiness local receipt migration full-index writes settle new children of retained units" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try db.addEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\",\"note\":\"second\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "late"));
+}
+
+test "producer readiness local receipt migration remembers an empty inline chunk result" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const Probe = struct {
+        calls: usize = 0,
+        fn empty(raw: *anyopaque, a_: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: @import("antfly_inference_execution_context").RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return a_.alloc(@import("inference_chunker").Chunk, 0);
+        }
+    };
+    var probe = Probe{};
+    const runtime = db.enrichment_runtime.?;
+    const previous = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.empty) };
+    defer runtime.config.chunk_provider = previous;
+    try db.addEnrichment(.{ .name = "filtered", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    for ([_][]const u8{ "first", "second" }) |note| {
+        const value = try std.json.Stringify.valueAlloc(a, .{ .url = "data:text/plain,scrap", .version = "1", .mime = "text/plain", .note = note }, .{});
+        defer a.free(value);
+        try db.batch(.{ .writes = &.{.{ .key = "early", .value = value }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "filtered"));
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    }
+}
+
+test "producer readiness local receipt migration rejects retained chunks under a changed recipe" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    var chunk = types.EnrichmentConfig{ .name = "pieces", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" };
+    try db.addEnrichment(chunk);
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"pieces\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "short", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "short", "pieces"));
+    const state_key = try assetStateKeyAlloc(a, "short", "units");
+    defer a.free(state_key);
+    const before = try db.core.store.get(a, state_key);
+    defer a.free(before);
+    chunk.chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0,\"min_chars\":16}}";
+    _ = try db.upsertEnrichment(chunk);
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    const id = (try db.indexRepairIdForIndex(a, "text")).?;
+    _ = try db.advanceIndexRepairIntent(a, id, .{});
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    const after = try db.core.store.get(a, state_key);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    var issues = try db.listIndexEnrichmentFailures(a, "text");
+    defer issues.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    try std.testing.expectEqualStrings("ExtractionReprocessRequired", issues.issues[0].generation_error);
+    var healthy = try db.listIndexEnrichmentFailures(a, "pages");
+    defer healthy.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), healthy.issues.len);
+    try std.testing.expect(try db.reprocessDocumentArtifact(a, "short", "units"));
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "short", "pieces"));
 }
 
 fn removeTestExtractionReceipts(db: *DB, docs: []const []const u8) ![]u8 {

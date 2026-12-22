@@ -128,6 +128,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const DocumentArtifactChildRangeOutboxDrainResult = execution_resources.DocumentArtifactChildRangeOutboxDrainResult;
         const DocumentExtractionCatalogView = execution_resources.DocumentExtractionCatalogView;
         const DocumentExtractionChunkView = execution_resources.DocumentExtractionChunkView;
+        const ChunkReceipt = @import("enrichment/document_extraction_completion.zig").ChunkReceipt;
         const DocumentExtractionEmbeddingView = execution_resources.DocumentExtractionEmbeddingView;
         const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
         const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
@@ -1663,15 +1664,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(digest);
             const unit_count = std.math.cast(u32, descriptors.len) orelse return error.InvalidDocumentExtractionState;
             const block_count = hierarchy_navigation.blockCount(unit_count);
-            const indexed_state = try documentExtractionStateValueAlloc(
+            const receipts = try ChunkReceipt.read(alloc, state);
+            defer receipts.deinit();
+            const indexed_state = try documentExtractionStateValueForStagesAlloc(
                 alloc,
+                false,
                 source_fingerprint,
                 unit_keys,
                 descriptors,
                 chunk_keys,
+                receipts.value.chunk_producers,
                 digest,
                 block_count,
-                documentExtractionStateHasChunkUnitFingerprints(alloc, state),
+                receipts.value.current(null),
             );
             defer alloc.free(indexed_state);
             const summary = try hierarchy_navigation.summaryValueAlloc(alloc, generation, digest, unit_count, block_count);
@@ -7265,12 +7270,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // neither may read the live catalog arrays themselves afterward.
             var document_extraction_view: DocumentExtractionCatalogView = .{};
             defer document_extraction_view.deinit(alloc);
+            var child_receipts: []ChunkReceipt = &.{};
+            defer alloc.free(child_receipts);
             if (producer_cfg.type == .document_extraction) {
+                const manager = S.ownerField(db, "core").*.index_manager;
+                var pinned = try manager.acquireWritePlanSnapshot();
+                defer pinned.release();
                 if (precompute_mode != .direct) {
                     document_extraction_view = try buildDocumentExtractionCatalogView(alloc, db, artifact_name);
+                    if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+                    child_receipts = try alloc.alloc(ChunkReceipt, document_extraction_view.chunks.len);
+                    for (document_extraction_view.chunks, child_receipts) |entry, *receipt| {
+                        const plan = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                        receipt.* = try ChunkReceipt.init(plan, entry.name);
+                    }
                 } else {
-                    var pinned = try S.ownerField(db, "core").*.index_manager.acquireWritePlanSnapshot();
-                    defer pinned.release();
                     if (pinned.plan().completion_plan) |*plan| for (plan.nodes) |node| {
                         if (node.kind == .unit_children and std.mem.eql(u8, node.upstream, artifact_name)) {
                             document_extraction_view.children_pending = true;
@@ -7341,6 +7355,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     alloc,
                     db,
                     &document_extraction_view,
+                    .{ .receipts = child_receipts, .pending = &document_extraction_view.children_pending },
                     doc_value,
                     source_text.?,
                     request,
@@ -7359,6 +7374,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // Replay owns the new generation and its coverage. Crediting
                 // the previous manifest here would misreport the repair.
                 if (extraction_seed) |seed| if (seed.deferred) |deferred| if (deferred.*) return;
+                if (document_extraction_view.children_pending) pending_child_work.* = true;
                 var selected_manifest: ?[]const u8 = null;
                 var i = artifact_writes.items.len;
                 while (i > 0) {
@@ -8749,12 +8765,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try std.fmt.allocPrint(alloc, "seed-sha256:{x}", .{&digest});
         }
 
+        const ExtractionChildren = struct {
+            receipts: []const ChunkReceipt,
+            pending: *bool,
+        };
+
         fn reuseDocumentExtractionByFingerprint(
             alloc: Allocator,
             db: anytype,
             doc_key: []const u8,
             artifact_name: []const u8,
             fingerprint: []const u8,
+            children: ExtractionChildren,
             existing_state: ?[]const u8,
             existing_manifest: ?[]const u8,
             manifest_key: []const u8,
@@ -8764,13 +8786,28 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !bool {
             const state = existing_state orelse return false;
             const manifest = existing_manifest orelse return false;
-            if (!documentExtractionStateFingerprintMatches(alloc, state, fingerprint) or
-                !documentExtractionStateHasChunkUnitFingerprints(alloc, state)) return false;
+            const saved = ChunkReceipt.read(alloc, state) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            defer saved.deinit();
+            if (!saved.value.current(fingerprint)) return false;
             const has_error = documentExtractionManifestHasLastError(alloc, manifest) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => true,
             };
             if (has_error) return false;
+            // The parent may predate a child. Leave that work to replay
+            // against retained pages, including for a full-index write.
+            if (children.receipts.len != 0) {
+                var recipes = try ChunkReceipt.index(alloc, saved.value.chunk_producers);
+                defer recipes.deinit(alloc);
+                for (children.receipts) |wanted| {
+                    if (wanted.matches(&recipes)) continue;
+                    children.pending.* = true;
+                    break;
+                }
+            }
             try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, generation, artifact_writes, artifact_delete_keys);
             try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, manifest);
             return true;
@@ -8780,6 +8817,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             db: anytype,
             catalog_view: *const DocumentExtractionCatalogView,
+            children: ExtractionChildren,
             doc_value: []const u8,
             source_url: []const u8,
             request: enrichment_types.GeneratedEnrichmentRequest,
@@ -8922,7 +8960,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // identity: a seed keeps it (`keep`, reported as conflict)
                     // or replaces it; generation simply reuses it.
                     const keep = if (extraction_seed) |seed| seed.policy == .keep else true;
-                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) {
+                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) {
                         if (extraction_seed) |seed| seed.result.* = .{ .outcome = .conflict, .existing_origin = .generated };
                         return;
                     }
@@ -8990,7 +9028,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const binding = try S.ownerField(db, "core").*.getStoreValue(alloc, binding_key);
                 defer if (binding) |bytes| alloc.free(bytes);
                 if (artifact_seed_chunks.extractionBindingFingerprint(binding, source_url, config_json)) |fingerprint| {
-                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
                 }
             }
 
@@ -9086,7 +9124,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             if (metadata_fingerprint == null and !must_force and !has_unit_chunk_seeds and (extraction_seed == null or extraction_seed.?.policy == .keep) and
-                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys))
+                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys))
             {
                 // The same seeded text was accepted before: unchanged.
                 if (extraction_seed) |seed| seed.result.* = .{ .outcome = .unchanged, .existing_origin = .seeded };
@@ -9372,6 +9410,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 desired_unit_keys.items,
                 desired_unit_descriptors,
                 desired_chunk_keys.items,
+                children.receipts,
                 navigation_digest,
                 navigation_block_count,
                 true,
@@ -10717,7 +10756,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             navigation_block_count: u32,
             chunk_unit_fingerprints: bool,
         ) ![]u8 {
-            return documentExtractionStateValueForStagesAlloc(alloc, false, fingerprint, unit_keys, unit_descriptors, chunk_keys, navigation_digest, navigation_block_count, chunk_unit_fingerprints);
+            return documentExtractionStateValueForStagesAlloc(alloc, false, fingerprint, unit_keys, unit_descriptors, chunk_keys, &.{}, navigation_digest, navigation_block_count, chunk_unit_fingerprints);
         }
 
         fn documentExtractionStateValueForStagesAlloc(
@@ -10727,6 +10766,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             unit_keys: []const []const u8,
             unit_descriptors: []const DocumentExtractionUnitDescriptor,
             chunk_keys: []const []const u8,
+            chunk_producers: []const ChunkReceipt,
             navigation_digest: []const u8,
             navigation_block_count: u32,
             chunk_unit_fingerprints: bool,
@@ -10738,6 +10778,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .unit_keys = unit_keys,
                 .unit_descriptors = unit_descriptors,
                 .chunk_keys = chunk_keys,
+                .chunk_producers = chunk_producers,
                 .navigation_digest = navigation_digest,
                 .navigation_block_count = navigation_block_count,
                 .navigation_block_size = hierarchy_navigation_block_size,

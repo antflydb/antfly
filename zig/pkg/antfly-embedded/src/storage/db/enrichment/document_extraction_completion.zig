@@ -17,6 +17,54 @@
 //! may publish usable embedded text while some pages still need inference.
 const std = @import("std");
 
+/// A successful chunker can emit no keys. Remember the child definition
+/// alongside the extraction even in that case. The name borrows the plan,
+/// catalog view, or parsed state until the sidecar is serialized.
+pub const ChunkReceipt = struct {
+    name: []const u8,
+    recipe: [64]u8,
+
+    pub fn init(plan: *const @import("../artifact_completion_plan.zig").Plan, name: []const u8) !@This() {
+        return .{ .name = name, .recipe = std.fmt.bytesToHex((try plan.unitChild(name)).definition, .lower) };
+    }
+
+    pub const Header = struct {
+        fingerprint: ?[]const u8 = null,
+        children_pending: bool = false,
+        chunk_unit_fingerprint_version: std.json.Value = .null,
+        chunk_producers: []const ChunkReceipt = &.{},
+
+        pub fn current(self: @This(), fingerprint: ?[]const u8) bool {
+            if (fingerprint) |expected| if (!std.mem.eql(u8, self.fingerprint orelse return false, expected)) return false;
+            return !self.children_pending and @import("document_unit_fingerprint.zig").stateVersionIsCurrent(self.chunk_unit_fingerprint_version);
+        }
+    };
+
+    const Recipes = std.StringHashMapUnmanaged(*const [64]u8);
+
+    pub fn index(a: std.mem.Allocator, receipts: []const ChunkReceipt) !Recipes {
+        var recipes = Recipes.empty;
+        errdefer recipes.deinit(a);
+        for (receipts) |*receipt| {
+            const slot = try recipes.getOrPut(a, receipt.name);
+            if (slot.found_existing or receipt.name.len == 0) return error.InvalidDocumentExtractionState;
+            slot.value_ptr.* = &receipt.recipe;
+        }
+        return recipes;
+    }
+
+    pub fn matches(self: @This(), recipes: *const Recipes) bool {
+        return std.mem.eql(u8, recipes.get(self.name) orelse return false, &self.recipe);
+    }
+
+    pub fn read(a: std.mem.Allocator, state: []const u8) !std.json.Parsed(Header) {
+        return std.json.parseFromSlice(Header, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidDocumentExtractionState,
+        };
+    }
+};
+
 pub const Coverage = struct {
     failed: bool = false,
     retryable: bool = false,
