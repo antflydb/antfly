@@ -658,14 +658,6 @@ test "internal namespace requires a service principal except hot standby" {
     try std.testing.expect(!requiresInternalServicePrincipal("/tables/internal/v1"));
 }
 
-fn storedDestinationAllowed(identity: ?AuthenticatedIdentity, table_name: []const u8) !bool {
-    const authenticated = identity orelse return true;
-    if (!std.mem.startsWith(u8, authenticated.credential_principal, "basic:") and
-        !std.mem.startsWith(u8, authenticated.credential_principal, "api-key:"))
-        return error.StoredDestinationCredentialUnsupported;
-    return http_server_mod.permissionsAllow(authenticated.permissions, .table, table_name, .write);
-}
-
 fn witnessDDLError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     const jsonErrorResponse = AntflyApiHandler.jsonErrorResponse;
     return switch (err) {
@@ -788,13 +780,14 @@ fn replicationDestinationsAllowed(
                 else => return error.InvalidCreateTableRequest,
             };
             if (target_table.len == 0) return error.InvalidCreateTableRequest;
-            if (!(try storedDestinationAllowed(identity, target_table))) return false;
+            if (!(try http_server_mod.storedDestinationAllowedForIdentity(alloc, identity, target_table))) return false;
         }
     }
     return true;
 }
 
 fn graphResolverDestinationsAllowedInConfig(
+    alloc: std.mem.Allocator,
     identity: ?AuthenticatedIdentity,
     config: std.json.Value,
 ) !bool {
@@ -808,17 +801,17 @@ fn graphResolverDestinationsAllowedInConfig(
                     if (resolver != .object) return error.InvalidCreateTableRequest;
                     const table_value = resolver.object.get("table") orelse continue;
                     if (table_value != .string or table_value.string.len == 0) return error.InvalidCreateTableRequest;
-                    if (!(try storedDestinationAllowed(identity, table_value.string))) return false;
+                    if (!(try http_server_mod.storedDestinationAllowedForIdentity(alloc, identity, table_value.string))) return false;
                 }
             }
             var it = object.iterator();
             while (it.next()) |entry| {
                 if (std.mem.eql(u8, entry.key_ptr.*, "resolvers") or index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
-                if (!(try graphResolverDestinationsAllowedInConfig(identity, entry.value_ptr.*))) return false;
+                if (!(try graphResolverDestinationsAllowedInConfig(alloc, identity, entry.value_ptr.*))) return false;
             }
         },
         .array => |array| for (array.items) |item| {
-            if (!(try graphResolverDestinationsAllowedInConfig(identity, item))) return false;
+            if (!(try graphResolverDestinationsAllowedInConfig(alloc, identity, item))) return false;
         },
         else => {},
     }
@@ -833,9 +826,9 @@ fn graphResolverDestinationsAllowed(
 ) !bool {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
-    if (single_index) return try graphResolverDestinationsAllowedInConfig(identity, parsed.value);
+    if (single_index) return try graphResolverDestinationsAllowedInConfig(alloc, identity, parsed.value);
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
-    return try graphResolverDestinationsAllowedInConfig(identity, parsed.value);
+    return try graphResolverDestinationsAllowedInConfig(alloc, identity, parsed.value);
 }
 
 pub const RequestAdmission = http_server_mod.RequestAdmission;
@@ -12047,7 +12040,7 @@ pub const AntflyApiHandler = struct {
             create_req.replication_sources_json orelse "[]",
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return jsonErrorResponse(ctx, 422, "durable destinations require Basic or API-key authentication");
+                return jsonErrorResponse(ctx, 422, "durable destinations require Basic, API-key or delegated write authorization");
             _ = ctx.status(400);
             return ctx.text("invalid replication destination configuration");
         }) and (graphResolverDestinationsAllowed(
@@ -12057,32 +12050,35 @@ pub const AntflyApiHandler = struct {
             false,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return jsonErrorResponse(ctx, 422, "durable destinations require Basic or API-key authentication");
+                return jsonErrorResponse(ctx, 422, "durable destinations require Basic, API-key or delegated write authorization");
             _ = ctx.status(400);
             return ctx.text("invalid graph resolver destination configuration");
         });
         if (!destinations_allowed) return jsonErrorResponse(ctx, 403, "forbidden");
-        const destination_principal = http_server_mod.storedDestinationPrincipal(authenticated_identity);
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.api_server.cfg.user_manager,
-            .auth_enabled = self.api_server.cfg.auth_enabled,
-        };
-        const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const destination_principal = http_server_mod.destinationGrantPrincipal(authenticated_identity);
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.api_server.cfg.destinationAuthorizer();
+        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             alloc,
             create_req.replication_sources_json orelse "[]",
             decoded_table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return jsonErrorResponse(ctx, 403, "forbidden"),
+            else => return err,
+        };
         if (create_req.replication_sources_json) |old| alloc.free(old);
         create_req.replication_sources_json = sealed_replication_sources_json;
-        const sealed_indexes_json = try stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
+        const sealed_indexes_json = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             alloc,
             create_req.indexes_json orelse tables_api.default_indexes_json,
             decoded_table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return jsonErrorResponse(ctx, 403, "forbidden"),
+            else => return err,
+        };
         if (create_req.indexes_json) |old| alloc.free(old);
         create_req.indexes_json = sealed_indexes_json;
         @import("relational_witness_ddl.zig").validateArtifactNames(alloc, sealed_indexes_json) catch |err| return witnessDDLError(ctx, err);
@@ -14068,12 +14064,14 @@ pub const AntflyApiHandler = struct {
             true,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return jsonErrorResponse(ctx, 422, "durable destinations require Basic or API-key authentication");
+                return jsonErrorResponse(ctx, 422, "durable destinations require Basic, API-key or delegated write authorization");
             _ = ctx.status(400);
             return ctx.text("invalid graph resolver destination configuration");
         };
         if (!destinations_allowed) return jsonErrorResponse(ctx, 403, "forbidden");
-        var resp = try public_table_http.handleTableCreateIndex(ctx.allocator, decoded_table_name, decoded_index_name, body_data, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        var context = operationContext(ctx, authenticated_identity);
+        context.destination_authorization_principal = http_server_mod.destinationGrantPrincipal(authenticated_identity);
+        var resp = try public_table_http.handleTableCreateIndex(ctx.allocator, decoded_table_name, decoded_index_name, body_data, self.api_server.tableApi(context));
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -26673,9 +26671,9 @@ test "resolver curation HTTP destination checks ignore opaque control metadata" 
     const payload = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"_curation_proposals":{"resolvers":"invalid evidence"},"_resolver_curation":{"resolvers":[{"table":"protected"}]},"_resolver_namespaces":{"resolvers":false}}
     , .{});
-    try std.testing.expect(try graphResolverDestinationsAllowedInConfig(null, payload));
+    try std.testing.expect(try graphResolverDestinationsAllowedInConfig(std.testing.allocator, null, payload));
     const actual = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
-    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverDestinationsAllowedInConfig(null, actual));
+    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverDestinationsAllowedInConfig(std.testing.allocator, null, actual));
 }
 
 test "native memory dedicated MCP and HTTP authorize scoped credentials across catalog aliases" {

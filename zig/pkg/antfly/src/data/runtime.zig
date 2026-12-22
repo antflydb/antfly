@@ -9492,10 +9492,7 @@ pub const DataServer = struct {
         }
         _ = self.read_source.withSecretStore(api_server_cfg.secret_store);
         _ = self.write_source.withSecretStore(api_server_cfg.secret_store);
-        _ = self.write_source.withDestinationAuthorization(.{
-            .manager = api_server_cfg.user_manager,
-            .auth_enabled = api_server_cfg.auth_enabled,
-        });
+        _ = self.write_source.withDestinationAuthorization(api_server_cfg.destinationAuthorizer());
         const restore_network_io = if (self.backend_runtime) |runtime| runtime.apiNetworkIo() else null;
         const restore_filesystem_io = if (self.backend_runtime) |runtime| runtime.apiFilesystemIo() else null;
         _ = self.write_source.withRestoreAccess(api_server_cfg.node_config, restore_network_io, restore_filesystem_io);
@@ -9568,10 +9565,7 @@ pub const DataServer = struct {
                 apply_sm.attachKernelOwnerSource(self.kernel_owner_source.?);
             }
             _ = apply_sm.write_source.withSecretStore(api_server_cfg.secret_store);
-            _ = apply_sm.write_source.withDestinationAuthorization(.{
-                .manager = api_server_cfg.user_manager,
-                .auth_enabled = api_server_cfg.auth_enabled,
-            });
+            _ = apply_sm.write_source.withDestinationAuthorization(api_server_cfg.destinationAuthorizer());
             _ = apply_sm.write_source.withRestoreAccess(api_server_cfg.node_config, restore_network_io, restore_filesystem_io);
             _ = apply_sm.write_source.withRemoteContent(api_server_cfg.remote_content);
             _ = try apply_sm.write_source.withHotStandbyWriteGate(replication_write_gate);
