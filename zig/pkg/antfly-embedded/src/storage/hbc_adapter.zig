@@ -1220,6 +1220,9 @@ pub const Cache = struct {
     metadata_clock: std.ArrayListUnmanaged(HbcSharedClockEntry) = .empty,
     metadata_hand: usize = 0,
     namespace_paths: std.AutoHashMapUnmanaged(u64, HbcNamespacePathRegistration) = .empty,
+    // Count each active namespace once, regardless of its owner count.
+    // Both the map capacity and each weight fit in u32.
+    active_namespace_weight: u64 = 0,
 
     pub fn init(alloc: Allocator) Cache {
         return .{
@@ -1512,8 +1515,7 @@ pub const Cache = struct {
         const policy = (self.resource_manager orelse return 0).tryHbcCachePolicy() orelse return 0;
         // Sample the dense clocks. Repeatedly searching the namespace maps
         // from the beginning can take quadratic time under the writer gate.
-        // Recompute namespace shares and class targets once per batch.
-        if (self.mostOverQuotaNamespaceLocked(policy.target_bytes)) |over| {
+        if (self.mostOverQuotaNamespaceLocked(policy.target_bytes, true)) |over| {
             const freed = trimIdleHbcEntriesLocked(self, &batch, @min(target, over.excess), over.namespace, .{});
             if (freed != 0) return freed;
         }
@@ -1632,9 +1634,11 @@ pub const Cache = struct {
         };
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .path = stable_path, .active_owners = 1, .weight = weight };
+            self.active_namespace_weight += weight;
             return true;
         }
         if (std.mem.eql(u8, entry.value_ptr.path, stable_path) and entry.value_ptr.weight == weight) {
+            if (entry.value_ptr.active_owners == 0) self.active_namespace_weight += weight;
             entry.value_ptr.active_owners += 1;
             self.alloc.free(stable_path);
             return true;
@@ -1651,6 +1655,7 @@ pub const Cache = struct {
         const registration = self.namespace_paths.getPtr(namespace) orelse return;
         if (!std.mem.eql(u8, registration.path, stable_path) or registration.active_owners == 0) return;
         registration.active_owners -= 1;
+        if (registration.active_owners == 0) self.active_namespace_weight -= registration.weight;
         self.removeNamespaceStateIfUnusedLocked(namespace, null);
     }
 
@@ -2246,7 +2251,7 @@ pub const Cache = struct {
 
     fn evictOneLocked(self: *Cache, protected: HbcSharedCacheKey) bool {
         if (self.resource_manager) |manager| {
-            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes)) |over| {
+            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes, false)) |over| {
                 if (self.evictOneFromNamespaceLocked(over.namespace, protected)) return true;
             }
         }
@@ -2271,29 +2276,44 @@ pub const Cache = struct {
         return false;
     }
 
-    fn mostOverQuotaNamespaceLocked(self: *Cache, target_bytes: u64) ?struct { namespace: u64, excess: u64 } {
-        if (target_bytes == 0) return null;
-        var total_weight: u64 = 0;
-        var registrations = self.namespace_paths.iterator();
-        while (registrations.next()) |entry| {
-            if (entry.value_ptr.active_owners != 0) total_weight +|= entry.value_ptr.weight;
-        }
-        if (total_weight == 0) return null;
+    const OverQuota = struct { namespace: u64, excess: u64 };
 
-        var selected: ?u64 = null;
-        var selected_excess: u64 = 0;
-        var stats_it = self.namespace_stats.iterator();
-        while (stats_it.next()) |entry| {
-            const registration = self.namespace_paths.get(entry.key_ptr.*) orelse continue;
-            if (registration.active_owners == 0) continue;
-            const share = mulDivU64(target_bytes, registration.weight, total_weight);
-            const excess = entry.value_ptr.total_bytes -| share;
-            if (excess > selected_excess) {
-                selected = entry.key_ptr.*;
-                selected_excess = excess;
+    fn considerNamespaceLocked(self: *Cache, target: u64, namespace: u64, used: u64, best: *?OverQuota) void {
+        if (used == 0) return;
+        const registration = self.namespace_paths.get(namespace) orelse return;
+        if (registration.active_owners == 0) return;
+        const share = mulDivU64(target, registration.weight, self.active_namespace_weight);
+        const excess = used -| share;
+        if (excess != 0 and (best.* == null or excess > best.*.?.excess))
+            best.* = .{ .namespace = namespace, .excess = excess };
+    }
+
+    fn mostOverQuotaNamespaceLocked(self: *Cache, target: u64, comptime idle: bool) ?OverQuota {
+        if (target == 0 or self.active_namespace_weight == 0) return null;
+        if (self.global_stats.total_bytes <= target / self.active_namespace_weight) return null;
+        var best: ?OverQuota = null;
+        if (idle and self.namespace_stats.capacity() > hbc_shared_clock_max_scan_steps) {
+            // A large or formerly busy registry must not extend the reader
+            // fence. Only clocks in this sample can yield an idle victim.
+            var previous: ?u64 = null;
+            inline for (.{ "vector", "metadata", "quantized", "node" }) |name| {
+                const clock = @field(self, name ++ "_clock").items;
+                var slot = @field(self, name ++ "_hand");
+                for (0..@min(clock.len, hbc_shared_clock_max_scan_steps)) |_| {
+                    if (slot >= clock.len) slot = 0;
+                    const namespace = clock[slot].key.namespace;
+                    slot += 1;
+                    if (previous == namespace) continue;
+                    previous = namespace;
+                    const stats = self.namespace_stats.getPtr(namespace) orelse continue;
+                    self.considerNamespaceLocked(target, namespace, stats.total_bytes, &best);
+                }
             }
+        } else {
+            var it = self.namespace_stats.iterator();
+            while (it.next()) |entry| self.considerNamespaceLocked(target, entry.key_ptr.*, entry.value_ptr.total_bytes, &best);
         }
-        return .{ .namespace = selected orelse return null, .excess = selected_excess };
+        return best;
     }
 
     fn evictOneFromNamespaceLocked(self: *Cache, namespace: u64, protected: HbcSharedCacheKey) bool {
@@ -28726,6 +28746,42 @@ test "hbc standalone cache yields to foreground aggregate admission" {
     defer foreground.release();
     try std.testing.expectEqual(@as(u64, 0), idx.hbcCacheStats().vector.used_bytes);
     try std.testing.expectEqual(@as(u64, 2), resource_manager.snapshot().memory.used_bytes);
+}
+
+test "hbc shared cache idle trim honors weighted owners across namespace churn" {
+    const alloc = std.testing.allocator;
+    const vector = [_]f32{ 1, 2, 3, 4 };
+    const bytes = estimateVectorCacheBytes(&vector);
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = 4 * bytes };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(alloc);
+    var cache = Cache.init(alloc);
+    defer cache.deinit();
+    cache.attachResourceManager(&manager);
+    const path = "/weighted-cache";
+    const weight = hbc_shared_clock_max_scan_steps;
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expect(!cache.registerNamespacePathWithWeight(1, path, weight + 1));
+    for (2..weight + 2) |namespace| try std.testing.expect(cache.registerNamespacePath(namespace, path));
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+    _ = try cache.cacheVector(1, 1, &vector);
+    _ = try cache.cacheVector(2, 2, &vector);
+    cache.unregisterNamespacePath(1, path);
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+    cache.unregisterNamespacePath(1, path);
+    try std.testing.expectEqual(weight, cache.active_namespace_weight);
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+
+    // The clock starts on the high-weight owner. Only its neighbor is
+    // over quota, even with more registrations than the sample size.
+    try std.testing.expectEqual(bytes, Cache.trimIdleEntries(&cache, bytes));
+    try expectSharedVectorCached(&cache, 1, 1, &vector);
+    try expectSharedVectorNotCached(&cache, 2, 2);
+    for (1..weight + 2) |namespace| cache.unregisterNamespacePath(namespace, path);
+    try std.testing.expectEqual(0, cache.active_namespace_weight);
 }
 
 test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
