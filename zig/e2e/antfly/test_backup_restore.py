@@ -4209,11 +4209,13 @@ def _assert_quepaxa_table_protection(
     [_quepaxa_backend(protect_quepaxa_replica=True, owner_volume=True)],
     indirect=True,
 )
-def test_encrypted_quepaxa_graph_cold_restart(three_by_three_backup_cluster):
-    _exercise_graph_cold_restart(three_by_three_backup_cluster)
+@pytest.mark.parametrize("backfill", [False, True])
+def test_encrypted_quepaxa_graph_cold_restart(three_by_three_backup_cluster, backfill):
+    _exercise_graph_cold_restart(three_by_three_backup_cluster, backfill=backfill)
 
 
-def test_encrypted_raft_graph_cold_restart(monkeypatch):
+@pytest.mark.parametrize("backfill", [False, True])
+def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -4230,7 +4232,7 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch):
             protect_raft_wal=True,
         )
         try:
-            _exercise_graph_cold_restart(cluster)
+            _exercise_graph_cold_restart(cluster, backfill=backfill)
         finally:
             cluster.stop()
 
@@ -4393,9 +4395,15 @@ def _check_graph_edge(session, cluster, apis, table, edge):
     last = {}
 
     def visible(api_url):
-        response = session.post(
-            f"{api_url}/tables/{table}/query", json=query, timeout=5
-        )
+        try:
+            response = session.post(
+                f"{api_url}/tables/{table}/query", json=query, timeout=5
+            )
+        except requests.ReadTimeout:
+            # A read barrier may outlive one poll during projection repair.
+            # Keep the same overall deadline and require an exact response.
+            last[api_url] = "read timeout"
+            return False
         if response.status_code in (404, 409, 503):
             last[api_url] = response.status_code
             return False
@@ -4415,7 +4423,50 @@ def _check_graph_edge(session, cluster, apis, table, edge):
         )
 
 
-def _exercise_graph_cold_restart(cluster):
+def _exercise_graph_split_routes(cluster):
+    """Probe reverse routes on both shards as each serving projection opens."""
+    table = f"graph_routes_{time.time_ns()}"
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        seed = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={f"{p}:seed": {"body": secrets.token_hex(32)} for p in "0z"},
+            sync_level="full_index",
+        )
+        assert seed is not None and seed["inserted"] == 2
+        _create_graph_index(session, cluster.data_api_urls[0], table)
+        source = "0:" + secrets.token_hex(24)
+        target = "z:" + secrets.token_hex(24)
+        redirected = "0:" + secrets.token_hex(24)
+        for edge in (
+            GraphEdge(source, target),
+            GraphEdge(source, redirected, (target,)),
+        ):
+            response = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=edge.documents(),
+                sync_level="full_index",
+            )
+            assert response is not None and response["inserted"] == 2
+            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
+        # The two destinations must actually occupy different groups.
+        _assert_group_local_rows(
+            cluster,
+            topology,
+            {key: {"title": "destination"} for key in (target, redirected)},
+        )
+
+
+def _exercise_graph_cold_restart(cluster, *, backfill):
     table = f"graph_store_{time.time_ns()}"
     start, end, replacement = (secrets.token_hex(24) for _ in range(3))
     markers = _retained_row_markers(
@@ -4429,6 +4480,19 @@ def _exercise_graph_cold_restart(cluster):
         )
         assert topology is not None, cluster.debug_logs()
         (group,) = topology[1]
+        seed_docs = {}
+        if backfill:
+            row = {"body": secrets.token_hex(32)}
+            markers.extend(_retained_row_markers(row))
+            seed_docs["0:seed"] = row
+            seed = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=seed_docs,
+                sync_level="full_index",
+            )
+            assert seed is not None and seed["inserted"] == 1
         _create_graph_index(session, cluster.data_api_urls[0], table)
         previous = None
         for edge in (GraphEdge(start, end), GraphEdge(start, replacement, (end,))):
@@ -4454,11 +4518,16 @@ def _exercise_graph_cold_restart(cluster):
             _assert_group_local_rows(
                 cluster,
                 topology,
-                {
+                seed_docs
+                | {
                     key: {"title": "destination"}
                     for key in (*edge.previous, edge.target)
                 },
             )
+    if backfill:
+        # Rotate the original table before creating additional stores so the
+        # stopped-voter audit still accounts for the entire key inventory.
+        _exercise_graph_split_routes(cluster)
 
 
 @pytest.mark.parametrize(
@@ -5699,15 +5768,13 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     for prefix in ("0", "z")[:shards]
                 }
 
-            # Create the index on an empty table so this drill exercises
-            # voter transfer independently of a concurrent backfill.
-            graph = shards == 1
-            if graph:
-                _create_graph_index(requests, cluster.live_data_api_urls[0], table)
-
             initial = documents("seed")
             fresh = documents("new")
             _insert_docs(cluster, table, initial)
+            # Exercise backfill before transferring the live graph generation.
+            graph = shards == 1
+            if graph:
+                _create_graph_index(requests, cluster.live_data_api_urls[0], table)
 
             def roster():
                 snapshots = _all_metadata_snapshots(cluster)

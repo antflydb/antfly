@@ -1324,9 +1324,9 @@ fn incomingRouteFence(
     req: IncomingSourceGroupsRequest,
 ) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    // Older fallback probes certified TTL-filtered negatives without a clock.
-    // Invalidate those durable certificates while retaining bounded slots.
-    hasher.update("incoming-physical-route-v2");
+    // Older probes could certify incomplete adjacency during a repair.
+    // Invalidate their durable certificates while retaining bounded slots.
+    hasher.update("incoming-physical-route-v3");
     hashIncomingRouteComponent(&hasher, table_name);
     hashIncomingRouteComponent(&hasher, req.index_name);
     hashIncomingRouteU64(&hasher, req.index_identity.incarnation);
@@ -8470,6 +8470,13 @@ fn batchFrontierByGroup(
         if (group_ids.len == 0) return error.TableNotFound;
 
         const frontier_ids = entry.value_ptr.items;
+        // With a single owner, a directory lookup and a reverse probe can
+        // only rediscover that owner. Expand directly under the usual
+        // admission, generation, TTL and physical work checks.
+        if (group_ids.len == 1) {
+            for (frontier_ids) |id| try appendFrontierBatch(alloc, &batches, table_state, group_ids[0], id);
+            continue;
+        }
         const keys = try alloc.alloc([]const u8, frontier_ids.len);
         defer alloc.free(keys);
         for (frontier_ids, 0..) |frontier_id, key_index| keys[key_index] = frontier[frontier_id].key;

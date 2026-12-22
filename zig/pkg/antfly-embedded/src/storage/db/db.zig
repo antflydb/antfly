@@ -22413,6 +22413,13 @@ pub const DB = struct {
         defer graph.deinit(alloc);
         if (graph.artifact_sources.len != 0 or graph.shorthand_asset != null or
             graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
+        // Explicit edges are already committed, generation-bound artifacts.
+        // A local shadow can project them without authoring source state.
+        // Keep mixed configurations and DAG activation on their own path.
+        const explicit = for (graph.edge_type_configs) |edge| {
+            if (edge.field_name != null or edge.topology != .graph) break false;
+        } else true;
+        if (explicit) return true;
         for (graph.edge_type_configs) |edge| {
             if (edge.field_name == null or edge.topology != .dag) return false;
         }
@@ -41460,6 +41467,7 @@ pub const DB = struct {
             try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             return result;
         }
+        try self.requireGraphProjectionReady(request.index_name);
         const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
         // Preserve batched key prefixes and generation-fenced continuation
         // cursors through the storage owner, just as direct native readers do.
@@ -65142,6 +65150,13 @@ pub const DB = struct {
         return try hits.toOwnedSlice(alloc);
     }
 
+    // A shadow build can publish new reverse rows without changing the
+    // document generation or the index incarnation. Both traversal and
+    // route probes must observe the serving gate under the apply lease.
+    fn requireGraphProjectionReady(self: *DB, index_name: []const u8) !void {
+        if (self.core.index_manager.repairUnavailable(index_name)) return error.IndexRebuilding;
+    }
+
     /// Owner-local graph root probe after the caller has crossed the Raft read
     /// gate. The graph index performs the whole batch in one reverse snapshot.
     pub fn graphHasIncomingEdgesForInternalRead(
@@ -65183,6 +65198,7 @@ pub const DB = struct {
             return error.IndexGenerationMismatch;
         if (actual.generation != expected.generation or actual.config_fingerprint != expected.config_fingerprint)
             return error.IndexGenerationMismatch;
+        try self.requireGraphProjectionReady(index_name);
         // Reverse-only probes skip document hydration, but their routing
         // cache keys still bind the source shard's document/read generation.
         _ = try self.currentIdentityReadGenerationForRequest(identity_read_generation);
@@ -65294,6 +65310,7 @@ pub const DB = struct {
         budgets: db_query_graph.RequestGraphBudgets,
     ) !types.GraphSearchResult {
         try self.requireGraphEndpointCleanupReady();
+        try self.requireGraphProjectionReady(named.query.index_name);
         const predicate_aware = graphRequestRequiresAdmission(req, named.query.params.node_filter);
         var admission = GraphNodeAdmissionCache.init(self, alloc, req, named.query.index_name, named.query.params.node_filter);
         admission.req.graph_work_budget = budgets.work;
@@ -65508,6 +65525,7 @@ pub const DB = struct {
         named_sets: []const NamedResultSet,
         budgets: db_query_graph.RequestGraphBudgets,
     ) !types.GraphSearchResult {
+        try self.requireGraphProjectionReady(named.query.index_name);
         const predicate_aware = graphRequestRequiresAdmission(req, named.query.params.node_filter);
         var admission = GraphNodeAdmissionCache.init(self, alloc, req, named.query.index_name, named.query.params.node_filter);
         admission.req.graph_work_budget = budgets.work;
@@ -146633,6 +146651,14 @@ test "db reverse graph probe rejects a deleted or replaced index incarnation" {
     try std.testing.expect(previous.generation != current.generation);
     try std.testing.expectEqual(previous.config_fingerprint, current.config_fingerprint);
     try std.testing.expectError(error.IndexGenerationMismatch, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, previous, null));
+    try db.core.index_manager.markUnscopedRepairUnavailable("graph_idx");
+    try std.testing.expectError(error.IndexRebuilding, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null));
+    try std.testing.expectError(error.IndexRebuilding, db.graphEdgesForInternalRead(alloc, .{
+        .index_name = @constCast("graph_idx"),
+        .key = @constCast("absent"),
+        .direction = .in,
+    }));
+    db.core.index_manager.clearUnscopedRepairUnavailable("graph_idx");
     const incoming = try db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null);
     defer alloc.free(incoming);
     try std.testing.expectEqualSlices(bool, &.{false}, incoming);
@@ -191821,6 +191847,41 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
     try std.testing.expectEqual(@as(usize, 0), hits[0].highlights.len);
     try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
     try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
+}
+
+test "replica local graph repair projects committed explicit edges only under ownership" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("replica-local-graph");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const cfg = types.IndexConfig{ .name = "links", .kind = .graph, .config_json = "{\"edge_types\":[{\"name\":\"cites\"}]}" };
+    try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{}" }} });
+    const id = (try db.admitManagedIndex(cfg)) orelse return error.ExpectedBackfill;
+    try db.batch(.{ .writes = &.{.{ .key = "from", .value = "{\"_edges\":{\"links\":{\"cites\":[{\"target\":\"to\"}]}}}" }} });
+    var options = repair_completion_test_options;
+    options.replica_local_only = true;
+    options.owner_epoch = 17;
+    try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
+    const Fence = struct {
+        fn current(ptr: *anyopaque) anyerror!bool {
+            const owns: *bool = @ptrCast(ptr);
+            return owns.*;
+        }
+    };
+    var owns = false;
+    options.activation_check = .{ .ptr = &owns, .is_current_owner = Fence.current };
+    try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
+    owns = true;
+    const step = try db.advanceIndexRepairIntent(a, id, options);
+    try std.testing.expect(step.repaired);
+    const identity = db.core.index_manager.coverageIdentityForIndex("links").?;
+    const incoming = try db.graphHasIncomingEdgesForInternalRead(a, "links", &.{ "to", "seed" }, identity, null);
+    defer a.free(incoming);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, incoming);
+    var mixed = cfg;
+    mixed.config_json = "{\"edge_types\":[{\"name\":\"cites\"},{\"name\":\"from_field\",\"field\":\"refs\"}]}";
+    try std.testing.expect(!try db.isReplicaLocalIndexRepair(a, mixed));
 }
 
 test "replica local authored vector repair on an encrypted follower requires ownership and excludes providers" {
