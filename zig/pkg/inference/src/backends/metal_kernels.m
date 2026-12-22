@@ -326,8 +326,12 @@ static __attribute__((noinline)) void antfly_metal_trace_command_buffer_commit(i
             NSProcessInfo.processInfo.systemUptime * 1e3);
     }];
 }
+// Uptime of the process's latest command buffer commit, for the residency
+// keep-alive: a model stays requested only while something is using Metal.
+static _Atomic uint64_t antfly_metal_last_commit_nanos = 0;
 static __attribute__((always_inline)) inline void antfly_metal_commit(id<MTLCommandBuffer> command) {
     antfly_metal_observe(2);
+    atomic_store_explicit(&antfly_metal_last_commit_nanos, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
     if (antfly_metal_trace_command_buffers()) antfly_metal_trace_command_buffer_commit(command);
     [command commit];
 }
@@ -2435,6 +2439,12 @@ typedef struct antfly_metal_decode_runtime {
     size_t ocr_residency_peak_bytes;
     bool ocr_residency_failed;
     id mapped_moe_residency_set;
+    // Guards every mutation of and request on the set above: the keep-alive
+    // timer requests residency from its own queue.
+    os_unfair_lock mapped_moe_residency_lock;
+    dispatch_source_t mapped_moe_residency_keep_alive;
+    dispatch_queue_t mapped_moe_residency_keep_alive_queue;
+    _Atomic uint64_t mapped_moe_residency_keep_alive_requests;
     // Residency sets retain the allocations themselves. This non-owning list
     // exists only to make addAllocation idempotent when tied weights are
     // published through both the embedding and linear-slot caches.
@@ -42352,6 +42362,69 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create(void) {
 static void antfly_metal_decode_runtime_drain_reuse_pool(antfly_metal_decode_runtime *runtime, int keep_alive);
 static void antfly_metal_lighton_activation_clear(antfly_metal_decode_runtime *runtime);
 static void antfly_metal_frame_scratch_clear(antfly_metal_decode_runtime *runtime);
+
+// Seconds after the process's last command buffer during which the resident
+// model's residency request is renewed. A request lapses about a second after
+// the last one, and the next command buffer then waits in the kernel while the
+// model's pages are made resident again, so a request that arrives after a
+// pause pays for it. ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_S overrides the window
+// and 0 turns the renewal off, as does
+// ANTFLY_A4B_SCHEDULE_OFF=residency_keep_alive.
+#define ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_DEFAULT_S 180u
+#define ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_PERIOD_MS 500u
+static uint64_t antfly_metal_residency_keep_alive_nanos(void) {
+    if (antfly_metal_a4b_schedule_off("residency_keep_alive")) return 0;
+    unsigned long seconds = ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_DEFAULT_S;
+    const char *value = getenv("ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_S");
+    if (value != NULL && value[0] != '\0') {
+        const long parsed = strtol(value, NULL, 10);
+        seconds = parsed <= 0 ? 0 : (unsigned long)MIN(parsed, 86400);
+    }
+    return (uint64_t)seconds * 1000000000ull;
+}
+
+// Idempotent; called where the resident model's set is created. The timer
+// only renews the request: it never adds, removes or commits allocations.
+static void antfly_metal_residency_keep_alive_start(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL || runtime->mapped_moe_residency_keep_alive != nil) return;
+    const uint64_t window = antfly_metal_residency_keep_alive_nanos();
+    if (window == 0) return;
+    dispatch_queue_t queue = dispatch_queue_create("antfly.metal.residency-keep-alive", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    if (timer == nil) return;
+    const uint64_t period = (uint64_t)ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_PERIOD_MS * NSEC_PER_MSEC;
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)period), period, period / 10);
+    // The runtime outlives the timer: teardown cancels it and drains the
+    // queue before it touches the set.
+    antfly_metal_decode_runtime *unretained = runtime;
+    dispatch_source_set_event_handler(timer, ^{
+        const uint64_t last = atomic_load_explicit(&antfly_metal_last_commit_nanos, memory_order_relaxed);
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (last == 0 || now - last > window) return;
+        if (@available(macOS 15.0, *)) {
+            os_unfair_lock_lock(&unretained->mapped_moe_residency_lock);
+            id<MTLResidencySet> residency_set = unretained->mapped_moe_residency_set;
+            if (residency_set != nil) {
+                [residency_set requestResidency];
+                atomic_fetch_add_explicit(&unretained->mapped_moe_residency_keep_alive_requests, 1, memory_order_relaxed);
+            }
+            os_unfair_lock_unlock(&unretained->mapped_moe_residency_lock);
+        }
+    });
+    runtime->mapped_moe_residency_keep_alive_queue = queue;
+    runtime->mapped_moe_residency_keep_alive = timer;
+    dispatch_resume(timer);
+}
+
+static void antfly_metal_residency_keep_alive_stop(antfly_metal_decode_runtime *runtime) {
+    dispatch_source_t timer = runtime->mapped_moe_residency_keep_alive;
+    if (timer == nil) return;
+    dispatch_source_cancel(timer);
+    // A handler already running finishes before this returns.
+    dispatch_sync(runtime->mapped_moe_residency_keep_alive_queue, ^{});
+    runtime->mapped_moe_residency_keep_alive = nil;
+    runtime->mapped_moe_residency_keep_alive_queue = nil;
+}
 int antfly_metal_audio_storage_clear(antfly_metal_decode_runtime *r);
 
 void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
@@ -42373,6 +42446,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     }
     antfly_metal_ocr_residency_shutdown(runtime);
     if (@available(macOS 15.0, *)) {
+        antfly_metal_residency_keep_alive_stop(runtime);
         id<MTLResidencySet> mapped_moe_residency_set = runtime->mapped_moe_residency_set;
         if (mapped_moe_residency_set != nil) {
             const unsigned long long allocated_bytes = (unsigned long long)mapped_moe_residency_set.allocatedSize;
@@ -42381,9 +42455,10 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
             [mapped_moe_residency_set removeAllAllocations];
             [mapped_moe_residency_set commit];
             fprintf(stderr,
-                "metal_a4b_residency_set: allocations=%zu allocated_bytes=%llu released=1\n",
+                "metal_a4b_residency_set: allocations=%zu allocated_bytes=%llu keep_alive_requests=%llu released=1\n",
                 runtime->mapped_moe_residency_allocation_count,
-                allocated_bytes);
+                allocated_bytes,
+                (unsigned long long)atomic_load_explicit(&runtime->mapped_moe_residency_keep_alive_requests, memory_order_relaxed));
             runtime->mapped_moe_residency_set = nil;
         }
     }
@@ -43524,6 +43599,7 @@ static bool antfly_metal_decode_runtime_ensure_residency_allocation(
         if (runtime->mapped_moe_residency_allocation_count >= ANTFLY_METAL_A4B_RESIDENCY_ALLOCATION_CAPACITY) {
             return false;
         }
+        os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
         [residency_set addAllocation:allocation];
         runtime->mapped_moe_residency_allocations[runtime->mapped_moe_residency_allocation_count] = allocation;
         runtime->mapped_moe_residency_allocation_count += 1;
@@ -43536,8 +43612,9 @@ static bool antfly_metal_decode_runtime_ensure_residency_allocation(
             [residency_set requestResidency];
             runtime->mapped_moe_residency_request_count = antfly_metal_u64_saturating_add(
                 runtime->mapped_moe_residency_request_count, 1);
-            if (runtime->active_frame_cb != nil) [runtime->active_frame_cb useResidencySet:residency_set];
         }
+        os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
+        if (publish && runtime->active_frame_cb != nil) [runtime->active_frame_cb useResidencySet:residency_set];
         return true;
     }
     return false;
@@ -51264,14 +51341,17 @@ int antfly_metal_decode_runtime_prepare_model_mapped_buffer(
                     }
                 }
                 if (changed_any) {
+                    os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
                     [residency_set commit];
                     [residency_set requestResidency];
+                    os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
                     runtime->mapped_moe_residency_commit_count = antfly_metal_u64_saturating_add(
                         runtime->mapped_moe_residency_commit_count, 1);
                     runtime->mapped_moe_residency_request_count = antfly_metal_u64_saturating_add(
                         runtime->mapped_moe_residency_request_count, 1);
                 }
                 if (created) [runtime->queue addResidencySet:residency_set];
+                antfly_metal_residency_keep_alive_start(runtime);
             }
         }
         runtime->mapped_model_prepare_successes = antfly_metal_u64_saturating_add(
@@ -63635,6 +63715,7 @@ static bool antfly_metal_decode_runtime_request_mapped_moe_residency(
             }
             runtime->mapped_moe_residency_set = residency_set;
             [runtime->queue addResidencySet:residency_set];
+            antfly_metal_residency_keep_alive_start(runtime);
         }
 
         bool changed = false;
@@ -63655,15 +63736,20 @@ static bool antfly_metal_decode_runtime_request_mapped_moe_residency(
             runtime->mapped_moe_residency_slots_added[slot] = 1;
         }
         if (changed) {
+            os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
             [residency_set commit];
+            os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
             runtime->mapped_moe_residency_commit_count = antfly_metal_u64_saturating_add(
                 runtime->mapped_moe_residency_commit_count, 1);
         }
         [runtime->active_frame_cb useResidencySet:residency_set];
         // First-token additions need an immediate request; layer zero refreshes
-        // the request once per subsequent token without a background thread.
+        // the request once per subsequent token. The keep-alive timer renews
+        // it between requests.
         if (changed || layer_index == 0) {
+            os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
             [residency_set requestResidency];
+            os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
             runtime->mapped_moe_residency_request_count = antfly_metal_u64_saturating_add(
                 runtime->mapped_moe_residency_request_count, 1);
         }
