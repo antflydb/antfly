@@ -2173,6 +2173,20 @@ fn validatePrefixRows(cb: *const ComputeBackend, actual: CT, whole: CT, bytes: u
     if (observed.backing == null or !std.meta.eql(observed.backing, full.backing) or observed.byte_offset != full.byte_offset or observed.readable_bytes < bytes) return error.PreparedDensePrefixBindingChanged;
 }
 
+/// The shared decode attention schedule sums in a different order from the
+/// split kernels. With the exact F16 projections and the parallel row
+/// kernels it changed the transcript of three one-second tone files (speech
+/// fixtures were identical), so it is opt-in:
+/// `ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION=1`.
+var shared_decode_attention_state = std.atomic.Value(u8).init(0);
+fn sharedDecodeAttentionEnabled() bool {
+    const state = shared_decode_attention_state.load(.monotonic);
+    if (state != 0) return state == 2;
+    const enabled = platform.env.getenvBool("ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION");
+    shared_decode_attention_state.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
 fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, live: usize, heads: usize, dim: usize) !CT {
     if (profile.assigned) |schedule| {
         if ((try schedule.nextDescriptor()).operation == .dense_attention_rows) return stepCrossRows(cb, profile, q, k, v, 1, live, heads, dim);
@@ -2180,7 +2194,7 @@ fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v:
         const whole_k = schedule.values[node.inputs[1]] orelse return error.MissingValue;
         const whole_v = schedule.values[node.inputs[2]] orelse return error.MissingValue;
         for ([_]CT{ k, v }, [_]CT{ whole_k, whole_v }) |actual, whole| try validatePrefixRows(cb, actual, whole, live * heads * dim * 4);
-        const attention = ops.AttentionContext{ .total_sequence_len = live, .query_sequence_len = 1, .kv_sequence_len = live, .dense_attention_prefix = .{ .live_key_rows = live, .shared_decode_schedule = true } };
+        const attention = ops.AttentionContext{ .total_sequence_len = live, .query_sequence_len = 1, .kv_sequence_len = live, .dense_attention_prefix = .{ .live_key_rows = live, .shared_decode_schedule = sharedDecodeAttentionEnabled() } };
         return schedule.execute(&.{ q, whole_k, whole_v }, &attention);
     }
     return cb.crossAttention(q, k, v, null, 1, 1, live, heads, dim);
@@ -2195,7 +2209,7 @@ fn stepCausal(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v:
 }
 fn stepCrossRows(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, rows: usize, keys: usize, heads: usize, dim: usize) !CT {
     if (profile.assigned) |schedule| {
-        const attention = ops.AttentionContext{ .total_sequence_len = keys, .query_sequence_len = rows, .kv_sequence_len = keys, .dense_attention_rows = .{ .shared_decode_schedule = true } };
+        const attention = ops.AttentionContext{ .total_sequence_len = keys, .query_sequence_len = rows, .kv_sequence_len = keys, .dense_attention_rows = .{ .shared_decode_schedule = sharedDecodeAttentionEnabled() } };
         return schedule.execute(&.{ q, k, v }, &attention);
     }
     return cb.crossAttention(q, k, v, null, 1, rows, keys, heads, dim);
