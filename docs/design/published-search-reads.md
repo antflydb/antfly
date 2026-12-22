@@ -133,6 +133,17 @@ in 41.54s (163 reads), and indexed restart in 15.87s (220 reads).
 These are per-fixture pytest times including setup, excluding compilation.
 The medium read and batch p99 were 1,257 and 839 ms.
 
+Run 1344 at `e83ccfc517` passed 26 integration cases before the split
+fixture missed its intended fault. One coordinator seal received HTTP
+503 then 200, with one BEGIN per group. An ordinal call counter treated
+the second seal as a retirement. A synthetic replay failed before the
+fixture fix. Require at most that single rejected seal, an identical
+successful retry, exactly one injected full-roster rejection, and the
+same transaction and roster throughout. Both synthetic cases passed.
+Run 1345 resumed on the same executable and passed the remaining four
+split cases including the injected failure. This is a cumulative result.
+The transient internal seal rejection remains unexplained.
+
 ### Abort delivery and merge qualification
 
 - [x] Main component regression. At merge `8d432fbae1` (upstream

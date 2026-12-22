@@ -313,6 +313,8 @@ class CompletionGate:
         self.lock = threading.Lock()
         self.calls = []
         self.begins = []
+        self.seal_statuses = []
+        self.rejected = None
         self.events = []
         self.transactions = {}
         self.observe_original = fault.observe_response
@@ -334,6 +336,12 @@ class CompletionGate:
         self.observe_original(index, body, response)
         with self.lock:
             self.record(index, body, response.status_code)
+            if (
+                body.get("_fault_path", "").endswith("/txn-acknowledge-many")
+                and len(body["participants"]) == 1
+                and any(txn == body["txn_id"] for _, txn, _ in self.begins)
+            ):
+                self.seal_statuses.append(response.status_code)
 
     def block(self, index, body):
         path = body.get("_fault_path", "")
@@ -350,12 +358,21 @@ class CompletionGate:
                 return False
             roster = tuple(body["participants"])
             self.calls.append((path, body["txn_id"], roster))
-            return len(self.calls) == 2 and len(roster) > 1
+            # A transient seal rejection can consume the second call.
+            # Inject exactly once on the first full-roster retirement.
+            if len(roster) > 1 and self.rejected is None:
+                self.rejected = len(self.calls) - 1
+                return True
+            return False
 
     def verify(self):
         with self.lock:
             print("split completion sequence", self.events, flush=True)
-            first, failed, repeated, *tail = self.calls
+            assert self.seal_statuses in ([200], [503, 200])
+            assert self.rejected == len(self.seal_statuses)
+            first = self.calls[0]
+            assert self.calls[: self.rejected] == [first] * self.rejected
+            failed, repeated, *tail = self.calls[self.rejected :]
             # BEGIN fans out once per participant. A second BEGIN on any
             # group, even with the same transaction ID, is a write replay.
             roster = failed[2]
@@ -379,7 +396,8 @@ class CompletionGate:
             assert all(call[2] == failed[2] for call in tail)
 
 
-def test_split_ack_fault_tracks_the_observed_write():
+@pytest.mark.parametrize("seal_retry", [False, True])
+def test_split_ack_fault_tracks_the_observed_write(seal_retry):
     class Fault:
         def observe_response(self, index, body, response):
             pass
@@ -402,7 +420,21 @@ def test_split_ack_fault_tracks_the_observed_write():
     assert not send(11, ack, "prior", roster)
     assert not send(11, "begin", "current", roster)
     assert not send(22, "begin", "current", roster)
-    assert not send(11, ack, "current", roster[:1])
+
+    def seal(status):
+        body = {
+            "_fault_path": "/internal/v1/groups/11/tables/docs/txn-acknowledge-many",
+            "txn_id": "current",
+            "participants": roster[:1],
+        }
+        assert not fault.block(0, body)
+        response = requests.Response()
+        response.status_code = status
+        fault.observe_response(0, body, response)
+
+    if seal_retry:
+        seal(503)
+    seal(200)
     assert not send(22, ack, "prior", roster)
     assert send(22, ack, "current", roster)
     assert not send(22, ack, "current", roster)
@@ -453,15 +485,18 @@ class DecisionGate:
 
     def observe(self, index, body, response):
         self.observe_original(index, body, response)
-        if self.matches(body) and response.status_code == 200:
-            if "successor" in response.json():
-                with self.lock:
-                    group = int(body["group"])
-                    self.installed.add(group)
-                    self.deliveries[group] += 1
-                    # The proxy passes the same request-local dictionary to
-                    # drop_reply after observe_response. Wire bytes are intact.
-                    body["_drop_successor"] = self.deliveries[group] == 1
+        if (
+            self.matches(body)
+            and response.status_code == 200
+            and "successor" in response.json()
+        ):
+            with self.lock:
+                group = int(body["group"])
+                self.installed.add(group)
+                self.deliveries[group] += 1
+                # The proxy passes the same request-local dictionary to
+                # drop_reply after observe_response. Wire bytes are intact.
+                body["_drop_successor"] = self.deliveries[group] == 1
 
     def drop(self, index, body):
         return body.get("_drop_successor", False)

@@ -119,6 +119,9 @@ PY
 run_profile() {
     run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
 }
+for retry in False True; do
+    run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
+done
 run_case test_hourly_admission_timeout_accounting timeout-accounting
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
