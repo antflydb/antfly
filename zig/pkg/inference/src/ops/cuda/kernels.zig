@@ -1060,6 +1060,18 @@ fn configuredGqaPrefillProfile() driver_mod.Error!GqaPrefillProfileConfig {
     return config;
 }
 
+/// Keys above which an admitted single-KV-head prefill leaves the 16-row MMA
+/// tiles for the wide flash kernel. At head dimension 512 the MMA tiles cost
+/// about 25 times the flash kernel at 3,500 keys; a short prompt keeps the
+/// MMA tiles and their token ids.
+/// `ANTFLY_INFERENCE_CUDA_SINGLE_KV_FLASH_MIN_KEYS=8192` restores the MMA
+/// tiles up to their limit.
+pub const single_kv_flash_default_min_keys: usize = 512;
+
+pub fn singleKvFlashMinKeys() usize {
+    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_SINGLE_KV_FLASH_MIN_KEYS") orelse single_kv_flash_default_min_keys;
+}
+
 fn mmaM32GqaPrefillEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_MMA_M32", true);
 }
@@ -2974,6 +2986,11 @@ pub const KernelModule = struct {
     /// in the shared Flash selector, including explicit rollback profiles.
     grouped_f16_flash_prefill: bool = false,
     single_kv_flash_prefill: bool = false,
+    /// A single-KV-head prefill on the `.mma` profile attends this many keys
+    /// through the 16-row MMA tiles and any more through the wide flash
+    /// kernel. The model adapter that admits the flash kernel sets it
+    /// (`singleKvFlashMinKeys`).
+    single_kv_flash_min_keys: usize = 8192,
     q16_flash_prefill: Q16FlashPrefill = .off,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
@@ -11305,7 +11322,7 @@ pub const KernelModule = struct {
         );
         const f16_prefill_request = r.eligibility(GqaF16PrefillRequest);
         const f16_prefill_eligibility = gqaF16PrefillEligibility(f16_prefill_request);
-        const long_mqa = prefill_profile == .mma and r.kv_seq_len > 8192;
+        const long_mqa = prefill_profile == .mma and r.kv_seq_len > self.single_kv_flash_min_keys;
         const explicit_flash = prefill_profile == .flash_f16_sm89 or prefill_profile == .required_flash_f16_sm89;
         const wide_single_kv = self.single_kv_flash_prefill and r.num_kv_heads == 1 and (long_mqa or explicit_flash);
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
