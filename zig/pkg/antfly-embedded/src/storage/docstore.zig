@@ -214,6 +214,8 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
 
     const mask = change_journal_mod.encodedRecordHintMask(payload) catch return;
     if (mask == 0) return;
+    if (mask == change_journal_mod.singleHintMask(.enrichment) and change_journal_mod.isEnrichmentProjection(payload))
+        return writeOriginalReplayHintEntries(txn, sequence, mask, payload);
 
     var decoded = change_journal_mod.decodeRecord(alloc, payload) catch {
         try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
