@@ -49217,20 +49217,11 @@ pub const DB = struct {
         return manager.artifactProducerNamesForIndexAlloc(a, index);
     }
 
-    const ReceiptReplayRow = struct {
-        // A row borrows each missing source's prerequisite path from the
-        // page. Multiple missing sources may share the same upstream asset.
-        paths: std.ArrayListUnmanaged([]const []const u8) = .empty,
-
-        fn requires(self: *const @This(), output: []const u8) bool {
-            for (self.paths.items) |names| if (containsName(names, output)) return true;
-            return false;
-        }
-    };
+    const ProducerOrdinals = std.StringHashMapUnmanaged(usize);
 
     /// Pin one recipe and read cut per bounded page, never across journal
     /// publication or inference. Ordinary catalog builds still need all rows.
-    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, documents: []const []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) ![]ReceiptReplayRow {
+    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, documents: []const []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, ordinals: *const ProducerOrdinals) ![][]bool {
         const manager = self.core.index_manager;
         const readiness = @import("artifact_producer_readiness.zig");
         const generation, const sources, const paths = blk: {
@@ -49244,34 +49235,53 @@ pub const DB = struct {
             break :blk .{ manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound, sources, paths };
         };
         const prefixes = try a.alloc([]const u8, sources.len);
-        for (sources, prefixes) |source, *prefix| {
+        const selected = try a.alloc([]const usize, sources.len);
+        var longest: usize = 0;
+        for (sources, paths, prefixes, selected) |source, path, *prefix, *outputs| {
             const scope = try readiness.localScopeAllocWithBudget(a, index, source, plan, null);
             prefix.* = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, scope, generation);
+            longest = @max(longest, prefix.len);
+            // Resolve the transitive path once. Missing sources may share
+            // prerequisites and repeat on every document in the page.
+            const ids = try a.alloc(usize, path.len);
+            var count: usize = 0;
+            for (path) |name| {
+                ids[count] = ordinals.get(name) orelse continue;
+                count += 1;
+            }
+            outputs.* = ids[0..count];
         }
-        const rows = try a.alloc(ReceiptReplayRow, documents.len);
-        var read = try self.core.store.beginReadTxn();
+        const rows = try a.alloc([]bool, documents.len);
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
-        var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
-        defer scratch.deinit();
+        const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
         const revision = readiness.local_receipt_revision_prefix;
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(scratch);
         for (documents, rows) |document, *row| {
-            row.* = .{};
-            _ = scratch.reset(.retain_capacity);
+            row.* = &.{};
             var proof = readiness.LocalReceiptCheck{ .document = document };
-            for (prefixes, paths) |prefix, path| {
-                // A revision key ends with the complete marker. Encode the
-                // document once and fill its prefix only on a marker hit.
-                const revision_key = try scratch.allocator().alloc(u8, revision.len + prefix.len + internal_keys.encodedComponentLen(document));
+            // All scopes end in the same escaped document. Write it once
+            // and right-align each prefix in a single reusable buffer.
+            const offset = revision.len + longest;
+            try key.resize(scratch, offset + internal_keys.encodedComponentLen(document));
+            _ = internal_keys.encodeComponent(key.items[offset..], document);
+            for (prefixes, selected) |prefix, ids| {
+                if (ids.len == 0) continue;
+                const revision_key = key.items[longest - prefix.len ..];
                 const marker = revision_key[revision.len..];
                 @memcpy(marker[0..prefix.len], prefix);
-                _ = internal_keys.encodeComponent(marker[prefix.len..], document);
                 if (read.get(marker)) |raw| {
                     _ = std.meta.stringToEnum(DerivedCoverageOutcome, raw) orelse return error.InvalidDerivedCoverageOutcome;
                     @memcpy(revision_key[0..revision.len], revision);
-                    if (try proof.current(scratch.allocator(), &read, revision_key)) continue;
+                    if (try proof.current(scratch, &read, revision_key)) continue;
                 } else |err| if (err != error.NotFound) return err;
-                try row.paths.append(a, path);
+                if (row.len == 0) {
+                    row.* = try a.alloc(bool, ordinals.count());
+                    @memset(row.*, false);
+                }
+                for (ids) |id| row.*[id] = true;
             }
         }
         return rows;
@@ -49298,10 +49308,20 @@ pub const DB = struct {
         const view = pin.plan();
         if (options.catalog_generation) |generation| if (view.generation != generation) return error.EnrichmentSourceChanged;
         const scoped = options.keysOnly();
-        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, a, index, stored.documents, view) else null;
+        var ordinals = ProducerOrdinals.empty;
+        if (scoped) {
+            try ordinals.ensureTotalCapacity(a, @intCast(names.len));
+            for (names) |name| {
+                const id = ordinals.count();
+                const slot = ordinals.getOrPutAssumeCapacity(name);
+                if (!slot.found_existing) slot.value_ptr.* = id;
+            }
+        }
+        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, a, index, stored.documents, view, &ordinals) else null;
         const Ref = enrichment_types.GeneratedEnrichmentRef;
         const Output = struct {
             ordinal: usize,
+            producer: usize = 0,
             ref: Ref,
             markers: []const []const u8 = &.{},
         };
@@ -49310,18 +49330,18 @@ pub const DB = struct {
         // page. Nothing borrowed from the mutable catalog enters a store read.
         for (view.generated_templates, 0..) |template, ordinal| {
             const output = enrichment_types.generatedOutputName(template);
+            const producer = if (scoped) ordinals.get(output) orelse continue else 0;
             if (scoped) {
-                if (!containsName(names, output)) continue;
                 if (template.kind == .asset) {
                     const plan = if (view.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
                     for (names) |name| {
                         const child = plan.unit_children.get(name) orelse continue;
                         if (!std.mem.eql(u8, plan.nodes[child].upstream, output)) continue;
-                        try outputs.append(a, .{ .ordinal = ordinal, .ref = .{ .kind = .chunk_text, .index_name = name, .artifact_name = name, .doc_key = "" } });
+                        try outputs.append(a, .{ .ordinal = ordinal, .producer = ordinals.get(name).?, .ref = .{ .kind = .chunk_text, .index_name = name, .artifact_name = name, .doc_key = "" } });
                     }
                 }
             } else if (!generatedRequestMatchesForcedArtifact(names, template)) continue;
-            try outputs.append(a, .{ .ordinal = ordinal, .ref = .{
+            try outputs.append(a, .{ .ordinal = ordinal, .producer = producer, .ref = .{
                 .kind = template.kind,
                 .index_name = template.index_name,
                 .artifact_name = template.artifact_name,
@@ -49357,11 +49377,11 @@ pub const DB = struct {
             defer supplied.deinit(scratch);
             var key = std.ArrayList(u8).empty;
             for (stored.documents, 0..) |document, i| {
-                if (recovery) |rows| if (rows[i].paths.items.len == 0) continue;
+                if (recovery) |rows| if (rows[i].len == 0) continue;
                 const raw = if (scoped) null else (try stored.extracted[i].logicalJson()) orelse continue;
                 const row = if (raw) |json| try view.storedReplayInputs(scratch, json, &stored.extracted[i], null, &supplied) else null;
                 for (outputs.items) |output| {
-                    if (recovery) |rows| if (!rows[i].requires(enrichment_types.generatedOutputName(output.ref))) continue;
+                    if (recovery) |rows| if (!rows[i][output.producer]) continue;
                     const template = view.generated_templates[output.ordinal];
                     if (!enrichment_types.appliesToDocument(template, document)) continue;
                     if (row) |input| {

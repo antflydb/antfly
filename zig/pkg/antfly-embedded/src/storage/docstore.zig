@@ -479,6 +479,12 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
 
     write_hints: {
         if (mask == 0) break :write_hints;
+        if (mask == change_journal_mod.singleHintMask(.enrichment) and change_journal_mod.isEnrichmentProjection(payload)) {
+            try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
+            charged_bytes += internal_keys.replay_key_len + payload.len;
+            charged_records += 1;
+            break :write_hints;
+        }
 
         var decoded = change_journal_mod.decodeRecord(alloc, payload) catch {
             try writeOriginalReplayHintEntries(txn, sequence, mask, payload);

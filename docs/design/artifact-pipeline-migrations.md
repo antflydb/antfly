@@ -102,6 +102,11 @@ and their prerequisites for a document. An ordinary write still runs the
 normal plan. Previously queued journal entries without this information
 retain their original behavior.
 
+Upgrade workers before relying on scoped recovery. A worker that predates
+producer selections can still read the document keys and may run the full
+plan for those rows. Current workers read both the earlier per-output
+selections and the grouped lists, including after a Lite database reopens.
+
 When a document extraction already exists, receipt recovery checks the source
 and recipe fingerprint, publication identity, saved unit descriptors and
 navigation summary. A receipt check alone leaves saved state and navigation

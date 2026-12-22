@@ -10433,7 +10433,8 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .resolution => internal_keys.isAssetArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
-            .enrichment, .full_text, .algebraic => false,
+            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
+            .full_text, .algebraic => false,
         };
         if (keep) try out.append(alloc, key);
     }
@@ -10457,6 +10458,7 @@ fn encodeReplayPayloadForHint(
     switch (hint) {
         .enrichment => {
             filtered.changed_doc_keys = record.changed_doc_keys;
+            filtered.changed_artifact_keys = artifact_keys.items;
         },
         .full_text, .algebraic => {
             filtered.changed_doc_keys = record.changed_doc_keys;
@@ -10716,11 +10718,17 @@ fn forEachReplayLane(
             // still needs.
             const mask = try change_journal_mod.encodedRecordHintMask(payload);
             if ((mask & change_journal_mod.singleHintMask(self.hint)) != 0) {
-                var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
-                defer decoded.deinit();
-                const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
-                defer self.store.allocator.free(filtered);
-                try self.inner_callback(self.inner_ctx, sequence, filtered);
+                // The shared journal already holds the exact enrichment
+                // projection for discovery. Borrow it through the callback.
+                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(payload)) {
+                    try self.inner_callback(self.inner_ctx, sequence, payload);
+                } else {
+                    var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
+                    defer decoded.deinit();
+                    const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
+                    defer self.store.allocator.free(filtered);
+                    try self.inner_callback(self.inner_ctx, sequence, filtered);
+                }
                 self.stats.matched_entries += 1;
             }
             self.stats.scanned_entries += 1;
