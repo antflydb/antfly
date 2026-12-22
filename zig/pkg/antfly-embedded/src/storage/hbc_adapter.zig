@@ -12516,6 +12516,8 @@ pub const HBCIndex = struct {
         return revision(self.external_vector_ctx orelse return 0);
     }
 
+    /// Requires exclusive cache_mu. An in-flight admission or idle detach
+    /// can temporarily separate the ledger balance from the clock totals.
     pub fn refreshHbcCacheUsage(self: *HBCIndex) void {
         if (self.shared_cache != null) return;
         const manager = self.resource_manager orelse return;
@@ -20888,10 +20890,10 @@ pub const HBCIndex = struct {
         return null;
     }
 
-    pub fn noteMutatedCachedQuantized(self: *HBCIndex, node_id: u64) void {
-        if (!self.cache_enabled) return;
-        self.refreshAndEnforceHbcCacheUsage(.one(.quantized, node_id));
-    }
+    /// The vectorindex mutation hook operates on an owned clone. Only
+    /// publishing or invalidating it changes residency. Both paths already
+    /// update accounting under the cache lock.
+    pub fn noteMutatedCachedQuantized(_: *HBCIndex, _: u64) void {}
 
     pub fn borrowCachedVector(self: *HBCIndex, vector_id: u64) ?BorrowedVector {
         if (!self.cache_enabled) return null;
@@ -29842,6 +29844,21 @@ test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
         try std.testing.expectEqual(0, HBCIndex.trimIdleLocalEntries(&idx, bytes));
     }
     try std.testing.expectEqual(4 * bytes, idx.hbcCacheStats().vector.used_bytes);
+    {
+        idx.cache_mu.lockExclusive();
+        defer idx.cache_mu.unlockExclusive();
+        // Pause an idle detach between the ledger handoff and the local
+        // clock update. A writer changes a private copy at this point.
+        // It must not publish the old clock total over the new balance.
+        try std.testing.expect(idx.detached_hbc_accounting.tryDetach(&idx.hbc_cache_bytes_accounted, bytes));
+        defer {
+            idx.detached_hbc_accounting.release(bytes, false);
+            idx.refreshHbcCacheUsage();
+        }
+        vectorindex_hbc_index.noteMutatedCachedQuantized(&idx, 1);
+        try std.testing.expectEqual(3 * bytes, idx.hbc_cache_bytes_accounted);
+        try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
     {
         var batch: Cache.IdleBatch = .{};
         defer batch.release(idx.alloc, &idx.detached_hbc_accounting);
