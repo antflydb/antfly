@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1241 at `fd1028fac8` returned 11,137 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1241 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1241 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1271 at `5d331ba0e5` returned 7,123 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1271 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1271 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -74,6 +74,61 @@ Main split acceptance requires a preserved document namespace, independent
 child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
+
+### Abort delivery and restart qualification at `5d331ba0e5`
+
+- [x] Run 1270 covered the two leader-unavailable errors, a lost
+  response, an expired deadline, an already resolved follower and
+  persistent unavailability during topology change or row-policy denial.
+  Commit and abort use the same rediscovery eligibility rules. A durable
+  abort with unresolved follower intents blocks a topology replan.
+  No terminal policy error is replaced by a retryable routing error.
+- [x] Run 1271, `scripts/ci/zig-statement-ladder.sh release` with
+  `-Dstrip=true -j1`. All 186 component executions and 13 distributed
+  cases passed. Small took 20.70 s and medium 38.05 s. Both ten-second
+  isolation cases passed. Raft and QuePaxa each passed the six-voter
+  restart with no internal waits or failed statements on any data voter.
+  Coordinator loss after prepare, commit and seal recovered in 330.79,
+  23.87 and 21.88 s respectively without resubmission.
+- [x] Runs 1272–1276 repeated the six-voter Raft case on five fresh
+  clusters. All 25 single-attempt batches and 80 reads passed, including
+  each first cold read. No HTTP retries were used.
+- [x] #2164, four readers and 1,200 replacements across 16 shards
+  with 120,000 documents. All 7,123 reads were exact. One activation
+  topology change was recaptured. No internal waits or public failures.
+  Seven commits overlapped one forced scan. All 1,224 decisions retired.
+  Combined RSS peaked at 1,599,264 KiB and measured 353,232 KiB at
+  resume after one minute idle. Combined disk peaked at 613,404 KiB.
+  Throughput reached 6.71 reads/s. Materialized p99 was 1,356 ms
+  (6,789 reads), forced p99 4,281 ms (334 reads) and batch p99 2,050 ms.
+
+### Main release workload at `5dab0f9a65` and abort regression
+
+- [x] Run 1264, `scripts/ci/zig-statement-ladder.sh release` with
+  `-Dstrip=true -j1`. All 180 component executions and 13 distributed
+  cases passed, including cold reads on both consensus engines. Interrupts
+  after prepare, commit and seal recovered without resubmission in
+  329.53, 27.59 and 21.57 seconds. The prepared case served 61 reads.
+- [x] #2164 on 120,000 documents, 16 shards, 1,200 replacements and
+  four readers. All 7,060 reads were exact, with zero internal waits
+  and no failed statements. Eight commits overlapped one exact scan.
+  All 1,224 decisions retired. Combined RSS peaked at 1,639,536 KiB
+  and measured 514,864 KiB on resume. Combined disk peaked at 553,636 KiB.
+- [ ] Compare at fixed write rate on an idle host. Relative to 1241,
+  materialized p99 was 1,382 vs 1,397 ms and forced p99 4,666 vs
+  4,794 ms. Batch p99 was 3,488 vs 3,892 ms. The same write count
+  finished in 1,113 vs 1,564 seconds (1.08 vs 0.77 batches/s), while
+  reads fell from 7.12 to 6.34/s. Median sampled host load differed
+  (10.35 vs 14.78). Neither run isolates a reader regression.
+- [x] Run 1265 failed the first Raft batch with HTTP 409. A topology
+  change interrupted prepare. The coordinator aborted but one follower
+  returned LeaderUnavailable and its unresolved intent conflicted with
+  the next attempt. The deterministic reproduction failed in 1267 and
+  passed in 1268. Require one bounded rediscovery for a known unavailable
+  abort participant after a durable decision. Never replay an ambiguous
+  delivery or replan over an unresolved abort. Check every voter log and
+  rerun the ladder on the corrected revision before release. Run 1271
+  passed these checks.
 
 ### Mounted activation and revision floors on main
 
