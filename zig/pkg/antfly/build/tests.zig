@@ -4885,6 +4885,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata linearizable snapshot detects concurrent projection changes",
         "coherent linearizable snapshot retries a torn capture and preserves request context",
         "metadata http client signs internal routes without leaking authority to public routes",
+        "metadata http client releases catalog retry scratch under the caller budget",
+        "metadata http client requires a unique recognized SQL snapshot version",
         "metadata http client fetches one bounded linearizable snapshot",
         "stamped definition replacement falls back to v0.2 text route",
         "definition replacement does not replay an ambiguous admitted request",
