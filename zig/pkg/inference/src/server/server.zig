@@ -16154,9 +16154,14 @@ pub const Node = struct {
         self: *const Node,
         coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
         admission: runtime.scheduler.native_generate.Admission,
+        decode_only: bool,
     ) !runtime.scheduler.native_generate.Lease {
         var policy = self.config.generation_batching.schedulerPolicy();
         policy.allow_mixed_sequence_lengths = true;
+        // A CUDA step that borrows several requests' admissions takes decode
+        // rows only (`decoder_step_executor.zig`'s shared cohort), so a
+        // prefill chunk runs as its own step there instead of joining one.
+        policy.decode_only_batching = decode_only;
         policy.max_step_items = planned_batch_max_requests;
         policy.max_active_requests_for_batching = planned_batch_max_requests;
         policy.max_decode_wait_us = @max(self.config.generation_batching.max_decode_wait_us, 200);
@@ -19243,19 +19248,12 @@ pub const Node = struct {
         // several sequences to one planned forward (`planned_batch.zig`).
         // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
         // CUDA's own cooperative path is the default there; opening this to
-        // CUDA takes an explicit ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1 for
-        // qualification, so CUDA's default admission is unchanged. Do not
-        // flip this in production: two sequences replay correctly (a CUDA
-        // frame declines once per step key while ropePerItem's per-item
-        // position upload is unsafe to capture, then runs unframed; see
-        // ropePerItem/uploadTempU32Pair in cuda_compute.zig and the
-        // declineFrame sites in plan/compute.zig), but three or more
-        // concurrent requests fail every claimed step with
-        // error.InvalidBatchDecodeState once a fresh prefill has to join
-        // already-batched decode rows -- not yet root-caused past: the
-        // failure fans out from one claimed step to every item in it
-        // (generation.zig's FailedStepPublisher), so the step's forward
-        // itself failed, not any single request.
+        // CUDA takes an explicit ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1, so
+        // CUDA's default admission is unchanged. There a step that borrows
+        // several requests' admissions takes decode rows only, so the
+        // planned lease keeps prefill chunks out of decode steps
+        // (`acquirePlannedBatchGenerateLease`), and the step's cohort is as
+        // wide as the step (`decoder_step_executor.zig`).
         const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and
             (backend_kind == .metal or (backend_kind == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA"))) and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
@@ -19301,7 +19299,7 @@ pub const Node = struct {
             native_generate_lease = (if (cooperative_cuda)
                 self.acquireCooperativeGenerateLease(coordinator, admission, model.session.executionCapabilities())
             else if (planned_cooperative)
-                self.acquirePlannedBatchGenerateLease(coordinator, admission)
+                self.acquirePlannedBatchGenerateLease(coordinator, admission, backend_kind == .cuda)
             else
                 self.acquireNativeGenerateLease(coordinator, admission)) catch |err| blk: {
                 // A discovered drafter is an optimization: give back its extra
