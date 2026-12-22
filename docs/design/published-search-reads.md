@@ -129,7 +129,10 @@ python scripts/ci/zig-statement-compare.py /path/to/upstream /tmp/statement-rele
 ```
 
 Use a fresh output directory per invocation. The default reference is
-`origin/main`. Use `--base-ref` to reproduce a recorded upstream commit.
+`origin/main`. Use `--base-ref` for a diagnostic control on a past commit.
+For diagnostic repeats, `--reuse /tmp/statement-medium` verifies all three
+binaries against the recorded hashes, flags and source history. Release
+runs always build from source against the current upstream main.
 Compile serially with `-Dstrip=true -j1` before measuring. Both candidate
 builds allow ordered workers and disable terminal tracing. The only
 candidate build difference is `-Dstatement-timeline=off` versus
@@ -139,10 +142,11 @@ activation, then off to migrate for the incremental timeline cost.
 
 The common workload uses the same authenticated local Raft fixture,
 table, seed, request bodies, full-index writes, alternating 24/120-row
-rotations, three ordinary readers and one forced scan. The medium and release runs reverse the order after one pass. The release size
-is 120,000 rows, 16 shards and 1,200 rotations in forward and reverse
-build order. Require all six measurements. Reserve at least 20 GiB free on the
-fixture volume before each run and at each ten-batch sample. Inspect `manifest.json` for
+rotations, three ordinary readers and one forced scan. The medium and
+release runs reverse the order after one pass. Require all six measurements.
+Release uses 120,000 rows, 16 shards and 1,200 rotations per measurement.
+Reserve at least 20 GiB free on the fixture volume before each run and at
+each ten-batch sample. Inspect `manifest.json` for
 commit and binary identity, route counts, HTTP and histogram failures,
 correct reads/s, write and per-path read p99, sampled RSS, allocated disk
 and load. A missing baseline, invalid activation, mixed bin or incomplete
@@ -196,6 +200,32 @@ ladder remain independently required.
   maximum default floor). All 16,195 control queries returned 503.
   Reclaimed 122 GiB of disposable compilation cache. Retain the
   production floor and check fixture headroom independently.
+
+#### Reverse-order comparison 1360
+
+- [x] Ran the medium fixture at `36c89a7909` with verified binaries
+  from 1356. The 1359 rebuild failed on a missing cached SDK file after
+  cleanup. Set that build cache aside. No SDK or compiler settings changed.
+  Each run had at least 130 GiB free at the sampled points.
+- [x] All 904 concurrent candidate reads were exact across 400 rotations.
+  Final checks passed in every candidate run. Activation raised write p99
+  by 29% and 32% in the paired runs. Ordinary read p99 fell 41% and 37%.
+  Throughput fell even with lower read tail latency.
+- [ ] Both upstream runs failed, with seven query 503s and two mixed
+  histograms in total. Writes stopped at attempts 10 and 4 after HTTP
+  503. Exclude these partial latency distributions. The control is an
+  earlier main revision and cannot establish current upstream overhead.
+- [ ] Investigate the activation penalty. Separate foreground decision,
+  seal and retirement time from overlapping recovery and storage work.
+  Neither a shared host nor this short workload can establish the cause
+  of the 6.93 s write p99 from the longer 1349 run.
+
+| Order | Timeline | Reads | Correct reads/s | Write p99 ms | Ordinary p99 ms | Scan p99 ms |
+|---|---|---:|---:|---:|---:|---:|
+| Forward | off | 224 | 6.56 | 509 | 2209 | 2530 |
+| Forward | migrate | 262 | 5.17 | 658 | 1310 | 1550 |
+| Reverse | migrate | 229 | 4.88 | 587 | 1354 | 1556 |
+| Reverse | off | 189 | 5.81 | 445 | 2154 | 2749 |
 
 ### Coordinator decision qualification
 
