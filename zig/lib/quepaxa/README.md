@@ -1727,6 +1727,19 @@ failed the clean shutdown assertion. Both failures remain unexplained.
 These two Debug builds exercise a development upgrade within the first
 QuePaxa release series.
 
+The [117-scenario stripped ReleaseFast run](../../bench/consensus/results/hosted-public-matrix-2026-12-21-117-releasefast-macos-arm64.json)
+used the macOS arm64 counter benchmark executable from `9cc01a39ab` with
+fixtures at `11acf5b11a`. All 234 cases passed in 6,137.51 seconds with
+recovery enabled. Both engines succeeded on 241 routes. Eight routes have
+only paired rejection coverage. Cross-gateway transaction sessions and SQL
+prepared lock custody passed on both engines.
+
+An earlier scoped Raft table create was refused during catalog publication.
+The fixture retries creation only with explicit proof of non-admission.
+A separate QuePaxa retirement request returned HTTP 503 `WriteUnavailable`
+once during focused testing. The cause remains unknown. The fixture still
+submits retirement once and records response headers and logs on failure.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
