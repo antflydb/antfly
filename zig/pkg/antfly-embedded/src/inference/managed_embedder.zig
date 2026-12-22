@@ -2392,7 +2392,13 @@ pub const ManagedEmbedder = struct {
         if (entry.antfly_provider) |local| {
             if (entry.discovery_context) |context| {
                 try context.check();
-                const resolve = local.model_capabilities_with_context orelse return error.UncancellableInferenceProvider;
+                const resolve = local.model_capabilities_with_context orelse {
+                    // Background workers also supply request controls. If
+                    // there is no discovery step, keep the serial plan and
+                    // let execution enforce its own cancellation contract.
+                    if (local.model_capabilities != null) return error.UncancellableInferenceProvider;
+                    return serialEmbeddingPlan();
+                };
                 const result = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, alloc, entry.model, inference_work.Task.embed, context });
                 try context.check();
                 try result.validate();
@@ -2468,9 +2474,12 @@ pub const ManagedEmbedder = struct {
                 .output = .embedding,
             } };
         }
-        // Unknown remote capability is deliberately conservative. It remains
-        // usable, but the document planner cannot assume fused batching or a
-        // provider-specific memory ceiling, and media needs declared inputs.
+        return serialEmbeddingPlan();
+    }
+
+    // Without a descriptor the planner cannot assume fused batching or
+    // a provider-specific memory ceiling. Media needs declared inputs.
+    fn serialEmbeddingPlan() inference_work.CapabilityLease {
         return .{ .planning_only = true, .capabilities = .{
             .task = .embed,
             .input_modalities = .{ .text = true },
@@ -2845,6 +2854,36 @@ fn applyDeclaredInputs(capabilities: *inference_work.InferenceCapabilities, inpu
     } else if (capabilities.input_granularity == .page) {
         capabilities.input_granularity = .chunk;
     }
+}
+
+test "managed embedder plans background text for a local provider without capability discovery" {
+    const Stub = struct {
+        fn dense(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
+            return error.TestUnexpectedResult;
+        }
+        fn sparse(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
+            return error.TestUnexpectedResult;
+        }
+        fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: inference_work.Task) !inference_work.InferenceCapabilities {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = std.testing.allocator;
+    var stub: Stub = .{};
+    var managed = try ManagedEmbedder.initFromIndexesJsonWithAntflyProvider(a,
+        \\{"semantic_idx":{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"antfly","model":"local-model"}}}
+    , .{ .ptr = &stub, .embed_dense_texts = Stub.dense, .embed_sparse_texts = Stub.sparse });
+    defer managed.deinit();
+    const provider = managed.denseInterface();
+    try std.testing.expect(!provider.foreground_bounded);
+    const control = RequestContext{ .io = std.testing.io, .deadline_ns = std.math.maxInt(u64) };
+    const generation = try provider.captureTextGenerationWithContext(a, "semantic_idx", control);
+    try std.testing.expect(generation.revision == null and generation.lease.?.planning_only);
+    try std.testing.expectEqual(@as(usize, 1), try provider.withTextGeneration(generation).partBatchLimit("semantic_idx", 3, 16));
+    try std.testing.expectError(error.Timeout, provider.captureTextGenerationWithContext(a, "semantic_idx", .{ .io = std.testing.io, .deadline_ns = 0 }));
+    // An actual discovery callback must still honor request controls.
+    managed.entries[0].antfly_provider.?.model_capabilities = Stub.capabilities;
+    try std.testing.expectError(error.UncancellableInferenceProvider, provider.captureTextGenerationWithContext(a, "semantic_idx", control));
 }
 
 test "managed embedder declared text-only inputs retain a valid descriptor" {
