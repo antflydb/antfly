@@ -2165,6 +2165,8 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_m64_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_tail_pipeline;
     id<MTLComputePipelineState> q4_0_grouped_projection_pipeline;
+    id<MTLComputePipelineState> q4_0_ordered_pair_pipeline;
+    BOOL q4_0_ordered_pair_resolved;
     BOOL wide_routed_prefill_reported;
     id<MTLComputePipelineState> paged_attention_compact_window_pipeline;
     id<MTLComputePipelineState> q4_0_indexed_weight_views_pipeline;
@@ -12414,6 +12416,54 @@ static NSString *antfly_metal_shader_source(void) {
            "    q4_0_pair_project<false>(input, first, second, first_output, second_output,\n"
            "        p.in_dim, p.out_dim, p.row_blocks, row, group.x * 64u,\n"
            "        min(32u, p.rows - row), nullptr, scratch, tid, simd);\n"
+           "}\n"
+           "kernel void q4_0_f32_ordered_pair_4x32(\n"
+           "    device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]],\n"
+           "    device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]],\n"
+           "    device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]],\n"
+           "    uint2 tid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    const uint o = tid.x, r = 4u * tid.y;\n"
+           "    if (r >= p.rows) return;\n"
+           "    const uint last = p.rows - 1u;\n"
+           "    const device float *x0 = input + r * p.in_dim + lane;\n"
+           "    const device float *x1 = input + min(r + 1u, last) * p.in_dim + lane;\n"
+           "    const device float *x2 = input + min(r + 2u, last) * p.in_dim + lane;\n"
+           "    const device float *x3 = input + min(r + 3u, last) * p.in_dim + lane;\n"
+           "    float4 acc_a = 0.0f, acc_b = 0.0f;\n"
+           "    for (uint b = 0; b < p.row_blocks; ++b) {\n"
+           "        const uint off = (o * p.row_blocks + b) * 18u;\n"
+           "        const float da = float(as_type<half>(ushort(ushort(weight_a[off]) | (ushort(weight_a[off + 1u]) << 8))));\n"
+           "        const float db = float(as_type<half>(ushort(ushort(weight_b[off]) | (ushort(weight_b[off + 1u]) << 8))));\n"
+           "        const float4 loaded(x0[b * 32u], x1[b * 32u], x2[b * 32u], x3[b * 32u]);\n"
+           "        const device packed_uchar4 *na = (const device packed_uchar4 *)(weight_a + off + 2u);\n"
+           "        const device packed_uchar4 *nb = (const device packed_uchar4 *)(weight_b + off + 2u);\n"
+           "        #pragma clang loop unroll(full)\n"
+           "        for (ushort chain = 0; chain < 2u; ++chain) {\n"
+           "            float4 sum_a = 0.0f, sum_b = 0.0f;\n"
+           "            #pragma clang loop unroll(full)\n"
+           "            for (ushort j = 0; j < 2u; ++j) {\n"
+           "                const uchar4 va = na[2u * chain + j], vb = nb[2u * chain + j];\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (ushort u = 0; u < 4u; ++u) {\n"
+           "                    const ushort i = ushort(8u * chain + 4u * j + u);\n"
+           "                    const uchar qa = va[u], qb = vb[u];\n"
+           "                    const float4 lo = simd_shuffle(loaded, i), hi = simd_shuffle(loaded, ushort(i + 16u));\n"
+           "                    sum_a = fma(float4(float(int(qa & 15u) - 8)), lo, sum_a);\n"
+           "                    sum_a = fma(float4(float(int(qa >> 4) - 8)), hi, sum_a);\n"
+           "                    sum_b = fma(float4(float(int(qb & 15u) - 8)), lo, sum_b);\n"
+           "                    sum_b = fma(float4(float(int(qb >> 4) - 8)), hi, sum_b);\n"
+           "                }\n"
+           "            }\n"
+           "            acc_a = fma(sum_a, float4(da), acc_a);\n"
+           "            acc_b = fma(sum_b, float4(db), acc_b);\n"
+           "        }\n"
+           "    }\n"
+           "    #pragma clang loop unroll(full)\n"
+           "    for (uint k = 0; k < 4u; ++k) {\n"
+           "        if (r + k > last) break;\n"
+           "        output_a[(r + k) * p.out_dim + o] = acc_a[k];\n"
+           "        output_b[(r + k) * p.out_dim + o] = acc_b[k];\n"
+           "    }\n"
            "}\n"
            "struct RouteShape { uint rows, experts, top_k, tile_rows; };\n"
            "struct ExpertRun { uint start, count, tile_start, tiles; };\n"
@@ -27886,6 +27936,24 @@ int antfly_metal_decode_runtime_set_concurrent_planned_dispatch(
 
 static id<MTLComputePipelineState> antfly_metal_make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *name);
 
+// The four-row ordered pair repeats the one-row scalar pair's sums bit for bit
+// only when it is built with precise math: its source spells out the two
+// fused chains per block that fast math gives the scalar loop.
+static id<MTLComputePipelineState> antfly_metal_q4_0_ordered_pair_pipeline(antfly_metal_decode_runtime *runtime) {
+    if (!runtime->q4_0_ordered_pair_resolved) {
+        runtime->q4_0_ordered_pair_resolved = YES;
+        if (runtime->precise_library_safe && runtime->precise_library != nil && runtime->apple_simdgroup_device &&
+            !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_ORDERED_PAIR"))) {
+            id<MTLComputePipelineState> ordered = antfly_metal_make_pipeline(
+                runtime->device, runtime->precise_library, @"q4_0_f32_ordered_pair_4x32");
+            if (ordered != nil && ordered.threadExecutionWidth == 32u && ordered.maxTotalThreadsPerThreadgroup >= 32u) {
+                runtime->q4_0_ordered_pair_pipeline = ordered;
+            }
+        }
+    }
+    return runtime->q4_0_ordered_pair_pipeline;
+}
+
 static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runtime *runtime) {
     if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
         runtime->q4_0_grouped_projection_pipeline == nil) {
@@ -32196,7 +32264,20 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
                 dispatch_rows = (dispatch_rows + 1) / 2;
             }
         }
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
+        // One row per thread is the schedule every other row count and lane
+        // falls back to.  The ordered pair gives the same sums four rows at a
+        // time, with one input load per lane and block.
+        id<MTLComputePipelineState> ordered = nil;
+        if (pipeline == runtime->q4_0_pair_pipeline && descriptor->rows >= 8 && dispatch_rows == descriptor->rows &&
+            (descriptor->out_dim & 31u) == 0) {
+            ordered = antfly_metal_q4_0_ordered_pair_pipeline(runtime);
+        }
+        if (ordered != nil) {
+            antfly_metal_set_compute_pipeline(encoder, ordered);
+            antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, (descriptor->rows + 3) / 4, 1), MTLSizeMake(32, 1, 1));
+        } else {
+            antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
+        }
     } else {
         const size_t total = descriptor->rows * descriptor->out_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(antfly_metal_thread_width(pipeline, total), 1, 1));
@@ -42445,6 +42526,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->q4_0_mm_sg_aligned_m64_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
     runtime->q4_0_grouped_projection_pipeline = nil;
+    runtime->q4_0_ordered_pair_pipeline = nil;
     for (size_t i = 0; i < sizeof(runtime->routed_prefill_pipelines) / sizeof(runtime->routed_prefill_pipelines[0]); ++i)
         runtime->routed_prefill_pipelines[i] = nil;
     runtime->routed_prefill_directory = nil;

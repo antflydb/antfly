@@ -44018,6 +44018,86 @@ test "metal_compute: quantized row GEMV family matches the dequantized reference
     for (cases, 0..) |case, index| try expectQuantRowGemvMatchesReference(metal_cb, runtime, case, index * 2);
 }
 
+/// One Q4_0 row in the order `q4_0_f32_ordered_pair_4x32` documents: per
+/// block, nibble bytes 0..7 and 8..15 each fuse low product then high product
+/// into a sum from zero, and the two sums join the running total fused with
+/// the block scale.
+fn orderedQ4PairReference(raw_row: []const u8, input: []const f32) f32 {
+    var total: f32 = 0;
+    for (0..input.len / 32) |block| {
+        const bytes = raw_row[block * 18 ..][0..18];
+        const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little)));
+        const x = input[block * 32 ..][0..32];
+        for (0..2) |chain| {
+            var sum: f32 = 0;
+            for (chain * 8..chain * 8 + 8) |index| {
+                const packed_byte = bytes[2 + index];
+                sum = @mulAdd(f32, @floatFromInt(@as(i32, packed_byte & 15) - 8), x[index], sum);
+                sum = @mulAdd(f32, @floatFromInt(@as(i32, packed_byte >> 4) - 8), x[index + 16], sum);
+            }
+            total = @mulAdd(f32, sum, scale, total);
+        }
+    }
+    return total;
+}
+
+test "metal_compute: Q4_0 prefill pair keeps its two-chain block order bit for bit" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // 13 and 9 rows leave a ragged last group of four; 6 rows stay on the
+    // one-row scalar kernel, whose fast-math build has the same order.
+    const Shape = struct { rows: usize, in_dim: usize, out_dim: usize };
+    const shapes = [_]Shape{
+        .{ .rows = 13, .in_dim = 160, .out_dim = 64 },
+        .{ .rows = 9, .in_dim = 1024, .out_dim = 96 },
+        .{ .rows = 32, .in_dim = 96, .out_dim = 32 },
+        .{ .rows = 6, .in_dim = 160, .out_dim = 64 },
+    };
+    const format = @backingInt(metal_runtime_mod.MetalQuantFormat.q4_0);
+    for (shapes, 0..) |shape, shape_index| {
+        errdefer std.debug.print("ordered Q4_0 pair: rows={d} in={d} out={d}\n", .{ shape.rows, shape.in_dim, shape.out_dim });
+        const case = QuantRowGemvCase{ .format = .q4_0, .in_dim = shape.in_dim, .out_dim = shape.out_dim, .pair = true };
+        const first_slot = shape_index * 2;
+        var raw: [2][]u8 = undefined;
+        var prepared: usize = 0;
+        defer for (raw[0..prepared]) |bytes| allocator.free(bytes);
+        for (0..2) |index| {
+            raw[index] = try quantRowGemvTestWeight(allocator, case, @intCast(0x51ed270b +% first_slot * 31 +% index));
+            prepared += 1;
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, format, first_slot + index, raw[index].ptr, raw[index].len, shape.in_dim, shape.out_dim));
+        }
+        const input = try allocator.alloc(f32, shape.rows * shape.in_dim);
+        defer allocator.free(input);
+        for (input, 0..) |*value, index| value.* = @sin(@as(f32, @floatFromInt(index)) * 0.37) * 0.5 + @cos(@as(f32, @floatFromInt(index)) * 0.011) * 3.0;
+        var outputs: [2][]f32 = undefined;
+        var allocated: usize = 0;
+        defer for (outputs[0..allocated]) |output| allocator.free(output);
+        for (0..2) |index| {
+            outputs[index] = try allocator.alloc(f32, shape.rows * shape.out_dim);
+            allocated += 1;
+            @memset(outputs[index], std.math.nan(f32));
+        }
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_apply_quantized_linear_pair_slots(runtime, format, first_slot, first_slot + 1, input.ptr, shape.rows, shape.in_dim, shape.out_dim, outputs[0].ptr, outputs[1].ptr));
+        const row_bytes = shape.in_dim / 32 * 18;
+        for (0..2) |index| {
+            for (0..shape.rows) |row| {
+                for (0..shape.out_dim) |out| {
+                    const want = orderedQ4PairReference(raw[index][out * row_bytes ..][0..row_bytes], input[row * shape.in_dim ..][0..shape.in_dim]);
+                    const got = outputs[index][row * shape.out_dim + out];
+                    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+                }
+            }
+        }
+    }
+}
+
 test "metal_compute: paged decode attention matches native on Gemma qLen1 f32 cache shape" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;

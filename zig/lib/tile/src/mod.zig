@@ -57,6 +57,7 @@ pub const sdpa_f32_hd72 = @import("sdpa_f32_hd72.zig");
 pub const patch_transformer_bf16 = @import("patch_transformer_bf16.zig");
 pub const gated_delta_recurrence = @import("gated_delta_recurrence.zig");
 pub const grouped_q4_0_projection = @import("grouped_q4_0_projection.zig");
+pub const q4_0_ordered_pair = @import("q4_0_ordered_pair.zig");
 pub const dense_bf16_projection = @import("dense_bf16_projection.zig");
 pub const sequence_training = @import("sequence_training.zig");
 pub const causal_conv = @import("causal_conv.zig");
