@@ -24545,6 +24545,53 @@ fn implementationTests() type {
             }
         }
 
+        test "lsm publication snapshot preserves a damaged synced journal edit without a WAL" {
+            const alloc = std.testing.allocator;
+            var memory = storage_io.MemoryStorage.init(alloc);
+            defer memory.deinit();
+            const storage = memory.storage();
+            const root = "/synced-edit";
+            const options = Options{ .storage = storage, .wal_enabled = false, .flush_threshold = 1, .compact_threshold_runs = 1000 };
+            const segment = blk: {
+                var backend = try Backend.open(alloc, root, options);
+                defer backend.close();
+                for ([_][]const u8{ "base", "edit" }) |key| {
+                    var write = try backend.beginWrite();
+                    errdefer write.abort();
+                    try write.put(.{}, key, key);
+                    try write.commit();
+                }
+                try backend.sync(true);
+                try std.testing.expect(backend.write_stats.manifest_edits > 0);
+                break :blk backend.manifest_journal.descriptor.?.first_segment;
+            };
+            const journal = try repository_mod.manifest_set.pathAlloc(alloc, root, segment, .journal);
+            defer alloc.free(journal);
+            const bytes = try storage.readFileAlloc(alloc, journal, 1024 * 1024);
+            defer alloc.free(bytes);
+            bytes[bytes.len - 1] ^= 1;
+            try repository_mod.manifest_set.replace(alloc, storage, journal, bytes);
+            for ([_]bool{ true, false }) |read_only| {
+                var reopen = options;
+                reopen.backend.read_only = read_only;
+                if (Backend.open(alloc, root, reopen)) |opened| {
+                    var unexpected = opened;
+                    unexpected.close();
+                    return error.AcceptedCorruptManifest;
+                } else |err| try std.testing.expectEqual(error.InvalidManifest, err);
+                const intact = try storage.readFileAlloc(alloc, journal, 1024 * 1024);
+                defer alloc.free(intact);
+                try std.testing.expectEqualSlices(u8, bytes, intact);
+            }
+            bytes[bytes.len - 1] ^= 1;
+            try repository_mod.manifest_set.replace(alloc, storage, journal, bytes);
+            var recovered = try Backend.open(alloc, root, options);
+            defer recovered.close();
+            var read = try recovered.beginRead();
+            defer read.abort();
+            try std.testing.expectEqualStrings("edit", try read.get(.{}, "edit"));
+        }
+
         test "lsm publication snapshot repairs the journal before recovery flushes the WAL" {
             const allocator = std.testing.allocator;
             var memory = storage_io.MemoryStorage.init(allocator);
