@@ -17,8 +17,8 @@
 # Exercise one disposable local build through progressively more expensive gates.
 set -euo pipefail
 stage=${1:-medium}
-if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|recovery|release)$ ]]; then
-    echo "usage: $0 [component|small|medium|recovery|release]" >&2
+if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recovery|release)$ ]]; then
+    echo "usage: $0 [component|small|medium|isolation|recovery|release]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
@@ -62,6 +62,7 @@ done
 [[ "$stage" != component ]] || exit 0
 
 unset ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
+    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
     ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
     ANTFLY_HOURLY_BATCHES ANTFLY_HOURLY_PENDING ANTFLY_HOURLY_RESOURCES
@@ -74,10 +75,10 @@ runner=(uv run --project e2e/antfly python)
 if [[ -n "${ANTFLY_TEST_PYTHON:-}" ]]; then
     runner=("$ANTFLY_TEST_PYTHON")
 fi
-run_profile() {
-    local report="$reports/${2:-$1}.xml"
+run_case() {
+    local report="$reports/$2.xml"
     "${runner[@]}" -m pytest -qs --junitxml="$report" \
-        "e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[$1]"
+        "e2e/antfly/test_hourly_statement.py::$1"
     "${runner[@]}" - "$report" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -87,10 +88,19 @@ if len(cases) != 1 or cases[0].find("skipped") is not None:
     sys.exit("Expected exactly one executed workload")
 PY
 }
+run_profile() {
+    run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
+}
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
 run_profile stress-medium
 [[ "$stage" != medium ]] || exit 0
+# Each pause is confined to one disposable fixture. The sibling must
+# finish its writes, read barriers and aggregations before release.
+ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
+ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
+run_profile restart_indexed-960-4-8
+[[ "$stage" != isolation ]] || exit 0
 # Constrain crash injection to a disposable tagged fixture. Require proof
 # of the exact cut and recovery even if pytest selects a passing control.
 for cut in prepare commit seal; do

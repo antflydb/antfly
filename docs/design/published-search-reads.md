@@ -1077,9 +1077,12 @@ Implementation and qualification are tracked separately.
 
 From the repository root run `scripts/ci/zig-statement-ladder.sh` to
 build the migration candidate and run through medium. Pass `component`
-or `small` to stop earlier. Select `recovery` to also interrupt the
-coordinator at prepare, commit and seal in separate fixtures. Only `release` adds the 1,200-rotation
-120,000-row gate with a minute of idle sampling and a resumed read. The runner builds serially with `-Dstrip=true -j1`,
+or `small` to stop earlier. Select `isolation` to add a parked commit,
+a parked projection and a cold read of a previously unseen frontier.
+Select `recovery` to also interrupt the coordinator at prepare, commit
+and seal in separate fixtures. Only `release` adds the 1,200-rotation
+120,000-row gate with a minute of idle sampling and a resumed read.
+The runner builds serially with `-Dstrip=true -j1`,
 uses fresh local Raft processes, clears external URLs and stress
 overrides, and checks one executed JUnit case per profile under
 `zig/.zig-cache/statement-ladder.*`. Set `ANTFLY_TEST_PYTHON` to the
@@ -1094,10 +1097,22 @@ attempt and never resubmit an ambiguous stateless batch.
 | Gate | Acceptance | Evidence |
 |---|---|---|
 | Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1139 and 1140 passed 112 tests with zero skips or leaks. Warm run took 52.13 s including mounted QuePaxa tests. Removing the cold coordinator case from the log failed the gate. |
-| Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1126 passed in 21.20 s, 205 reads and 9 retired decisions |
-| Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1127 passed in 35.57 s, 94 reads and 35 retired decisions |
-| Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1127 recovery passed prepare, commit and seal in 329.56, 25.70 and 26.47 seconds. |
-| Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1128 passed 600 rotations in 528.85 s. Attribution of 1111 and long-term retention remain open. |
+| Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1141 and 1142 passed in 20.30 and 10.17 s with 218 and 191 reads. Each retired all 9 decisions. |
+| Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1141 and 1142 passed in 35.15 and 34.49 s with 93 and 85 reads. Each retired all 35 decisions. Both logged a topology change during activation and no internal waits. |
+| Isolation | Unrelated writes, quorum reads and histograms finish during separate ten-second commit and projection pauses. A fresh coordinator reads an unseen frontier after a single-shard update. | 1143 passed commit in 28.09 s, projection in 22.81 s and restart in 14.57 s. Materialized and exact scans agreed on the cold revision. |
+| Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1142 at `e3a26a38e8` recovered after prepare, commit and seal in 331.12, 20.95 and 23.53 s respectively. |
+| Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1142 passed in 1,175.93 s including idle and resume. All 6,644 reads matched. All 1,224 decisions retired. |
+
+Run 1142 at `e3a26a38e8` had zero failed reads or internal waits.
+The four readers returned 6,335 materialized histograms and 309 forced
+scans at 6.69 reads/s. Up to nine commits completed during a scan.
+P99 was 1,435 ms materialized, 4,256 ms forced and 1,932 ms per batch.
+Combined RSS peaked at 2,411,520 KiB, fell to 736,384 KiB after 60 s
+idle and reached 751,168 KiB after a materialized read of the same
+final versions. Combined disk peaked at 528,048 KiB. Metadata WAL
+size dropped nine times. This is a bounded Raft run on main with
+timeline migration enabled. Attribution of the earlier 1111 failure,
+longer retention and production latency remain open.
 
 Run 1128 used the same 1124 server at `5c32784971` as the small, medium
 and recovery fixtures. Phase and write-stall tracing were off. All 2,187
