@@ -177,6 +177,15 @@ pub fn evictEmbeddingGemma2Caches(self: *CudaCompute) !void {
     _ = try self.ctx.evictVideoDecoder();
 }
 
+pub fn readTokenRows(self: *CudaCompute, buf: buffer_mod.DeviceBuffer, out: []f32) !void {
+    // CUDA text rows use BF16. Ignore right-padding rows in tiled kernels.
+    const tmp = try self.allocator.alloc(u16, out.len);
+    defer self.allocator.free(tmp);
+    try copyToHostTrackedAndSync(self, buf, std.mem.sliceAsBytes(tmp));
+    noteDownloadBucket(&self.stats, tmp.len * 2);
+    for (out, tmp) |*v, bits| v.* = @bitCast(@as(u32, bits) << 16);
+}
+
 pub fn runEmbeddingGemma2(
     self: *CudaCompute,
     allocator: std.mem.Allocator,
@@ -188,9 +197,31 @@ pub fn runEmbeddingGemma2(
     requested_dim: usize,
     control: ?InferenceExecutionControl,
 ) ![]f32 {
+    return runEmbeddingGemma2WithStates(self, allocator, config, input, attention_mask, batch, sequence, requested_dim, control, null);
+}
+
+pub fn runEmbeddingGemma2WithStates(
+    self: *CudaCompute,
+    allocator: std.mem.Allocator,
+    config: embedding_gemma2_model.Config,
+    input: EmbeddingGemma2Input,
+    attention_mask: []const i64,
+    batch: usize,
+    sequence: usize,
+    requested_dim: usize,
+    control: ?InferenceExecutionControl,
+    states: ?@import("../../../../backends/embedding_gemma2_cuda.zig").TokenStates,
+) ![]f32 {
     const policy = self.embeddingGemma2Policy(.encoder, batch, sequence);
     try config.validate();
     if (!config.isOfficialTextTopology()) return error.UnsupportedEmbeddingGemma2Topology;
+    if (states) |out| {
+        if (batch != 1 or sequence > 8192 or input != .token_ids or std.mem.indexOfScalar(i64, attention_mask, 0) != null) return error.InvalidEmbeddingGemma2Shape;
+        switch (out) {
+            .projected => |v| if (v.len != sequence * config.outputDim()) return error.InvalidEmbeddingGemma2Shape,
+            .dual => |v| if (v.layer == 0 or v.layer > config.num_hidden_layers or v.intermediate.len != sequence * config.hidden_size or v.final.len != v.intermediate.len) return error.InvalidEmbeddingGemma2Shape,
+        }
+    }
     const request = embedding_gemma2_arch.Request{
         .input = switch (input) {
             .token_ids => |values| .{ .token_ids = values },
@@ -329,7 +360,9 @@ pub fn runEmbeddingGemma2(
     const prefix_mask = !all_attention_tokens_valid and batch <= host_lengths.len and
         cudnn_sdpa_mod.rightPaddedLengths(encoder_attention_mask, batch, encoder_sequence, host_lengths[0..batch]);
     const source_mask_kind = try encoderSourceMaskKind(attention_mask, batch, sequence);
-    const retainable = policy.graph_replay and batch <= 4 and rows <= 4096;
+    // Tapped requests copy intermediate device rows to caller-owned host buffers.
+    // Never capture these copies or replay an untapped graph in their place.
+    const retainable = states == null and policy.graph_replay and batch <= 4 and rows <= 4096;
     var workspace = (try self.encoderArenaRequest(config, batch, encoder_sequence, sequence, source_mask_kind, retainable)).arena;
     const arena = if (retainable) try self.embedding_gemma2.execution.bindArenaRequest(&self.ctx, workspace) else null;
     defer if (arena) |entry| entry.noteUse(&self.ctx);
@@ -384,6 +417,7 @@ pub fn runEmbeddingGemma2(
     const attention_source = @import("../../../../backends/embedding_gemma2_cuda.zig").AttentionSource{ .sequence = sequence, .all_valid = source_mask_kind == 0, .mask_kind = source_mask_kind };
     const logical_metadata = if (arena != null) try mask.borrowRange(rows * 8, 8) else buffer_mod.DeviceBuffer{};
     const invocation = @import("../../../../backends/embedding_gemma2_cuda.zig").EncoderInvocation{
+        .states = states,
         .policy = policy,
         .config = config,
         .batch = batch,

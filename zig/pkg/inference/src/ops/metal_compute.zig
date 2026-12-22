@@ -1891,6 +1891,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     allocator: std.mem.Allocator,
     require_f32_linears: bool = false,
+    /// Widen loaded dense tensors instead of handing 16-bit weights to
+    /// projection and token-lookup kernels.
+    force_f32_dense_weights: bool = false,
+    /// Dense matrices occupy one immutable, page-aligned CPU/GPU allocation.
+    shared_bf16_matrices: bool = false,
     prefer_vendor_batched_f32: bool = false,
     prefer_lossless_f16_linears: bool = false,
     /// Largest F32 weight, in elements, the lossless F16 preference scans.
@@ -5872,19 +5877,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         buf.view_base_offset = 0;
     }
 
-    fn logicalValueAtFlat(buf: *Buf, flat: usize) !f32 {
+    fn rawHostSliceForLogicalRead(buf: *Buf) ![]const f32 {
         if (buf.quantized_storage != null) return error.UnsupportedTensorType;
-        // Resolve the raw physical bytes first; view metadata (if any)
-        // then remaps the logical address into them. A metal-backed buf
-        // carrying view metadata previously short-circuited here and
-        // returned the RAW mirror bytes — the host-route elementwise
-        // fallbacks (hostFallbackBinary) then consumed a silently
-        // PERMUTED operand (identical abs-sum, wrong order): the GLiNER2
-        // LoRA batch-tile divergence class.
-        const source: []const f32 = if (buf.metal_tensor) |*metal_tensor|
-            try metal_tensor.toHostSlice()
-        else
-            buf.data;
+        // Keep a Private-storage mirror on the owning tensor so Buf teardown
+        // can free it. Leave view metadata intact for logical indexing.
+        return if (buf.metal_tensor) |*tensor| try tensor.toHostSlice() else buf.data;
+    }
+
+    fn logicalValueAtFlat(buf: *const Buf, source: []const f32, flat: usize) !f32 {
         if (!hasHostView(buf)) {
             return source[wrapRepeatedBufferIndex(flat, source.len)];
         }
@@ -6139,8 +6139,40 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return rank == 2 or (rank == 3 and first_axis == 2 and std.mem.eql(u8, name, "vision_tower.patch_embedder.position_embedding_table"));
     }
 
+    fn prepareSharedBf16Matrix(self: *MetalCompute, tensor: *tensor_mod.Tensor) !void {
+        if (!self.shared_bf16_matrices or tensor.shape.len != 2) return;
+        if (tensor.dtype != .bf16 or tensor.data.len == 0) return error.UnsupportedSharedBf16Matrix;
+        // Embedding lookup can stage individual rows from an unaligned table.
+        // A linear slot can use only a page-aligned shared allocation.
+        if (tensor.data.len % std.heap.page_size_min != 0) return;
+        const alignment = comptime std.mem.Alignment.fromByteUnits(std.heap.page_size_min);
+        if (tensor.owns_data and tensor.data_alignment.compare(.gte, alignment)) return;
+        const allocator = self.data.allocator;
+        const data = try allocator.alignedAlloc(u8, alignment, tensor.data.len);
+        @memcpy(data, tensor.data);
+        const shape = allocator.dupe(i64, tensor.shape) catch |err| {
+            allocator.free(data);
+            return err;
+        };
+        const name = tensor.name;
+        tensor.deinit();
+        tensor.* = .{
+            .allocator = allocator,
+            .name = name,
+            .dtype = .bf16,
+            .data = data,
+            .shape = shape,
+            .owns_data = true,
+            .owns_shape = true,
+            .data_alignment = alignment,
+        };
+    }
+
     fn nativeDenseLinearBytesForRuntime(self: *MetalCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !?NativeDenseBytes {
-        _ = self;
+        if (self.shared_bf16_matrices and tensor.dtype == .bf16 and tensor.shape.len == 2) {
+            return .{ .bytes = tensor.data, .dtype = .bf16, .owned = false };
+        }
+        if (self.force_f32_dense_weights) return null;
         const eligible = nativeDenseLinearEligible(name, tensor.dtype, tensor.shape.len, if (tensor.shape.len == 0) 0 else std.math.cast(u64, tensor.shape[0]) orelse 0);
         if (getenvBool("ANTFLY_METAL_TRACE_DENSE_LINEAR_PREPARE") and (eligible or tensor.shape.len == 2)) {
             std.debug.print(
@@ -15885,35 +15917,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const output = try self.allocator.alloc(f32, big_len);
             errdefer self.allocator.free(output);
 
-            if (small_len == big_len) {
-                for (0..big_len) |i| {
-                    const va = if (a_is_big) try logicalValueAtFlat(a_buf, i) else try logicalValueAtFlat(b_buf, i);
-                    const vb = if (a_is_big) try logicalValueAtFlat(b_buf, i) else try logicalValueAtFlat(a_buf, i);
-                    const a_val = if (a_is_big) va else vb;
-                    const b_val = if (a_is_big) vb else va;
-                    output[i] = switch (op_kind) {
-                        .add => a_val + b_val,
-                        .multiply => a_val * b_val,
-                        .subtract => a_val - b_val,
-                        .divide => a_val / b_val,
-                        .less_than => if (a_val < b_val) 1.0 else 0.0,
-                        else => return error.UnsupportedPrimitiveOp,
-                    };
-                }
-            } else {
-                for (0..big_len) |i| {
-                    const bi = i % small_len;
-                    const a_val = if (a_is_big) try logicalValueAtFlat(a_buf, i) else try logicalValueAtFlat(a_buf, bi);
-                    const b_val = if (a_is_big) try logicalValueAtFlat(b_buf, bi) else try logicalValueAtFlat(b_buf, i);
-                    output[i] = switch (op_kind) {
-                        .add => a_val + b_val,
-                        .multiply => a_val * b_val,
-                        .subtract => a_val - b_val,
-                        .divide => a_val / b_val,
-                        .less_than => if (a_val < b_val) 1.0 else 0.0,
-                        else => return error.UnsupportedPrimitiveOp,
-                    };
-                }
+            const a_source: []const f32 = if (big_len == 0) &.{} else try rawHostSliceForLogicalRead(a_buf);
+            const b_source: []const f32 = if (big_len == 0) &.{} else try rawHostSliceForLogicalRead(b_buf);
+            for (0..big_len) |i| {
+                const small_idx = i % small_len;
+                const a_val = try logicalValueAtFlat(a_buf, a_source, if (a_is_big) i else small_idx);
+                const b_val = try logicalValueAtFlat(b_buf, b_source, if (a_is_big) small_idx else i);
+                output[i] = switch (op_kind) {
+                    .add => a_val + b_val,
+                    .multiply => a_val * b_val,
+                    .subtract => a_val - b_val,
+                    .divide => a_val / b_val,
+                    .less_than => if (a_val < b_val) 1.0 else 0.0,
+                    else => return error.UnsupportedPrimitiveOp,
+                };
             }
 
             if (a_len == b_len) {
@@ -15992,6 +16009,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const output = try self.allocator.alloc(f32, out_numel);
         errdefer self.allocator.free(output);
 
+        const a_source: []const f32 = if (out_numel == 0) &.{} else try rawHostSliceForLogicalRead(a_buf);
+        const b_source: []const f32 = if (out_numel == 0) &.{} else try rawHostSliceForLogicalRead(b_buf);
         for (0..out_numel) |flat| {
             var rem = flat;
             var a_idx: usize = 0;
@@ -16002,8 +16021,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 if (a_aligned[axis] != 1) a_idx += coord * a_strides[axis];
                 if (b_aligned[axis] != 1) b_idx += coord * b_strides[axis];
             }
-            const a_val = if (tryDirectDenseHostValue(a_buf, a_idx)) |value| value else try logicalValueAtFlat(a_buf, a_idx);
-            const b_val = if (tryDirectDenseHostValue(b_buf, b_idx)) |value| value else try logicalValueAtFlat(b_buf, b_idx);
+            const a_val = try logicalValueAtFlat(a_buf, a_source, a_idx);
+            const b_val = try logicalValueAtFlat(b_buf, b_source, b_idx);
             output[flat] = switch (op_kind) {
                 .add => a_val + b_val,
                 .multiply => a_val * b_val,
@@ -21624,6 +21643,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (quantized_storage == null and !disableRuntimeEmbeddingLookup()) {
             if (weight_buf.native_dense_bytes) |bytes| {
                 if (weight_buf.native_dense_dtype != null and weight_buf.native_dense_dtype.? == .bf16) {
+                    if (self.shared_bf16_matrices) {
+                        const tensor = (try metal_runtime.decoderRuntimeStagedBf16EmbeddingLookup(self.provider_impl, bytes, ids, total, dim, rows)) orelse
+                            return error.UnsupportedSharedBf16Embedding;
+                        return self.takeTensor(tensor);
+                    }
                     if (try self.modelNative16Embedding(
                         true,
                         weight_buf,
@@ -25562,6 +25586,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
         }
+        if (self.shared_bf16_matrices and weight_buf.native_dense_dtype == .bf16)
+            return error.UnsupportedSharedBf16Linear;
         if (input_buf.metal_tensor) |*input_metal| {
             if (weight_buf.metal_tensor) |*weight_metal| {
                 if (enableDenseDeviceDotGeneral() and
@@ -34659,6 +34685,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (self.data.lazy_weights.getPtr(name)) |entry| {
             gpu_hosted_store_mod.touchLazyWeight(self.data, entry);
             try gpu_hosted_store_mod.ensureHostLazyWeightLoadedSimple(self.data, entry);
+            if (entry.host_loaded) |*loaded| try self.prepareSharedBf16Matrix(&loaded.tensor);
 
             // Inference-only stores may borrow immutable aligned F32 weights.
             // Pin the source until the request handle is released: prepared
@@ -34684,7 +34711,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
 
-            if (!false and preferHostLoadedWeightsDebug()) {
+            if (!self.shared_bf16_matrices and preferHostLoadedWeightsDebug()) {
                 if (entry.host_loaded) |*loaded| {
                     const cached = blk: {
                         const host = try convertTensorToOwnedF32(self.allocator, &loaded.tensor);
@@ -40010,7 +40037,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             weight_buf.native_dense_bytes
         else
             null;
-        const dense_bf16_no_copy_safe = dense_bf16_bytes != null and !weight_buf.native_dense_bytes_owned and !weight_buf.native_dense_snapshot;
+        const require_shared_bf16 = self.shared_bf16_matrices and dense_bf16_bytes != null;
+        const dense_bf16_no_copy_safe = if (dense_bf16_bytes) |bytes|
+            !weight_buf.native_dense_snapshot and !weight_buf.native_dense_bytes_owned and (!require_shared_bf16 or
+                (@intFromPtr(bytes.ptr) % std.heap.page_size_min == 0 and bytes.len % std.heap.page_size_min == 0))
+        else
+            false;
         if (getenvBool("ANTFLY_METAL_TRACE_DENSE_LINEAR_PREPARE") and runtime_quantized_storage == null) {
             std.debug.print(
                 "metal_dense_prepare_request: slot={d} in={d} out={d} has_native_bf16={} native_bytes={d} no_copy_safe={} compact_f16={}\n",
@@ -40069,17 +40101,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .dense_fallback_max_bytes = request.dense_fallback_max_bytes,
             .lm_head = request.lm_head,
             .lm_head_refine_slot = request.lm_head_refine_slot,
-            .prefer_q8_over_dense_bf16 = request.prefer_q8_over_dense_bf16,
+            .prefer_q8_over_dense_bf16 = !require_shared_bf16 and request.prefer_q8_over_dense_bf16,
             .allow_direct_quant_fallback = request.allow_direct_quant_fallback,
             .prefer_bf16_fallback = request.prefer_bf16_fallback,
             .prefer_f16_mps_fallback = request.prefer_f16_mps_fallback,
-            .prefer_f32_mps_fallback = request.prefer_f32_mps_fallback,
+            .prefer_f32_mps_fallback = !require_shared_bf16 and request.prefer_f32_mps_fallback,
             .require_preferred_dense_precision = request.require_preferred_dense_precision,
             .glide_f16_tensor_ops = request.glide_f16_tensor_ops,
             .dense_f32_slot_storage = f32_storage,
             .dense_bf16_bytes = dense_bf16_bytes,
             .dense_f16_bytes = dense_f16_bytes,
             .dense_bf16_no_copy_safe = dense_bf16_no_copy_safe,
+            .require_shared_bf16 = require_shared_bf16,
             .shared_bf16_projection = if (dense_bf16_bytes) |bytes| try sharedBf16Projection(weight_buf, bytes) else null,
         }, &self.timing_stats);
     }
@@ -47920,8 +47953,9 @@ test "metal_compute: batch-tile broadcast of metal-backed view goes through view
     // see the logical contents BEFORE any destructive materialization.
     {
         const x_buf = MetalCompute.toBuf(x);
+        const source = try MetalCompute.rawHostSliceForLogicalRead(x_buf);
         for (0..24) |flat| {
-            const got = try MetalCompute.logicalValueAtFlat(x_buf, flat);
+            const got = try MetalCompute.logicalValueAtFlat(x_buf, source, flat);
             try std.testing.expectApproxEqAbs(logical_expected[flat], got, 0.0);
         }
     }
@@ -48832,6 +48866,47 @@ test "embeddinggemma2 BF16 row slice converts only the requested rows" {
     try std.testing.expectEqualSlices(f32, &@as([128]f32, @splat(1)), values);
     try std.testing.expect(source.native_dense_host_cache == null);
     try std.testing.expect(fixed.end_index < backing.len);
+}
+
+test "metal_compute: host binary fallback downloads each private operand once and releases its mirror" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    defer deinitSharedNativeProvider(&store);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const raw_runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    const lhs = try cb.fromFloat32Shape(&.{ 10, 20, 30, 40, 50, 60 }, &.{ 2, 3 });
+    defer cb.free(lhs);
+    const rhs_values = [_]f32{ 1, 2, 3 };
+
+    const initial = metal_tensor_mod.memoryStatsSnapshot();
+    for ([_]?[]const i64{ null, &.{ -1, 3 } }) |lhs_shape| {
+        {
+            const rhs = blk: {
+                var tensor = try MetalTensor.deviceAllocateTyped(allocator, @ptrCast(raw_runtime), .f32, .private, &.{3});
+                errdefer tensor.deinit();
+                try tensor.uploadBytes(std.mem.asBytes(&rhs_values));
+                break :blk try compute.ctFromOwnedMetalTensor(tensor);
+            };
+            defer cb.free(rhs);
+            const before = metal_tensor_mod.memoryStatsSnapshot();
+            const result = try compute.hostFallbackBinary(lhs, rhs, lhs_shape, null, .subtract);
+            defer cb.free(result);
+            const after = metal_tensor_mod.memoryStatsSnapshot();
+            try std.testing.expectEqual(before.to_host_device_calls + 1, after.to_host_device_calls);
+            try std.testing.expectEqual(before.host_mirror_allocations + 1, after.host_mirror_allocations);
+            try std.testing.expectEqual(before.host_mirror_live_bytes + @sizeOf(@TypeOf(rhs_values)), after.host_mirror_live_bytes);
+
+            const actual = try cb.toFloat32(result, allocator);
+            defer allocator.free(actual);
+            try std.testing.expectEqualSlices(f32, &.{ 9, 18, 27, 39, 48, 57 }, actual);
+        }
+        try std.testing.expectEqual(initial.host_mirror_live_bytes, metal_tensor_mod.memoryStatsSnapshot().host_mirror_live_bytes);
+    }
 }
 
 test "metal_compute: row slice wrapper allocation failures release retained backing and retry" {

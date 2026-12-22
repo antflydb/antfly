@@ -87,6 +87,8 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
 /// Historical backend field/native-symbol names are implementation adapters.
 pub const MetalPolicy = struct {
     require_f32_linears: bool = false,
+    force_f32_dense_weights: bool = false,
+    shared_bf16_matrices: bool = false,
     prefer_vendor_batched_f32: bool = false,
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
@@ -138,6 +140,8 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.initInPlaceWithKernelJitOptions(allocator, weights, budget, io, jit);
     errdefer compute.deinit();
     compute.require_f32_linears = policy.require_f32_linears;
+    compute.force_f32_dense_weights = policy.force_f32_dense_weights;
+    compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;
@@ -156,12 +160,14 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
 
 /// The caller already owns the shared provider's execution lease. This owner
 /// must neither acquire it again nor release it when the borrowed backend dies.
-pub fn borrowMetalProvider(allocator: std.mem.Allocator, weights: *MetalWeights, io: ?std.Io, jit: MetalJitOptions, require_f32_linears: bool) !ops.ComputeBackend {
+pub fn borrowMetalProvider(allocator: std.mem.Allocator, weights: *MetalWeights, io: ?std.Io, jit: MetalJitOptions, policy: MetalPolicy) !ops.ComputeBackend {
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     const compute = try allocator.create(metal.MetalCompute);
     errdefer allocator.destroy(compute);
     compute.* = try metal.MetalCompute.initBorrowingSharedProvider(allocator, weights, io, jit);
-    compute.require_f32_linears = require_f32_linears;
+    compute.require_f32_linears = policy.require_f32_linears;
+    compute.force_f32_dense_weights = policy.force_f32_dense_weights;
+    compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     var backend = compute.ownedComputeBackend();
     errdefer backend.deinit();
     try backend.beginRequest();

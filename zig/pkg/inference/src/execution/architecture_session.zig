@@ -57,6 +57,7 @@ const nomic_bert_arch = @import("../architectures/nomic_bert.zig");
 const embedding_gemma2_reference = @import("../architectures/embedding_gemma2_reference.zig");
 const layoutlmv3_arch = @import("../architectures/layoutlmv3.zig");
 const t5_arch = @import("../architectures/t5.zig");
+const memorilla_qualification = @import("../models/memorilla_qualification.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const embedding_gemma2_arch = @import("../architectures/embedding_gemma2.zig");
 const deepseek_v4_arch = @import("../architectures/deepseek_v4.zig");
@@ -709,6 +710,7 @@ pub fn createMetalSessionWithKernelJitAndLoadContextAndA4bRequest(
         load_context,
         a4b_request,
         null,
+        .{},
     );
 }
 
@@ -728,7 +730,24 @@ pub fn createMetalSessionWithTaskOverrideAndKernelJitAndLoadContext(
     config: kernel_jit.Config,
     load_context: kernel_jit.LoadContext,
 ) !Session {
-    return createGpuHostedSessionWithTaskOverride(allocator, model_path, override, .metal, config, load_context, null, null);
+    return createGpuHostedSessionWithTaskOverride(allocator, model_path, override, .metal, config, load_context, null, null, .{});
+}
+
+pub fn createMetalSessionWithManagedMemorillaProfile(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    config: kernel_jit.Config,
+    load_context: kernel_jit.LoadContext,
+    control: ?InferenceExecutionControl,
+    manifest: ?*const manifest_mod.ModelManifest,
+) !Session {
+    return createGpuHostedSessionWithTaskOverride(allocator, model_path, null, .metal, config, load_context, null, manifest, control orelse .{});
+}
+
+/// Managed production path: manifest role, complete source integrity, normal
+/// load-context/JIT policy and caller cancellation all remain authoritative.
+pub fn createCudaSessionWithManagedMemorillaProfile(allocator: std.mem.Allocator, model_path: []const u8, config: kernel_jit.Config, load_context: kernel_jit.LoadContext, control: ?InferenceExecutionControl, borrowed_manifest: ?*const manifest_mod.ModelManifest) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(allocator, model_path, null, config, load_context, null, null, .fp32, borrowed_manifest, .{ .load_control = control });
 }
 
 pub fn createCudaSession(allocator: std.mem.Allocator, model_path: []const u8) !Session {
@@ -941,6 +960,7 @@ fn createCudaSessionWithRequiredProfileAndOptions(
     impl.* = .{
         .allocator = allocator,
         .arch_config = prepared.architecture,
+        .memorilla_profile = prepared.memorilla_profile,
         .recurrent_execution = prepared.recurrent_execution,
         .task = prepared.task,
         .glide_head = prepared.takeGlideHead(),
@@ -1189,8 +1209,9 @@ fn createGpuHostedSessionWithTaskOverride(
     kernel_jit_load_context: kernel_jit.LoadContext,
     a4b_request: ?backend_contracts.A4bInferenceRequest,
     selected_manifest: ?*const manifest_mod.ModelManifest,
+    control: InferenceExecutionControl,
 ) !Session {
-    var prepared = try device_weights.prepare(allocator, model_path, override, backend_type, kernel_jit_config, kernel_jit_load_context, a4b_request, selected_manifest);
+    var prepared = try device_weights.prepare(allocator, model_path, override, backend_type, kernel_jit_config, kernel_jit_load_context, a4b_request, selected_manifest, control);
     defer prepared.deinit();
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     const impl = try allocator.create(ArchSession);
@@ -1206,6 +1227,9 @@ fn createGpuHostedSessionWithTaskOverride(
         .backend_type = backend_type,
         .kernel_jit_config = kernel_jit_config,
         .kernel_jit_load_context = .dynamic,
+        .memorilla_profile = prepared.memorilla_profile,
+        .memorilla_metal_bf16 = prepared.memorilla_metal_bf16,
+        .memorilla_metal_q4 = prepared.memorilla_metal_q4,
         .metal_jit_scope = prepared.jit_scope,
         .budget_floor = prepared.budget_floor,
         .shared_cache_budget_floor = prepared.cache_floor,
@@ -1880,7 +1904,9 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         .scope = self.metal_jit_scope,
         .load_context = self.kernel_jit_load_context,
     }, .{
-        .require_f32_linears = self.arch_config == .embedding_gemma2,
+        .require_f32_linears = self.arch_config == .embedding_gemma2 or self.memorilla_profile != null,
+        .force_f32_dense_weights = self.memorilla_profile != null,
+        .shared_bf16_matrices = self.memorilla_metal_bf16,
         .encoder_rms_norm = self.arch_config == .embedding_gemma2,
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
@@ -2948,6 +2974,9 @@ const BackendData = union {
 };
 
 const ArchSession = struct {
+    memorilla_profile: ?memorilla_qualification.Profile = null,
+    memorilla_metal_bf16: bool = false,
+    memorilla_metal_q4: bool = false,
     diagnostics: @import("diagnostics.zig").Diagnostics = .{},
     /// Recorded plans shared by this model's planned requests, made by the
     /// first one (`planGuides`).
@@ -4094,6 +4123,7 @@ const arch_vtable = Session.VTable{
     .hasLayaDecisions = archHasLayaDecisions,
     .runLayaDecisions = archRunLayaDecisions,
     .run = &archRun,
+    .runAdmitted = &archRunAdmitted,
     .runWithControl = &archRunWithControl,
     .runCachedDecoder = &archRunCachedDecoder,
     .eager_host_services = &eager_host_services,
@@ -4891,6 +4921,110 @@ pub fn cudaTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, 
     // 512 rows qualified the short/medium grid. Larger prompts repay the
     // 1,024-row schedule, which admits full-width packed gates when enabled.
     return @min(ceiling, if (tokens <= 1024) @as(usize, 512) else @as(usize, 1024));
+}
+
+/// Validate the actual managed execution owner, not a caller supplied label.
+/// Diagnostic constructors deliberately have no production profile proof.
+pub fn requireMemorillaProfile(session: Session, expected: memorilla_qualification.Profile) !void {
+    if (session.vtable != &arch_vtable) return error.UnsupportedMemorillaProfile;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.memorilla_profile != expected) return error.UnsupportedMemorillaProfile;
+    if (self.backend_type == .metal) {
+        if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+        const data = gpuBackendData(self);
+        const quantized = memorilla_qualification.metalQ4Decoder(expected);
+        if (!data.prefer_f32_dense_tensors or data.allow_direct_quant != quantized or self.memorilla_metal_q4 != quantized or
+            self.memorilla_metal_bf16 != (!quantized and memorilla_qualification.researchBf16Matrices())) return error.UnsupportedMemorillaPrecision;
+        return;
+    }
+    if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+    if (self.backend_type != .cuda) return error.UnsupportedMemorillaProfile;
+    const compute = self.backend_data.cuda.compute;
+    const encoder = memorilla_qualification.role(expected) == .encoder;
+    if (!compute.strict_f32_weights or compute.lazy_host_store != null or compute.capture_gates.persistent_replay or compute.capture_gates.update_exec or compute.capture_gates.device_scalars or
+        compute.capability_profile != (if (encoder) CudaCapabilityProfile.qwen3_embedding else .causal_transformer) or
+        compute.resident_weights.count() != (if (encoder) @as(usize, 398) else 399))
+        return error.UnsupportedMemorillaPrecision;
+    const bf16_matrices = memorilla_qualification.researchBf16Matrices();
+    var iter = compute.resident_weights.iterator();
+    while (iter.next()) |entry| {
+        const weight = entry.value_ptr;
+        const research_bf16 = bf16_matrices and weight.dtype == .bf16 and memorilla_qualification.isResearchBf16Matrix(entry.key_ptr.*, weight.shape.len);
+        if ((weight.dtype != .f32 and !research_bf16) or weight.quant_type != null) return error.UnsupportedMemorillaPrecision;
+    }
+}
+
+pub fn requireMemorillaDecoderF32(session: Session) !gpt_mod.Config {
+    try requireMemorillaProfile(session, .qwen3_decoder_f32_kv_f32_v1);
+    return getGptConfig(session) orelse error.UnsupportedMemorillaProfile;
+}
+
+/// Call only while holding the backend's execution mutex/Scope. Mutable
+/// counters must not be sampled by the lock-free loaded-identity check.
+pub fn requireMemorillaCudaExecution(backend: *const ops.ComputeBackend) !void {
+    if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+    if (backend.kind() != .cuda) return error.MemorillaRequiresCuda;
+    const compute: *cuda_compute_mod.CudaCompute = @ptrCast(@alignCast(backend.ptr));
+    if (!compute.strict_f32_weights or compute.lazy_host_store != null or compute.capture_gates.persistent_replay or compute.capture_gates.update_exec or compute.capture_gates.device_scalars or (compute.capability_profile != null and
+        compute.capability_profile != .qwen3_embedding and compute.capability_profile != .causal_transformer))
+        return error.UnsupportedMemorillaPrecision;
+    try memorilla_qualification.requireCudaEnvironment();
+    try memorilla_qualification.requireCudaExecutionStats(compute.snapshotStats());
+}
+
+pub fn requireMemorillaBackend(session: Session, expected: memorilla_qualification.Profile, backend: *const ops.ComputeBackend) !void {
+    try requireMemorillaProfile(session, expected);
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type == .metal) {
+        if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+        if (backend.kind() != .metal) return error.UnsupportedMemorillaBackend;
+        const compute: *const MetalCompute = @ptrCast(@alignCast(backend.ptr));
+        if (compute.data != gpuBackendData(self) or !compute.require_f32_linears or
+            !compute.force_f32_dense_weights or compute.shared_bf16_matrices != self.memorilla_metal_bf16) return error.UnsupportedMemorillaPrecision;
+        return;
+    }
+    if (comptime build_options.enable_cuda) {
+        if (backend.kind() != .cuda or backend.ptr != @as(*anyopaque, @ptrCast(self.backend_data.cuda.compute)))
+            return error.UnsupportedMemorillaProfile;
+    }
+}
+
+pub fn releaseMemorillaRequestResources(session: Session, expected: memorilla_qualification.Profile) !void {
+    try requireMemorillaProfile(session, expected);
+    if (session.backend() == .metal) return; // Metal compute handles are scoped to each encoder invocation.
+    if (comptime build_options.enable_cuda) {
+        const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+        _ = try self.backend_data.cuda.compute.releaseMemorillaRequestResources();
+    }
+}
+
+pub fn getMemorillaDecoderBackend(session: Session, allocator: std.mem.Allocator, budget: *runtime.tier.memory.RunBudget, owner: u64) !ops.ComputeBackend {
+    try requireMemorillaProfile(session, .qwen3_decoder_f32_kv_f32_v1);
+    if (session.backend() == .cuda) return getCoordinatedCudaComputeBackend(session, budget, owner);
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    return makeComputeBackend(self, allocator, budget);
+}
+
+fn sharedCacheWeightBaseline(resident: runtime.tier.memory.AdmissionAmounts, shared_weights: bool) runtime.tier.cache.Budget {
+    // The Metal unified allocation is tracked by the host-visible cache but
+    // covered by the model's backend lease. Private backend cache growth
+    // still needs its own admission.
+    return if (shared_weights)
+        .{ .host_limit_bytes = resident.backend_weight_bytes }
+    else
+        .{ .host_limit_bytes = resident.host_weight_bytes, .backend_limit_bytes = resident.backend_weight_bytes };
+}
+
+test "Memorilla Metal BF16 cache does not charge shared buffers twice" {
+    const a = std.testing.allocator;
+    var controller = runtime.tier.memory.AdmissionController{};
+    defer controller.deinit();
+    const resident: runtime.tier.memory.AdmissionAmounts = .{ .backend_weight_bytes = 16384 };
+    var cache = runtime.tier.cache.SharedCache.init(.{ .host_limit_bytes = 16384 });
+    defer cache.deinitAdmission();
+    try cache.configureAdmission(a, &controller, .gpu, .{}, sharedCacheWeightBaseline(resident, true));
+    try cache.reserve(.host, 16384);
+    try std.testing.expectEqual(@as(usize, 0), cache.admissionAmounts().host_weight_bytes);
 }
 
 pub fn getCudaRuntimeStats(session: Session) ?CudaRuntimeStats {
@@ -6981,7 +7115,7 @@ pub fn getComputeBackendBorrowingSharedProvider(session: Session, allocator: std
         .config = self.kernel_jit_config,
         .scope = self.metal_jit_scope,
         .load_context = self.kernel_jit_load_context,
-    }, self.arch_config == .embedding_gemma2);
+    }, .{ .require_f32_linears = self.arch_config == .embedding_gemma2 or self.memorilla_profile != null, .force_f32_dense_weights = self.memorilla_profile != null, .shared_bf16_matrices = self.memorilla_metal_bf16 });
 }
 
 /// Compatibility names for the backend-owned request lifetime protocol.
@@ -8135,8 +8269,13 @@ pub fn configureSharedCacheAdmissionForSession(
         .limits = limits,
         .device = self.backend_type == .metal,
     });
+    const shared_weights = self.memorilla_metal_bf16 or self.memorilla_metal_q4;
+    const baseline = sharedCacheWeightBaseline(resident, shared_weights);
     const hard_budget = runtime.tier.cache.Budget{
-        .host_limit_bytes = limits.host_limit_bytes,
+        .host_limit_bytes = if (shared_weights and limits.host_limit_bytes != 0)
+            @max(limits.host_limit_bytes, baseline.host_limit_bytes)
+        else
+            limits.host_limit_bytes,
         .backend_limit_bytes = limits.backend_limit_bytes,
     };
     const tier_cache: ?*runtime.tier.cache.SharedCache = switch (self.backend_type) {
@@ -8527,7 +8666,7 @@ fn runGlinerDecision(cb: *ops.ComputeBackend, allocator: std.mem.Allocator, enco
 }
 
 fn archRun(ptr: *anyopaque, inputs: []const Tensor, allocator: std.mem.Allocator) ![]Tensor {
-    return archRunImpl(ptr, inputs, allocator, null);
+    return archRunAdmitted(ptr, inputs, allocator, null, null);
 }
 
 fn archRunCachedDecoder(ptr: *anyopaque, state: *@import("resident_decoder.zig").Decoder, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) ![]Tensor {
@@ -8567,13 +8706,166 @@ fn archRunCachedDecoder(ptr: *anyopaque, state: *@import("resident_decoder.zig")
     return outputs;
 }
 
+fn archRunAdmitted(ptr: *anyopaque, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, amounts: ?runtime.tier.memory.AdmissionAmounts) ![]Tensor {
+    const self: *ArchSession = @ptrCast(@alignCast(ptr));
+    if (self.backend_type == .metal) if (self.memorilla_profile) |profile| {
+        if (memorilla_qualification.role(profile) == .encoder) {
+            const held = amounts orelse return error.MemorillaAdmissionRequired;
+            if (held.backend_scratch_bytes == 0) return error.MemorillaAdmissionRequired;
+        }
+    };
+    if (comptime build_options.enable_cuda) {
+        // Both encoder tags (released and research) run only under an
+        // explicit admitted device budget; the role decides, not the tag.
+        if (self.backend_type == .cuda and if (self.memorilla_profile) |profile| memorilla_qualification.role(profile) == .encoder else false) {
+            const held = amounts orelse return error.MemorillaAdmissionRequired;
+            if (held.backend_scratch_bytes == 0) return error.MemorillaAdmissionRequired;
+            var physical = try self.backend_data.cuda.compute.beginMemorillaDeviceBudget(held.backend_scratch_bytes);
+            defer physical.deinit();
+            // Inner CT defers finish first; retire caches before restoring the
+            // allocation limit and before the caller refunds its real lease.
+            defer _ = self.backend_data.cuda.compute.releaseMemorillaRequestResources() catch
+                @panic("Memorilla encoder cleanup failed; worker restart required before releasing admission");
+            const backend = self.backend_data.cuda.compute.computeBackend();
+            try requireMemorillaCudaExecution(&backend);
+            const outputs = try archRunImpl(ptr, inputs, allocator, control);
+            errdefer {
+                for (outputs) |*output| output.deinit();
+                allocator.free(outputs);
+            }
+            try requireMemorillaCudaExecution(&backend);
+            return outputs;
+        }
+    }
+    return archRunImpl(ptr, inputs, allocator, control);
+}
+
+/// Run-input name that asks the `.gpt` hidden-state run for one intermediate
+/// layer in addition to `last_hidden_state`. The tensor holds the HF
+/// `hidden_states[k]` index as i64 (`[1]`, or `[batch, 1]` with every element
+/// equal when a run-admission plan needs a batch-divisible input). The tap is
+/// returned as `outputs[1]`, named by `gptHiddenStatesTapName`, with the same
+/// `[batch, seq, hidden]` F32 geometry as `outputs[0]`. Callers that account
+/// CUDA D2H bytes (`CudaRuntimeStats.d2h_bytes`) see one extra host readback
+/// of `batch * seq * hidden * 4` bytes per run.
+pub const gpt_hidden_states_tap_input = "hidden_states_tap";
+
+fn gptHiddenStatesTapRequest(inputs: []const Tensor) !?usize {
+    var found: ?usize = null;
+    for (inputs[1..]) |input| {
+        if (!std.mem.eql(u8, input.name, gpt_hidden_states_tap_input)) continue;
+        if (found != null) return error.DuplicateInputs;
+        if (input.dtype != .i64 or input.data.len == 0 or input.data.len % @sizeOf(i64) != 0 or !input.isAlignedFor(i64))
+            return error.InvalidHiddenStateTap;
+        const values = input.asInt64();
+        if (values[0] <= 0) return error.InvalidHiddenStateTap;
+        for (values[1..]) |value| if (value != values[0]) return error.InvalidHiddenStateTap;
+        found = @intCast(values[0]);
+    }
+    return found;
+}
+
+/// Run inputs that apply a request-scoped encoder LoRA to the Qwen3 q/v
+/// projections of the tapped hidden-state run (`gpt.EncoderLora`), without
+/// touching resident weights: `encoder_lora` is F32 `[num_layers, per_layer]`
+/// in the packed layout of `gpt.EncoderLora.packedLayerElements`, and
+/// `encoder_lora_scale` is F32 `[1]` (`alpha / rank`). Both or neither must
+/// be present, and only together with `hidden_states_tap`. The adapters are
+/// uploaded for the run and freed before it returns.
+pub const gpt_encoder_lora_input = "encoder_lora";
+pub const gpt_encoder_lora_scale_input = "encoder_lora_scale";
+
+const GptEncoderLoraRequest = struct { values: []const f32, layers: usize, scale: f32 };
+
+fn gptEncoderLoraRequest(inputs: []const Tensor) !?GptEncoderLoraRequest {
+    var values: ?Tensor = null;
+    var scale: ?Tensor = null;
+    for (inputs[1..]) |input| {
+        const target = if (std.mem.eql(u8, input.name, gpt_encoder_lora_input)) &values else if (std.mem.eql(u8, input.name, gpt_encoder_lora_scale_input)) &scale else continue;
+        if (target.* != null) return error.DuplicateInputs;
+        if (input.dtype != .f32 or input.data.len == 0 or input.data.len % @sizeOf(f32) != 0 or !input.isAlignedFor(f32)) return error.InvalidEncoderLora;
+        target.* = input;
+    }
+    if (values == null and scale == null) return null;
+    const packed_tensor = values orelse return error.InvalidEncoderLora;
+    const scale_tensor = scale orelse return error.InvalidEncoderLora;
+    if (packed_tensor.shape.len != 2 or packed_tensor.shape[0] <= 0 or packed_tensor.shape[1] <= 0) return error.InvalidEncoderLora;
+    const scale_values = scale_tensor.asFloat32();
+    if (scale_values.len != 1 or !std.math.isFinite(scale_values[0])) return error.InvalidEncoderLora;
+    const flat = packed_tensor.asFloat32();
+    const layers: usize = @intCast(packed_tensor.shape[0]);
+    if (flat.len != layers * @as(usize, @intCast(packed_tensor.shape[1]))) return error.InvalidEncoderLora;
+    return .{ .values = flat, .layers = layers, .scale = scale_values[0] };
+}
+
+test "gpt encoder LoRA request needs both named F32 inputs" {
+    const a = std.testing.allocator;
+    var ids = try Tensor.initInt64(a, "input_ids", &.{ 1, 2 }, &.{ 1, 2 });
+    defer ids.deinit();
+    try std.testing.expect((try gptEncoderLoraRequest(&.{ids})) == null);
+    var values = try Tensor.initFloat32(a, gpt_encoder_lora_input, &.{ 2, 3 }, &.{ 1, 2, 3, 4, 5, 6 });
+    defer values.deinit();
+    var scale = try Tensor.initFloat32(a, gpt_encoder_lora_scale_input, &.{1}, &.{2});
+    defer scale.deinit();
+    const request = (try gptEncoderLoraRequest(&.{ ids, values, scale })).?;
+    try std.testing.expectEqual(@as(usize, 2), request.layers);
+    try std.testing.expectEqual(@as(usize, 6), request.values.len);
+    try std.testing.expectEqual(@as(f32, 2), request.scale);
+    try std.testing.expectError(error.InvalidEncoderLora, gptEncoderLoraRequest(&.{ ids, values }));
+    try std.testing.expectError(error.InvalidEncoderLora, gptEncoderLoraRequest(&.{ ids, scale }));
+    try std.testing.expectError(error.DuplicateInputs, gptEncoderLoraRequest(&.{ ids, values, scale, values }));
+    var bad_scale = try Tensor.initFloat32(a, gpt_encoder_lora_scale_input, &.{1}, &.{std.math.inf(f32)});
+    defer bad_scale.deinit();
+    try std.testing.expectError(error.InvalidEncoderLora, gptEncoderLoraRequest(&.{ ids, values, bad_scale }));
+    var flat = try Tensor.initFloat32(a, gpt_encoder_lora_input, &.{6}, &.{ 1, 2, 3, 4, 5, 6 });
+    defer flat.deinit();
+    try std.testing.expectError(error.InvalidEncoderLora, gptEncoderLoraRequest(&.{ ids, flat, scale }));
+    var wrong = try Tensor.initInt64(a, gpt_encoder_lora_input, &.{ 1, 1 }, &.{1});
+    defer wrong.deinit();
+    try std.testing.expectError(error.InvalidEncoderLora, gptEncoderLoraRequest(&.{ ids, wrong, scale }));
+}
+
+/// Static `hidden_states_<k>` names (`Tensor.name` is borrowed, never freed).
+pub fn gptHiddenStatesTapName(tap_layer: usize) []const u8 {
+    @setEvalBranchQuota(400_000);
+    inline for (1..129) |k| {
+        if (tap_layer == k) return std.fmt.comptimePrint("hidden_states_{d}", .{k});
+    }
+    return gpt_hidden_states_tap_input;
+}
+
+test "gpt hidden-state tap request reads one named i64 input" {
+    const a = std.testing.allocator;
+    var ids = try Tensor.initInt64(a, "input_ids", &.{ 1, 3 }, &.{ 1, 2, 3 });
+    defer ids.deinit();
+    try std.testing.expectEqual(@as(?usize, null), try gptHiddenStatesTapRequest(&.{ids}));
+    var tap = try Tensor.initInt64(a, gpt_hidden_states_tap_input, &.{1}, &.{24});
+    defer tap.deinit();
+    try std.testing.expectEqual(@as(?usize, 24), try gptHiddenStatesTapRequest(&.{ ids, tap }));
+    try std.testing.expectEqualStrings("hidden_states_24", gptHiddenStatesTapName(24));
+    try std.testing.expectEqualStrings("hidden_states_1", gptHiddenStatesTapName(1));
+    var wide = try Tensor.initInt64(a, gpt_hidden_states_tap_input, &.{ 2, 1 }, &.{ 24, 24 });
+    defer wide.deinit();
+    try std.testing.expectEqual(@as(?usize, 24), try gptHiddenStatesTapRequest(&.{ ids, wide }));
+    var mixed = try Tensor.initInt64(a, gpt_hidden_states_tap_input, &.{ 2, 1 }, &.{ 24, 23 });
+    defer mixed.deinit();
+    try std.testing.expectError(error.InvalidHiddenStateTap, gptHiddenStatesTapRequest(&.{ ids, mixed }));
+    var zero = try Tensor.initInt64(a, gpt_hidden_states_tap_input, &.{1}, &.{0});
+    defer zero.deinit();
+    try std.testing.expectError(error.InvalidHiddenStateTap, gptHiddenStatesTapRequest(&.{ ids, zero }));
+    var wrong = try Tensor.initFloat32(a, gpt_hidden_states_tap_input, &.{1}, &.{24});
+    defer wrong.deinit();
+    try std.testing.expectError(error.InvalidHiddenStateTap, gptHiddenStatesTapRequest(&.{ ids, wrong }));
+    try std.testing.expectError(error.DuplicateInputs, gptHiddenStatesTapRequest(&.{ ids, tap, tap }));
+}
+
 fn archRunWithControl(
     ptr: *anyopaque,
     inputs: []const Tensor,
     allocator: std.mem.Allocator,
     control: InferenceExecutionControl,
 ) ![]Tensor {
-    return archRunImpl(ptr, inputs, allocator, control);
+    return archRunAdmitted(ptr, inputs, allocator, control, null);
 }
 
 /// The Qwen3.5 GLiDE decoder (bidirectional full attention + packed
@@ -9731,12 +10023,36 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                 return result;
             }
 
+            const H = cfg.hidden_size;
+            const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };
+            const lora_request = try gptEncoderLoraRequest(inputs);
+            if (try gptHiddenStatesTapRequest(inputs)) |tap_layer| {
+                // Request-scoped q/v adapters: uploaded for this run only and
+                // released before the outputs are returned.
+                var lora: ?gpt_arch.OwnedEncoderLora = if (lora_request) |request|
+                    try gpt_arch.OwnedEncoderLora.upload(cb, allocator, cfg, request.values, request.layers, request.scale)
+                else
+                    null;
+                defer if (lora) |*owned| owned.deinit(cb);
+                var tapped = try gpt_arch.hiddenForwardTappedWithLora(cb, allocator, cfg, input_ids, batch, seq_len, null, tap_layer, if (lora) |*owned| &owned.lora else null);
+                defer tapped.deinit(allocator);
+                const tap = tapped.tap orelse return error.InvalidHiddenStateTap;
+
+                var output_tensor = try Tensor.initFloat32(allocator, "last_hidden_state", &shape, tapped.last_hidden_state);
+                errdefer output_tensor.deinit();
+                var tap_tensor = try Tensor.initFloat32(allocator, gptHiddenStatesTapName(tap_layer), &shape, tap);
+                errdefer tap_tensor.deinit();
+
+                const result = try allocator.alloc(Tensor, 2);
+                result[0] = output_tensor;
+                result[1] = tap_tensor;
+                return result;
+            }
+            // Adapters ride only on the tapped per-token run.
+            if (lora_request != null) return error.UnsupportedEncoderLora;
             // Return hidden states (not logits) — used for embedding extraction.
             const hidden = try gpt_arch.hiddenForward(cb, allocator, cfg, input_ids, batch, seq_len, null);
             defer allocator.free(hidden);
-
-            const H = cfg.hidden_size;
-            const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };
             var output_tensor = try Tensor.initFloat32(allocator, "last_hidden_state", &shape, hidden);
             errdefer output_tensor.deinit();
 
@@ -23534,7 +23850,7 @@ pub fn createSessionFromManifestWithCudaOptions(
     return switch (backend) {
         .native => openHostSessionFromManifest(allocator, model_path, manifest, null, .{}),
         .pjrt => createPjrtSessionFromManifestWithOptions(allocator, model_path, manifest, .{}),
-        .metal => createGpuHostedSessionWithTaskOverride(allocator, model_path, null, .metal, jit, load_context, a4b, manifest),
+        .metal => createGpuHostedSessionWithTaskOverride(allocator, model_path, null, .metal, jit, load_context, a4b, manifest, .{}),
         .cuda => blk: {
             if (precision) |value| {
                 try requireQualifiedGlinerCudaPrecision(value, allow_unqualified_precision);
@@ -23670,10 +23986,7 @@ fn usesQwen35TunedMetalGeometry(self: *const ArchSession) bool {
 }
 
 fn sharedCacheBaseline(self: *const ArchSession, resident: runtime.tier.memory.AdmissionAmounts) runtime.tier.cache.Budget {
-    var baseline = runtime.tier.cache.Budget{
-        .host_limit_bytes = resident.host_weight_bytes,
-        .backend_limit_bytes = resident.backend_weight_bytes,
-    };
+    var baseline = sharedCacheWeightBaseline(resident, self.memorilla_metal_bf16 or self.memorilla_metal_q4);
     if (self.glide_head != null and self.backend_type == .metal and self.arch_config == .gpt) {
         const mapped = resident.backend_weight_bytes -| glide_decoder_prepared_bytes;
         baseline.host_limit_bytes +|= mapped;

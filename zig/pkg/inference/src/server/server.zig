@@ -74,6 +74,7 @@ const image_pipeline = @import("../pipelines/image.zig");
 const sparse_embedding_mod = @import("../pipelines/sparse_embedding.zig");
 const decoder_prefill = @import("../execution/decoder_prefill.zig");
 const generation = @import("../pipelines/generation.zig");
+const memorilla_qualification = @import("../models/memorilla_qualification.zig");
 const decoder_checkpoint = @import("../execution/decoder_checkpoint.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const context_management = @import("context_management.zig");
@@ -7111,6 +7112,7 @@ pub const Node = struct {
         defer direct_generation_slot.release();
         const prompt_cache_requested = prompt_cache_key != null and
             self.config.prompt_cache.enabled and
+            model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         const use_metal_whole_model = build_options.enable_metal and
             model.session.backend() == .metal and
@@ -17027,7 +17029,7 @@ pub const Node = struct {
         const identity = loaded.embedding_identity orelse std.fmt.bytesToHex(revision, .lower);
         try validateMediaOutputGeneration(resolved.identity, resolved.revision, identity, std.fmt.bytesToHex(revision, .lower));
         if (target.model_identity) |expected| if (!std.mem.eql(u8, expected, &identity)) return error.EmbeddingIdentityMismatch;
-        var config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = if (manifest.isLastTokenDecoderEmbedder() and manifest.embedding_style != .embedding_gemma2 and tokenizer.specialTokens().sep_id >= 0) tokenizer.specialTokens().sep_id else null };
+        var config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = manifest.embeddingTrailingEosId(tokenizer.specialTokens().sep_id) };
         const prefix = try applyDenseEmbeddingConfigRequestOptions(a, &config, manifest, .{ .model = target.model, .input = .null, .encoding_format = null, .dimensions = if (target.dimensions) |d| @intCast(d) else null, .task_type = task });
         defer if (prefix) |value| a.free(value);
         var adapter = ChunkEmbeddingAdapter{ .model = loaded, .manifest = manifest, .tokenizer = tokenizer, .revision = revision, .name = target.model, .identity = identity, .a = a, .control = control, .task = task, .dimensions = target.dimensions orelse if (manifest.embedding_style == .embedding_gemma2) @as(usize, 768) else manifest.hidden_size, .requested_dimensions = target.dimensions, .capacity = capacity, .prefix = config.text_prefix, .trailing_eos = config.ensure_trailing_eos_id, .cache = null, .contract = contract, .prepared_frames = prepared_frames };
@@ -17176,7 +17178,7 @@ pub const Node = struct {
         const tokenizer = if (loaded) |model| model.getTokenizer() else planning_assets.?.tokenizer();
         // Request option resolution only touches config, so planning need not
         // construct a pipeline or inspect backend session input/output shapes.
-        var embedding_config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = if (manifest.isLastTokenDecoderEmbedder() and manifest.embedding_style != .embedding_gemma2 and tokenizer.specialTokens().sep_id >= 0) tokenizer.specialTokens().sep_id else null };
+        var embedding_config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = manifest.embeddingTrailingEosId(tokenizer.specialTokens().sep_id) };
         const owned_prefix = try applyDenseEmbeddingConfigRequestOptions(a, &embedding_config, manifest, .{ .model = target.model, .input = .null, .encoding_format = null, .dimensions = if (target.dimensions) |d| @intCast(d) else null, .task_type = task });
         defer if (owned_prefix) |prefix| a.free(prefix);
         const planning_digest = std.fmt.bytesToHex(if (loaded) |model| try model.chunkPlanningIdentityWithControl(control) else planning_assets.?.planning.digest, .lower);
@@ -17892,6 +17894,7 @@ pub const Node = struct {
 
     fn contextRequestFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         return switch (err) {
+            error.MemorillaCompositionRequired => ctx.status(400).json(.{ .@"error" = "MEMORILLA_COMPOSITION_REQUIRED", .message = "use the native Memorilla runner with a configured reader", .retryable = false }),
             error.StaleCheckpoint => ctx.status(409).json(.{ .@"error" = "CONTEXT_CHECKPOINT_STALE_REVISION", .message = @errorName(err), .retryable = false }),
             error.CheckpointHistoryMismatch,
             error.CheckpointMemoryMismatch,
@@ -20016,6 +20019,7 @@ pub const Node = struct {
         var active_kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null;
         var pool_id: runtime.kv.block.KvPoolId = undefined;
         if (config.prompt_cache_enabled and promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind) and
+            model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             effective_compiled_partition_backend == null and
             effective_draft_model_name == null and
             config.cache_compaction_ratio == null)
@@ -36054,6 +36058,10 @@ fn validateInferenceExecutorInvocation(
 }
 
 fn resolvedGenerateExecutorContract(node: *Node, manifest: *const manifest_mod.ModelManifest) !ResolvedInferenceExecutorContract {
+    // This profile owns fresh F32 KV and exact transient retirement through
+    // its composition service. Ordinary generation/cache/checkpoint paths
+    // cannot borrow its qualification or residency credit.
+    if (manifest.memorilla_profile == .qwen3_decoder_f32_kv_f32_v1) return error.MemorillaCompositionRequired;
     return resolvedInferenceExecutorContract(node, "generate", manifest);
 }
 
@@ -36136,6 +36144,10 @@ const GenerateExecutorContractFailure = struct {
 };
 
 fn generateExecutorContractError(err: anyerror) GenerateExecutorContractFailure {
+    if (err == error.MemorillaCompositionRequired) return .{
+        .status = 400,
+        .batch = .{ .code = "MEMORILLA_COMPOSITION_REQUIRED", .message = "use the native Memorilla runner with a configured reader", .retryable = false },
+    };
     const invalid_input = err == error.UnsupportedInferenceMimeType or
         err == error.UnsupportedInferenceModality or
         err == error.InvalidInferenceMedia;
@@ -37833,6 +37845,14 @@ test "generate batch validates sampling and speculative options before execution
     const speculation_reason = Node.generateBatchUnsupportedReasonPreflight(invalid_speculation.value) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("INVALID_REQUEST", speculation_reason.code);
     try std.testing.expectEqualStrings("speculative_k, speculation_policy, and speculation_calibration require draft_model", speculation_reason.message);
+}
+
+test "Memorilla decoder profile requires composition before ordinary generation execution" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator, .memorilla_profile = .qwen3_decoder_f32_kv_f32_v1 };
+    try std.testing.expectError(error.MemorillaCompositionRequired, resolvedGenerateExecutorContract(undefined, &manifest));
+    const failure = generateExecutorContractError(error.MemorillaCompositionRequired);
+    try std.testing.expectEqual(@as(u16, 400), failure.status);
+    try std.testing.expectEqualStrings("MEMORILLA_COMPOSITION_REQUIRED", failure.batch.code);
 }
 
 test "context policy preflight fails closed before model resolution" {
@@ -44029,7 +44049,18 @@ fn parseRequestedEmbeddingDimensions(dimensions: ?i64) !?usize {
     return @intCast(value);
 }
 
+/// Both the qualified encoder tag and the research encoder-LoRA tag pin the
+/// full-width, no-prefix recipe; the check is role based.
+fn isMemorillaEncoderManifest(manifest: *const manifest_mod.ModelManifest) bool {
+    const profile = manifest.memorilla_profile orelse return false;
+    return memorilla_qualification.role(profile) == .encoder;
+}
+
 fn validateQwen3EmbeddingDimensions(manifest: *const manifest_mod.ModelManifest, dimensions: ?usize) !void {
+    if (isMemorillaEncoderManifest(manifest)) {
+        if (dimensions) |requested| if (requested != 2560) return error.InvalidMemorillaEmbeddingDimensions;
+        return;
+    }
     if (manifest.embedding_style != .qwen3_embedding) return;
     const requested = dimensions orelse return;
     if (requested < 32 or requested > manifest.hidden_size)
@@ -44973,6 +45004,14 @@ fn applyDenseEmbeddingConfigRequestOptions(
     manifest: *const manifest_mod.ModelManifest,
     request: ParsedEmbedRequest,
 ) !?[]u8 {
+    if (isMemorillaEncoderManifest(manifest)) {
+        if (request.instruction != null) return error.InstructionNotSupportedForModel;
+        const task = request.task_type orelse .RETRIEVAL_DOCUMENT;
+        if (task != .RETRIEVAL_DOCUMENT and task != .RETRIEVAL_QUERY) return error.UnsupportedEmbeddingTaskType;
+        if (request.dimensions) |width| if (width != 2560) return error.InvalidMemorillaEmbeddingDimensions;
+        config.text_prefix = "";
+        return null;
+    }
     if (!manifest.hasEmbeddingTaskProfile()) {
         if (request.instruction != null) return error.InstructionNotSupportedForModel;
         return null;
@@ -45046,6 +45085,7 @@ fn isEmbedRequestOptionError(err: anyerror) bool {
         error.InstructionRequiredForEmbeddingTask,
         error.InstructionRequiresQueryTask,
         error.InvalidEmbeddingDimensions,
+        error.InvalidMemorillaEmbeddingDimensions,
         error.EmbeddingInputTooLong,
         error.InvalidEmbeddingGroup,
         error.InvalidEmbeddingTitle,
@@ -45063,6 +45103,7 @@ fn embedRequestOptionErrorMessage(err: anyerror) []const u8 {
         error.InstructionRequiredForEmbeddingTask => "instruction is required for this embedding task_type because the model has no task-specific default",
         error.InstructionRequiresQueryTask => "instruction requires a query-side task_type (documents are embedded without instructions)",
         error.InvalidQwen3EmbeddingDimensions => "Qwen3-Embedding dimensions must be between 32 and the model embedding size",
+        error.InvalidMemorillaEmbeddingDimensions => "the qualified Memorilla encoder requires its full 2560-dimensional output",
         error.InvalidEmbeddingDimensions => "EmbeddingGemma 2 dimensions must be between 1 and 768",
         error.EmbeddingInputTooLong => "EmbeddingGemma 2 inputs must fit in 8192 tokens including task prompts and special tokens",
         error.InvalidEmbeddingGroup => "embedding groups require 1 to 64 supported, ordered content parts",
@@ -46969,6 +47010,34 @@ fn applyDenseEmbeddingRequestOptionsForTest(
 ) !void {
     const owned = try applyDenseEmbeddingRequestOptions(std.testing.allocator, pipeline, manifest, request);
     try std.testing.expectEqual(@as(?[]u8, null), owned);
+}
+
+test "Memorilla embedding producer rejects request recipe and width overrides" {
+    var manifest = manifest_mod.ModelManifest{
+        .allocator = std.testing.allocator,
+        .embedding_style = .qwen3_embedding,
+        .memorilla_profile = .qwen3_encoder_f32_v1,
+        .hidden_size = 2560,
+    };
+    var config = embedding_mod.EmbeddingConfig{};
+    var request = ParsedEmbedRequest{ .model = "encoder", .input = .null, .encoding_format = null, .dimensions = null, .task_type = .RETRIEVAL_DOCUMENT };
+    for ([_]EmbeddingTaskType{ .RETRIEVAL_DOCUMENT, .RETRIEVAL_QUERY }) |task| {
+        request.task_type = task;
+        config.text_prefix = "unqualified-prefix";
+        try std.testing.expectEqual(@as(?[]u8, null), try applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+        try std.testing.expectEqualStrings("", config.text_prefix);
+        request.instruction = "custom instruction";
+        try std.testing.expectError(error.InstructionNotSupportedForModel, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+        request.instruction = null;
+    }
+    request.task_type = .CLUSTERING;
+    try std.testing.expectError(error.UnsupportedEmbeddingTaskType, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+    request.task_type = .RETRIEVAL_DOCUMENT;
+    request.dimensions = 128;
+    try std.testing.expectError(error.InvalidMemorillaEmbeddingDimensions, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+    try validateQwen3EmbeddingDimensions(&manifest, null);
+    try validateQwen3EmbeddingDimensions(&manifest, 2560);
+    try std.testing.expectError(error.InvalidMemorillaEmbeddingDimensions, validateQwen3EmbeddingDimensions(&manifest, 128));
 }
 
 test "qwen3 embedding request options wrap queries with instructions" {

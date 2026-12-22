@@ -196,6 +196,35 @@ pub fn rememberPreferredLoadError(selected: *?anyerror, candidate: anyerror) voi
     }
 }
 
+fn requiresManagedModelAdmission(enabled: bool, admission: ModelLoadAdmission, profile: ?@import("../models/memorilla_qualification.zig").Profile) bool {
+    return enabled or admission == .managed or profile != null;
+}
+
+test "Memorilla model profiles require retained admission in an unconfigured manager" {
+    try std.testing.expect(!requiresManagedModelAdmission(false, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(true, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .managed, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_encoder_f32_v1));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_decoder_f32_kv_f32_v1));
+}
+
+pub fn memorillaBackendOrder(
+    profile: ?@import("../models/memorilla_qualification.zig").Profile,
+    candidates: []const backends.BackendType,
+    scratch: *[1]backends.BackendType,
+) ![]const backends.BackendType {
+    if (profile == null) return candidates;
+    for (candidates) |candidate| if (candidate == .cuda) {
+        scratch[0] = .cuda;
+        return scratch;
+    };
+    for (candidates) |candidate| if (candidate == .metal) {
+        scratch[0] = .metal;
+        return scratch;
+    };
+    return error.UnsupportedMemorillaBackend;
+}
+
 pub fn loadPreferred(
     allocator: std.mem.Allocator,
     host: Host,
@@ -262,7 +291,8 @@ fn loadPreferredWithArtifactsImpl(
         available_backends,
         &required_backend_scratch,
     );
-    const effective_backends = policy_backends;
+    var memorilla_backend_scratch: [1]backends.BackendType = undefined;
+    const effective_backends = try memorillaBackendOrder(man.memorilla_profile, policy_backends, &memorilla_backend_scratch);
     const fail_closed_cuda_a4b = source_session_manager.a4b_inference_request == null and
         backends.backendOrderSelectsCudaBeforeCpu(effective_backends) and
         (try session_factory.resolveCudaA4bInferenceConfigForModelListing(
@@ -351,7 +381,7 @@ fn loadPreferredWithArtifactsImpl(
             }
         else
             .preflight_checked;
-        const managed_admission = host.admission_enabled or load_admission == .managed;
+        const managed_admission = requiresManagedModelAdmission(host.admission_enabled, load_admission, man.memorilla_profile);
         var single_backend = [_]backends.BackendType{backend};
         var backend_session_manager = source_session_manager.withPreferredBackends(allocator, single_backend[0..]);
         const backend_runtime = backend_session_manager.resolveBackendRuntime(backend) catch |err| {
@@ -444,7 +474,7 @@ fn loadPreferredWithArtifactsImpl(
         else if (diarizer)
             diarization_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend, control orelse .{})
         else
-            backend_session_manager.loadModelSource(source, null);
+            backend_session_manager.loadModelSourceWithControl(source, null, control);
         if (opened) |loaded_session| {
             var loaded = ManagedSession{ .session = loaded_session, .resource_lease = resource_lease };
             std.debug.assert(loaded.session.close_protection == null);

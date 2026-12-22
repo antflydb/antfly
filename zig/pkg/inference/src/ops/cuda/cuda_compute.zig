@@ -64,7 +64,6 @@ const glinerGatherConcatRelu = gliner_family.glinerGatherConcatRelu;
 const gliner25DenseFfnLayerNorm = gliner_family.gliner25DenseFfnLayerNorm;
 const gliner25Bf16Projections = gliner_family.gliner25Bf16Projections;
 const lightOnCompactBf16FfnBlock = lightonocr_family.lightOnCompactBf16FfnBlock;
-const lightOnGatedFfnNoBias = lightonocr_family.lightOnGatedFfnNoBias;
 const tryLightOnBatchedAttention = lightonocr_family.tryLightOnBatchedAttention;
 
 const std = @import("std");
@@ -434,11 +433,64 @@ fn qwen3VlAutomaticPrefillForProfile(profile: ?CapabilityProfile) bool {
     return profile != null and (profile.? == .qwen3_vl_generation or profile.? == .lightonocr3);
 }
 
+fn profileRequiresDeviceAttention(profile: ?CapabilityProfile, strict_f32_weights: bool) bool {
+    return strict_f32_weights and profile == .causal_transformer;
+}
+
+test "Memorilla Qwen3 generation CUDA profile disallows host attention fallback" {
+    try std.testing.expect(!profileRequiresDeviceAttention(.causal_transformer, false));
+    try std.testing.expect(profileRequiresDeviceAttention(.causal_transformer, true));
+    try std.testing.expect(!profileRequiresDeviceAttention(.qwen3_embedding, true));
+    try std.testing.expect(!profileRequiresDeviceAttention(.qwen3_vl_generation, true));
+    try std.testing.expect(!profileRequiresDeviceAttention(null, true));
+}
+
+test "CUDA Memorilla request cleanup releases transient buffers preserves weights and rejects live tensors" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.init(a);
+    defer compute.deinit();
+    compute.strict_f32_weights = true;
+    var values = [_]f32{ 1, 2, 3, 4 };
+    const shape = [_]i64{ 2, 2 };
+    const weight = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(&values), .dtype = .f32, .shape = &shape, .name = "weight", .allocator = a, .owns_data = false, .owns_shape = false };
+    try compute.insertWeightFromTensor(try a.dupe(u8, "weight"), &weight);
+    const cb = compute.computeBackend();
+    for (0..2) |_| {
+        var physical = try compute.beginMemorillaDeviceBudget(32);
+        defer physical.deinit();
+        defer _ = compute.releaseMemorillaRequestResources() catch @panic("test cleanup failed");
+        {
+            const input = try cb.fromFloat32Shape(&values, &.{ 2, 2 });
+            defer cb.free(input);
+            const result = try cb.add(input, input);
+            defer cb.free(result);
+            // The ComputeBackend interface normalizes CUDA allocation denials.
+            try std.testing.expectError(error.ResourceLimitExceeded, cb.fromFloat32Shape(&values, &.{ 2, 2 }));
+        }
+        const released = try compute.releaseMemorillaRequestResources();
+        try std.testing.expectEqual(@as(usize, @sizeOf(@TypeOf(values))), released.resident_weight_bytes);
+        try std.testing.expectEqual(@import("../../models/memorilla_constants.zig").cuda_kernel_workspace_bytes, released.resident_kernel_bytes);
+        try std.testing.expectEqual(released.resident_weight_bytes + released.resident_kernel_bytes, released.device_live_after);
+        try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+        const borrowed = try cb.getWeight("weight");
+        const actual = try cb.toFloat32(borrowed, a);
+        defer a.free(actual);
+        cb.free(borrowed);
+        try std.testing.expectEqualSlices(f32, &values, actual);
+    }
+    const outstanding = try cb.fromFloat32Shape(&values, &.{ 2, 2 });
+    try std.testing.expectError(error.OutstandingMemorillaDeviceAllocation, compute.releaseMemorillaRequestResources());
+    cb.free(outstanding);
+    _ = try compute.releaseMemorillaRequestResources();
+}
+
 test "Qwen3-VL automatic prefill is model scoped" {
     try std.testing.expect(qwen3VlAutomaticPrefillForProfile(.qwen3_vl_generation));
     try std.testing.expect(qwen3VlAutomaticPrefillForProfile(.lightonocr3));
     try std.testing.expect(!qwen3VlAutomaticPrefillForProfile(.gemma4));
     try std.testing.expect(!qwen3VlAutomaticPrefillForProfile(.qwen3_embedding));
+    try std.testing.expect(!qwen3VlAutomaticPrefillForProfile(.causal_transformer));
     try std.testing.expect(!qwen3VlAutomaticPrefillForProfile(null));
 }
 
@@ -5085,6 +5137,10 @@ pub const CudaCompute = struct {
     shared_operation_owner: ?*@import("../../execution/operation_owner.zig").Owner = null,
     storage_retirement: ?*CudaStorageRetirement = null,
     strict_f32_weights: bool = false,
+    /// Memorilla BF16-matrix research mode: hidden-width RMS norms also emit
+    /// the BF16 rounding of their F32 output, which the following BF16
+    /// cuBLASLt projections read instead of staging the same values again.
+    memorilla_research_bf16_mirror: bool = false,
     /// Admit the existing FP32 vendor route for wide short-row projections.
     wide_f32_vendor: bool = false,
     fused_residual_layer_norm: bool = false,
@@ -8114,6 +8170,142 @@ pub const CudaCompute = struct {
         return self.ctx.memoryInfo();
     }
 
+    pub const MemorillaReleaseStats = struct {
+        device_live_before: usize,
+        device_live_after: usize,
+        resident_weight_bytes: usize,
+        resident_kernel_bytes: usize,
+    };
+
+    pub const MemorillaDeviceBudgetScope = struct {
+        compute: *CudaCompute,
+        previous_limit: usize,
+        baseline: usize,
+        active: bool = true,
+
+        /// Restore construction policy only after physical request retirement.
+        /// A refund with live request allocations requires worker replacement.
+        pub fn deinit(self: *@This()) void {
+            if (!self.active) return;
+            if (self.compute.ctx.device_allocations.snapshot().live != self.baseline)
+                @panic("Memorilla physical request allocations remain; retain admission and restart worker");
+            self.compute.ctx.device_allocations.setLimit(self.previous_limit) catch
+                @panic("Memorilla physical limit cannot restore; restart worker");
+            self.active = false;
+        }
+    };
+
+    /// Called under exclusive model execution ownership. Unlike a scratch
+    /// estimate, this bounds active, cached, deferred-free and KV DeviceBuffers
+    /// together. Resident eager weights and the fixed kernel workspace remain
+    /// separately admitted, immutable and unavailable for lazy eviction.
+    pub fn beginMemorillaDeviceBudget(self: *CudaCompute, request_bytes: usize) !MemorillaDeviceBudgetScope {
+        if (!self.strict_f32_weights or self.lazy_host_store != null or request_bytes == 0)
+            return error.InvalidMemorillaCleanupState;
+        const kernel_bytes = @import("../../models/memorilla_constants.zig").cuda_kernel_workspace_bytes;
+        const baseline = try std.math.add(usize, self.stats.resident_weight_bytes, kernel_bytes);
+        const before = self.ctx.device_allocations.snapshot();
+        if (before.live != baseline) return error.OutstandingMemorillaDeviceAllocation;
+        const ceiling = @min(before.limit, try std.math.add(usize, baseline, request_bytes));
+        try self.ctx.device_allocations.setLimit(ceiling);
+        return .{ .compute = self, .previous_limit = before.limit, .baseline = baseline };
+    }
+
+    /// Memorilla span head: full (non-causal) F32 self-attention over
+    /// token-major `[seq, heads * 128]` q/k/v (one sequence), on the tiled
+    /// prefill kernel (`KernelModule.launchFullAttentionD128F32`).
+    pub fn fullAttentionD128F32(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, seq_len: usize, num_heads: usize) !CT {
+        const width = try checkedMul(num_heads, @import("../../tile/families/dense_gqa_d128.zig").head_dim);
+        const count = try checkedMul(seq_len, width);
+        for ([_]CT{ q_ct, k_ct, v_ct }) |value| {
+            try ensureF32(tensorFromCt(value));
+            try ensureCount(tensorFromCt(value), count);
+        }
+        const shape = try allocShape2(self.allocator, seq_len, width);
+        errdefer self.allocator.free(shape);
+        var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+        errdefer releaseDeviceBuffer(self, &device);
+        try self.kernels.launchFullAttentionD128F32(&self.ctx, device, tensorFromCt(q_ct).buffer, tensorFromCt(k_ct).buffer, tensorFromCt(v_ct).buffer, 1, seq_len, num_heads);
+        self.stats.launch_attention += 1;
+        return createTensor(self, device, shape, count);
+    }
+
+    /// The caller owns the complete model execution lane, has released every
+    /// request tensor/KV handle, and retains its admission until this returns.
+    /// A failure is not a refundable request error: retain admission and retire
+    /// the supervised worker. The process ledger retains failed physical frees.
+    pub fn releaseMemorillaRequestResources(self: *CudaCompute) !MemorillaReleaseStats {
+        if (!self.strict_f32_weights or (self.capability_profile != null and
+            self.capability_profile != .causal_transformer and self.capability_profile != .qwen3_embedding) or
+            self.resident_training_cache or self.execution_scope != null or self.debug_cuda_graph_capture_active or
+            self.ctx.debug_graph_capture_active or self.async_i32_scalar_download.in_use)
+            return error.InvalidMemorillaCleanupState;
+        // These qualified profiles retain exactly the default model-owned
+        // kernel workspace. Operator-selected attention workspaces require a
+        // separate residency profile, rather than an unexplained allowance.
+        if (self.kernels.gqa_decode_profile != .off or
+            self.kernels.gqa_attention_decode_splitk_online_workspace.ptr != 0 or
+            self.kernels.attention_match_repeat_scratch.ptr != 0)
+            return error.InvalidMemorillaCleanupState;
+        const kernel_bytes = self.kernels.gqa_attention_generated_workspace.allocation_bytes +
+            self.kernels.value_splitk_workspace.allocation_bytes;
+        if (kernel_bytes != @import("../../models/memorilla_constants.zig").cuda_kernel_workspace_bytes)
+            return error.InvalidMemorillaCleanupState;
+        if (self.periodic_layout.in_use != 0) return error.OutstandingMemorillaTensor;
+        const before = self.ctx.device_allocations.snapshot().live;
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        try resetDebugCudaGraphRequestState(self);
+        while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.temp_buffer_mutex.unlock();
+        for (self.temp_buffers.buffers.items) |*buffer| _ = try buffer.freeChecked(&self.ctx);
+        self.temp_buffers.deinit(self.allocator);
+        self.deferred_device_frees.deinit(self.allocator);
+        self.deferred_device_frees = .empty;
+        _ = try self.periodic_workspace_buffer.freeChecked(&self.ctx);
+        self.periodic_layout.deinit(self.allocator);
+        self.observed_temp_ends.deinit(self.allocator);
+        self.observed_temp_ends = .empty;
+        self.temp_arena_planner.deinit(self.allocator);
+        self.temp_trace_seq = 0;
+        self.temp_arena_generation +%= 1;
+        self.generated_gqa_score_prework_templates.deinit(self.allocator);
+        self.generated_gqa_score_prework_templates = .empty;
+        self.temp_ids_masks.deinit(&self.ctx);
+        self.attention_mask_scratch.deinit(&self.ctx);
+        self.attention_command_scratch.deinit(&self.ctx);
+        self.attention_mask_cache_host.deinit(self.allocator);
+        self.attention_mask_cache_host = .empty;
+        self.bf16_activation_scratch.deinit(&self.ctx);
+        self.f16_activation_scratch.deinit(&self.ctx);
+        self.cublaslt_workspace_scratch.deinit(&self.ctx);
+        self.debug_cuda_decode_scalars.free(&self.ctx);
+        try self.pinned_scalar_upload_ring.host.freeChecked(&self.ctx);
+        self.pinned_scalar_upload_ring.next_slot = 0;
+        try self.pinned_upload_arena.host.freeChecked(&self.ctx);
+        self.pinned_upload_arena.next_offset = 0;
+        try self.pinned_scalar_download_buffer.host.freeChecked(&self.ctx);
+        try self.pinned_bulk_download_buffer.freeChecked(&self.ctx);
+        self.async_i32_scalar_download.staging.free(&self.ctx);
+        try self.async_i32_scalar_download.host.freeChecked(&self.ctx);
+        self.ctx.destroyEvent(self.async_i32_scalar_download.ready_event);
+        self.ctx.destroyEvent(self.async_i32_scalar_download.event);
+        if (self.async_i32_scalar_download.copy_stream != null)
+            try self.ctx.driver.check(self.ctx.driver.fns.cuStreamDestroy(self.async_i32_scalar_download.copy_stream));
+        self.async_i32_scalar_download = .{};
+        if (self.cublaslt) |*blas| blas.clearCachedPlans();
+        self.decoder_runtime_linear_slots.deinit(self.allocator);
+        self.decoder_runtime_linear_slots = .empty;
+        self.decoder_runtime_rms_norm_slots.deinit(self.allocator);
+        self.decoder_runtime_rms_norm_slots = .empty;
+        self.cooperative_owner.cleanup();
+        const after = self.ctx.device_allocations.snapshot().live;
+        if (after != self.stats.resident_weight_bytes + kernel_bytes) {
+            std.log.warn("memorilla_cleanup: tracked_live={d} resident_weights={d} resident_kernels={d} before={d}", .{ after, self.stats.resident_weight_bytes, kernel_bytes, before });
+            return error.OutstandingMemorillaDeviceAllocation;
+        }
+        return .{ .device_live_before = before, .device_live_after = after, .resident_weight_bytes = self.stats.resident_weight_bytes, .resident_kernel_bytes = kernel_bytes };
+    }
+
     pub fn hasGemma4DecoderPrimitives(self: *const CudaCompute) bool {
         return self.kernels.hasGemma4DecoderPrimitives();
     }
@@ -9713,6 +9905,7 @@ pub const CudaCompute = struct {
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
     pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
     pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
+    pub const runEmbeddingGemma2WithStates = embedding_gemma2_family.runEmbeddingGemma2WithStates;
     pub const florenceBartFfn = florence_family.florenceBartFfn;
     pub const florenceMlp = florence_family.florenceMlp;
     pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
@@ -14536,6 +14729,7 @@ test "bounded CUDA vendor workspace consumes only the admitted session span" {
 }
 
 pub const EncoderOperations = struct {
+    pub const readTokenRows = embedding_gemma2_family.readTokenRows;
     pub const matmul = embeddingGemma2Matmul;
     pub const projection = embeddingGemma2Projection;
     pub const attention = embeddingGemma2Attention;
@@ -14667,6 +14861,107 @@ pub const LightOnActivationSources = union(enum) {
     joined: buffer_mod.DeviceBuffer,
     separate: struct { gate: buffer_mod.DeviceBuffer, up: buffer_mod.DeviceBuffer },
 };
+
+/// `base + scale * down @ up^T` (F32) on the generated module's fused adapter
+/// epilogue; null when the module is unavailable (callers keep the unfused
+/// linear, scale and add).
+fn loraUpAdd(ctx: *anyopaque, base: CT, down: CT, up: CT, rows: usize, rank: usize, out_dim: usize, scale: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!std.math.isFinite(scale)) return error.InvalidArgument;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+    const base_tensor = tensorFromCt(base);
+    const down_tensor = tensorFromCt(down);
+    const up_tensor = tensorFromCt(up);
+    if (base_tensor.dtype != .f32 or down_tensor.dtype != .f32 or up_tensor.dtype != .f32 or
+        base_tensor.quant_type != null or down_tensor.quant_type != null or up_tensor.quant_type != null) return null;
+    const count = try checkedMul(rows, out_dim);
+    try ensureCount(base_tensor, count);
+    try ensureCount(down_tensor, try checkedMul(rows, rank));
+    try ensureCount(up_tensor, try checkedMul(out_dim, rank));
+    const shape = try dupeShape(self.allocator, base_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+    errdefer releaseDeviceBuffer(self, &device);
+    var scope = beginPrefillProfile(self, .elementwise, rows);
+    defer if (scope) |*active| active.end();
+    if (!try self.kernels.launchLoraUpAddF32(&self.ctx, device, base_tensor.buffer, down_tensor.buffer, up_tensor.buffer, scale, rows, out_dim, rank)) {
+        releaseDeviceBuffer(self, &device);
+        self.allocator.free(shape);
+        return null;
+    }
+    self.stats.launch_elementwise += 1;
+    return createTensor(self, device, shape, count);
+}
+
+/// Memorilla BF16-matrix research mode (`memorilla_research_bf16_mirror`):
+/// a multi-row gated SiLU FFN with BF16 activations between its projections,
+/// as the reference PyTorch model runs it: gate and up GEMMs with BF16
+/// outputs, SiLU(gate) * up in F32 rounded once to BF16, then the down GEMM
+/// with F32 output. Returns null (caller keeps the F32 pair path) for decode
+/// rows, non-SiLU activations, non-BF16 weights or without cuBLASLt.
+fn memorillaResearchGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
+    if (request.rows <= 1 or request.activation != .silu) return null;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+    if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
+    const rows = request.rows;
+    const hidden = request.hidden_size;
+    const intermediate = request.intermediate_size;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    try ensureCount(input, try checkedMul(rows, hidden));
+    const gate = tensorFromCt(request.gate_weight);
+    const up = tensorFromCt(request.up_weight);
+    const down = tensorFromCt(request.down_weight);
+    const weight_count = try checkedMul(hidden, intermediate);
+    for ([_]*const CudaTensor{ gate, up, down }) |weight| {
+        if (!isBf16Weight(weight)) return null;
+        try ensureCount(weight, weight_count);
+        if (weight.buffer.len < try checkedMul(weight_count, 2)) return error.InvalidShape;
+    }
+    const narrow_count = try checkedMul(rows, hidden);
+    const wide_count = try checkedMul(rows, intermediate);
+    if (wide_count > std.math.maxInt(u32)) return null;
+    try self.lighton.activation.init(&self.ctx);
+    const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
+    defer releaseDeviceBuffer(self, &gate_values);
+    var up_values = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
+    defer releaseDeviceBuffer(self, &up_values);
+    var activated = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
+    defer releaseDeviceBuffer(self, &activated);
+    var output = try allocDeviceBuffer(self, try checkedMul(narrow_count, 4));
+    errdefer releaseDeviceBuffer(self, &output);
+    const shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(shape);
+    errdefer self.ctx.synchronize() catch {};
+    const blas = &self.cublaslt.?;
+    const workspace = cublasLtWorkspace(self);
+    {
+        var scope = beginPrefillProfile(self, .bf16_pair, rows);
+        defer if (scope) |*active| active.end();
+        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, gate_values, staged, gate.buffer, workspace, rows, hidden, intermediate, .{});
+        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, up_values, staged, up.buffer, workspace, rows, hidden, intermediate, .{});
+    }
+    {
+        var scope = beginPrefillProfile(self, .elementwise, rows);
+        defer if (scope) |*active| active.end();
+        try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
+    }
+    {
+        var scope = beginPrefillProfile(self, .bf16_linear, rows);
+        defer if (scope) |*active| active.end();
+        _ = try blas.matmulBf16WeightF32OutWithTuning(&self.ctx, output, activated, down.buffer, workspace, rows, intermediate, hidden, .{});
+    }
+    self.stats.launch_elementwise += 1;
+    self.stats.bf16_cublaslt_linear_calls += 3;
+    return createTensor(self, output, shape, narrow_count);
+}
+
+fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.memorilla_research_bf16_mirror) return memorillaResearchGatedFfn(self, request);
+    return lightonocr_family.lightOnGatedFfnNoBias(ctx, request);
+}
 
 /// Preserve the F32 activation arithmetic and the existing BF16 down-GEMM
 /// input. The temporary F32 activation and its later conversion disappear.
@@ -29182,7 +29477,7 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
         tensorFromCt(result).owns_buffer = destination == null;
         return result;
     }
-    if (rmsNormBf16MirrorSupported(self, geometry.rows)) {
+    if (rmsNormBf16MirrorSupported(self, geometry.rows) or (self.memorilla_research_bf16_mirror and geometry.width >= 1024 and geometry.rows > 1 and self.kernels.rms_norm_f32_bf16 != null and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null)) {
         var bf16_mirror = mirror_destination orelse allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16)) catch buffer_mod.DeviceBuffer{};
         if (bf16_mirror.ptr != 0) {
             const launched_mirror = blk: {
@@ -29313,7 +29608,7 @@ fn rmsNormAddTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: u
     var norm_profile_scope = beginPrefillProfile(self, .norm, input_tensor.elem_count / dim);
     defer if (norm_profile_scope) |*scope| scope.end();
     if (try tryRmsQ8Mirror(self, .add, device, shape, input_tensor, weight_tensor, residual_tensor, null, dim, eps)) |result| return result;
-    if (input_tensor.elem_count / dim > 1 and cudaRmsNormBf16MirrorEnabled() and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null) {
+    if (input_tensor.elem_count / dim > 1 and (cudaRmsNormBf16MirrorEnabled() or (self.memorilla_research_bf16_mirror and dim >= 1024)) and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null) {
         var bf16_mirror = allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16)) catch buffer_mod.DeviceBuffer{};
         if (bf16_mirror.ptr != 0) {
             const launched_mirror = blk: {
@@ -32761,6 +33056,7 @@ fn gqaDenseAttention(
     const bias_mode = try biasModeFor(bias_tensor, batch, num_heads, q_seq_len, kv_seq_len);
     const bias_buffer = if (bias_tensor) |bt| bt.buffer else buffer_mod.DeviceBuffer{};
     if (cudaForceHostGqaAttention()) {
+        if (profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights)) return error.CudaHostAttentionForbidden;
         return gqaDenseAttentionHostFallback(
             self,
             q_tensor,
@@ -32822,7 +33118,7 @@ fn gqaDenseAttention(
         .mask_len = mask_len,
         .bias_mode = bias_mode,
     }, step_scalars) catch |err| {
-        if (err == error.CudaKernelUnavailable and cudaAllowHostAttentionFallback()) {
+        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
             return gqaDenseAttentionHostFallback(
                 self,
                 q_tensor,
@@ -32941,7 +33237,7 @@ fn gqaPagedAttentionWithHostKv(
         error.DeviceWriteUnsupported,
         error.DeviceWriteFormatUnsupported,
         error.CudaPagedKvUnsupported,
-        => {},
+        => if (profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights)) return err,
         else => return err,
     }
 
@@ -35045,7 +35341,7 @@ fn rope(ctx: *anyopaque, input: CT, seq_len: usize, head_dim: usize, rope_dim: u
     defer if (rope_profile_scope) |*scope| scope.end();
     const launch_result = ropeInto(self, device, input_tensor, request);
     launch_result catch |err| {
-        if (err == error.CudaKernelUnavailable and cudaAllowHostAttentionFallback()) {
+        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
             return ropeHostFallback(self, input_tensor, seq_len, head_dim, rope_dim, theta, freq_scale, position_offset, consecutive_pairs);
         }
         return err;
@@ -35330,7 +35626,7 @@ fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, hea
     var rope_profile_scope = beginPrefillProfile(self, .rope, row_count);
     defer if (rope_profile_scope) |*scope| scope.end();
     self.kernels.launchRopePerItemF32(&self.ctx, device, input_tensor.buffer, params_device.first, params_device.second, batch, max_seq_len, num_heads, head_dim, rope_dim, theta, freq_scale, consecutive_pairs) catch |err| {
-        if (err == error.CudaKernelUnavailable and cudaAllowHostAttentionFallback()) {
+        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
             return ropePerItemHostFallback(self, input_tensor, batch, max_seq_len, head_dim, rope_dim, theta, freq_scale, query_lengths, position_offsets, consecutive_pairs);
         }
         return err;
@@ -37938,6 +38234,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .gatedFfnNoBias = &lightOnGatedFfnNoBias,
+    .loraUpAdd = &loraUpAdd,
     .sliceLastDim = &sliceLastDimOp,
     .cloneTensorShape = &cloneTensorShapeOp,
     .transposeOp = &transposeOp,

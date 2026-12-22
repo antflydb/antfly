@@ -28,12 +28,13 @@ pub fn resolve(base: ModelContract, manifest: *const ModelManifest, backend: Bac
         .extractor => .extractor,
         else => .generic,
     };
+    const memorilla_encoder = if (manifest.memorilla_profile) |profile| @import("memorilla_qualification.zig").role(profile) == .encoder else false;
     const gemma2 = manifest.embedding_style == .embedding_gemma2;
     const inputs = @import("capabilities.zig");
     contract.embedding = .{
         .family = if (gemma2) .gemma2 else if (manifest.isLastTokenDecoderEmbedder()) .last_token_decoder else .encoder,
-        .max_length = manifest.maxTextSequenceLength(),
-        .reject_truncation = gemma2,
+        .max_length = if (memorilla_encoder) @import("memorilla_qualification.zig").max_text_tokens else manifest.maxTextSequenceLength(),
+        .reject_truncation = gemma2 or memorilla_encoder,
         .normalize = manifest.normalize,
         .pooling = switch (manifest.pooling) {
             .mean => .mean,

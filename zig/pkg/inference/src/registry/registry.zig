@@ -41,6 +41,7 @@ pub const model_store = @import("model_store.zig");
 pub const install_layout = @import("install_layout.zig");
 pub const qwen3vl_catalog = @import("qwen3vl_catalog.zig");
 pub const qwen3_embedding_catalog = @import("qwen3_embedding_catalog.zig");
+pub const memorilla_catalog = @import("memorilla_catalog.zig");
 pub const embedding_gemma2_catalog = @import("embedding_gemma2_catalog.zig");
 pub const qwen3_reranker_catalog = @import("qwen3_reranker_catalog.zig");
 
@@ -81,6 +82,7 @@ test {
     _ = download;
     _ = qwen3vl_catalog;
     _ = qwen3_embedding_catalog;
+    _ = memorilla_catalog;
     _ = embedding_gemma2_catalog;
     _ = qwen3_reranker_catalog;
 }
@@ -213,6 +215,8 @@ test "Qwen model refs require canonical repositories and preserve bundle variant
     }
     const embedding = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1");
     try std.testing.expect(qwen3_embedding_catalog.findBundleForHubRef(embedding.owner, embedding.name, embedding.variant) != null);
+    const memory = try parsePullModelRef("Qwen/Qwen3-Embedding-4B:memorilla-f32-safetensors-bundle-v1");
+    try std.testing.expect(memorilla_catalog.findBundleForHubRef(memory.owner, memory.name, memory.variant) != null);
     const reranker = try parsePullModelRef("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:q8-0-bundle-v1");
     try std.testing.expect(qwen3_reranker_catalog.findBundleForHubRef(reranker.owner, reranker.name, reranker.variant) != null);
     const explicit = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1@main");
@@ -700,6 +704,11 @@ pub const ModelRegistry = struct {
                     .artifacts = &qwen3vl_catalog.rerankerArtifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = qwen3vl_catalog.reranker_bundle_manifest }},
                 }, store_config, progress_sink)
+            else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
+                    .artifacts = bundle.artifacts(),
+                    .generated = &.{.{ .path = "model_manifest.json", .bytes = bundle.generated_model_manifest.? }},
+                }, store_config, progress_sink)
             else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
             else if (embedding_gemma2_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
@@ -761,6 +770,18 @@ pub const ModelRegistry = struct {
                 ref.owner,
                 ref.name,
                 ref.variant,
+                transaction.staging,
+                store_config,
+                progress_sink,
+            );
+        } else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
+            try download.downloadPinnedQwen3EmbeddingBundle(
+                self.allocator,
+                io,
+                ref.owner,
+                ref.name,
+                ref.variant,
+                bundle,
                 transaction.staging,
                 store_config,
                 progress_sink,
@@ -944,6 +965,8 @@ pub const ModelRegistry = struct {
     ) !void {
         var existing = try manifest_mod.loadFromManagedPlanDir(self.allocator, dest_dir);
         defer existing.deinit();
+        if (existing.memorilla_profile != null and (tasks_csv != null or capabilities_csv != null))
+            return error.UnsupportedMemorillaArtifact;
         if (existing.model_manifest_path != null and tasks_csv == null and capabilities_csv == null and
             !isGlinerDecisionCandidate(&existing) and existing.gliner_specialty_profile == null)
         {

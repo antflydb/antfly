@@ -31,6 +31,7 @@ const whisper_model = @import("whisper_model.zig");
 const File = struct { path: []const u8, data: []const u8 };
 
 pub const files = [_]File{
+    .{ .path = "src/ops/cuda/prototypes/memorilla_tiled_prefill.cu", .data = gpu.license_header ++ @import("families/dense_gqa_d128.zig").source ++ @import("families/lora_up_add_f32.zig").source },
     .{ .path = "src/ops/cuda/prototypes/relative_score_softmax_f32.cu", .data = gpu.license_header ++ @import("families/native/relative_score_softmax.zig").cuda_source },
     .{ .path = "src/backends/generated_kernel_contracts.h", .data = gpu.license_header ++ @import("antfly_tile").native_layout.transpose_contract_header ++ @import("antfly_tile").native_attention.RelativeRow64.header ++ @import("antfly_tile").native_attention.PackedVisionQkv.header ++ @import("antfly_tile").native_audio.Fft512.header ++ @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.header ++ @import("antfly_tile").native_statistics.Bf16ScoreSoftmax.header ++ @import("antfly_tile").native_layout.frame_copy_contract_header ++ @import("antfly_tile").quant_matmul.grouping_contract_header ++ @import("antfly_tile").norm.RowRmsSchedule.contract_header ++ @import("antfly_tile").row_gemv.batch_contract_header },
     .{ .path = "../../lib/vectorindex/src/kmeans_distance.msl.h", .data = gpu.sourceMacro("ANTFLY_TILE_DISTANCE_MSL", @import("antfly_tile").scoring.metal_distance) },

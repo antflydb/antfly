@@ -293,6 +293,9 @@ pub const SessionManager = struct {
     /// never consulted as mutable process-global state during inference.
     a4b_inference_request: ?backend_contracts.A4bInferenceRequest = null,
     gliner_cuda_precision: ?session_factory.GlinerCudaPrecision = null,
+    /// Borrowed only by the synchronous construction call; copied manager
+    /// values keep concurrent loads' cancellation contracts independent.
+    model_load_control: ?execution_control.InferenceExecutionControl = null,
     /// Per-manager qualification override, absent from production builds.
     test_allow_unqualified_gliner_cuda_precision: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Optional Io runtime threaded into compute backends so parallel GEMM
@@ -366,6 +369,18 @@ pub const SessionManager = struct {
         return self.loadModelWithImportedOnnxContext(model_path, null);
     }
 
+    pub fn loadModelWithControl(self: *SessionManager, model_path: []const u8, control: ?execution_control.InferenceExecutionControl) !Session {
+        var scoped = self.*;
+        scoped.model_load_control = control;
+        return scoped.loadModel(model_path);
+    }
+
+    pub fn loadModelSourceWithControl(self: *SessionManager, source: ModelSource, shared_backend_ctx: ?*imported_onnx_session.SharedBackendContext, control: ?execution_control.InferenceExecutionControl) !Session {
+        var scoped = self.*;
+        scoped.model_load_control = control;
+        return scoped.loadModelSource(source, shared_backend_ctx);
+    }
+
     pub fn loadModelWithImportedOnnxContext(
         self: *SessionManager,
         model_path: []const u8,
@@ -393,12 +408,15 @@ pub const SessionManager = struct {
         defer if (source.manifest == null) {
             if (manifest) |*m| m.deinit();
         };
+        const memorilla_profile = if (manifest) |m| m.memorilla_profile else null;
+        if (memorilla_profile != null and (self.gliner_cuda_precision != null or self.a4b_inference_request != null or self.graph_runtime_strategy != null))
+            return error.IncompatibleCudaLoadPolicies;
         var effective_buf: [backend_order_capacity]BackendType = undefined;
         // Constructors and discovery run in the database's proxy process too.
         // Enter a device driver only at the execution boundary, after checking
         // whether this host can isolate uninterruptible native calls.
         var device_order_buf: [backend_order_capacity]BackendType = undefined;
-        const preferred = try self.executionBackendOrder(&device_order_buf, self.preferred_backends, null);
+        const preferred = try self.executionBackendOrder(&device_order_buf, self.preferred_backends, self.model_load_control);
         const fallback_backends = effectiveBackendOrder(
             self.allocator,
             &effective_buf,
@@ -436,6 +454,7 @@ pub const SessionManager = struct {
 
         if (self.gliner_cuda_precision != null and self.a4b_inference_request != null) return error.IncompatibleCudaLoadPolicies;
         for (effective_backends) |backend| {
+            if (memorilla_profile != null and backend != .cuda and backend != .metal) continue;
             if (self.gliner_cuda_precision != null and backend != .cuda) continue;
             if (fail_closed_cuda_a4b and !backend.supportsA4bSession()) {
                 std.log.err(
@@ -500,7 +519,10 @@ pub const SessionManager = struct {
                         continue;
                     }
                 else if (build_options.enable_metal)
-                    self.createDirectSession(source, .metal) catch |err| {
+                    (if (memorilla_profile != null and self.a4b_inference_request == null)
+                        session_factory.createMetalSessionWithManagedMemorillaProfile(self.allocator, model_path, self.kernel_jit, self.kernel_jit_load_context, self.model_load_control, if (manifest) |*m| m else null)
+                    else
+                        self.createDirectSession(source, .metal)) catch |err| {
                         std.log.err("Metal session create failed for {s}: {s}", .{ model_path, @errorName(err) });
                         if (self.kernel_jit.qualified_profile_path != null or self.kernel_jit.profile_capture_only) return err;
                         if (kernel_jit_mod.isRequiredFailure(self.kernel_jit.mode, err)) return err;
@@ -516,7 +538,10 @@ pub const SessionManager = struct {
                         continue;
                     }
                 else if (build_options.enable_cuda)
-                    self.createDirectSession(source, .cuda) catch |err| {
+                    (if (memorilla_profile != null)
+                        session_factory.createCudaSessionWithManagedMemorillaProfile(self.allocator, model_path, self.kernel_jit, self.kernel_jit_load_context, self.model_load_control, if (manifest) |*m| m else null)
+                    else
+                        self.createDirectSession(source, .cuda)) catch |err| {
                         std.log.err("CUDA session create failed for {s}: {s}", .{ model_path, @errorName(err) });
                         if (kernel_jit_mod.isRequiredFailure(self.kernel_jit.mode, err)) return err;
                         first_err = first_err orelse err;
@@ -958,6 +983,23 @@ test "automatic execution order checks cancellation before probing a device" {
     const before = cuda_probe.load(.acquire);
     try std.testing.expectError(error.Cancelled, manager.executionBackendOrder(&scratch, preferred, control));
     try std.testing.expectEqual(before, cuda_probe.load(.acquire));
+}
+
+test "Memorilla borrowed model source preserves scoped cancellation before device probing" {
+    const Cancelled = struct {
+        fn cancelled(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var manager = SessionManager.init(std.testing.allocator);
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .memorilla_profile = .qwen3_encoder_f32_v1 };
+    const source = ModelSource{ .path = "/nonexistent-memorilla-model", .kind = .directory, .manifest = &manifest };
+    const control: execution_control.InferenceExecutionControl = .{ .cancellation = .{ .is_cancelled_fn = Cancelled.cancelled } };
+    const before = cuda_probe.load(.acquire);
+    try std.testing.expectError(error.Cancelled, manager.loadModelSourceWithControl(source, null, control));
+    try std.testing.expectEqual(before, cuda_probe.load(.acquire));
+    try std.testing.expect(manager.model_load_control == null);
+    try std.testing.expectEqual(@as(?@import("../models/memorilla_qualification.zig").Profile, .qwen3_encoder_f32_v1), manifest.memorilla_profile);
 }
 
 test "auto backend order prefers Metal then native without compiled CUDA" {

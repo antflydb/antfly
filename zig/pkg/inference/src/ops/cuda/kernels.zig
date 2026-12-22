@@ -825,6 +825,10 @@ pub fn generatedGqaDecodeScheduleTag(kv_seq_len: usize) u8 {
     return @backingInt(generatedGqaDecodeScheduleForKvSeqLen(kv_seq_len));
 }
 
+/// Both allocations are unconditional in KernelModule.load. Keep admission
+/// and request cleanup in sync with the generated attention layouts.
+pub const fixed_workspace_bytes = generatedGqaDecodeWorkspaceBytes() + valueSplitkWorkspaceLayout().total_bytes;
+
 fn generatedGqaDecodeWorkspaceBytes() usize {
     const split_workspace = cuda_kernel_renderer.generatedAttentionWorkspaceLayout();
     const score_workspace = cuda_kernel_renderer.generatedAttentionWorkspaceLayoutFor(
@@ -1276,6 +1280,14 @@ pub const GqaAttentionRequest = struct {
         return q_count;
     }
 };
+
+const dense_gqa = @import("../../tile/families/dense_gqa_d128.zig");
+const lora_up_add = @import("../../tile/families/lora_up_add_f32.zig").schedule;
+const standalone = @import("../../tile/cuda_standalone.zig");
+const embedded = @import("embedded_module.zig");
+const MemorillaProgram = embedded.EmbeddedModule(struct {
+    pub const image = embedded.profile(standalone.memorilla).image;
+}, standalone.memorilla_entries);
 
 const paged_prefill = @import("../../tile/cuda_standalone.zig").paged_causal_prefill;
 const paged_causal_tiles = @import("paged_causal_tiles.zig");
@@ -2959,6 +2971,11 @@ pub const KernelModule = struct {
     /// Model-scoped opt-in for Qwen3-VL automatic prefill routes. Explicit
     /// operator-selected profiles remain available to every architecture.
     qwen3vl_automatic_prefill: bool = false,
+    /// Research-only (`memorilla_qualification.researchFastPrefill`): the
+    /// automatic profile uses the selected cooperative prefill kernel.
+    memorilla_research_fast_prefill: bool = false,
+    memorilla_program: MemorillaProgram = .{},
+    memorilla_tiled_prefill_unavailable: bool = false,
     lighton_automatic_prefill: bool = false,
     gqa_splitk_online_decode_telemetry_word: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     kv_write_suffix_decode_scalars_f32: driver_mod.CUfunction = null,
@@ -4428,6 +4445,8 @@ pub const KernelModule = struct {
     }
 
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
+        self.memorilla_program.deinit(ctx);
+        self.memorilla_tiled_prefill_unavailable = false;
         if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
             self.paged_prefill_program.deinit(ctx);
         self.paged_prefill_state = .disabled;
@@ -4462,6 +4481,7 @@ pub const KernelModule = struct {
             self.gqa_prefill_profile = .automatic;
             self.grouped_f16_flash_prefill = false;
             self.qwen3vl_automatic_prefill = false;
+            self.memorilla_research_fast_prefill = false;
             self.lighton_automatic_prefill = false;
             self.gqa_score_prework_mode = .automatic;
             self.gqa_score_prework_consumer_mode = .serial;
@@ -4511,6 +4531,27 @@ pub const KernelModule = struct {
             self.attention_f32 != null and
             self.attention_f32_block != null and
             self.layer_norm_f32 != null;
+    }
+
+    /// Dense Qwen3 text decoding needs ordinary RoPE and Q/K head RMSNorm,
+    /// not Qwen3-VL vision/M-RoPE or Gemma-only sampling primitives. Keep the
+    /// initial route on bundled BF16-weight/F32-activation kernels.
+    pub fn hasQwen3GenerationPrimitives(self: *const KernelModule) bool {
+        return self.hasBf16WeightPrimitives() and
+            self.linear_f32 != null and
+            self.copy_f32 != null and
+            self.rms_norm_f32 != null and
+            self.rms_norm_heads_rope_f32 != null and
+            self.rope_f32 != null and
+            self.elementwise_f32 != null and
+            self.silu_multiply_f32 != null and
+            self.gqa_attention_f32 != null and
+            self.gqa_attention_decode_f32 != null and
+            self.gqa_attention_decode_scalars_f32 != null and
+            self.kv_write_suffix_decode_scalars_f32 != null and
+            self.gqa_attention_decode_turboquant_f32 != null and
+            self.kv_write_suffix_turboquant_f32 != null and
+            self.argmax_last_row_f32 != null;
     }
 
     pub fn hasBf16WeightPrimitives(self: *const KernelModule) bool {
@@ -10682,6 +10723,106 @@ pub const KernelModule = struct {
         }
     }
 
+    /// Load all three entries together on the qualified device. If the
+    /// driver declines the image, causal prefill and LoRA keep their fallback.
+    fn memorillaTiledPrefill(self: *KernelModule, ctx: *context_mod.CudaContext) ?driver_mod.CUfunction {
+        if (self.memorilla_program.function(.tiled)) |function| return function;
+        if (self.memorilla_tiled_prefill_unavailable or ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return null;
+        self.memorilla_program.init(ctx) catch |err| {
+            self.memorilla_tiled_prefill_unavailable = true;
+            std.log.warn("Memorilla CUDA module unavailable ({s})", .{@errorName(err)});
+            return null;
+        };
+        return self.memorilla_program.function(.tiled);
+    }
+
+    /// The BF16 tensor-core causal prefill kernel, unless
+    /// `ANTFLY_MEMORILLA_RESEARCH_F32_ATTENTION=1` keeps the F32 tiled one.
+    fn memorillaFlashPrefill(self: *KernelModule, ctx: *context_mod.CudaContext) ?driver_mod.CUfunction {
+        if (self.memorillaTiledPrefill(ctx) == null) return null;
+        if (platform.env.getenvBool("ANTFLY_MEMORILLA_RESEARCH_F32_ATTENTION")) return null;
+        return self.memorilla_program.function(.flash);
+    }
+
+    /// SM 12.1 adapter update `out = base + scale * down @ up^T`, F32,
+    /// `base/out [rows, out_dim]`, `down [rows, rank]`, `up [out_dim, rank]`,
+    /// rank <= 64. False when the module is unavailable.
+    pub fn launchLoraUpAddF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        out: buffer_mod.DeviceBuffer,
+        base: buffer_mod.DeviceBuffer,
+        down: buffer_mod.DeviceBuffer,
+        up: buffer_mod.DeviceBuffer,
+        scale: f32,
+        rows: usize,
+        out_dim: usize,
+        rank: usize,
+    ) driver_mod.Error!bool {
+        if (rank == 0 or rank > lora_up_add.max_rank or rows == 0 or out_dim == 0) return false;
+        _ = self.memorillaTiledPrefill(ctx) orelse return false;
+        const function = self.memorilla_program.function(.lora) orelse return false;
+        const count = try checkedTensorElements(rows, out_dim);
+        try checkBytes(out, count);
+        try checkBytes(base, count);
+        try checkBytes(down, try checkedTensorElements(rows, rank));
+        try checkBytes(up, try checkedTensorElements(out_dim, rank));
+        var out_ptr = out.ptr;
+        var base_ptr = base.ptr;
+        var down_ptr = down.ptr;
+        var up_ptr = up.ptr;
+        var scale_value = scale;
+        var rows_u32 = try toU32(rows);
+        var out_u32 = try toU32(out_dim);
+        var rank_u32 = try toU32(rank);
+        var params = launch_abi.addresses(.{ &out_ptr, &base_ptr, &down_ptr, &up_ptr, &scale_value, &rows_u32, &out_u32, &rank_u32 });
+        try launch3d(function, ctx, (rows - 1) / lora_up_add.rows + 1, (out_dim - 1) / lora_up_add.threads + 1, 1, lora_up_add.threads, &params);
+        return true;
+    }
+
+    fn launchDenseGqaD128(ctx: *context_mod.CudaContext, function: driver_mod.CUfunction, args: *GqaAttentionRequest.Wire, flash: bool) driver_mod.Error!void {
+        var params = launch_abi.addresses(.{ &args.dst, &args.q, &args.k, &args.v, &args.batch, &args.q_seq_len, &args.kv_seq_len, &args.num_heads, &args.num_kv_heads, &args.query_position_offset, &args.kv_position_offset });
+        const rows: usize = if (flash) dense_gqa.flash.rows else dense_gqa.tiled.rows;
+        const threads: usize = if (flash) dense_gqa.flash.threads else dense_gqa.tiled.threads;
+        try launch3d(function, ctx, (args.q_seq_len - 1) / rows + 1, args.num_heads, args.batch, threads, &params);
+    }
+
+    /// Full (non-causal) multi-head F32 self-attention for the Memorilla span
+    /// head, on the tiled prefill kernel: q/k/v/dst `[batch, seq, heads,
+    /// 128]`, scale 1/sqrt(128), no mask. The kernel is causal over absolute
+    /// positions; placing every query after the last key
+    /// (`query_position_offset = seq_len`, keys at 0) makes every key visible
+    /// to every query. SM 12.1 only.
+    pub fn launchFullAttentionD128F32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        q: buffer_mod.DeviceBuffer,
+        k: buffer_mod.DeviceBuffer,
+        v: buffer_mod.DeviceBuffer,
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+    ) driver_mod.Error!void {
+        const function = self.memorillaTiledPrefill(ctx) orelse return error.CudaKernelUnavailable;
+        const request = GqaAttentionRequest{
+            .dst = dst,
+            .q = q,
+            .k = k,
+            .v = v,
+            .batch = batch,
+            .q_seq_len = seq_len,
+            .kv_seq_len = seq_len,
+            .num_heads = num_heads,
+            .num_kv_heads = num_heads,
+            .head_dim = dense_gqa.head_dim,
+            .query_position_offset = seq_len,
+        };
+        if (try request.preflight(.dense) == 0) return;
+        var args = try request.wire(false);
+        try launchDenseGqaD128(ctx, function, &args, false);
+    }
+
     pub fn launchGqaAttentionF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -10720,8 +10861,18 @@ pub const KernelModule = struct {
         // Generated decode consumes device-resident scalar parameters and is
         // intentionally reachable only from launchGqaAttentionDecodeScalarsF32.
         // This host-scalar entry point must keep its normal decode topology.
+        if (self.memorilla_research_fast_prefill and r.head_dim == dense_gqa.head_dim and r.q_seq_len > 1 and r.mask_len == 0 and r.bias_mode == 0 and
+            r.sliding_window == 0 and r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0)
+        {
+            const flash = self.memorillaFlashPrefill(ctx);
+            if (flash orelse self.memorillaTiledPrefill(ctx)) |function| {
+                try launchDenseGqaD128(ctx, function, &arguments, flash != null);
+                self.noteGqaPrefillRouteActive(.prefill_tiled, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
+                return .prefill_tiled;
+            }
+        }
         if (self.gqa_attention_prefill_fast_f32) |prefill_function| {
-            if ((self.gqa_prefill_profile != .automatic or self.qwen3vl_automatic_prefill) and
+            if ((self.gqa_prefill_profile != .automatic or self.qwen3vl_automatic_prefill or self.memorilla_research_fast_prefill) and
                 fastGqaPrefillEligible(self.gqa_prefill_profile, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode))
             {
                 const block: c_uint = if (r.head_dim <= 256) 256 else 512;
@@ -18565,6 +18716,127 @@ test "bundled BF16 Q4_0 WMMA availability excludes compute-75 PTX fallbacks" {
         try std.testing.expect(bundledQ4_0TcHmmaBf16Supported(8, 9));
         try std.testing.expect(bundledQ4_0TcHmmaBf16Supported(12, 1));
         try std.testing.expect(!bundledQ4_0TcHmmaBf16Supported(13, 0));
+    }
+}
+
+test "Memorilla generated CUDA kernels cover partial tiles and full versus causal visibility" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = try context_mod.CudaContext.initDefault();
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.SkipZigTest;
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+
+    const rows = dense_gqa.flash.rows + 1;
+    const dim = dense_gqa.head_dim;
+    var host: [rows * dim]f32 = undefined;
+    const Buffer = buffer_mod.DeviceBuffer;
+    var zeros = try Buffer.alloc(&ctx, @sizeOf(@TypeOf(host)));
+    defer zeros.free(&ctx);
+    var values = try Buffer.alloc(&ctx, zeros.len);
+    defer values.free(&ctx);
+    var output = try Buffer.alloc(&ctx, zeros.len);
+    defer output.free(&ctx);
+    @memset(&host, 0);
+    try zeros.copyFromHost(&ctx, std.mem.asBytes(&host));
+    try ctx.synchronize();
+    for (&host, 0..) |*x, i| x.* = @floatFromInt(i / dim);
+    try values.copyFromHost(&ctx, std.mem.asBytes(&host));
+
+    // Zero scores give the mean row index of the visible prefix.
+    try module.launchFullAttentionD128F32(&ctx, output, zeros, zeros, values, 1, rows, 1);
+    try output.copyToHost(&ctx, std.mem.asBytes(&host));
+    try ctx.synchronize();
+    for (host) |x| try std.testing.expectApproxEqAbs(@as(f32, (rows - 1) / 2), x, 1e-5);
+    module.memorilla_research_fast_prefill = true;
+    const route = try module.launchGqaAttentionF32(&ctx, &.{
+        .dst = output,
+        .q = zeros,
+        .k = zeros,
+        .v = values,
+        .batch = 1,
+        .q_seq_len = rows,
+        .kv_seq_len = rows,
+        .num_heads = 1,
+        .num_kv_heads = 1,
+        .head_dim = dim,
+    });
+    try std.testing.expectEqual(GqaAttentionLaunchKind.prefill_tiled, route);
+    try output.copyToHost(&ctx, std.mem.asBytes(&host));
+    try ctx.synchronize();
+    for (host, 0..) |x, i| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i / dim)) / 2, x, 1e-5);
+
+    // The first 32 queries precede the first key. Pre-fill the destination
+    // so a whole block returning without writing zero cannot pass by accident.
+    const shifted = GqaAttentionRequest{
+        .dst = output,
+        .q = zeros,
+        .k = zeros,
+        .v = values,
+        .batch = 1,
+        .q_seq_len = rows,
+        .kv_seq_len = rows,
+        .num_heads = 1,
+        .num_kv_heads = 1,
+        .head_dim = dim,
+        .kv_position_offset = dense_gqa.tiled.rows,
+    };
+    var shifted_args = try shifted.wire(false);
+    inline for (.{ .tiled, .flash }) |entry| {
+        @memset(&host, 123);
+        try output.copyFromHost(&ctx, std.mem.asBytes(&host));
+        const function = module.memorilla_program.function(entry) orelse return error.CudaKernelUnavailable;
+        try KernelModule.launchDenseGqaD128(&ctx, function, &shifted_args, entry == .flash);
+        try output.copyToHost(&ctx, std.mem.asBytes(&host));
+        try ctx.synchronize();
+        for (host, 0..) |x, i| {
+            const last_key = (i / dim) -| shifted.kv_position_offset;
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(last_key)) / 2, x, 1e-5);
+        }
+    }
+
+    const width = lora_up_add.threads + 3;
+    const n = lora_up_add.rows + 1;
+    @memset(&host, 2);
+    try values.copyFromHost(&ctx, std.mem.asBytes(&host));
+    try std.testing.expect(try module.launchLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, 7));
+    try output.copyToHost(&ctx, std.mem.asBytes(&host));
+    try ctx.synchronize();
+    for (host[0 .. n * width]) |x| try std.testing.expectEqual(@as(f32, 14), x);
+    try std.testing.expect(!try module.launchLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, lora_up_add.max_rank + 1));
+}
+
+test "Qwen3 generation CUDA primitive gate requires device decode and QK normalization" {
+    const available: driver_mod.CUfunction = @ptrFromInt(1);
+    var module = KernelModule{
+        .linear_bf16_weight_f32_tiled = available,
+        .embedding_lookup_bf16_weight_f32 = available,
+        .embedding_lookup_i32_bf16_weight_f32 = available,
+        .linear_bf16_weight_f32_qkv_nobias_tiled = available,
+        .linear_f32 = available,
+        .copy_f32 = available,
+        .rms_norm_f32 = available,
+        .rms_norm_heads_rope_f32 = available,
+        .rope_f32 = available,
+        .elementwise_f32 = available,
+        .silu_multiply_f32 = available,
+        .gqa_attention_f32 = available,
+        .gqa_attention_decode_f32 = available,
+        .gqa_attention_decode_scalars_f32 = available,
+        .kv_write_suffix_decode_scalars_f32 = available,
+        .gqa_attention_decode_turboquant_f32 = available,
+        .kv_write_suffix_turboquant_f32 = available,
+        .argmax_last_row_f32 = available,
+    };
+    try std.testing.expect(module.hasQwen3GenerationPrimitives());
+    // Text-only BF16 execution must not need unrelated quantized or vision
+    // kernels. Losing a decode/write/norm kernel must fail admission.
+    try std.testing.expect(!module.hasQwen3EmbeddingPrimitives());
+    try std.testing.expect(!module.hasQwen3VlGenerationPrimitives());
+    inline for (.{ "rms_norm_heads_rope_f32", "gqa_attention_decode_scalars_f32", "kv_write_suffix_decode_scalars_f32", "kv_write_suffix_turboquant_f32", "linear_bf16_weight_f32_tiled" }) |name| {
+        @field(module, name) = null;
+        try std.testing.expect(!module.hasQwen3GenerationPrimitives());
+        @field(module, name) = available;
     }
 }
 
