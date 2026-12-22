@@ -524,7 +524,9 @@ pub fn dataRaftConfig(group: u64, node: u64, peers: []const u64) raft_engine.cor
 // Opt in only on a local qualification build. File-image replicas and
 // synchronous state machines keep their existing execution contract.
 fn qualifyOrderedApply() bool {
-    return DataServer.trace_statement_rounds and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_ORDERED_APPLY");
+    const root = @import("root");
+    return @hasDecl(root, "statement_ordered_apply") and root.statement_ordered_apply and
+        @import("antfly_platform").env.getenvBool("ANTFLY_TEST_ORDERED_APPLY");
 }
 
 pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {

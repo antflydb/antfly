@@ -939,6 +939,56 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
     assert check({}) == ["h_wrong_mass", "h_mixed_bins"]
 
 
+def hourly_fields():
+    hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
+    prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
+    return hours, prefixes
+
+
+def hourly_documents(hours, prefixes, ids, shift, tagged=False):
+    return {
+        prefixes[i % 12] + str(i): {
+            "at": hours[2 * shift if tagged else (i + shift) % 24],
+            "other": hours[2 * shift + 1 if tagged else 0],
+        }
+        for i in ids
+    }
+
+
+def hourly_query(hours, keys, offset, restrict, compound):
+    payload = {
+        "limit": 0,
+        "count": True,
+        "profile": True,
+        "aggregations": {
+            k: {
+                "type": "date_histogram",
+                "field": "at" if k == "h" else "other",
+                "calendar_interval": "hour",
+                "min_doc_count": 1,
+            }
+            for k in keys
+        },
+    }
+    if offset:
+        payload["offset"] = offset
+    if restrict:
+        span = {
+            "field": "at",
+            "start": hours[0],
+            "end": "2026-12-02T00:00:00Z",
+            "inclusive_start": True,
+            "inclusive_end": False,
+        }
+        payload["query"] = {"bool": {"filter": [span]}}
+    if compound:
+        # All fixture rows carry this value. Force the equivalent exact
+        # path with two additional row predicates on the same table.
+        payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
+        payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
+    return payload
+
+
 def hourly_config(shards, mode):
     field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
     recipe = {
@@ -1195,8 +1245,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 break
             if mode != "activation" or state != "legacy":
                 time.sleep(min(0.25, deadline - now))
-    hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
-    prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
+    hours, prefixes = hourly_fields()
     if mode == "empty_ranges":
         # A fresh shard has neither writes nor cached visibility metadata.
         # Keep every key on one range. The others still owe a read proof.
@@ -1215,13 +1264,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     committed = 0
 
     def documents(ids, shift):
-        return {
-            prefixes[i % 12] + str(i): {
-                "at": hours[2 * shift if tagged else (i + shift) % 24],
-                "other": hours[2 * shift + 1 if tagged else 0],
-            }
-            for i in ids
-        }
+        return hourly_documents(hours, prefixes, ids, shift, tagged)
 
     # Keep the benchmark comparable. Only the separate coverage run lets
     # primary commits outrun projection replay, after a fully indexed seed.
@@ -1288,36 +1331,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     ):
         if tagged and compound:
             keys = "hx"
-        payload = {
-            "limit": 0,
-            "count": True,
-            "profile": True,
-            "aggregations": {
-                k: {
-                    "type": "date_histogram",
-                    "field": "at" if k == "h" else "other",
-                    "calendar_interval": "hour",
-                    "min_doc_count": 1,
-                }
-                for k in keys
-            },
-        }
-        if offset:
-            payload["offset"] = offset
-        if restrict:
-            span = {
-                "field": "at",
-                "start": hours[0],
-                "end": "2026-12-02T00:00:00Z",
-                "inclusive_start": True,
-                "inclusive_end": False,
-            }
-            payload["query"] = {"bool": {"filter": [span]}}
-        if compound and not tagged:
-            # All fixture rows carry this value. Force the equivalent exact
-            # path with two additional row predicates on the same table.
-            payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
-            payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
+        payload = hourly_query(hours, keys, offset, restrict, compound and not tagged)
         if minimum is not None:
             payload["consistency"] = {
                 "mode": "at_least",

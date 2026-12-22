@@ -17,6 +17,12 @@ Keep the existing statement transaction as the single owner of readers.
 | No avoidable search failures | 1349 passed. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
 | Bounded readers with writer progress | 1349 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
+- [ ] **Controlled performance comparison before default activation.**
+  Require unmodified upstream, the same candidate with its timeline off,
+  and the candidate with automatic migration. Use one host, one compiler,
+  identical workload and fresh data per run. Reject incomplete runs and
+  report correctness separately from latency. Investigate any material
+  p99 or throughput regression before activation. See the procedure below.
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
   owner-local debt and yield without scoring overlaps or constructing files.
@@ -110,6 +116,42 @@ and the actual leader path. Keep the gate open until both pass.
   deadlines and the ordered receipt unchanged. On timeout capture
   remaining budget at entry to local apply, elapsed time and a
   nonblocking queue sample. Compare on a quiet host before activation.
+
+### Controlled #2164 comparison
+
+Use a clean detached checkout of the merged upstream revision. From the
+candidate root run the following with the E2E Python environment.
+
+```sh
+python scripts/ci/zig-statement-compare.py /path/to/upstream /tmp/statement-small --size small
+python scripts/ci/zig-statement-compare.py /path/to/upstream /tmp/statement-medium --size medium
+python scripts/ci/zig-statement-compare.py /path/to/upstream /tmp/statement-release --size release
+```
+
+Use a fresh output directory per invocation. The default reference is
+`origin/main`. Use `--base-ref` to reproduce a recorded upstream commit.
+Compile serially with `-Dstrip=true -j1` before measuring. Both candidate
+builds allow ordered workers and disable terminal tracing. The only
+candidate build difference is `-Dstatement-timeline=off` versus
+`-Dstatement-timeline=migrate`. The upstream checkout receives no patches
+or candidate build flags. Compare upstream to off for changes outside
+activation, then off to migrate for the incremental timeline cost.
+
+The common workload uses the same authenticated local Raft fixture,
+table, seed, request bodies, full-index writes, alternating 24/120-row
+rotations, three ordinary readers and one forced scan. The release size
+is 120,000 rows, 16 shards and 1,200 rotations in forward and reverse
+build order. Require all six measurements. Inspect `manifest.json` for
+commit and binary identity, route counts, HTTP and histogram failures,
+correct reads/s, write and per-path read p99, sampled RSS, allocated disk
+and load. A missing baseline, invalid activation, mixed bin or incomplete
+report cannot qualify a release. Run without competing builds on a quiet
+host. The initial screening limits are pre-run one-minute load at most
+half the logical CPUs and variation at most a quarter of that CPU count.
+Review load during the runs separately. Compare both orders, flag changes
+in query plan or competing activity, and repeat on a dedicated host if
+conditions differ. The native proof and retirement checks in the release
+ladder remain independently required.
 
 ### Coordinator decision qualification
 

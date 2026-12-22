@@ -239,6 +239,9 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     // Observe the automatic migration path without changing table selection
     // or enabling qualification fault injection in that binary.
     const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
+    // Qualify worker isolation without enabling terminal or fault traces.
+    const ordered_apply = b.option(bool, "statement-ordered-apply", "Allow isolated ordered apply qualification independent of tracing") orelse false;
+    production_build_options.addOption(bool, "statement_ordered_apply", ordered_apply or trace_terminal or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();

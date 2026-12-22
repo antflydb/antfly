@@ -1,0 +1,159 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Build each arm once, then run identical #2164 traffic on disposable Raft clusters."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+ARMS = ("upstream", "off", "migrate")
+
+
+def git(path, *args):
+    return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path, help="clean checkout of origin/main")
+    parser.add_argument(
+        "output", type=Path, help="new directory for binaries and reports"
+    )
+    parser.add_argument(
+        "--size", choices=("small", "medium", "release"), default="small"
+    )
+    parser.add_argument("--base-ref", default="origin/main")
+    args = parser.parse_args()
+    baseline, output = args.baseline.resolve(), args.output.resolve()
+    base = git(ROOT, "rev-parse", args.base_ref)
+    candidate = git(ROOT, "rev-parse", "HEAD")
+    if git(baseline, "rev-parse", "HEAD") != base or git(
+        baseline, "status", "--porcelain"
+    ):
+        parser.error("Baseline must be clean and match the specified reference")
+    if (
+        git(ROOT, "status", "--porcelain")
+        or git(ROOT, "merge-base", base, candidate) != base
+    ):
+        parser.error("Use a clean candidate containing the baseline commit")
+    output.mkdir(parents=True, exist_ok=False)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
+    manifest = dict(
+        upstream=base,
+        candidate=candidate,
+        size=args.size,
+        host=platform.platform(),
+        cpu=os.cpu_count(),
+        zig=subprocess.check_output(["zig", "version"], text=True).strip(),
+        binaries={},
+        runs=[],
+    )
+
+    def save():
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    save()
+    failed = False
+    for arm in ARMS:
+        dest = output / arm
+        dest.mkdir()
+        source = baseline if arm == "upstream" else ROOT
+        cmd = ["zig", "build", "antfly", "-Dstrip=true", "-j1"]
+        if arm != "upstream":
+            cmd.extend(
+                [f"-Dstatement-timeline={arm}", "-Dstatement-ordered-apply=true"]
+            )
+        print(arm, *cmd, flush=True)
+        with (dest / "build.log").open("w") as log:
+            proc = subprocess.run(
+                cmd, cwd=source / "zig", env=env, stdout=log, stderr=subprocess.STDOUT
+            )
+        if proc.returncode:
+            print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
+            failed = True
+            continue
+
+        binary = dest / "antfly"
+        shutil.copy2(source / "zig/zig-out/bin/antfly", binary)
+        with binary.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest["binaries"][arm] = dict(sha256=digest, build=cmd)
+        save()
+    # Mirror the order to expose cache warming and host drift. Never overlap
+    # compilers and measured requests or share a database between arms.
+    order = ARMS + ARMS[::-1] if args.size == "release" else ARMS
+    for index, arm in enumerate(order):
+        if arm not in manifest["binaries"]:
+            continue
+        dest = output / arm
+        report = dest / f"{index}.json"
+        run = dict(arm=arm, index=index, pre_load=os.getloadavg())
+        if args.size == "release" and run["pre_load"][0] > os.cpu_count() / 2:
+            print("Host busy before", arm, run["pre_load"], flush=True)
+            failed = True
+        print("Measuring", arm, index, flush=True)
+        with (dest / f"{index}.log").open("w") as log:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-qs",
+                    "e2e/antfly/test_hourly_comparison.py::test_hourly_comparison",
+                ],
+                cwd=ROOT / "zig",
+                env=dict(
+                    env,
+                    ANTFLY_BIN=str(dest / "antfly"),
+                    ANTFLY_E2E_STATEFUL_RAFT="1",
+                    ANTFLY_TEST_ORDERED_APPLY="1",
+                    ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
+                    ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
+                    ANTFLY_COMPARISON_ARM=arm,
+                    ANTFLY_COMPARISON_SIZE=args.size,
+                    ANTFLY_COMPARISON_REPORT=str(report),
+                ),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        run.update(exit_code=proc.returncode, post_load=os.getloadavg())
+        if report.exists():
+            metrics = json.loads(report.read_text())
+            run["metrics"] = metrics
+            print({k: v for k, v in metrics.items() if k != "load1"}, flush=True)
+        if proc.returncode or not report.exists():
+            failed = True
+        manifest["runs"].append(run)
+        save()
+    if args.size == "release" and manifest["runs"]:
+        loads = [run["pre_load"][0] for run in manifest["runs"]]
+        if max(loads) - min(loads) > os.cpu_count() / 4:
+            print("Pre-run load varied too much to attribute performance")
+            failed = True
+    manifest["complete"] = not failed
+    save()
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

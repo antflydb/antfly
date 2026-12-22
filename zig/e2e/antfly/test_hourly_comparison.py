@@ -1,0 +1,216 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Paired #2164 measurements. The release suite separately verifies native proofs."""
+
+import json
+import os
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
+
+import pytest
+import requests
+from conftest import finish_create_table
+from test_hourly_statement import (
+    activated_read,
+    confirm_batch,
+    enroll_local_owner,
+    histogram_errors,
+    hourly_config,
+    hourly_documents,
+    hourly_fields,
+    hourly_query,
+    hourly_resources,
+    percentile_99_ms,
+)
+
+
+def check_read(response, expected, active, exact, routes=None):
+    if response.status_code != 200:
+        return f"http_{response.status_code}"
+    payload = response.json()
+    result = payload.get("responses", [payload])[0]
+    if result["status"] != 200:
+        return f"query_{result['status']}"
+    total = result["hits"]["total"]
+    if total["relation"] != "exact" or total["value"] != sum(expected.values()):
+        return "inexact_total"
+    errors = list(
+        histogram_errors("h", result["aggregations"]["h"]["buckets"], expected)
+    )
+    if errors:
+        return errors[0]
+    profile = result.get("profile", {})
+    if active != (profile.get("statement_read_time") is not None):
+        return "wrong_activation"
+    route = profile.get("aggregation_execution")
+    if active and not str(result.get("revision_token", "")).startswith("rev3_"):
+        return "missing_timeline_token"
+    if exact and not str(route).startswith("scan"):
+        return "unexpected_exact_route"
+    if routes is not None:
+        routes[route or "unreported"] += 1
+    return "ok"
+
+
+def test_control_rejects_torn_bins_and_wrong_mode():
+    from types import SimpleNamespace
+
+    buckets = [{"key": "a", "doc_count": 1}, {"key": "b", "doc_count": 1}]
+    result = dict(
+        status=200,
+        hits={"total": {"value": 2, "relation": "exact"}},
+        aggregations={"h": {"buckets": buckets}},
+        profile={"aggregation_execution": "materialized_temporal"},
+    )
+    response = SimpleNamespace(status_code=200, json=lambda: result)
+    expected = {"a": 1, "b": 1}
+    assert check_read(response, expected, False, False) == "ok"
+    assert check_read(response, expected, True, False) == "wrong_activation"
+    assert check_read(response, expected, False, True) == "unexpected_exact_route"
+    buckets[1]["key"] = "c"
+    assert check_read(response, expected, False, False) == "h_mixed_bins"
+    response.status_code = 503
+    assert check_read(response, expected, False, False) == "http_503"
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_COMPARISON_ARM"), reason="dedicated local comparison"
+)
+def test_hourly_comparison(stateful_api):
+    api = stateful_api
+    arm = os.environ["ANTFLY_COMPARISON_ARM"]
+    assert arm in ("upstream", "off", "migrate")
+    assert not os.getenv("ANTFLY_STATEFUL_URL")
+    assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
+    assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
+    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert name == "hourly_activation"
+    rows, shards, rounds = {
+        "small": (960, 4, 20),
+        "medium": (12000, 16, 100),
+        "release": (120000, 16, 1200),
+    }[os.environ["ANTFLY_COMPARISON_SIZE"]]
+    hours, prefixes = hourly_fields()
+    expected = Counter({h: rows // 24 for h in hours})
+    active = arm == "migrate"
+    api.s.headers["Connection"] = "keep-alive"
+    enroll_local_owner(api)
+    config, _ = hourly_config(shards, "distributed")
+    table = f"/tables/{name}"
+    finish_create_table(api, name, api._request("POST", table, config))
+    url = api.url + table + "/query"
+    deadline = time.monotonic() + 90
+    while True:
+        response = api.s.post(
+            url, json=hourly_query(hours, "h", 0, False, False), timeout=10
+        )
+        state = activated_read(response, shards)
+        if state == ("active" if active else "legacy"):
+            break
+        assert active and state == "legacy" and time.monotonic() < deadline, state
+        time.sleep(0.25)
+
+    def write(ids, shift):
+        confirm_batch(
+            api, name, hourly_documents(hours, prefixes, ids, shift), indexed=True
+        )
+
+    for start in range(0, rows, 5000):
+        write(range(start, min(start + 5000, rows)), 0)
+
+    ready = Barrier(5, timeout=60)
+    stop = Event()
+    queries = [hourly_query(hours, "h", 0, True, exact) for exact in (False, True)]
+
+    def reader(index):
+        exact = index == 3
+        times, outcomes, routes = Counter(), Counter(), Counter()
+        with requests.Session() as client:
+            client.auth = api.s.auth
+            client.headers.update(api.s.headers)
+            client.cookies.update(api.s.cookies)
+            ready.wait()
+            while not stop.is_set():
+                started = time.monotonic_ns()
+                try:
+                    response = client.post(url, json=queries[exact], timeout=180)
+                    status = check_read(response, expected, active, exact, routes)
+                except requests.RequestException as exc:
+                    status = type(exc).__name__
+                times[(time.monotonic_ns() - started + 999999) // 1000000] += 1
+                outcomes[status] += 1
+        return times, outcomes, routes
+
+    def sample(batch):
+        usage = hourly_resources(api._server, batch)
+        loads.append(os.getloadavg()[0])
+        rss.append(usage["metadata_rss"] + usage["data_rss"])
+        disk.append(usage["metadata_disk"] + usage["data_disk"])
+
+    loads, rss, disk = [], [], []
+    sample(0)
+    batches = Counter()
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(reader, i) for i in range(4)]
+        try:
+            ready.wait()
+            start = time.monotonic()
+            for i in range(rounds):
+                before = time.monotonic_ns()
+                write(range(120 if i % 2 else 24), i + 1)
+                batches[(time.monotonic_ns() - before + 999999) // 1000000] += 1
+                if (i + 1) % 10 == 0:
+                    sample(i + 1)
+        finally:
+            stop.set()
+    seconds = time.monotonic() - start
+    normal, scan, outcomes = Counter(), Counter(), Counter()
+    route_counts = []
+    for i, future in enumerate(futures):
+        times, counts, routes = future.result()
+        route_counts.append(routes)
+        assert times
+        (scan if i == 3 else normal).update(times)
+        outcomes.update(counts)
+    final = [
+        check_read(api.s.post(url, json=q, timeout=180), expected, active, bool(i))
+        for i, q in enumerate(queries)
+    ]
+    report = dict(
+        arm=arm,
+        rows=rows,
+        shards=shards,
+        batches=rounds,
+        outcomes=outcomes,
+        routes=route_counts,
+        final=final,
+        seconds=seconds,
+        reads_s=sum(outcomes.values()) / seconds,
+        correct_reads_s=outcomes["ok"] / seconds,
+        write_p99_ms=percentile_99_ms(batches),
+        normal_p99_ms=percentile_99_ms(normal),
+        scan_p99_ms=percentile_99_ms(scan),
+        load1=loads,
+        peak_rss_kib=max(rss),
+        peak_disk_kib=max(disk),
+    )
+    Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
+        json.dumps(report, indent=2)
+    )
+    assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
