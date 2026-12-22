@@ -61328,6 +61328,8 @@ pub const DB = struct {
             }
             result.profile.ordinal_lookups = captured.ordinal_lookups;
             result.profile.ordinal_cache_hits = captured.ordinal_cache_hits;
+            result.profile.ordinal_window_lookups = captured.ordinal_window_lookups;
+            result.profile.ordinal_partial_hits = captured.ordinal_partial_hits;
             result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
             result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;

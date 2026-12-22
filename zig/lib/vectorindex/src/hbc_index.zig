@@ -4074,6 +4074,14 @@ const SubgroupScoreSink = struct {
 // query on its worker thread. No vector data or document keys are logged.
 pub threadlocal var refinement_trace_ordinal: ?usize = null;
 
+// Test-only sidecar for a frozen HBC fixture. The callback must validate
+// membership order and both generations before returning a selected row.
+pub const TestOrdinalPlane = if (builtin.is_test) struct {
+    ctx: *anyopaque,
+    select: *const fn (*anyopaque, u64, []const u64, []usize) anyerror!usize,
+    pub threadlocal var active: ?@This() = null;
+} else void;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4773,7 +4781,23 @@ fn scoreLeafMemberIds(
     // order directly. Do not write two scratch arrays for every routed vector
     // only to read them back in the following scoring pass.
     var filtered_count: usize = if (direct_native_scoring) member_ids.len else 0;
-    if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
+    const ordinal_plane = if (builtin.is_test) TestOrdinalPlane.active else null;
+    if (builtin.is_test and ordinal_plane != null) {
+        if (direct_native_scoring) return error.IncompletePublishedSnapshot;
+        const selected = try ordinal_plane.?.select(ordinal_plane.?.ctx, leaf_id, member_ids, scratch.positions[0..member_ids.len]);
+        profile.filter_candidates += member_ids.len;
+        profile.filter_rejected += member_ids.len - selected;
+        for (scratch.positions[0..selected]) |row| {
+            const id = member_ids[row];
+            if (filter_state.rejects(id)) {
+                profile.filter_rejected += 1;
+                continue;
+            }
+            scratch.member_ids[filtered_count] = id;
+            scratch.positions[filtered_count] = row;
+            filtered_count += 1;
+        }
+    } else if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
         if (filters_active) profile.filter_candidates += 1;
         if (filter_state.rejects(member_id)) {
             profile.filter_rejected += 1;

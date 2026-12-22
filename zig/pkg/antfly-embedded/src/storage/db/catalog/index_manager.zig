@@ -20954,6 +20954,8 @@ pub const IndexManager = struct {
         source: DenseVectorLoadSession,
         ordinal_lookups: u64 = 0,
         ordinal_cache_hits: u64 = 0,
+        ordinal_window_lookups: u64 = 0,
+        ordinal_partial_hits: u64 = 0,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
 
@@ -21007,6 +21009,8 @@ pub const IndexManager = struct {
             try reader.readAll(ordinals, ids, allow_ranges, manager.resource_manager, manager.io);
             self.ordinal_lookups += ordinals.len;
             self.ordinal_cache_hits += reader.cache_hits;
+            self.ordinal_window_lookups += reader.window_lookups;
+            self.ordinal_partial_hits += reader.partial_hits;
             return ids;
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
@@ -38176,6 +38180,8 @@ pub const IndexManager = struct {
         stream: ?struct { first: []u8, cursor: docstore_mod.DocStore.Txn.CursorAdapter } = null,
 
         cache_hits: u64 = 0,
+        window_lookups: u64 = 0,
+        partial_hits: u64 = 0,
 
         const Pages = resource_manager_mod.ProjectionPageCache.Cache;
         const page_ordinals = 5 * snapshot_ordinal_batch;
@@ -38206,6 +38212,7 @@ pub const IndexManager = struct {
                 null;
             defer if (cached) |*scan| scan.finish();
             const windows = if (cached) |scan| scan.windows else false;
+            if (windows) self.window_lookups += ordinals.len;
             var page: usize = 0;
             var start: usize = 0;
             while (start < ids.len) : (page += 1) {
@@ -38235,6 +38242,19 @@ pub const IndexManager = struct {
                         .miss => {},
                     }
                 };
+                if (windows and rm.?.ordinal_partial and admit != null) {
+                    var missing: Pages.Missing = undefined;
+                    const present = cached.?.cache.available(admit.?, ids[pos..end], &missing);
+                    if (present != 0) {
+                        try StorageIo.checkCurrent();
+                        try self.resolveMissing(&missing, ordinals[pos..end], ids[pos..end], rm, io);
+                        self.cache_hits += present;
+                        self.partial_hits += present;
+                        cached.?.cache.putMapping(admit.?, ids[pos..end]);
+                        start = end;
+                        continue;
+                    }
+                }
                 while (start < end) {
                     const stop = start + @min(snapshot_ordinal_batch, end - start);
                     var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
@@ -38251,6 +38271,29 @@ pub const IndexManager = struct {
                     start = stop;
                 }
                 if (admit) |key| cached.?.cache.putMapping(key, ids[pos..end]);
+            }
+        }
+
+        fn resolveMissing(self: *@This(), missing: *const Pages.Missing, ordinals: []const u32, ids: []u64, rm: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !void {
+            const StorageIo = resource_manager_mod.StorageIo;
+            var keys: [snapshot_ordinal_batch]u32 = undefined;
+            var rows: [snapshot_ordinal_batch]u16 = undefined;
+            var values: [snapshot_ordinal_batch]u64 = undefined;
+            var cursor: usize = 0;
+            while (cursor < ids.len) {
+                var batch_len: usize = 0;
+                while (cursor < ids.len and batch_len < keys.len) : (cursor += 1) {
+                    if (!missing.isSet(cursor)) continue;
+                    rows[batch_len] = @intCast(cursor);
+                    keys[batch_len] = ordinals[cursor];
+                    batch_len += 1;
+                }
+                if (batch_len == 0) break;
+                var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
+                defer permit.release();
+                defer if (permit.owner != null) self.close();
+                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len]));
+                for (rows[0..batch_len], values[0..batch_len]) |row, value| ids[row] = value;
             }
         }
 
@@ -49506,6 +49549,7 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     // The first sparse selection spans two windows. A second selection
     // proves other positions, with no negative lookup filled in the gaps.
     for (0..2) |_| try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    resources.ordinal_partial = true;
     const before = pages.hits.load(.monotonic);
     @memset(ids, 0);
     try reader.readAll(ordinals[60..900], ids[0..840], true, &resources, std.testing.io);
@@ -49516,9 +49560,24 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     ordinals[1] = ordinals[0];
     try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
     try std.testing.expectEqual(0, ids[1]);
+    const partial_before = reader.partial_hits;
     ordinals[1] += 1;
     try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+    try std.testing.expectEqual(partial_before, reader.partial_hits);
     ordinals[1] += 2;
+    // Fill a new window with only the odd positions. A wider predicate
+    // must fetch exactly the missing keys, in several permit-sized batches.
+    _ = Reader.Pages.reclaim(pages, std.math.maxInt(u64));
+    const odd = try a.alloc(u32, n / 2);
+    for (odd, 0..) |*o, i| o.* = ordinals[2 * i + 1];
+    for (0..2) |_| try reader.readAll(odd, ids[0..odd.len], true, &resources, std.testing.io);
+    @memset(ids, 0);
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(partial_before + odd.len, reader.partial_hits);
+    for (ids, 0..) |id, i| try std.testing.expectEqual(i, id);
+    const before_full = reader.cache_hits;
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(before_full + n, reader.cache_hits);
     try store.put(writes[0].key, writes[1].value);
     var txn = try store.beginReadTxn();
     defer txn.abort();
