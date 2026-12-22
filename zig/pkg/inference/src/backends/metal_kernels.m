@@ -13406,6 +13406,27 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "#endif\n"
            "    float inv_rms = 0.0f;\n"
+           "    if (cooperative && grid.x == 32u && (p.hidden_size & 3u) == 0u) {\n"
+           "        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);\n"
+           "        const uint vectors = p.hidden_size / 4u;\n"
+           "        float mean_square = 0.0f;\n"
+           "        for (uint base = 0u; base < vectors; base += 32u) {\n"
+           "            const float4 loaded = base + lane < vectors ? float4(values[base + lane]) : float4(0.0f);\n"
+           "            const uint count = min(32u, vectors - base);\n"
+           "            #pragma clang loop unroll(full)\n"
+           "            for (ushort source_lane = 0; source_lane < 32u; ++source_lane) {\n"
+           "                if (uint(source_lane) < count) {\n"
+           "                    float4 x = simd_shuffle(loaded, source_lane);\n"
+           "                    mean_square += x.x * x.x;\n"
+           "                    mean_square += x.y * x.y;\n"
+           "                    mean_square += x.z * x.z;\n"
+           "                    mean_square += x.w * x.w;\n"
+           "                }\n"
+           "            }\n"
+           "        }\n"
+           "        mean_square /= float(p.hidden_size);\n"
+           "        inv_rms = rsqrt(mean_square + p.eps);\n"
+           "    } else {\n"
            "    if (lane == 0u) {\n"
            "    float mean_square = 0.0f;\n"
            "    for (uint i = 0; i < p.hidden_size; ++i) { float x = input[row_base + i]; mean_square += x * x; }\n"
@@ -13413,6 +13434,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    inv_rms = rsqrt(mean_square + p.eps);\n"
            "    }\n"
            "    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n"
+           "    }\n"
            "    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) output[row_base + i] = input[row_base + i] * inv_rms * weight[i];\n"
            "}\n"
            "kernel void antfly_rms_norm_rows_f32_packed4_ordered(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_row_norm_params &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]], uint2 grid [[threads_per_grid]], ushort simd_lane [[thread_index_in_simdgroup]]) {\n"
@@ -40570,6 +40592,7 @@ static void antfly_metal_dispatch_scalar_norm_rows(
 ) {
     // Keep the ordinary math library and scalar accumulation order. The packed
     // specialization reads four consecutive values per load on resident prompt rows.
+    bool packed_rows = false;
     if (runtime->resident_packed_norm_enabled && antfly_metal_resident_decode_request && hidden_size == 2816 &&
         (rows == 870 || rows == 896 || rows == 166)) {
         if (!runtime->resident_packed_norm_pipeline) {
@@ -40579,8 +40602,10 @@ static void antfly_metal_dispatch_scalar_norm_rows(
                 runtime->resident_packed_norm_pipeline.maxTotalThreadsPerThreadgroup < runtime->rms_norm_rows_pipeline.maxTotalThreadsPerThreadgroup)
                 runtime->resident_packed_norm_enabled = false;
         }
-        if (runtime->resident_packed_norm_enabled)
+        if (runtime->resident_packed_norm_enabled) {
             antfly_metal_set_compute_pipeline(encoder, runtime->resident_packed_norm_pipeline);
+            packed_rows = true;
+        }
     }
     if (antfly_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, grouped_prefill)) {
         // The first lane in each row preserves its scalar sum order.
@@ -40595,6 +40620,18 @@ static void antfly_metal_dispatch_scalar_norm_rows(
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
         }
         return;
+    }
+    // With a row per SIMD group the kernel stages each row's values across
+    // the group's lanes and keeps the serial sum order, so the result is the
+    // one-thread-per-row schedule's bit for bit. It needs two rows to tell
+    // the grid apart and four-value vectors.
+    if (!packed_rows && rows > 1 && (hidden_size & 3u) == 0 && runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u) {
+        static int staged = -1;
+        if (staged < 0) staged = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_STAGED_ROW_RMS")) ? 0 : 1;
+        if (staged) {
+            antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
+            return;
+        }
     }
     const NSUInteger width = runtime->resident_scalar_norm_simdgroup && rows == 870 && antfly_metal_resident_decode_request &&
         runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u
