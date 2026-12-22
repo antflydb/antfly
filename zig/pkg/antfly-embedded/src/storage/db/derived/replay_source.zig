@@ -368,6 +368,9 @@ pub const Source = struct {
 
     pub const EnrichmentWindowLimits = struct {
         max_records: usize = 0,
+        // A worker can persist a partial cursor or retry at any returned
+        // sequence. Its selection must be recoverable from that record alone.
+        resumable: bool = false,
         max_document_groups: usize = 0,
         max_input_bytes: usize = 0,
     };
@@ -397,7 +400,7 @@ pub const Source = struct {
             }
         };
         var ctx: Context = .{
-            .groups = .{ .alloc = alloc, .pending = &pending, .scratch = &scratch },
+            .groups = .{ .alloc = alloc, .pending = &pending, .scratch = &scratch, .resumable = limits.resumable },
             .max_document_groups = limits.max_document_groups,
             .max_input_bytes = limits.max_input_bytes,
         };
@@ -904,6 +907,7 @@ fn primaryStoreCollectEnrichmentDocumentGroups(ptr: *anyopaque, alloc: Allocator
 }
 
 const EnrichmentGroupContext = struct {
+    resumable: bool = false,
     alloc: Allocator,
     pending: *std.StringHashMapUnmanaged(PendingDocumentGroup),
     scratch: *change_journal_mod.BorrowedBinaryRecordScratch,
@@ -918,6 +922,15 @@ const EnrichmentGroupContext = struct {
             });
             defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
             if (!recordHasEnrichmentHint(record)) return;
+            // An ordinary write subsumes every previous wake. A narrower
+            // record cannot do that. Stop before mutating any row in such
+            // a record so a retry or partial cursor cannot lose earlier
+            // producers, consumer guards, or a full source mutation.
+            if (ctx.resumable and record.changed_artifact_keys.len != 0 and ctx.pending.count() != 0) {
+                for (record.changed_doc_keys) |key| {
+                    if (ctx.pending.contains(key)) return error.StopReplayChunk;
+                }
+            }
             // Retain only the returned group's unique keys; input payloads
             // and scratch descriptors are borrowed through this callback.
             if (record.changed_artifact_keys.len != 0 and
@@ -2195,6 +2208,54 @@ test "replay source enrichment duplicate updates at map capacity do not allocate
     try std.testing.expectEqual(@as(u32, 8), pending.capacity());
     try std.testing.expectError(error.OutOfMemory, appendPendingDocumentGroup(failing.allocator(), &pending, 300, "g"));
     try std.testing.expectEqual(@as(u32, 6), pending.count());
+}
+
+test "replay source enrichment resumable windows keep overlapping selections recoverable" {
+    const a = std.testing.allocator;
+    var journal = try change_journal_mod.Journal.open("enrichment-resume-overlap", .{ .backend = .lsm_memory });
+    defer journal.close();
+    var backend = mem_backend_mod.Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{ .name = "hinted" }));
+    defer store.close();
+    const doc = "doc";
+    for ([_][]const u8{ "", "pages", "chunks" }, 1..) |name, sequence| {
+        const key = if (name.len == 0) null else try (change_journal_mod.ReplayProducer{
+            .document = doc,
+            .name = name,
+            .index = if (sequence == 2) "text" else null,
+        }).encode(a);
+        defer if (key) |k| a.free(k);
+        const bytes = try change_journal_mod.encodeRecord(a, .{
+            .sequence = sequence,
+            .changed_doc_keys = &.{doc},
+            .changed_artifact_keys = if (key) |k| &.{k} else &.{},
+            .target_hints = &.{.enrichment},
+        });
+        defer a.free(bytes);
+        _ = try journal.appendOpaque(bytes);
+        try store.appendReplayOpaque(a, sequence, bytes);
+    }
+    for ([_]Source{ Source.fromJournal(&journal), Source.fromPrimaryStore(&store, null, null) }) |source| {
+        var cursor: u64 = 0;
+        for (1..4) |sequence| {
+            const wave = try source.collectEnrichmentDocumentGroupsWindow(a, cursor, .{ .resumable = true, .max_records = 64 });
+            defer freePendingDocumentGroups(a, wave.groups);
+            try std.testing.expectEqual(sequence, wave.last_sequence);
+            try std.testing.expectEqual(@as(usize, 1), wave.groups.len);
+            const retry = try a.alloc(PendingDocumentGroup, 1);
+            retry[0] = .{ .doc_key = try a.dupe(u8, doc), .sequence = wave.groups[0].sequence };
+            defer freePendingDocumentGroups(a, retry);
+            try source.restoreRetrySelections(a, retry);
+            for ([_]PendingDocumentGroup{ wave.groups[0], retry[0] }) |group| {
+                try std.testing.expectEqual(sequence == 1, group.includesProducer("other"));
+                try std.testing.expectEqual(sequence != 3, group.includesProducer("pages"));
+                try std.testing.expectEqual(sequence != 2, group.includesProducer("chunks"));
+                try std.testing.expectEqual(sequence == 2, group.receiptConsumers("pages") != null);
+            }
+            cursor = wave.last_sequence;
+        }
+    }
 }
 
 test "replay source enrichment unions targeted jobs with index admission in either order" {

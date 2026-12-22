@@ -3982,6 +3982,25 @@ const ScopedReplay = struct {
             if (std.mem.indexOfScalar(u64, delayed.items, logical) == null) try delayed.append(runtime.alloc, logical);
             if (try self.state.extendDocumentDeadline(key, digest, logical, deadline_ms)) self.unsaved = true;
         }
+        // A retry now restores only its own journal selection. It cannot
+        // implicitly replay a later admission's dependents or receipt owners.
+        // Discovery has activated older tickets for this row and reserved a
+        // slot for this sequence. Keep that scope behind the same clock.
+        if (group.producers != null and delayed.items.len != 0) {
+            for (planned) |request| {
+                if (!group.includesProducer(enrichment_types.generatedOutputName(request))) continue;
+                const logical = logicalRequestFingerprint(request);
+                if (std.mem.indexOfScalar(u64, delayed.items, logical) == null) continue;
+                const inherited = self.state.inheritedDelay(key, digest, group.sequence, logical, now_ms) orelse continue;
+                if (group.sequence <= self.state.completedSequence()) {
+                    // Another due owner can renew the shared clock earlier
+                    // in this wave. Invalidate the old token before retirement.
+                    if (try self.state.extendDocumentDeadline(key, digest, logical, inherited.deadline_ms)) self.unsaved = true;
+                    continue;
+                }
+                try self.parkTicket(runtime, group, inherited.deadline_ms, inherited, digest, observed.stamp, &publication);
+            }
+        }
         // Definition pruning and clock inheritance precede the invocation.
         if (self.unsaved) try self.saveAssumeLocked(runtime, publication.store(runtime).*, publication.retry_fence);
         return delayed.toOwnedSlice(runtime.alloc);
@@ -13021,6 +13040,7 @@ fn runForegroundCatchUpPassOwned(
     const available_documents = scheduler.state.discoverySlots();
     const replay_window: @import("../derived/replay_source.zig").Source.EnrichmentWindow = if (available_documents != 0)
         try runtime.replay_source.collectEnrichmentDocumentGroupsWindow(runtime.alloc, scheduler.state.scanned_sequence -| @as(u64, if (scheduler.state.hasScanDocument()) 1 else 0), .{
+            .resumable = true,
             .max_records = 4096,
             .max_document_groups = available_documents,
             .max_input_bytes = 4 * 1024 * 1024,
@@ -18968,6 +18988,9 @@ fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker
         const output = enrichment_types.generatedOutputName(request);
         const selected = pending.producers != null and pending.includesProducer(output);
         if (!selected and !target and !dependent) {
+            // A different scoped ticket has its own due turn and guard.
+            // Pulling it into this one can run extraction as an ordinary write.
+            if (pending.producers != null) continue;
             const scheduler = runtime.retry_scheduler orelse continue;
             const io = concurrencyIo(runtime);
             scheduler.mutex.lockUncancelable(io);
@@ -59524,6 +59547,99 @@ test "enrichment source template failures recheck caller authority before classi
         renderer.revoked = false;
         try std.testing.expectError(error.EnrichmentWaitTimeout, renderSourceParts(a, config, "{}", request, null));
     }
+}
+
+test "replay source enrichment keeps a new scoped wake behind an existing producer clock" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "docs" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(a, store);
+    defer erased.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/indexes", .{tmp.sub_path});
+    var indexes = try index_manager_mod.IndexManager.init(a, path);
+    defer indexes.deinit();
+    var clock: platform_clock.ManualClock = .{};
+    clock.setRealtimeNs(1_000 * std.time.ns_per_ms);
+    var runtime = EnrichmentRuntime{
+        .alloc = a,
+        .io_impl = .{ .borrowed = std.testing.io },
+        .store = erased,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = &indexes,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{ .worker_retry_max_attempts = 2 },
+        .ownership = undefined,
+        .clock = clock.clock(),
+        .applied_sequence = 1,
+        .target_sequence = 100,
+    };
+    var scheduler = ScopedReplay{ .state = .{ .scanned_sequence = 2 } };
+    defer scheduler.deinit(a);
+    runtime.retry_scheduler = &scheduler;
+    const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .asset, .index_name = "asset", .doc_key = "bad", .source_field = "body", .sequence = 2 };
+    const primary_key = try documentSourceStoreKeyAlloc(&runtime, request.doc_key);
+    defer a.free(primary_key);
+    try storePutBatchWithRetry(&runtime, &.{.{ .key = primary_key, .value = "{}" }}, &.{});
+    const observed = try ScopedReplay.observeSource(&runtime, request.doc_key, null, true);
+    const logical = logicalRequestFingerprint(request);
+    try scheduler.state.parkStamped(a, .{ .doc_key = request.doc_key, .sequence = 2 }, 5000, .{
+        .fingerprint = requestFailureFingerprint(request),
+        .logical_fingerprint = logical,
+        .failures = 1,
+    }, observed.logical_digest, observed.stamp);
+
+    var group = enrichment_worker.PendingDocumentGroup{ .doc_key = request.doc_key, .sequence = 3, .producers = .empty };
+    defer group.producers.?.deinit(a);
+    try group.producers.?.put(a, "asset", .empty);
+    var later = request;
+    later.sequence = 3;
+    for (0..2) |_| {
+        const delayed = try scheduler.prepareDocument(&runtime, group, &.{later});
+        defer a.free(delayed);
+        try std.testing.expectEqualSlices(u64, &.{logical}, delayed);
+    }
+    var restored = try enrichment_state.loadScopedRetries(a, erased);
+    defer restored.deinit(a);
+    const due = try restored.due(a, 5000);
+    defer due.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), due.groups.len);
+    try std.testing.expectEqual(@as(u64, 3), due.groups[1].sequence);
+    try std.testing.expectEqual(@as(u32, 1), restored.tickets.items[1].budgets.items[0].failures);
+    try std.testing.expectEqual(@as(u64, 1), restored.tickets.items[1].revision);
+
+    // The first due invocation fails again. Draining the original wave
+    // must preserve the second selection until the new deadline too.
+    scheduler.state.scanned_sequence = 3;
+    clock.setRealtimeNs(5000 * std.time.ns_per_ms);
+    const renewed = scheduler.state.tickets.items[0].budgets.items[0];
+    try scheduler.state.parkStamped(a, .{ .doc_key = request.doc_key, .sequence = 2 }, 9000, renewed, observed.logical_digest, observed.stamp);
+    const waiting = try scheduler.prepareDocument(&runtime, group, &.{later});
+    defer a.free(waiting);
+    try std.testing.expectEqualSlices(u64, &.{logical}, waiting);
+    scheduler.state.retire(a, due.tokens);
+    try std.testing.expectEqual(@as(usize, 2), scheduler.state.tickets.items.len);
+    try std.testing.expectEqual(@as(u64, 9000), scheduler.state.deadline());
+
+    // A different selection must not borrow this ticket's provider or
+    // execute it without its receipt owners.
+    var other = later;
+    other.index_name = "sibling";
+    var requests = [_]enrichment_types.GeneratedEnrichmentRequest{ later, other };
+    group.producers.?.clearRetainingCapacity();
+    try group.producers.?.put(a, "sibling", .empty);
+    const selected = try scopeExtractionReplay(&runtime, group, &requests);
+    try std.testing.expectEqual(@as(usize, 1), selected.len);
+    try std.testing.expectEqualStrings("sibling", selected[0].index_name);
 }
 
 test "durable enrichment scoped retry permits healthy targets and restores exact budgets" {

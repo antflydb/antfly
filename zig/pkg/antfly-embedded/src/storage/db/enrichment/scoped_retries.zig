@@ -935,6 +935,22 @@ pub const State = struct {
         }
         return .{ .delayed = try delayed.toOwnedSlice(a), .changed = changed };
     }
+    /// A later discovery can select a new dependent of a sleeping producer.
+    /// Keep its own journal position without charging a provider attempt.
+    pub fn inheritedDelay(self: State, document: []const u8, source_digest: ?[32]u8, sequence: u64, logical: u64, now_ms: u64) ?Budget {
+        var inherited: ?Budget = null;
+        for (self.tickets.items) |ticket| {
+            if (!std.mem.eql(u8, ticket.document, document) or !std.meta.eql(ticket.source_digest, source_digest)) continue;
+            for (ticket.budgets.items) |budget| {
+                if (budget.logical_fingerprint != logical) continue;
+                if (ticket.sequence == sequence and budget.deadline_ms > now_ms) return null;
+                if (budget.deadline_ms > now_ms and (inherited == null or budget.deadline_ms > inherited.?.deadline_ms))
+                    inherited = budget;
+            }
+        }
+        return inherited;
+    }
+
     pub fn hasActiveDocumentBudget(self: State, document: []const u8, source_digest: ?[32]u8, logical: u64) bool {
         for (self.tickets.items) |ticket| {
             if (!std.mem.eql(u8, ticket.document, document) or !std.meta.eql(ticket.source_digest, source_digest)) continue;
