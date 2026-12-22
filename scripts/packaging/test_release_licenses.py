@@ -15,6 +15,7 @@
 
 """Exercise release assembly with fixture binaries and real product licenses."""
 
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,78 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseLicenseTests(unittest.TestCase):
+    @unittest.skipUnless(
+        all(
+            shutil.which(tool)
+            for tool in ("zig", "llvm-strip", "llvm-nm", "llvm-dwarfdump")
+        ),
+        "Zig and LLVM tools required",
+    )
+    def test_staged_server_has_matching_symbols(self):
+        cache = ROOT / "zig/.zig-cache"
+        cache.mkdir(exist_ok=True)
+        for target in ("aarch64-macos.15.0", "x86_64-linux-musl"):
+            with (
+                self.subTest(target=target),
+                tempfile.TemporaryDirectory(dir=cache) as tmp,
+            ):
+                root = Path(tmp)
+                source = root / "probe.zig"
+                source.write_text(
+                    'const std = @import("std");\n'
+                    'noinline fn probeFrame() void { std.debug.print("probe", .{}); }\n'
+                    "pub fn main() void { probeFrame(); }\n"
+                )
+                linked = root / "linked"
+                subprocess.run(
+                    [
+                        "zig",
+                        "build-exe",
+                        "-O",
+                        "fast",
+                        "-fno-strip",
+                        "-target",
+                        target,
+                        f"-femit-bin={linked}",
+                        str(source),
+                    ],
+                    cwd=ROOT / "zig",
+                    check=True,
+                )
+                staged = root / "antfly"
+                symbols = root / "symbols"
+                subprocess.run(
+                    [
+                        "bash",
+                        ROOT / "scripts/packaging/stage_server_symbols.sh",
+                        target,
+                        linked,
+                        staged,
+                        symbols,
+                        "true",
+                    ],
+                    check=True,
+                )
+                saved = symbols / "antfly"
+                self.assertEqual(saved.read_bytes(), linked.read_bytes())
+                self.assertIn(
+                    b"probeFrame", subprocess.check_output(["llvm-nm", saved])
+                )
+                self.assertNotIn(
+                    b"probeFrame", subprocess.check_output(["llvm-nm", staged])
+                )
+                digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+                self.assertEqual(
+                    (symbols / "antfly.sha256").read_text(), f"{digest}  antfly\n"
+                )
+                if "macos" in target:
+                    uuid = (symbols / "uuid.txt").read_text().strip()
+                    for path in (staged, saved):
+                        info = subprocess.check_output(
+                            ["llvm-dwarfdump", "--uuid", path], text=True
+                        )
+                        self.assertEqual(uuid, info.split()[1])
+
     def test_removed_cli_products_are_rejected_before_building(self):
         for product in ("lite", "inference"):
             with self.subTest(product=product):
@@ -80,7 +153,6 @@ class ReleaseLicenseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in (
-                "scripts/packaging/build_zig_release_archive.sh",
                 "scripts/packaging/fixture_process.py",
                 "scripts/packaging/create_reproducible_tar.py",
                 "scripts/packaging/render_libantfly_pkgconfig.py",
@@ -121,7 +193,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "    if built.returncode: raise RuntimeError(built.stdout + built.stderr)\n"
                 "inference = Path.cwd().name == 'inference'\n"
                 "library = 'lib/libantfly.dylib' if any(arg.startswith('-Dtarget=aarch64-macos') for arg in args) else 'lib/libantfly.so'\n"
-                "names = (() if '--build-file' in args else ('bin/antfly', 'bin/grepaf')) + (library, 'include/antfly.h')\n"
+                "names = (() if '--build-file' in args else ('bin/antfly',)) + (library, 'include/antfly.h')\n"
                 "if '-Dapple-providers=true' in args: names += ('lib/libantfly-apple.dylib',)\n"
                 "for name in names:\n"
                 "    path = prefix / name\n"
@@ -194,21 +266,21 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     "aarch64-linux-musl",
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
@@ -222,7 +294,7 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     True,
                 ),
@@ -234,8 +306,10 @@ pub fn build(b: *std.Build) void {
                         [
                             "bash",
                             str(
-                                root / "scripts/packaging/build_zig_release_archive.sh"
+                                ROOT / "scripts/packaging/build_zig_release_archive.sh"
                             ),
+                            "--source-root",
+                            str(root),
                             "--product",
                             product,
                             "--version",
@@ -270,7 +344,8 @@ pub fn build(b: *std.Build) void {
                         [
                             arg
                             for arg in args
-                            if arg in ("libantfly", "antfly", "grepaf")
+                            if arg
+                            in ("libantfly", "antfly", "grep", "grepaf", "antfly-grep")
                         ],
                     )
                     self.assertIn(
@@ -299,9 +374,8 @@ pub fn build(b: *std.Build) void {
                         )
                     compiled_targets.add(target)
                     with tarfile.open(root / "out" / (product + ".tar.gz")) as archive:
-                        self.assertEqual(
-                            product == "server", "./grepaf" in archive.getnames()
-                        )
+                        self.assertNotIn("./grepaf", archive.getnames())
+                        self.assertNotIn("./antfly-grep", archive.getnames())
                         self.assertFalse(
                             any("stale-product" in name for name in archive.getnames())
                         )

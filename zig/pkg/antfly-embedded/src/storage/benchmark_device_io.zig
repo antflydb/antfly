@@ -113,7 +113,16 @@ pub const Device = struct {
         return try sampleFile(std.testing.io, std.mem.span(path), std.mem.span(dev));
     }
 
-    fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+    /// A fresh cgroup can have no device row until the first charged I/O.
+    /// Only the opening sample may infer zero, including write counters.
+    pub fn baselineFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+        return sampleFile(io, path, dev) catch |err| switch (err) {
+            error.MissingBenchmarkDevice, error.UnaccountedBenchmarkDevice => .{ .reads = 0, .bytes = 0, .writes = 0, .written = 0 },
+            else => return err,
+        };
+    }
+
+    pub fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
         const counters = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer counters.close(io);
         var buffer: [4096]u8 = undefined;
@@ -167,6 +176,21 @@ test "recovery sampler reads the selected device from the mounted peer counters"
     defer std.testing.allocator.free(path);
     try std.testing.expectEqual(Device{ .reads = 89, .bytes = 4567 }, try Device.sampleFile(io, path, "253:16"));
     try std.testing.expectError(error.MissingBenchmarkDevice, Device.sampleFile(io, path, "253:17"));
+}
+
+test "cold build accounts for a device appearing after the baseline" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/stat", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    for ([_][]const u8{ "", "253:16\n" }) |empty| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = empty });
+        const baseline = try Device.baselineFile(io, path, "253:16");
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = "253:16 rios=3 rbytes=4096 wios=1 wbytes=512\n" });
+        const end = try Device.sampleFile(io, path, "253:16");
+        try std.testing.expectEqual(end, try end.difference(baseline));
+    }
 }
 
 test "capped device has an accounting baseline before the first I/O" {

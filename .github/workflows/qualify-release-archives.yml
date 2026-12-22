@@ -21,7 +21,7 @@ jobs:
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
       products: ${{ steps.platforms.outputs.products }}
-      apple_provider_bundle: ${{ steps.platforms.outputs.apple_provider_bundle }}
+      build_contract_schema: ${{ steps.platforms.outputs.build_contract_schema }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,11 +41,8 @@ jobs:
             -f "ref=$SOURCE_COMMIT" > "$RUNNER_TEMP/build-contract.json"
           products=$(jq -ce '.runtime_products | select(type == "array" and length > 0 and all(.[]; type == "string" and test("^[a-z][a-z0-9-]*$")))' "$RUNNER_TEMP/build-contract.json")
           echo "products=$products" >> "$GITHUB_OUTPUT"
-          if [ "$ARCHIVE_OS" = Darwin ] && [ "$(jq -r .schema_version "$RUNNER_TEMP/build-contract.json")" -ge 7 ]; then
-            echo 'apple_provider_bundle=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'apple_provider_bundle=false' >> "$GITHUB_OUTPUT"
-          fi
+          schema=$(jq -er '.schema_version | select(type == "number" and . >= 1 and . <= 7 and . == floor)' "$RUNNER_TEMP/build-contract.json")
+          echo "build_contract_schema=$schema" >> "$GITHUB_OUTPUT"
 
   archives:
     name: Qualify ${{ matrix.artifact_name }}
@@ -140,6 +137,9 @@ jobs:
             .github/actions/prepare-zig-dependencies
             scripts/ci/prepare_zig_dependencies.py
             scripts/ci/zig-dependencies.json
+            scripts/packaging/build_zig_release_archive.sh
+            scripts/packaging/stage_server_symbols.sh
+            scripts/packaging/verify_native_archives.py
           sparse-checkout-cone-mode: false
 
       - name: Prepare verified Zig source dependencies
@@ -149,12 +149,21 @@ jobs:
 
       - name: Build source-declared runtime archives
         env:
+          ANTFLY_RELEASE_SYMBOLS_DIR: ${{ github.workspace }}/dist/release-symbols
           RELEASE_TAG: v0.0.0-qualification
           RUNTIME_PRODUCTS: ${{ needs.plan.outputs.products }}
-          APPLE_PROVIDER_BUNDLE: ${{ needs.plan.outputs.apple_provider_bundle }}
+          BUILD_CONTRACT_SCHEMA: ${{ needs.plan.outputs.build_contract_schema }}
+          CONTROLLER_ROOT: .ci-dependency-policy
+          PLATFORM: ${{ toJSON(matrix) }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
+          # Schema 7 guarantees the current source layout and build helpers.
+          # Keep historical contracts on their versioned archive builders.
+          builder=(scripts/packaging/build_zig_release_archive.sh)
+          if [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
+            builder=("$CONTROLLER_ROOT/scripts/packaging/build_zig_release_archive.sh" --source-root "$PWD")
+          fi
           while IFS= read -r product; do
             build_args=(
               --version "$version"
@@ -167,7 +176,7 @@ jobs:
             if [ -n "${{ matrix.zig_jobs }}" ]; then
               build_args+=(--jobs "${{ matrix.zig_jobs }}")
             fi
-            if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$APPLE_PROVIDER_BUNDLE" = true ]; then
+            if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
               build_args+=(--apple-providers true --apple-bridge-dir "$PWD/zig/lib/apple_native/prebuilt/arm64")
             fi
             prefix=antfly
@@ -177,15 +186,16 @@ jobs:
             fi
             archive="${prefix}_${version}_${{ matrix.archive_os }}_${{ matrix.archive_arch }}${{ matrix.archive_suffix }}.tar.gz"
             build_args+=(--archive-name "$archive")
-            scripts/packaging/build_zig_release_archive.sh "${build_args[@]}"
+            "${builder[@]}" "${build_args[@]}"
           done < <(jq -r '.[]' <<< "$RUNTIME_PRODUCTS")
-          if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$APPLE_PROVIDER_BUNDLE" = true ]; then
-            python3 scripts/packaging/verify_native_archives.py --archive-dir dist/release-archives \
-              --platform '{"archive_os":"Darwin","archive_arch":"arm64","archive_suffix":"","apple_providers":true}' \
+          if [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
+            python3 "$CONTROLLER_ROOT/scripts/packaging/verify_native_archives.py" --archive-dir dist/release-archives \
+              --platform "$(jq -c '.apple_providers = (.archive_os == "Darwin")' <<< "$PLATFORM")" \
               --products "$RUNTIME_PRODUCTS"
           fi
 
-      - name: Verify native archive contents
+      - name: Verify legacy native archive contents
+        if: ${{ needs.plan.outputs.build_contract_schema != '7' }}
         env:
           PLATFORM: ${{ toJSON(matrix) }}
           RUNTIME_PRODUCTS: ${{ needs.plan.outputs.products }}

@@ -1714,10 +1714,8 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
         break :resolver restore.lakeResolver();
     } else null;
     host.voter.catalog.managed_iceberg_sources = lake_resolver != null;
-    if (cdc_payload.store != null or lake_resolver != null) host.voter.catalog.source_reseed_authorizer = .{
-        .manager = options.api.user_manager,
-        .auth_enabled = options.api.auth_enabled,
-    };
+    if (cdc_payload.store != null or lake_resolver != null)
+        host.voter.catalog.source_reseed_authorizer = options.api.destinationAuthorizer();
     var credentials = options.credentials;
     credentials.restore = restore.port();
     credentials.secret_store = options.api.secret_store;

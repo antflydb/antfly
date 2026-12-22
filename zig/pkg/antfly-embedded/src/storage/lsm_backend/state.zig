@@ -630,6 +630,14 @@ pub const ActiveMemTable = struct {
         return out;
     }
 
+    /// Drop a published generation without losing the writer's spare nodes.
+    pub fn clearPublished(self: *ActiveMemTable, allocator: Allocator) void {
+        if (!self.ordered_enabled) return self.deinit(allocator);
+        if (self.ordered.root) |root| root.release(allocator);
+        self.ordered.root = null;
+        self.logical_bytes = 0;
+    }
+
     pub fn toStateMove(self: *ActiveMemTable, allocator: Allocator) !State {
         if (self.ordered_enabled) {
             // Transfer the generation in constant time. Keep the small spare
@@ -705,6 +713,11 @@ pub const ActiveMemTable = struct {
 
     pub fn estimatedIndexMemoryBytes(self: *const ActiveMemTable) u64 {
         return self.index.estimatedMemoryBytes() +| self.ordered.memoryBytes();
+    }
+
+    /// Total namespace, key and value bytes, maintained on each upsert.
+    pub fn entryDataBytes(self: *const ActiveMemTable) usize {
+        return @intCast(self.logical_bytes - self.entryCount() * @sizeOf(OwnedEntry));
     }
 
     pub fn estimatedLogicalBytes(self: *const ActiveMemTable) u64 {

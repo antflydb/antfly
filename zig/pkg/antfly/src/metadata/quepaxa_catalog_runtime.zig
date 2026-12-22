@@ -301,10 +301,7 @@ pub fn Server(comptime voters: usize) type {
                 .issuer = credentials.issuer,
                 .policy_cache = &history_policy_cache,
             };
-            const authorizer: @import("antfly_local_sources").api_stored_destination_authorization.Authorizer = .{
-                .manager = config.user_manager,
-                .auth_enabled = config.auth_enabled,
-            };
+            const authorizer = config.destinationAuthorizer();
             var writes = table_writes.HostedProvisionedTableWriteSource.init(root, catalog, router.router(), delivery.executor);
             _ = writes.withSecretStore(config.secret_store);
             _ = writes.withDestinationAuthorization(authorizer);
