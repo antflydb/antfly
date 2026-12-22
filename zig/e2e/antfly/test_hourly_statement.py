@@ -339,6 +339,48 @@ def statement_failures(lines, boundaries):
     return dict(failures)
 
 
+def failure_window(path, start):
+    # Other readers can overlap. These are candidates for correlation,
+    # never proof that an error belongs to the failing HTTP request.
+    try:
+        with path.open("rb") as stream:
+            end = os.fstat(stream.fileno())
+            if (start.st_dev, start.st_ino) != (end.st_dev, end.st_ino):
+                return None
+            if end.st_size < start.st_size:
+                return None
+            if start.st_size:
+                stream.seek(start.st_size - 1)
+                if stream.read(1) != b"\n":
+                    # A log write may already have started before the request.
+                    stream.readline(end.st_size - start.st_size)
+
+            def complete_lines():
+                while stream.tell() < end.st_size:
+                    line = stream.readline(end.st_size - stream.tell())
+                    if not line or not line.endswith(b"\n"):
+                        break
+                    yield line
+
+            return statement_failures(complete_lines(), [(0, "overlap")])
+    except OSError:
+        return None
+
+
+def test_failure_window_excludes_setup_and_partial_records(tmp_path):
+    path = tmp_path / "data.log"
+    probe = b"statement_failure phase=fence cause=TopologyChanged\n"
+    path.write_bytes(probe + b"partial ")
+    start = path.stat()
+    with path.open("ab") as stream:
+        stream.write(probe * 3 + probe.rstrip())
+    assert failure_window(path, start) == {("overlap", "fence", "TopologyChanged"): 2}
+    path.write_bytes(b"")
+    assert failure_window(path, start) is None
+    path.unlink()
+    assert failure_window(path, start) is None
+
+
 def test_statement_failures_exclude_query_text():
     probe = b"\xff statement_failure phase=fence cause=TopologyChanged\n"
     seed = b"statement_failure phase=delivery cause=NotLeader\n"
@@ -1507,6 +1549,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 started = time.monotonic_ns()
                 exact = force_scan and index == 3
                 before = committed
+                mark = None
+                if qualified:
+                    path = api._server.data_log_path
+                    try:
+                        mark = path.stat()
+                    except OSError:
+                        pass
                 outcome = read(
                     session,
                     writing=True,
@@ -1527,6 +1576,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 if category not in routes:
                     routes[category] = Counter()
                 routes[category][elapsed_ms] += 1
+                if route == "failed":
+                    overlap = failure_window(path, mark) if mark is not None else None
+                    print(
+                        f"hourly failure reader={index} start_ms={(started - epoch) // 1_000_000} "
+                        f"elapsed_ms={elapsed_ms} batches={before}..{committed} "
+                        f"forced_scan={exact} overlapping_errors={overlap}",
+                        flush=True,
+                    )
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
