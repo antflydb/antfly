@@ -7586,6 +7586,14 @@ pub const Backend = struct {
     }
 
     fn reclaimLocalBlocks(raw: *anyopaque, target: u64) u64 {
+        return reclaimLocalBlockCache(raw, target, false);
+    }
+
+    fn trimIdleLocalBlocks(raw: *anyopaque, target: u64) u64 {
+        return reclaimLocalBlockCache(raw, target, true);
+    }
+
+    fn reclaimLocalBlockCache(raw: *anyopaque, target: u64, comptime idle: bool) u64 {
         const self: *Backend = @ptrCast(@alignCast(raw));
         // Resource reclamation may originate under a caller's subsystem lock.
         // Never wait for the backend, and never perform storage I/O here.
@@ -7594,7 +7602,7 @@ pub const Backend = struct {
         if (self.closing.load(.acquire)) return 0;
         var released: u64 = 0;
         while (released < target and self.run_block_cache.items.len != 0) {
-            released +|= self.evictOldestLocalBlock();
+            released +|= self.evictOldestEligibleBlock(idle) orelse break;
         }
         return released;
     }
@@ -7608,7 +7616,7 @@ pub const Backend = struct {
         }
         if (self.options.resource_manager) |manager| {
             // First read/cache admission occurs at the backend's stable address.
-            if (self.local_block_cache_reclaimer == null) self.local_block_cache_reclaimer = manager.registerReclaimer(.lsm_block_table_cache, self, reclaimLocalBlocks) catch return false;
+            if (self.local_block_cache_reclaimer == null) self.local_block_cache_reclaimer = manager.registerReclaimerWithOptions(.lsm_block_table_cache, self, reclaimLocalBlocks, .{ .trim = trimIdleLocalBlocks }) catch return false;
         }
         // Only reclaim when this owner can actually make admission succeed.
         // An impossible candidate or metadata OOM must preserve useful blocks.
@@ -9307,12 +9315,16 @@ pub const Backend = struct {
     }
 
     fn evictOldestLocalBlock(self: *Backend) u64 {
-        std.debug.assert(self.run_block_cache.items.len != 0);
-        var victim_index: usize = 0;
-        for (self.run_block_cache.items[1..], 1..) |cached, i| {
-            if (cached.last_access < self.run_block_cache.items[victim_index].last_access) victim_index = i;
+        return self.evictOldestEligibleBlock(false).?;
+    }
+
+    fn evictOldestEligibleBlock(self: *Backend, comptime idle: bool) ?u64 {
+        var victim_index: ?usize = null;
+        for (self.run_block_cache.items, 0..) |cached, i| {
+            if (idle and cached.payload.refs.load(.acquire) != 1) continue;
+            if (victim_index == null or cached.last_access < self.run_block_cache.items[victim_index.?].last_access) victim_index = i;
         }
-        var victim = self.run_block_cache.orderedRemove(victim_index);
+        var victim = self.run_block_cache.orderedRemove(victim_index orelse return null);
         self.run_block_cache_bytes -= victim.payload.bytes.len;
         const released = if (victim.payload.refs.load(.acquire) == 1)
             (if (victim.payload.reservation) |credit| credit.reservedBytes() else 0)
@@ -27104,7 +27116,8 @@ test "lsm local hot compressed point reads promote and repeated batches deduplic
 
 test "lsm local byte budget evicts cache ownership but charges pinned payload until final release" {
     const a = std.testing.allocator;
-    var manager = resource_manager_mod.ResourceManager.init(.{});
+    var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    manager.post_ingest_reclaim = true;
     defer manager.deinit(a);
     var backend = Backend.init(a, .{ .resource_manager = &manager, .local_block_cache_bytes = 64, .local_block_cache_max_block_bytes = 64 });
     var open = true;
@@ -27117,6 +27130,11 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     defer if (pinned_open) pinned.release();
     const charge = 40 + @sizeOf(SharedBytes);
     try std.testing.expectEqual(@as(u64, charge), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    // Voluntary trimming cannot recover any bytes from this lease. Normal
+    // replacement can still detach it to make space for the next block.
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(1, backend.run_block_cache.items.len);
     const second = try a.alloc(u8, 40);
     @memset(second, 'b');
     _ = try backend.putCachedRunBlock("/second", 2, 0, 40, second);

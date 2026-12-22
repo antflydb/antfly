@@ -1252,10 +1252,11 @@ pub const Cache = struct {
         self.mutex.unlockExclusive();
 
         if (old_manager) |manager| manager.unregisterReclaimer(old_reclaimer);
-        const identity = resource_manager.registerReclaimer(
+        const identity = resource_manager.registerReclaimerWithOptions(
             .hbc_node_metadata_cache,
             self,
             reclaimForResourceManager,
+            .{ .trim = trimIdleEntries },
         ) catch |err| {
             std.log.err("failed to register shared HBC cache reclaimer: {s}", .{@errorName(err)});
             return;
@@ -1450,6 +1451,61 @@ pub const Cache = struct {
             if (!self.evictOneLocked(.{ .namespace = 0, .id = 0 })) break;
         }
         return before -| self.physical_accounting.current();
+    }
+
+    const Entry = union(HbcCacheKind) {
+        node: *NodeCacheEntry,
+        quantized: *QuantizedCacheEntry,
+        vector: *VectorCacheEntry,
+        metadata: *MetadataCacheEntry,
+    };
+
+    // Idle callbacks own a fixed-size batch of unborrowed entries. Keep
+    // the physical charge until the last free, but do all allocator work
+    // and a single accounting update outside the striped reader fence.
+    const IdleBatch = struct {
+        cache: *Cache,
+        entries: [hbc_shared_clock_max_scan_steps]Entry = undefined,
+        len: usize = 0,
+        bytes: u64 = 0,
+
+        fn take(self: *IdleBatch, comptime kind: HbcCacheKind, key: HbcSharedCacheKey) void {
+            const entry = self.cache.unlinkEntryLocked(kind, key, true).?;
+            std.debug.assert(entry.refs.load(.acquire) == 1 and entry.accounting == &self.cache.physical_accounting);
+            self.entries[self.len] = @unionInit(Entry, @tagName(kind), entry);
+            self.len += 1;
+            self.bytes += entry.accounted_bytes;
+            entry.accounting = null;
+        }
+
+        fn release(self: *IdleBatch) void {
+            for (self.entries[0..self.len]) |item| switch (item) {
+                .node => |entry| releaseNodeCacheEntry(self.cache.alloc, entry),
+                .quantized => |entry| releaseQuantizedCacheEntry(self.cache.alloc, entry),
+                .vector => |entry| releaseVectorCacheEntry(self.cache.alloc, entry),
+                .metadata => |entry| releaseMetadataCacheEntry(self.cache.alloc, entry),
+            };
+            self.cache.physical_accounting.release(self.bytes, false);
+        }
+    };
+
+    fn trimIdleEntries(context: *anyopaque, target: u64) u64 {
+        const self: *Cache = @ptrCast(@alignCast(context));
+        if (target == 0 or !self.mutex.tryLockExclusive()) return 0;
+        var batch: IdleBatch = .{ .cache = self };
+        defer batch.release();
+        defer self.mutex.unlockExclusive();
+        const policy = (self.resource_manager orelse return 0).hbcCachePolicy();
+        // Sample the dense clocks. Repeatedly searching the namespace maps
+        // from the beginning can take quadratic time under the writer gate.
+        // Recompute namespace shares and class targets once per batch.
+        if (self.mostOverQuotaNamespaceLocked(policy.target_bytes)) |over| {
+            const freed = trimIdleHbcEntriesLocked(&batch, @min(target, over.excess), over.namespace, .{});
+            if (freed != 0) return freed;
+        }
+        const elastic = trimIdleHbcEntriesLocked(&batch, target, null, policy);
+        if (elastic != 0 or policy.target_bytes == 0) return elastic;
+        return trimIdleHbcEntriesLocked(&batch, target, null, .{});
     }
 
     pub fn namespaceStats(self: *Cache, namespace: u64) HbcCacheStats {
@@ -2034,8 +2090,8 @@ pub const Cache = struct {
     }
 
     fn addStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64) !void {
-        const stats = try self.namespaceStatsPtrLocked(namespace);
         addHbcKindBytes(&self.global_stats, kind, bytes);
+        const stats = try self.namespaceStatsPtrLocked(namespace);
         addHbcKindBytes(stats, kind, bytes);
     }
 
@@ -2176,8 +2232,8 @@ pub const Cache = struct {
 
     fn evictOneLocked(self: *Cache, protected: HbcSharedCacheKey) bool {
         if (self.resource_manager) |manager| {
-            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes)) |namespace| {
-                if (self.evictOneFromNamespaceLocked(namespace, protected)) return true;
+            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes)) |over| {
+                if (self.evictOneFromNamespaceLocked(over.namespace, protected)) return true;
             }
         }
         // First reclaim classes consuming borrowed capacity. Exact vectors are
@@ -2201,7 +2257,7 @@ pub const Cache = struct {
         return false;
     }
 
-    fn mostOverQuotaNamespaceLocked(self: *Cache, target_bytes: u64) ?u64 {
+    fn mostOverQuotaNamespaceLocked(self: *Cache, target_bytes: u64) ?struct { namespace: u64, excess: u64 } {
         if (target_bytes == 0) return null;
         var total_weight: u64 = 0;
         var registrations = self.namespace_paths.iterator();
@@ -2223,7 +2279,7 @@ pub const Cache = struct {
                 selected_excess = excess;
             }
         }
-        return selected;
+        return .{ .namespace = selected orelse return null, .excess = selected_excess };
     }
 
     fn evictOneFromNamespaceLocked(self: *Cache, namespace: u64, protected: HbcSharedCacheKey) bool {
@@ -2398,56 +2454,39 @@ pub const Cache = struct {
         }
     }
 
+    fn unlinkEntryLocked(self: *Cache, comptime kind: HbcCacheKind, key: HbcSharedCacheKey, evicted: bool) ?@FieldType(Entry, @tagName(kind)) {
+        const name = @tagName(kind);
+        removeSlot(&@field(self, name ++ "_clock"), &@field(self, name ++ "_slots"), key);
+        const removed = @field(self, name ++ "_cache").fetchRemove(key) orelse return null;
+        const entry = removed.value;
+        detachCacheEntry(entry.accounting, entry.namespace_pinned_accounting, entry.namespace, entry.accounted_bytes, entry.refs.load(.acquire), &entry.detached_pinned);
+        self.removeStatsLocked(kind, key.namespace, entry.accounted_bytes);
+        if (evicted) self.noteEvictionLocked(kind, key.namespace);
+        return entry;
+    }
+
     fn removeNodeLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.node_clock, &self.node_slots, key);
-        if (self.node_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateNodeCacheBytes(&removed.value.node);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseNodeCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.node, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.node, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.node, key, evicted) orelse return false;
+        releaseNodeCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeQuantizedLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.quantized_clock, &self.quantized_slots, key);
-        if (self.quantized_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateQuantizedCacheBytes(&removed.value.quantized);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseQuantizedCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.quantized, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.quantized, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.quantized, key, evicted) orelse return false;
+        releaseQuantizedCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeVectorLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.vector_clock, &self.vector_slots, key);
-        if (self.vector_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateVectorCacheBytes(removed.value.vector);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseVectorCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.vector, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.vector, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.vector, key, evicted) orelse return false;
+        releaseVectorCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeMetadataLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.metadata_clock, &self.metadata_slots, key);
-        if (self.metadata_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateMetadataCacheBytes(removed.value.metadata);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseMetadataCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.metadata, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.metadata, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.metadata, key, evicted) orelse return false;
+        releaseMetadataCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn clearAllLocked(self: *Cache) void {
@@ -2599,6 +2638,58 @@ fn estimateMetadataCacheBytes(metadata: []const u8) u64 {
 }
 
 const LocalClockState = vectorindex_hbc_runtime.Clock.State;
+
+// Voluntary pressure relief must not unlink a borrowed entry. That would
+// recover no bytes and allow a concurrent miss to allocate a second copy.
+// Both clock layouts have one hand per class. Bound each lock hold by
+// slots examined as well as bytes, including when every entry is leased.
+fn trimIdleHbcEntriesLocked(batch: anytype, target: u64, namespace: ?u64, policy: resource_manager_mod.HbcCachePolicy) u64 {
+    const shared = @TypeOf(batch) == *Cache.IdleBatch;
+    const owner = if (shared) batch.cache else batch;
+    inline for (.{ HbcCacheKind.vector, HbcCacheKind.metadata, HbcCacheKind.quantized, HbcCacheKind.node }) |kind| {
+        const name = @tagName(kind);
+        const entries = &@field(owner, name ++ "_cache");
+        const clock = if (shared) &@field(owner, name ++ "_clock") else @field(owner, name ++ "_clock_states");
+        const hand = &@field(owner, name ++ (if (shared) "_hand" else "_clock_hand"));
+        const used = if (shared) &hbcKindStats(&owner.global_stats, kind).used_bytes else &owner.local_cache_bytes[@backingInt(kind)];
+        const floor = policy.protectedBytes(hbcResourceCacheClass(kind));
+        const before = used.*;
+        var first_recent: ?usize = null;
+        const limit = @min(hbc_shared_clock_max_scan_steps, if (shared) clock.items.len else clock.len);
+        for (0..limit) |_| {
+            if (entries.count() == 0 or used.* <= floor or before - used.* >= target) break;
+            const len = if (shared) clock.items.len else clock.len;
+            const slot = if (hand.* < len) hand.* else 0;
+            hand.* = if (slot + 1 < len) slot + 1 else 0;
+            if (!shared and clock[slot] == .empty) continue;
+            const key = if (shared) clock.items[slot].key else @field(owner, name ++ "_clock_keys")[slot];
+            if (shared and namespace != null and key.namespace != namespace.?) continue;
+            if (entries.get(key).?.refs.load(.acquire) != 1) continue;
+            const recent = if (shared) clock.items[slot].referenced.swap(false, .monotonic) else blk: {
+                const hot = clock[slot] == .referenced;
+                clock[slot] = .cold;
+                break :blk hot;
+            };
+            if (recent) {
+                if (first_recent == null) first_recent = slot;
+                continue;
+            }
+            if (shared) batch.take(kind, key) else _ = owner.removeLocalEntryLocked(kind, key);
+        }
+        if (first_recent) |slot| {
+            // If every candidate was hot, take one and revisit the cooled
+            // sample next time. A sparse clock may have many empty slots
+            // between this sample and the next occupied region.
+            if (before == used.*) {
+                const key = if (shared) clock.items[slot].key else @field(owner, name ++ "_clock_keys")[slot];
+                if (shared) batch.take(kind, key) else _ = owner.removeLocalEntryLocked(kind, key);
+            }
+            if (before - used.* < target) hand.* = slot;
+        }
+        if (before != used.*) return before - used.*;
+    }
+    return 0;
+}
 
 fn nextHbcClockVictim(keys: []u64, states: []LocalClockState, hand: *usize, protection: HbcCacheProtection, kind: HbcCacheKind) ?u64 {
     const Filter = struct {
@@ -3183,7 +3274,7 @@ const ExperimentalPostingReadState = struct {
 
     fn attachPatchCacheManager(self: *ExperimentalPostingReadState, manager: *resource_manager_mod.ResourceManager) !void {
         if (self.patch_cache_manager == manager) return;
-        const reclaimer = try manager.registerReclaimer(.hbc_node_metadata_cache, self, reclaimPatchCacheOpaque);
+        const reclaimer = try manager.registerReclaimerWithOptions(.hbc_node_metadata_cache, self, reclaimPatchCacheOpaque, .{ .trim = trimIdlePatches });
         if (self.patch_cache_manager) |old| old.unregisterReclaimer(self.patch_cache_reclaimer);
         self.patch_cache_reclaimer = reclaimer;
         self.patch_cache_accounting.attach(manager);
@@ -3211,6 +3302,11 @@ const ExperimentalPostingReadState = struct {
     fn reclaimPatchCacheOpaque(ptr: *anyopaque, bytes: u64) u64 {
         const self: *ExperimentalPostingReadState = @ptrCast(@alignCast(ptr));
         return self.reclaimPatchCache(bytes);
+    }
+
+    fn trimIdlePatches(ptr: *anyopaque, bytes: u64) u64 {
+        const self: *ExperimentalPostingReadState = @ptrCast(@alignCast(ptr));
+        return self.reclaimPatches(bytes, true);
     }
 
     /// Returns a borrowed base-directory view only when no immutable delta or
@@ -4037,6 +4133,10 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn reclaimPatchCache(self: *ExperimentalPostingReadState, target: u64) u64 {
+        return self.reclaimPatches(target, false);
+    }
+
+    fn reclaimPatches(self: *ExperimentalPostingReadState, target: u64, comptime idle: bool) u64 {
         var reclaimed: u64 = 0;
         for (&self.patch_cache) |*shard| {
             if (!shard.mutex.tryLock()) continue;
@@ -4047,6 +4147,7 @@ const ExperimentalPostingReadState = struct {
                 const key = item.key_ptr.*;
                 const bytes = entry.size();
                 const sole_owner = entry.refs.load(.acquire) == 1;
+                if (idle and !sole_owner) continue;
                 _ = shard.values.remove(key);
                 _ = self.patch_cache_bytes.fetchSub(bytes, .acq_rel);
                 entry.release();
@@ -11395,17 +11496,7 @@ pub const HBCIndex = struct {
                 if (bind_shared_cache_resource_manager) cache.attachResourceManager(resource_manager);
                 return;
             }
-            if (self.local_reclaimer_identity == 0) {
-                self.local_reclaimer_identity = resource_manager.registerReclaimer(
-                    .hbc_node_metadata_cache,
-                    self,
-                    reclaimLocalForResourceManager,
-                ) catch |err| blk: {
-                    std.log.err("failed to register local HBC cache reclaimer: {s}", .{@errorName(err)});
-                    break :blk 0;
-                };
-            }
-            self.refreshAndEnforceHbcCacheUsage(.none());
+            self.attachLocalCacheManager(resource_manager);
             return;
         }
 
@@ -11425,7 +11516,6 @@ pub const HBCIndex = struct {
         const current_flat_retained_reservation_bytes = self.flat_centroid_retained_reservation_bytes_accounted;
         const current_routing_bytes = self.routing_scratch_bytes_accounted;
         const current_apply_bytes = self.currentApplyWorkspaceBytes();
-        const current_hbc_bytes = if (self.shared_cache == null) self.hbcCacheBytes() else 0;
         if (self.resource_manager) |old_manager| {
             old_manager.observeUsage(.dense_search_working_set, &self.search_workspace_bytes_accounted, 0);
             old_manager.observeUsage(.dense_search_working_set, &self.flat_centroid_build_bytes_accounted, 0);
@@ -11458,16 +11548,26 @@ pub const HBCIndex = struct {
             if (bind_shared_cache_resource_manager) cache.attachResourceManager(resource_manager);
             return;
         }
-        resource_manager.observeUsage(.hbc_node_metadata_cache, &self.hbc_cache_bytes_accounted, current_hbc_bytes);
-        self.local_reclaimer_identity = resource_manager.registerReclaimer(
+        self.attachLocalCacheManager(resource_manager);
+    }
+
+    fn attachLocalCacheManager(self: *HBCIndex, resource_manager: *resource_manager_mod.ResourceManager) void {
+        // A callback can run as soon as it is registered, independently
+        // of DB admission. Finish initial eviction first and serialize a
+        // same-manager refresh with any callback already in flight.
+        self.cache_mu.lockExclusive();
+        self.refreshAndEnforceHbcCacheUsage(.none());
+        self.cache_mu.unlockExclusive();
+        if (self.local_reclaimer_identity != 0) return;
+        self.local_reclaimer_identity = resource_manager.registerReclaimerWithOptions(
             .hbc_node_metadata_cache,
             self,
             reclaimLocalForResourceManager,
+            .{ .trim = trimIdleLocalEntries },
         ) catch |err| blk: {
             std.log.err("failed to register local HBC cache reclaimer: {s}", .{@errorName(err)});
             break :blk 0;
         };
-        self.enforceHbcCacheBudget(.none());
     }
 
     fn reclaimLocalForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
@@ -11480,6 +11580,15 @@ pub const HBCIndex = struct {
         }
         self.refreshHbcCacheUsage();
         return before -| (self.hbcCacheBytes() +| self.detached_hbc_accounting.current());
+    }
+
+    fn trimIdleLocalEntries(context: *anyopaque, target: u64) u64 {
+        const self: *HBCIndex = @ptrCast(@alignCast(context));
+        if (target == 0 or self.shared_cache != null or !self.cache_mu.tryLockExclusive()) return 0;
+        defer self.cache_mu.unlockExclusive();
+        const freed = trimIdleHbcEntriesLocked(self, target, null, .{});
+        if (freed != 0) self.refreshHbcCacheUsage();
+        return freed;
     }
 
     fn ensureSearchWorkspaceReclaimer(
@@ -12371,60 +12480,41 @@ pub const HBCIndex = struct {
         releaseMetadataCacheEntry(self.alloc, entry);
     }
 
+    fn removeLocalEntryLocked(self: *HBCIndex, comptime kind: HbcCacheKind, victim: u64) bool {
+        const prefix = @tagName(kind);
+        if (@field(self, prefix ++ "_cache_slots").fetchRemove(victim)) |removed_slot| {
+            @field(self, prefix ++ "_clock_keys")[removed_slot.value] = 0;
+            @field(self, prefix ++ "_clock_states")[removed_slot.value] = .empty;
+        }
+        const removed = @field(self, prefix ++ "_cache").fetchRemove(victim) orelse return false;
+        switch (kind) {
+            .vector => self.releaseLocalVectorEntry(removed.value),
+            .metadata => self.releaseLocalMetadataEntry(removed.value),
+            .quantized => self.releaseLocalQuantizedEntry(removed.value),
+            .node => self.releaseLocalNodeEntry(removed.value),
+        }
+        self.noteHbcCacheEviction(kind);
+        return true;
+    }
+
     fn evictOneVectorCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.vector_clock_keys, self.vector_clock_states, &self.vector_clock_hand, protection, .vector) orelse return false;
-        if (self.vector_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.vector_clock_keys[removed_slot.value] = 0;
-            self.vector_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.vector_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalVectorEntry(removed.value);
-            self.noteHbcCacheEviction(.vector);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.vector, victim);
     }
 
     fn evictOneMetadataCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.metadata_clock_keys, self.metadata_clock_states, &self.metadata_clock_hand, protection, .metadata) orelse return false;
-        if (self.metadata_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.metadata_clock_keys[removed_slot.value] = 0;
-            self.metadata_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.metadata_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalMetadataEntry(removed.value);
-            self.noteHbcCacheEviction(.metadata);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.metadata, victim);
     }
 
     fn evictOneQuantizedCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.quantized_clock_keys, self.quantized_clock_states, &self.quantized_clock_hand, protection, .quantized) orelse return false;
-        if (self.quantized_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.quantized_clock_keys[removed_slot.value] = 0;
-            self.quantized_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.quantized_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalQuantizedEntry(removed.value);
-            self.noteHbcCacheEviction(.quantized);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.quantized, victim);
     }
 
     fn evictOneNodeCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.node_clock_keys, self.node_clock_states, &self.node_clock_hand, protection, .node) orelse return false;
-        if (self.node_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.node_clock_keys[removed_slot.value] = 0;
-            self.node_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.node_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalNodeEntry(removed.value);
-            self.noteHbcCacheEviction(.node);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.node, victim);
     }
 
     pub fn close(self: *HBCIndex) void {
@@ -28537,6 +28627,60 @@ test "hbc standalone cache yields to foreground aggregate admission" {
     try std.testing.expectEqual(@as(u64, 2), resource_manager.snapshot().memory.used_bytes);
 }
 
+test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    const vector = [_]f32{ 1, 2, 3, 4 };
+    const bytes = estimateVectorCacheBytes(&vector);
+    var manager = resource_manager_mod.ResourceManager.init(.{
+        .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = 8 * bytes },
+    });
+    manager.post_ingest_reclaim = true;
+    defer manager.deinit(alloc);
+    var cache = Cache.init(alloc);
+    defer cache.deinit();
+    cache.attachResourceManager(&manager);
+    const ns = hbcCacheNamespace(std.mem.span(path));
+    try std.testing.expect(cache.registerNamespacePath(ns, std.mem.span(path)));
+    defer cache.unregisterNamespacePath(ns, std.mem.span(path));
+    var idx = try HBCIndex.open(alloc, path, .{ .dims = 4, .max_cached_vectors = 4 * hbc_shared_clock_max_scan_steps });
+    defer idx.close();
+    idx.attachResourceManager(&manager);
+    for (1..5) |id| {
+        _ = try cache.cacheVector(ns, id, &vector);
+        _ = try idx.cacheVector(id, &vector);
+    }
+    var shared = cache.borrowVector(ns, 1).?;
+    defer shared.deinit();
+    var local = idx.borrowCachedVector(1).?;
+    defer local.deinit();
+    try std.testing.expectEqual(8 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    // Between unlink and free readers can use the other entries, but the
+    // full physical charge must remain on the admission ledger.
+    {
+        var batch: Cache.IdleBatch = .{ .cache = &cache };
+        defer batch.release();
+        cache.mutex.lockExclusive();
+        const picked = trimIdleHbcEntriesLocked(&batch, bytes, ns, .{});
+        cache.mutex.unlockExclusive();
+        try std.testing.expectEqual(bytes, picked);
+        try std.testing.expectEqual(3 * bytes, cache.namespaceStats(ns).vector.used_bytes);
+        try std.testing.expectEqual(8 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
+    try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(5 * bytes, manager.trimAfterIngest());
+    try std.testing.expectEqual(bytes, cache.namespaceStats(ns).vector.used_bytes);
+    try std.testing.expectEqual(bytes, idx.hbcCacheStats().vector.used_bytes);
+    try std.testing.expectEqual(0, cache.namespaceStats(ns).pinned_bytes);
+    try std.testing.expectEqual(0, idx.hbcCacheStats().pinned_bytes);
+    try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+}
+
 test "hbc resource reclaimer never waits for an active cache owner" {
     const vector = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const bytes = estimateVectorCacheBytes(&vector);
@@ -31465,8 +31609,11 @@ test "hbc resource manager reattachment is idempotent and transfers local cache 
     idx.attachResourceManager(&first_manager);
     const bytes = first_manager.sliceStats(.hbc_node_metadata_cache).used_bytes;
     try std.testing.expect(bytes > 0);
+    const identity = idx.local_reclaimer_identity;
+    try std.testing.expect(identity != 0);
 
     idx.attachResourceManager(&first_manager);
+    try std.testing.expectEqual(identity, idx.local_reclaimer_identity);
     try std.testing.expectEqual(bytes, first_manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
     try std.testing.expectEqual(@as(u64, 0), first_manager.snapshot().memory.accounting_errors);
 
@@ -33370,6 +33517,8 @@ test "posting patch cache eviction retains request values and physical accountin
     try std.testing.expectEqual(value.ptr, duplicate.ptr);
     const bytes = replacement.len + @sizeOf(PostingPatchEntry);
     try std.testing.expectEqual(bytes, state.patch_cache_accounting.current());
+    try std.testing.expectEqual(0, ExperimentalPostingReadState.trimIdlePatches(state, bytes));
+    try std.testing.expectEqual(bytes, state.patch_cache_bytes.load(.acquire));
     // Removing the cache ownership cannot free either request's value or
     // claim it as reclaimed memory. The physical ledger follows the last pin.
     try std.testing.expectEqual(@as(u64, 0), state.reclaimPatchCache(std.math.maxInt(u64)));

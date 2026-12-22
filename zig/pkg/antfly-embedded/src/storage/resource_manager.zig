@@ -1060,6 +1060,7 @@ const ReclaimerSlot = struct {
     slice: Slice = .hbc_node_metadata_cache,
     context: ?*anyopaque = null,
     reclaim: ?ReclaimerFn = null,
+    trim: ?ReclaimerFn = null,
     weight: u32 = 1,
     in_flight: u32 = 0,
     retiring: bool = false,
@@ -1070,11 +1071,15 @@ const ReclaimerInvocation = struct {
     identity: u64,
     context: *anyopaque,
     reclaim: ReclaimerFn,
+    trim: ?ReclaimerFn,
     weight: u32,
 };
 
 pub const ReclaimerOptions = struct {
     weight: u32 = 1,
+    /// Use a bounded, lease-preserving policy for voluntary idle work.
+    /// A short positive result permits another turn after checking demand.
+    trim: ?ReclaimerFn = null,
 };
 
 test "dense aggregate resource manager bounds callers and helpers together" {
@@ -1891,6 +1896,7 @@ pub const ResourceManager = struct {
                 .slice = slice,
                 .context = context,
                 .reclaim = reclaim,
+                .trim = options.trim,
                 .weight = @max(@as(u32, 1), options.weight),
             };
             return identity;
@@ -1903,6 +1909,7 @@ pub const ResourceManager = struct {
             .slice = slice,
             .context = context,
             .reclaim = reclaim,
+            .trim = options.trim,
             .weight = @max(@as(u32, 1), options.weight),
         });
         return identity;
@@ -2063,11 +2070,12 @@ pub const ResourceManager = struct {
     fn trimOwner(self: *ResourceManager, invocation: ReclaimerInvocation, slice: Slice, target: u64, guard: Trim) u64 {
         var released: u64 = 0;
         var remaining = target;
+        const reclaim = invocation.trim orelse invocation.reclaim;
         while (remaining != 0 and !self.trimBusy(guard.epoch)) {
             const chunk = @min(remaining, trim_chunk_bytes);
-            const bytes = invocation.reclaim(invocation.context, chunk);
+            const bytes = reclaim(invocation.context, chunk);
             released +|= bytes;
-            if (bytes < chunk or released >= target) break;
+            if (bytes == 0 or released >= target or (bytes < chunk and invocation.trim == null)) break;
             remaining = @min(target - released, self.reclaimDebt(slice, 0, guard).total);
         }
         return released;
@@ -2148,6 +2156,7 @@ pub const ResourceManager = struct {
                         .identity = slot.identity,
                         .context = slot.context.?,
                         .reclaim = slot.reclaim.?,
+                        .trim = slot.trim,
                         .weight = slot.weight,
                     };
                     slot.in_flight += 1;
