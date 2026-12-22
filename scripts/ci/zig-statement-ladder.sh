@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test quepaxa-mounted-table-test)
+targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -39,6 +39,8 @@ zig build "${targets[@]}" \
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
+    "native Raft return cutover atomically replaces placement and survives a snapshot" \
+    "rejects an advanced physical interval before apply" \
     "frozen proof never waits for apply owner" \
     "ordered worker drains overlapping readers without blocking driver" \
     "ordered late publication contention preserves the staged batch before WAL" \

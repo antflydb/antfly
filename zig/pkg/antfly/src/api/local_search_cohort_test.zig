@@ -2866,21 +2866,26 @@ test "retained read client search cohort rejects a rewound quorum and allows new
 test "retained read client search cohort physical interval rejects an advancing control entry" {
     const Barrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
     const Probe = struct {
+        current: Barrier.FrozenProof,
+        expected: Barrier.Position = .unchanged,
         fn wait(_: *anyopaque, _: u64, _: []const u8) anyerror!void {
             return error.UnexpectedCall;
         }
-        fn certify(raw: *anyopaque, _: u64, _: u64, _: u64, _: ?u64, _: db_mod.types.CancellationToken) anyerror!Barrier.FrozenProof {
-            const proof: *Barrier.FrozenProof = @ptrCast(@alignCast(raw));
-            return proof.*;
+        fn certify(raw: *anyopaque, _: u64, _: u64, _: u64, position: Barrier.Position, _: ?u64, _: db_mod.types.CancellationToken) anyerror!Barrier.FrozenProof {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(probe.expected, position);
+            return probe.current;
         }
     };
     const captured = Barrier.FrozenProof{ .incarnation = 5, .term = 9, .applied_index = 20, .local_mount = 7 };
-    var current = captured;
-    const barrier = Barrier{ .ptr = &current, .vtable = &.{ .wait_read_safe = Probe.wait, .certify_completed_prefix = Probe.certify } };
+    var probe = Probe{ .current = captured };
+    const barrier = Barrier{ .ptr = &probe, .vtable = &.{ .wait_read_safe = Probe.wait, .certify_completed_prefix = Probe.certify } };
     try barrier.validateRetainedPosition(1, captured, null, .none, .unchanged);
-    current.applied_index += 1;
+    probe.current.applied_index += 1;
+    probe.expected = .prefix;
     try barrier.validateRetainedProof(1, captured, null, .none);
+    probe.expected = .unchanged;
     try std.testing.expectError(error.Backpressured, barrier.validateRetainedPosition(1, captured, null, .none, .unchanged));
-    current.local_mount = 8;
+    probe.current.local_mount = 8;
     try std.testing.expectError(error.NotLeader, barrier.validateRetainedPosition(1, captured, null, .none, .unchanged));
 }

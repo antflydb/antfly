@@ -380,7 +380,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 try std.testing.expectEqual(@as(u64, 7501), group);
                 return .{ .incarnation = 91, .term = 2, .applied_index = 2 };
             }
-            fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
+            fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: read_gate.ReadSafetyBarrier.Position, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 try std.testing.expectEqual(@as(u64, 7501), group);
                 try std.testing.expectEqual(@as(u64, 2), term);
@@ -669,7 +669,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     if (self.fail) return error.NotLeader;
                     if (self.reject_frozen) return error.ReadUnavailable;
                 }
-                fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
+                fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: read_gate.ReadSafetyBarrier.Position, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7501), group);
                     try std.testing.expectEqual(@as(u64, 2), term);

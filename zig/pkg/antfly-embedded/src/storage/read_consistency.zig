@@ -82,7 +82,7 @@ pub const ReadSafetyBarrier = struct {
         validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Immutable images need a quorum-completed prefix, not a freeze of
         /// today's moving commit tip. Returns the ACTUAL completed boundary.
-        certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,
+        certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, Position, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,
     };
 
     pub fn validateRetainedProof(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
@@ -99,7 +99,7 @@ pub const ReadSafetyBarrier = struct {
             return validate(self.ptr, group, proof, deadline, cancellation);
         }
         const certify = self.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
-        const completed = try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation);
+        const completed = try certify(self.ptr, group, proof.term, proof.applied_index, position, deadline, cancellation);
         try proof.validateRetained(completed);
         // A logical window tolerates newer commits. A physical interval
         // cannot span even a metadata-only Raft operation such as install.
@@ -114,6 +114,7 @@ pub const ReadSafetyBarrier = struct {
         replica_epoch: u64,
         term: u64,
         minimum_index: u64,
+        position: Position = .prefix,
 
         /// Caller supplies a correlated ReadState and the shared installation/
         /// apply completion cursor under the host lock. A raw Raft applied or
@@ -126,6 +127,10 @@ pub const ReadSafetyBarrier = struct {
             // Retained reads can observe later commits but a correlated
             // quorum behind the captured prefix cannot prove ancestry.
             if (quorum < self.minimum_index) return error.ReadUnavailable;
+            // A later quorum already rules out an unchanged physical
+            // interval. Waiting for that entry to apply cannot repair it.
+            if (self.position == .unchanged and (quorum > self.minimum_index or completed_index > self.minimum_index))
+                return error.Backpressured;
             if (completed_index < quorum) return null;
             return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index, .local_mount = self.replica_epoch };
         }

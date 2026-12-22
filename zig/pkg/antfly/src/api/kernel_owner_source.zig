@@ -7977,7 +7977,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (position != .raft) return error.InvalidControlReceiptPosition;
                 break :actual position.raft.index;
             } else 0;
-            break :prefix try certify(self.read_safety_barrier.ptr, group, captured.term, @max(1, @max(actual_index, captured.applied_index)), normalized.deadline_ns, normalized.cancellation);
+            break :prefix try certify(self.read_safety_barrier.ptr, group, captured.term, @max(1, @max(actual_index, captured.applied_index)), .prefix, normalized.deadline_ns, normalized.cancellation);
         } else null;
         // A replacement during the wait invalidates this capture; ordinary row
         // churn does not. Reacquire only for this short identity check.
@@ -8558,7 +8558,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return error.SchemaValidationRuntimeRecoveryRequired;
             if (observer) |capture| try capture.record(capture.ptr, retained);
             const normalized = try platformDeadlineContext(self.context);
-            const completed = try certify(barrier.ptr, request.group_id, expected.reported_term, @max(request.index, expected.reported_applied_index), normalized.deadline_ns, normalized.cancellation);
+            const completed = try certify(barrier.ptr, request.group_id, expected.reported_term, @max(request.index, expected.reported_applied_index), .prefix, normalized.deadline_ns, normalized.cancellation);
             if (completed.incarnation == 0 or completed.term != expected.reported_term or completed.applied_index < request.index or
                 completed.applied_index < expected.reported_applied_index) return error.InvalidControlReceiptPosition;
             // Validate the ACTUAL newer completion proof. Never fabricate a
@@ -8602,7 +8602,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const certify = barrier.vtable.certify_completed_prefix orelse return error.ReadSafetyBarrierUnavailable;
                 const applied = observed.observation.applied orelse return error.InvalidControlReceiptPosition;
                 const normalized = try platformDeadlineContext(self.context);
-                const completed = try certify(barrier.ptr, self.binding.fence.owner_group_id, expected.reported_term, @max(applied.index, expected.reported_applied_index), normalized.deadline_ns, normalized.cancellation);
+                const completed = try certify(barrier.ptr, self.binding.fence.owner_group_id, expected.reported_term, @max(applied.index, expected.reported_applied_index), .prefix, normalized.deadline_ns, normalized.cancellation);
                 observed = try self.observe();
                 observed.completed = completed;
             }
@@ -12563,7 +12563,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn validateAdmission(raw: *anyopaque, deadline: u64, unchanged: bool) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.authority != .certified) return error.SqlStatementSnapshotRequired;
-            try RoutedStatementSnapshot.checkPosition(self, self.alloc, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation }, if (unchanged) .unchanged else .prefix);
+            const opts: db_types.ScanOptions = .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation };
+            if (unchanged) {
+                try RoutedStatementSnapshot.checkPosition(self, self.alloc, opts, .unchanged);
+            } else try RoutedStatementSnapshot.checkPosition(self, self.alloc, opts, .prefix);
             try self.native.validate();
             if (unchanged) try self.native.checkPrimaryInterval();
         }
@@ -12656,7 +12659,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
             return checkPosition(self, self.alloc, request, .prefix);
         }
-        fn checkPosition(self: anytype, scratch: std.mem.Allocator, request: db_types.ScanOptions, position: read_gate.ReadSafetyBarrier.Position) !void {
+        fn checkPosition(self: anytype, scratch: std.mem.Allocator, request: db_types.ScanOptions, comptime position: read_gate.ReadSafetyBarrier.Position) !void {
             if (position == .unchanged and self.route.route.execution != .raft) return error.SqlStatementSnapshotRequired;
             if (self.cancellation) |token| try token.check();
             const now = platform_time.monotonicNs();
@@ -12685,6 +12688,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                     if (request.execution_deadline_ns) |requested| if (platform_time.monotonicNs() >= requested) return error.DeadlineExceeded;
                     return error.ReadUnavailable;
                 };
+                // Reject invalidated intervals before spending a quorum turn.
+                // The caller still checks again after certification.
+                if (position == .unchanged) try self.native.checkPrimaryInterval();
                 // A historical root holds no mutation fence. Retry only pure
                 // authority checks which could not establish a quorum prefix.
                 // The retained root stays fixed across retries.

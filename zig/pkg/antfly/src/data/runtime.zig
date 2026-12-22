@@ -9676,7 +9676,7 @@ pub const DataServer = struct {
                 // lease. Prevent an isolated former leader from oscillating
                 // the metadata root using a historical quorum certificate.
                 const normalized = try context.platformDeadline();
-                _ = try certifyCompletedPrefix(self, group, current.reported_term, previous.reported_applied_index, normalized.deadline_ns, normalized.cancellation);
+                _ = try certifyCompletedPrefix(self, group, current.reported_term, previous.reported_applied_index, .prefix, normalized.deadline_ns, normalized.cancellation);
                 if (!std.meta.eql(discovered, try source.schemaOwnerStateAtRoot(group, table, context))) return error.SchemaValidationRuntimeRecoveryRequired;
                 _ = self.schema_recovery_proposal_reuses.fetchAdd(1, .monotonic);
                 break :adoption rebased;
@@ -16786,7 +16786,7 @@ pub const DataServer = struct {
         return error.ReadUnavailable;
     }
 
-    fn certifyCompletedPrefix(ptr: *anyopaque, group_id: u64, expected_term: u64, minimum_index: u64, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+    fn certifyCompletedPrefix(ptr: *anyopaque, group_id: u64, expected_term: u64, minimum_index: u64, position: antfly.raft.ReadSafetyBarrier.Position, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (group_id == 0 or expected_term == 0 or minimum_index == 0) return error.InvalidControlReceiptPosition;
         if (cancellation.isCancelled()) return error.Cancelled;
@@ -16799,7 +16799,7 @@ pub const DataServer = struct {
         var context_buffer: [160]u8 = undefined;
         const registration = try apply_sm.read_barriers.register(group_id, &context_buffer);
         defer apply_sm.read_barriers.cancel(registration.token);
-        var prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix = .{ .incarnation = apply_sm.read_barriers.incarnation, .replica_epoch = 0, .term = expected_term, .minimum_index = minimum_index };
+        var prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix = .{ .incarnation = apply_sm.read_barriers.incarnation, .replica_epoch = 0, .term = expected_term, .minimum_index = minimum_index, .position = position };
         // Retained readers have already released the mutation fence.
         // Join the next available Raft turn within the original proof budget.
         while (!self.data_raft_mutex.tryLock()) {
@@ -53702,7 +53702,7 @@ fn consumerTests() type {
             try std.testing.expect(server.data_raft_mutex.tryLock());
             // Immutable-prefix certification must also fail fast on a busy
             // progress owner, releasing its correlated waiter before return.
-            try std.testing.expectError(error.ReadUnavailable, DataServer.certifyCompletedPrefix(&server, 7001, 1, 1, null, .none));
+            try std.testing.expectError(error.ReadUnavailable, DataServer.certifyCompletedPrefix(&server, 7001, 1, 1, .prefix, null, .none));
             try std.testing.expectEqual(@as(usize, 0), server.data_raft_apply.?.read_barriers.pendingCount());
             server.data_raft_mutex.unlock();
         }
@@ -53795,6 +53795,28 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.Cancelled, canceled_deadline.classify(error.EnrichmentWaitCanceled));
         }
 
+        test "data raft immutable image prefix rejects an advanced physical interval before apply" {
+            const Barrier = antfly.raft.ReadSafetyBarrier;
+            var tracker = antfly.raft.read_gate.AppliedReadTracker.init(std.testing.allocator, 91);
+            defer tracker.deinit();
+            try tracker.noteApplied(7, 8);
+            var buffer: [160]u8 = undefined;
+            const registered = try tracker.register(7, &buffer);
+            defer tracker.cancel(registered.token);
+            tracker.observeReadStates(7, &.{.{ .index = 9, .request_ctx = @constCast(registered.request_ctx) }});
+            const observed = tracker.takeObservedIndex(registered.token).?;
+            const applied = tracker.appliedIndex(7);
+            var physical: Barrier.CompletedPrefix = .{ .incarnation = tracker.incarnation, .replica_epoch = 5, .term = 2, .minimum_index = applied, .position = .unchanged };
+            try std.testing.expectError(error.NotLeader, physical.qualify(tracker.incarnation, 6, 2, true, observed, applied));
+            try std.testing.expectError(error.Backpressured, physical.qualify(tracker.incarnation, 5, 2, true, observed, applied));
+            try std.testing.expectError(error.Backpressured, physical.qualify(tracker.incarnation, 5, 2, true, applied, observed));
+            try std.testing.expectEqual(applied, (try physical.qualify(tracker.incarnation, 5, 2, true, applied, applied)).?.applied_index);
+            physical.position = .prefix;
+            try std.testing.expect((try physical.qualify(tracker.incarnation, 5, 2, true, observed, applied)) == null);
+            try tracker.noteApplied(7, observed);
+            try std.testing.expectEqual(observed, (try physical.qualify(tracker.incarnation, 5, 2, true, observed, tracker.appliedIndex(7))).?.applied_index);
+        }
+
         test "data raft immutable image prefix progresses under churn without weakening frozen reads" {
             const Barrier = antfly.raft.ReadSafetyBarrier;
             var tracker = antfly.raft.read_gate.AppliedReadTracker.init(std.testing.allocator, 91);
@@ -53832,10 +53854,10 @@ fn consumerTests() type {
             invalid.minimum_index = 0;
             try std.testing.expectError(error.InvalidControlReceiptPosition, invalid.qualify(tracker.incarnation, 5, 2, true, 69, 69));
             var server: DataServer = undefined;
-            try std.testing.expectError(error.InvalidControlReceiptPosition, DataServer.certifyCompletedPrefix(&server, 0, 2, 5, null, .none));
+            try std.testing.expectError(error.InvalidControlReceiptPosition, DataServer.certifyCompletedPrefix(&server, 0, 2, 5, .prefix, null, .none));
             var canceled = std.atomic.Value(bool).init(true);
-            try std.testing.expectError(error.Cancelled, DataServer.certifyCompletedPrefix(&server, 7, 2, 5, null, .fromAtomic(&canceled)));
-            try std.testing.expectError(error.DeadlineExceeded, DataServer.certifyCompletedPrefix(&server, 7, 2, 5, 0, .none));
+            try std.testing.expectError(error.Cancelled, DataServer.certifyCompletedPrefix(&server, 7, 2, 5, .prefix, null, .fromAtomic(&canceled)));
+            try std.testing.expectError(error.DeadlineExceeded, DataServer.certifyCompletedPrefix(&server, 7, 2, 5, .prefix, 0, .none));
         }
 
         test "data raft read safety barrier recovers a completed cursor without another callback" {
