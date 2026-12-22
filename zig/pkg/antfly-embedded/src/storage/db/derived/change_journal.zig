@@ -251,20 +251,22 @@ pub const ReplayProducer = struct {
 /// Refs arrive grouped by primary row. Build the enrichment-only record
 /// in page storage before taking the writer lock. Selection keys belong
 /// to the journal, never to the set of mutated artifacts.
-pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, index: ?[]const u8) ![]u8 {
+/// Ordinary vector catch-up retains its historical document-only payload.
+pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8 }) ![]u8 {
     const alloc = arena.allocator();
     const documents = try alloc.alloc([]const u8, refs.len);
-    const keys = try alloc.alloc([]const u8, refs.len);
+    const keys = try alloc.alloc([]const u8, if (scope == .producers) refs.len else 0);
     var count: usize = 0;
-    for (refs, keys) |ref, *key| {
+    for (refs, 0..) |ref, i| {
         if (count == 0 or !std.mem.eql(u8, documents[count - 1], ref.doc_key)) {
             documents[count] = ref.doc_key;
             count += 1;
         }
-        key.* = try (ReplayProducer{
+        if (scope == .document) continue;
+        keys[i] = try (ReplayProducer{
             .document = ref.doc_key,
             .name = @import("../enrichment/enrichment_types.zig").generatedOutputName(ref),
-            .index = index,
+            .index = scope.producers,
         }).encode(alloc);
     }
     return encodeRecord(alloc, .{

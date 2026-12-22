@@ -17331,7 +17331,8 @@ pub const DB = struct {
                 .{
                     .deadline_ns = deadline,
                     .min_records_before_deadline = if (effective_options.source_replay_only) 1 else 0,
-                    .scope_generation = if (scoped) generation else null,
+                    .catalog_generation = generation,
+                    .select_producers = scoped,
                     .receipt_index = if (receipts) entry.intent.index_name else null,
                 },
             );
@@ -32890,7 +32891,8 @@ pub const DB = struct {
             else blk: {
                 try self.ensureGraphReplacementEnrichmentRuntime();
                 break :blk try self.appendGeneratedEnrichmentsFromStoredDocsPage(a, producers, true, producer_resume, 32, .{
-                    .scope_generation = producer_generation,
+                    .catalog_generation = producer_generation,
+                    .select_producers = true,
                     .deadline_ns = @min(deadline orelse std.math.maxInt(u64), self.graphReplacementWorkNow() +| 100 * std.time.ns_per_ms),
                 });
             };
@@ -39601,17 +39603,14 @@ pub const DB = struct {
     }
 
     const StoredGeneratedReplayBatch = struct {
-        writes: []types.BatchWrite = &.{},
+        documents: [][]const u8 = &.{},
         extracted: []mapper.ExtractedWrite = &.{},
         next_lower: ?[]u8 = null,
         complete: bool = true,
 
         pub fn deinit(self: *@This(), alloc: Allocator) void {
-            for (self.writes) |write| {
-                alloc.free(@constCast(write.key));
-                alloc.free(@constCast(write.value));
-            }
-            if (self.writes.len > 0) alloc.free(self.writes);
+            for (self.documents) |document| alloc.free(document);
+            if (self.documents.len > 0) alloc.free(self.documents);
             for (self.extracted) |*item| item.deinit(alloc);
             if (self.extracted.len > 0) alloc.free(self.extracted);
             if (self.next_lower) |buf| alloc.free(buf);
@@ -39622,7 +39621,8 @@ pub const DB = struct {
     const GeneratedEnrichmentReplayScanOptions = struct {
         // Capture before resolving the producer names. A catalog change
         // while scanning must not pair an old path with newer templates.
-        scope_generation: ?u64 = null,
+        catalog_generation: ?u64 = null,
+        select_producers: bool = false,
         receipt_index: ?[]const u8 = null,
         // Source recovery must advance a physical key even when a cold read
         // consumes its soft time slice before the first visitor is called.
@@ -39632,7 +39632,7 @@ pub const DB = struct {
         deadline_ns: ?u64 = null,
 
         fn keysOnly(self: @This()) bool {
-            return self.scope_generation != null or self.receipt_index != null;
+            return self.select_producers or self.receipt_index != null;
         }
     };
 
@@ -39654,22 +39654,18 @@ pub const DB = struct {
             records: usize = 0,
             bytes: usize = 0,
             yielded: bool = false,
-            writes: std.ArrayListUnmanaged(types.BatchWrite) = .empty,
+            documents: std.ArrayListUnmanaged([]const u8) = .empty,
             extracted: std.ArrayListUnmanaged(mapper.ExtractedWrite) = .empty,
             last_store_key: std.ArrayList(u8) = .empty,
 
             fn deinitPartial(state: *@This()) void {
-                for (state.writes.items) |write| {
-                    state.alloc.free(@constCast(write.key));
-                    state.alloc.free(@constCast(write.value));
-                }
-                state.writes.deinit(state.alloc);
+                for (state.documents.items) |document| state.alloc.free(document);
+                state.documents.deinit(state.alloc);
                 for (state.extracted.items) |*item| item.deinit(state.alloc);
                 state.extracted.deinit(state.alloc);
             }
 
-            fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            fn scanEntry(state: *@This(), key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
                 if (state.options.deadline_ns) |end| if (state.records >= state.options.min_records_before_deadline and state.database.graphReplacementWorkNow() >= end) {
                     state.yielded = true;
                     return .stop;
@@ -39681,21 +39677,23 @@ pub const DB = struct {
                 // rows. Empty document pages still make durable progress.
                 state.last_store_key.clearRetainingCapacity();
                 try state.last_store_key.appendSlice(state.alloc, key);
-                if (state.writes.items.len >= state.limit or state.records >= state.options.max_records or state.bytes >= state.options.max_bytes) {
+                if (state.documents.items.len >= state.limit or state.records >= state.options.max_records or state.bytes >= state.options.max_bytes) {
                     state.yielded = true;
                     return .stop;
                 }
                 return .@"continue";
             }
 
-            // Scoped text/graph plans use only the primary identity. Avoid
-            // resolving heap bodies and external artifacts, and seek past
-            // each owner's artifact tail. Keep the physical cursor usable
-            // across upgrades, including a resume in the middle of a tail.
-            fn scanKeys(state: *@This(), start: []const u8, exclusive: bool, end: []const u8) !void {
-                var txn = try state.database.core.store.beginReadTxn();
+            // Vector replay needs source values, but no replay needs an
+            // artifact payload. Never follow external references. Seek past
+            // each owner's tail, including resumes from older scanners.
+            fn scan(state: *@This(), start: []const u8, exclusive: bool, end: []const u8) !void {
+                var txn = try state.database.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
                 defer txn.abort();
-                var cursor = try txn.openPhysicalKeyCursorAdapter();
+                var cursor = if (state.options.keysOnly())
+                    try txn.openPhysicalKeyCursorAdapter()
+                else
+                    try txn.openPhysicalCursorAdapter();
                 defer cursor.close();
                 cursor.setUpperBound(end);
                 var successor = std.ArrayList(u8).empty;
@@ -39704,7 +39702,7 @@ pub const DB = struct {
                 while (row) |entry| {
                     if (std.mem.order(u8, entry.key, end) != .lt) break;
                     if (!exclusive or !std.mem.eql(u8, entry.key, start)) {
-                        if (try scanEntry(state, entry.key, "") == .stop) break;
+                        if (try state.scanEntry(entry.key, if (state.options.keysOnly()) "" else entry.value) == .stop) break;
                     }
                     // A TTL can precede the relational primary. Only skip
                     // once the key is beyond both supported row kinds.
@@ -39723,20 +39721,23 @@ pub const DB = struct {
                 const raw_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.alloc, key)) orelse return;
                 errdefer state.alloc.free(raw_key);
                 if (state.options.keysOnly()) {
-                    try state.writes.append(state.alloc, .{ .key = raw_key, .value = "" });
+                    try state.documents.append(state.alloc, raw_key);
                     return;
                 }
-                const raw_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
-                errdefer state.alloc.free(raw_value);
+                // The mapper owns its logical JSON. Borrow ordinary documents
+                // directly and release a decoded relational row at this visit.
+                const decoded = if (internal_keys.isRelationalRowKey(key))
+                    try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value)
+                else
+                    null;
+                defer if (decoded) |bytes| state.alloc.free(bytes);
+                const raw_value = decoded orelse value;
                 state.bytes +|= raw_value.len;
                 var extracted = try mapper.extractWrite(state.alloc, raw_key, raw_value);
                 errdefer extracted.deinit(state.alloc);
-                try state.writes.ensureUnusedCapacity(state.alloc, 1);
+                try state.documents.ensureUnusedCapacity(state.alloc, 1);
                 try state.extracted.ensureUnusedCapacity(state.alloc, 1);
-                state.writes.appendAssumeCapacity(.{
-                    .key = raw_key,
-                    .value = raw_value,
-                });
+                state.documents.appendAssumeCapacity(raw_key);
                 state.extracted.appendAssumeCapacity(extracted);
             }
         };
@@ -39747,27 +39748,19 @@ pub const DB = struct {
         const upper = (try internal_keys.documentRangeUpperAlloc(alloc, "")) orelse return error.InvalidArgument;
         defer alloc.free(upper);
         // Old persisted cursors may already have crossed the document domain.
-        if (std.mem.order(u8, lower, upper) == .lt) {
-            if (options.keysOnly())
-                try state.scanKeys(lower, lower_exclusive, upper)
-            else
-                try self.core.store.scanWithContext(lower, upper, .{ .lower_exclusive = lower_exclusive }, &state, ScanState.scanEntry);
-        }
+        if (std.mem.order(u8, lower, upper) == .lt) try state.scan(lower, lower_exclusive, upper);
 
         var next_lower: ?[]u8 = null;
         if (state.last_store_key.items.len > 0) next_lower = try state.last_store_key.toOwnedSlice(alloc);
         errdefer if (next_lower) |key| alloc.free(key);
-        const writes = try state.writes.toOwnedSlice(alloc);
+        const documents = try state.documents.toOwnedSlice(alloc);
         errdefer {
-            for (writes) |write| {
-                alloc.free(@constCast(write.key));
-                alloc.free(@constCast(write.value));
-            }
-            alloc.free(writes);
+            for (documents) |document| alloc.free(document);
+            alloc.free(documents);
         }
 
         return .{
-            .writes = writes,
+            .documents = documents,
             .extracted = try state.extracted.toOwnedSlice(alloc),
             .next_lower = next_lower,
             .complete = !state.yielded,
@@ -39812,7 +39805,7 @@ pub const DB = struct {
 
     /// Pin one recipe and read cut per bounded page, never across journal
     /// publication or inference. Ordinary catalog builds still need all rows.
-    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, writes: []const types.BatchWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) ![]ReceiptReplayRow {
+    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, documents: []const []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) ![]ReceiptReplayRow {
         const manager = self.core.index_manager;
         const readiness = @import("artifact_producer_readiness.zig");
         const generation, const sources, const paths = blk: {
@@ -39830,24 +39823,24 @@ pub const DB = struct {
             const scope = try readiness.localScopeAllocWithBudget(a, index, source, plan, null);
             prefix.* = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, scope, generation);
         }
-        const rows = try a.alloc(ReceiptReplayRow, writes.len);
+        const rows = try a.alloc(ReceiptReplayRow, documents.len);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
         var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
         defer scratch.deinit();
         const revision = readiness.local_receipt_revision_prefix;
-        for (writes, rows) |write, *row| {
+        for (documents, rows) |document, *row| {
             row.* = .{};
             _ = scratch.reset(.retain_capacity);
-            var proof = readiness.LocalReceiptCheck{ .document = write.key };
+            var proof = readiness.LocalReceiptCheck{ .document = document };
             for (prefixes, paths) |prefix, path| {
                 // A revision key ends with the complete marker. Encode the
                 // document once and fill its prefix only on a marker hit.
-                const revision_key = try scratch.allocator().alloc(u8, revision.len + prefix.len + internal_keys.encodedComponentLen(write.key));
+                const revision_key = try scratch.allocator().alloc(u8, revision.len + prefix.len + internal_keys.encodedComponentLen(document));
                 const marker = revision_key[revision.len..];
                 @memcpy(marker[0..prefix.len], prefix);
-                _ = internal_keys.encodeComponent(marker[prefix.len..], write.key);
+                _ = internal_keys.encodeComponent(marker[prefix.len..], document);
                 if (read.get(marker)) |raw| {
                     _ = std.meta.stringToEnum(DerivedCoverageOutcome, raw) orelse return error.InvalidDerivedCoverageOutcome;
                     @memcpy(revision_key[0..revision.len], revision);
@@ -39859,9 +39852,8 @@ pub const DB = struct {
         return rows;
     }
 
-    /// A scoped wake borrows the primary keys and the pinned catalog
-    /// until synchronous journal encoding. Only descriptors and the encoded
-    /// selection need page storage. Ordinary replay owns its vector plan.
+    /// All replay records borrow the row keys and one immutable catalog
+    /// through synchronous encoding. Only ordinary replay needs vector fields.
     fn appendStoredReplayBatch(
         self: *DB,
         alloc: Allocator,
@@ -39870,68 +39862,101 @@ pub const DB = struct {
         skip_terminally_covered: bool,
         options: GeneratedEnrichmentReplayScanOptions,
     ) !GeneratedEnrichmentReplayAppendResult {
-        if (stored.writes.len == 0) return .{};
-        var pending_batch = derived_types.DerivedBatch{};
-        if (options.keysOnly()) {
-            var page = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
-            defer page.deinit();
-            const a = page.allocator();
-            var pin = try self.core.index_manager.acquireWritePlanSnapshot();
-            defer pin.release();
-            const view = pin.plan();
-            if (options.scope_generation) |generation| if (view.generation != generation) return error.EnrichmentSourceChanged;
-            const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, a, index, stored.writes, view) else null;
-            const Ref = enrichment_types.GeneratedEnrichmentRef;
-            const Output = struct { template: *const enrichment_types.GeneratedEnrichmentRequest, ref: Ref };
-            var outputs = std.ArrayListUnmanaged(Output).empty;
-            // Resolve the selected templates once per page, including inline
-            // unit chunkers that run inside their parent extraction.
-            for (view.generated_templates) |*template| {
-                // A vector-label asset needs its embedding upstream. Match
-                // the embedding's output, never its shared chunk input.
-                const output = enrichment_types.generatedOutputName(template.*);
+        const manager = self.core.index_manager;
+        if (options.catalog_generation) |generation| if (manager.writePlanGeneration() != generation) return error.EnrichmentSourceChanged;
+        if (stored.documents.len == 0) return .{};
+        var page = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer page.deinit();
+        const a = page.allocator();
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        const view = pin.plan();
+        if (options.catalog_generation) |generation| if (view.generation != generation) return error.EnrichmentSourceChanged;
+        const scoped = options.keysOnly();
+        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, a, index, stored.documents, view) else null;
+        const Ref = enrichment_types.GeneratedEnrichmentRef;
+        const Output = struct {
+            ordinal: usize,
+            ref: Ref,
+            markers: []const []const u8 = &.{},
+        };
+        var outputs = std.ArrayListUnmanaged(Output).empty;
+        // Resolve each selected output and its vector generations once per
+        // page. Nothing borrowed from the mutable catalog enters a store read.
+        for (view.generated_templates, 0..) |template, ordinal| {
+            const output = enrichment_types.generatedOutputName(template);
+            if (scoped) {
                 if (!containsName(names, output)) continue;
                 if (template.kind == .asset) {
                     const plan = if (view.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
                     for (names) |name| {
                         const child = plan.unit_children.get(name) orelse continue;
                         if (!std.mem.eql(u8, plan.nodes[child].upstream, output)) continue;
-                        try outputs.append(a, .{ .template = template, .ref = .{ .kind = .chunk_text, .index_name = name, .artifact_name = name, .doc_key = "" } });
+                        try outputs.append(a, .{ .ordinal = ordinal, .ref = .{ .kind = .chunk_text, .index_name = name, .artifact_name = name, .doc_key = "" } });
                     }
                 }
-                try outputs.append(a, .{ .template = template, .ref = .{
-                    .kind = template.kind,
-                    .index_name = template.index_name,
-                    .artifact_name = template.artifact_name,
-                    .embedding_name = template.embedding_name,
-                    .doc_key = "",
-                } });
+            } else if (!generatedRequestMatchesForcedArtifact(names, template)) continue;
+            try outputs.append(a, .{ .ordinal = ordinal, .ref = .{
+                .kind = template.kind,
+                .index_name = template.index_name,
+                .artifact_name = template.artifact_name,
+                .embedding_name = template.embedding_name,
+                .doc_key = "",
+            } });
+        }
+        const probe = !scoped and skip_terminally_covered;
+        if (probe) {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (manager.writePlanGeneration() != view.generation) return error.EnrichmentSourceChanged;
+            for (outputs.items) |*output| {
+                const template = view.generated_templates[output.ordinal];
+                const indexes = switch (template.kind) {
+                    .dense_embedding, .sparse_embedding => template.consumer_indexes,
+                    .chunk_text, .asset => try manager.vectorIndexesDependingOnArtifact(a, requestArtifactName(template)),
+                };
+                const markers = try a.alloc([]const u8, indexes.len);
+                for (indexes, markers) |index, *prefix| {
+                    const generation = manager.coverageGenerationForIndex(index) orelse return error.EnrichmentSourceChanged;
+                    prefix.* = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, index, generation);
+                }
+                output.markers = markers;
             }
-            var refs = std.ArrayListUnmanaged(Ref).empty;
-            for (stored.writes, 0..) |write, i| {
+        }
+        var refs = std.ArrayListUnmanaged(Ref).empty;
+        {
+            var read = if (probe) try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+            defer if (read) |*txn| txn.abort();
+            const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+            var supplied = std.ArrayListUnmanaged([]const u8).empty;
+            defer supplied.deinit(scratch);
+            var key = std.ArrayList(u8).empty;
+            for (stored.documents, 0..) |document, i| {
                 if (recovery) |rows| if (rows[i].paths.items.len == 0) continue;
+                const row = if (!scoped) try view.storedReplayInputs(scratch, stored.extracted[i], &supplied) else null;
+                if (!scoped and row == null) continue;
                 for (outputs.items) |output| {
                     if (recovery) |rows| if (!rows[i].requires(enrichment_types.generatedOutputName(output.ref))) continue;
-                    if (!enrichment_types.appliesToDocument(output.template.*, write.key)) continue;
+                    const template = view.generated_templates[output.ordinal];
+                    if (!enrichment_types.appliesToDocument(template, document)) continue;
+                    if (row) |input| {
+                        if (!view.generatedTemplateRequired(input, output.ordinal)) continue;
+                        if (output.markers.len != 0 and try replayMarkersPresent(a, &read.?, &key, output.markers, document)) continue;
+                    }
                     var ref = output.ref;
-                    ref.doc_key = write.key;
+                    ref.doc_key = document;
                     try refs.append(a, ref);
                 }
             }
-            if (view.generation != self.core.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
-            if (refs.items.len == 0) return .{};
-            pending_batch.generated_enrichment_refs = refs.items;
-            const payload = try change_journal_mod.prepareProducerReplay(&page, refs.items, options.receipt_index);
-            var ctx = self.batchContext();
-            const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, pending_batch, .{
-                .replay = .{ .manager = self.core.index_manager, .generation = view.generation, .payload = payload },
-            });
-            return .{ .generated_ref_count = refs.items.len, .target_sequence = sequence };
         }
-        defer derived_types.deinitDerivedBatch(self.alloc, &pending_batch);
-        try appendGeneratedEnrichments(self, &pending_batch, .{ .writes = stored.writes, .sync_level = .write }, stored.extracted, names, skip_terminally_covered);
-        if (pending_batch.generated_enrichment_refs.len == 0) return .{};
-        return .{ .generated_ref_count = pending_batch.generated_enrichment_refs.len, .target_sequence = try appendDerivedBatchRecord(self, pending_batch) };
+        if (view.generation != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+        if (refs.items.len == 0) return .{};
+        const payload = try change_journal_mod.prepareProducerReplay(&page, refs.items, if (scoped) .{ .producers = options.receipt_index } else .document);
+        var ctx = self.batchContext();
+        const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = refs.items }, .{
+            .replay = .{ .manager = manager, .generation = view.generation, .payload = payload },
+        });
+        return .{ .generated_ref_count = refs.items.len, .target_sequence = sequence };
     }
 
     fn appendGeneratedEnrichmentsFromStoredDocsPage(
@@ -39971,7 +39996,7 @@ pub const DB = struct {
         return .{
             .generated_ref_count = appended.generated_ref_count,
             .target_sequence = target_sequence,
-            .documents_scanned = replay_batch.writes.len,
+            .documents_scanned = replay_batch.documents.len,
             .next_resume_key = next_resume_key,
             .complete = complete,
         };
@@ -39993,31 +40018,34 @@ pub const DB = struct {
         defer alloc.free(lower);
         var lower_exclusive = false;
 
+        const generation = scope_generation orelse self.core.index_manager.writePlanGeneration();
         var generated_ref_count: usize = 0;
         var latest_sequence: u64 = 0;
+        // Earlier pages remain durable if the catalog changes mid-scan.
+        defer if (latest_sequence != 0) {
+            self.executor.notifySequence(latest_sequence);
+            if (self.enrichment_runtime) |runtime| runtime.notifySequence(latest_sequence);
+            self.notifyResolverReplayRuntimes(latest_sequence);
+        };
         while (true) {
             const options = GeneratedEnrichmentReplayScanOptions{
-                .scope_generation = scope_generation,
-                .max_records = std.math.maxInt(usize),
-                .max_bytes = std.math.maxInt(usize),
+                .catalog_generation = generation,
+                .select_producers = scope_generation != null,
             };
             var replay_batch = try self.collectStoredGeneratedReplayBatch(alloc, lower, lower_exclusive, chunk_size, options);
             defer replay_batch.deinit(alloc);
-            if (replay_batch.writes.len == 0) break;
             const appended = try self.appendStoredReplayBatch(alloc, replay_batch, force_generated_artifact_names, skip_terminally_covered, options);
             generated_ref_count += appended.generated_ref_count;
             if (appended.target_sequence != 0) latest_sequence = appended.target_sequence;
 
-            const next_lower = replay_batch.next_lower orelse break;
+            // An artifact-only page can exhaust either bound. Stop only
+            // when the physical scan reaches the end of the document range.
+            if (replay_batch.complete) break;
+            const next_lower = replay_batch.next_lower orelse return error.InvalidInternalUserKey;
             replay_batch.next_lower = null;
             alloc.free(lower);
             lower = next_lower;
             lower_exclusive = true;
-        }
-        if (latest_sequence != 0) {
-            self.executor.notifySequence(latest_sequence);
-            if (self.enrichment_runtime) |runtime| runtime.notifySequence(latest_sequence);
-            self.notifyResolverReplayRuntimes(latest_sequence);
         }
         return .{
             .generated_ref_count = generated_ref_count,
@@ -58552,65 +58580,18 @@ const appendOwnedConstBytes = local_mutation.appendOwnedConstBytes;
 
 const buildDerivedBatch = local_mutation.buildDerivedBatch;
 
-fn appendGeneratedEnrichments(
-    self: *DB,
-    batch: *derived_types.DerivedBatch,
-    req: types.BatchRequest,
-    extracted: []const mapper.ExtractedWrite,
-    force_generated_artifact_names: []const []const u8,
-    skip_terminally_covered: bool,
-) !void {
-    var planned = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRef).empty;
-    errdefer {
-        for (planned.items) |request| enrichment_types.freeGeneratedRef(self.alloc, request);
-        planned.deinit(self.alloc);
-    }
-
-    const manager = self.core.index_manager;
-    for (req.writes, 0..) |write, i| {
-        const cleaned = (try extracted[i].logicalJson()) orelse continue;
-        const generated = blk: {
-            manager.catalog_mutex.lockShared();
-            defer manager.catalog_mutex.unlockShared();
-            break :blk try manager.planGeneratedEnrichments(self.alloc, write.key, cleaned, extracted[i].dense_embeddings, extracted[i].sparse_embeddings);
-        };
-        defer enrichment_types.deinitGeneratedRequests(self.alloc, generated);
-        for (generated) |request| {
-            if (!generatedRequestMatchesForcedArtifact(force_generated_artifact_names, request)) continue;
-            if (skip_terminally_covered and try generatedRequestHasTerminalCoverage(self, request)) continue;
-            try appendGeneratedEnrichmentRef(self.alloc, &planned, request);
-        }
-    }
-    batch.generated_enrichment_refs = try planned.toOwnedSlice(self.alloc);
-}
-
-fn generatedRequestHasTerminalCoverage(self: *DB, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
-    const manager = self.core.index_manager;
-    const index_names = blk: {
-        manager.catalog_mutex.lockShared();
-        defer manager.catalog_mutex.unlockShared();
-        break :blk switch (request.kind) {
-            .dense_embedding => try self.core.index_manager.denseIndexesForEmbedding(self.alloc, requestEmbeddingName(request), request.expected_dims),
-            .sparse_embedding => try self.core.index_manager.sparseIndexesForEmbedding(self.alloc, requestEmbeddingName(request)),
-            .chunk_text => try self.core.index_manager.vectorIndexesForChunk(self.alloc, requestArtifactName(request)),
-            .asset => try self.core.index_manager.vectorIndexesDependingOnArtifact(self.alloc, requestArtifactName(request)),
-        };
-    };
-    defer {
-        for (index_names) |index_name| self.alloc.free(index_name);
-        self.alloc.free(index_names);
-    }
-    if (index_names.len == 0) return false;
-
-    for (index_names) |index_name| {
-        const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse return false;
-        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(self.alloc, index_name, generation, request.doc_key);
-        defer self.alloc.free(marker_key);
-        const outcome = self.core.store.get(self.alloc, marker_key) catch |err| switch (err) {
-            error.NotFound => return false,
-            else => return err,
-        };
-        defer self.alloc.free(outcome);
+fn replayMarkersPresent(
+    a: Allocator,
+    read: *docstore_mod.DocStore.Txn,
+    key: *std.ArrayList(u8),
+    markers: []const []const u8,
+    document: []const u8,
+) !bool {
+    for (markers) |prefix| {
+        try key.resize(a, prefix.len + internal_keys.encodedComponentLen(document));
+        @memcpy(key.items[0..prefix.len], prefix);
+        _ = internal_keys.encodeComponent(key.items[prefix.len..], document);
+        const outcome = read.get(key.items) catch |err| if (err == error.NotFound) return false else return err;
         if (std.meta.stringToEnum(DerivedCoverageOutcome, outcome) == null) return error.InvalidDerivedCoverageOutcome;
     }
     return true;
@@ -121178,15 +121159,12 @@ test "producer readiness local receipt migration reads bounded keys across artif
     committed = true;
     const lower = try db.core.documentRangeLowerAlloc("");
     defer db.core.alloc.free(lower);
-    var all = try db.collectStoredGeneratedReplayBatch(a, lower, false, 128, .{ .scope_generation = db.core.index_manager.writePlanGeneration(), .max_records = 16, .max_bytes = 512 });
+    var all = try db.collectStoredGeneratedReplayBatch(a, lower, false, 128, .{ .select_producers = true, .catalog_generation = db.core.index_manager.writePlanGeneration(), .max_records = 16, .max_bytes = 512 });
     defer all.deinit(a);
     try std.testing.expect(all.complete);
-    try std.testing.expectEqual(names.len, all.writes.len);
+    try std.testing.expectEqual(names.len, all.documents.len);
     try std.testing.expectEqual(@as(usize, 0), all.extracted.len);
-    for (all.writes, names) |row, name| {
-        try std.testing.expectEqualStrings(name, row.key);
-        try std.testing.expectEqual(@as(usize, 0), row.value.len);
-    }
+    for (all.documents, names) |document, name| try std.testing.expectEqualStrings(name, document);
     // An older durable cursor may stop on any child. Even one-record
     // quanta must cross a large tail without dropping the next owner.
     var continuation = try internal_keys.chunkArtifactKeyAlloc(a, names[0], "chunks", 3);
@@ -121195,9 +121173,9 @@ test "producer readiness local receipt migration reads bounded keys across artif
     for (0..16) |_| {
         var page = try db.collectStoredGeneratedReplayBatch(a, continuation, true, 128, .{ .receipt_index = "text", .max_records = 1 });
         defer page.deinit(a);
-        for (page.writes) |row| {
+        for (page.documents) |document| {
             try std.testing.expect(found < names.len);
-            try std.testing.expectEqualStrings(names[found], row.key);
+            try std.testing.expectEqualStrings(names[found], document);
             found += 1;
         }
         if (page.complete) break;
@@ -121237,7 +121215,7 @@ test "producer readiness local receipt migration leaves unselected chunk and emb
     });
     // The page consumer runs first. A zero chunk count here says nothing
     // about the chunks that a later admission will generate from this page.
-    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .scope_generation = manager.writePlanGeneration() });
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration() });
     defer page.deinit(a);
     try std.testing.expect(page.target_sequence != 0);
     try db.runUntilIdle();
@@ -121305,6 +121283,91 @@ test "producer readiness local receipt migration allows background publication t
     try std.testing.expectEqual(@as(u64, 2), try internal_keys.decodeDerivedCoverageOutcomeCount(total));
 }
 
+test "producer readiness local receipt migration binds vector replay to its catalog until append" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("vector-page");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    const generated = "generated\x00row";
+    const direct = "direct";
+    const covered = "covered";
+    try db.batch(.{ .writes = &.{
+        .{ .key = generated, .value = "{\"body\":\"silver submarine\"}" },
+        .{ .key = direct, .value = "{\"body\":\"explicit\",\"dense\":[1,0],\"sparse\":{\"indices\":[1],\"values\":[2]}}" },
+        .{ .key = covered, .value = "{\"body\":\"present\"}" },
+    }, .sync_level = .write });
+    const manager = db.core.index_manager;
+    try manager.addAllNoBackfill(db.core.store, &.{
+        .{ .name = "semantic", .kind = .dense_vector, .config_json =
+        \\{"field":"dense","dims":2,"generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"body_dense"}}
+        },
+        .{ .name = "lexical", .kind = .sparse_vector, .config_json =
+        \\{"field":"sparse","generator":{"kind":"sparse_embedding","source_field":"body","embedding_name":"body_sparse"}}
+        },
+    });
+    for ([_][]const u8{ "semantic", "lexical" }) |index| {
+        const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, index, manager.coverageGenerationForIndex(index).?, covered);
+        defer a.free(key);
+        try db.core.store.put(key, "produced");
+    }
+
+    // Replace the catalog between the terminal probes and the actual writer.
+    // No stale journal record or completed cursor may escape this turn.
+    const Swap = struct {
+        fn publish(ptr: *anyopaque, batch: derived_types.DerivedBatch, _: []const []const u8, _: ?@import("replay_read_set.zig").View, request: *anyopaque, apply: *const fn (*anyopaque, *anyopaque) anyerror!u64) !u64 {
+            const target: *DB = @ptrCast(@alignCast(ptr));
+            target.async_context.replay_publication = null;
+            try std.testing.expectEqual(@as(usize, 2), batch.generated_enrichment_refs.len);
+            for (batch.generated_enrichment_refs) |ref| try std.testing.expectEqualStrings("generated\x00row", ref.doc_key);
+            target.core.index_manager.invalidateWritePlanSnapshot();
+            return apply(request, target);
+        }
+    };
+    db.async_context.replay_publication = .{ .ptr = &db, .publish = Swap.publish };
+    defer db.async_context.replay_publication = null;
+    const before = db.core.nextDerivedSequence();
+    var stale = db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{}, true, null, 128, .{});
+    defer if (stale) |*page| page.deinit(a) else |_| {};
+    try std.testing.expectError(error.EnrichmentSourceChanged, stale);
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{}, true, null, 128, .{});
+    defer page.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), page.generated_ref_count);
+    const source = db.core.batchExecutionResources().replay_source;
+    const groups = try source.collectEnrichmentDocumentGroups(a, page.target_sequence - 1);
+    defer @import("derived/replay_source.zig").freePendingDocumentGroups(a, groups);
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    try std.testing.expectEqualStrings(generated, groups[0].doc_key);
+    try std.testing.expect(groups[0].producers == null);
+    var forced = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"body_sparse"}, false, null, 128, .{});
+    defer forced.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), forced.generated_ref_count);
+
+    // A whole physical page can consist of artifact-only owners. The
+    // synchronous caller must continue to the primary documents beyond it.
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const defaults = DB.GeneratedEnrichmentReplayScanOptions{};
+        for (0..defaults.max_records) |i| {
+            var buf: [32]u8 = undefined;
+            const owner = try std.fmt.bufPrint(&buf, "a-{d}", .{i});
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, owner, "asset", "old");
+            defer a.free(key);
+            try txn.put(key, "{}");
+        }
+        try txn.commit();
+    }
+    try std.testing.expectEqual(@as(usize, 2), try db.reprocessGeneratedEnrichmentFromStoredDocs(a, "body_sparse"));
+}
+
 test "producer readiness local receipt migration follows vector labels without waking a sibling embedding" {
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("scoped-labels");
@@ -121337,7 +121400,7 @@ test "producer readiness local receipt migration follows vector labels without w
     }
     const source = db.core.batchExecutionResources().replay_source;
     for ([_]?[]const u8{ null, "text" }) |owner| {
-        var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .scope_generation = generation, .receipt_index = owner });
+        var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation, .receipt_index = owner });
         defer page.deinit(a);
         try std.testing.expect(page.target_sequence != 0);
         const groups = try source.collectEnrichmentDocumentGroups(a, page.target_sequence - 1);
@@ -121368,13 +121431,13 @@ test "producer readiness local receipt migration follows vector labels without w
     db.async_context.replay_publication = .{ .ptr = &swap, .publish = Swap.publish };
     defer db.async_context.replay_publication = null;
     const before = db.core.nextDerivedSequence();
-    var stale = db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .scope_generation = generation });
+    var stale = db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation });
     defer if (stale) |*page| page.deinit(a) else |_| {};
     try std.testing.expectError(error.EnrichmentSourceChanged, stale);
     try std.testing.expectEqual(before, db.core.nextDerivedSequence());
 
     // A retry must also reject the names resolved before the scan.
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .scope_generation = generation }));
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation }));
     try std.testing.expectEqual(before, db.core.nextDerivedSequence());
     const current = manager.writePlanGeneration();
     const refreshed = try db.replayProducerNamesForIndexAlloc(a, "text");
@@ -121382,7 +121445,7 @@ test "producer readiness local receipt migration follows vector labels without w
         for (refreshed) |name| a.free(name);
         a.free(refreshed);
     }
-    var retried = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .scope_generation = current });
+    var retried = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = current });
     defer retried.deinit(a);
     try std.testing.expect(retried.target_sequence != 0);
     const groups = try source.collectEnrichmentDocumentGroups(a, retried.target_sequence - 1);
@@ -121408,14 +121471,14 @@ test "producer readiness local receipt migration follows vector labels without w
     // Replacing a different embedding over the same chunks cannot
     // invalidate labels that have already been accepted.
     _ = try db.upsertEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"other\"}" });
-    var unchanged = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .scope_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    var unchanged = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration(), .receipt_index = "text" });
     defer unchanged.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), unchanged.generated_ref_count);
 
     // A named embedding reads "text" on each chunk. Its own request
     // does not identify the primary field that produced those chunks.
     _ = try db.upsertEnrichment(.{ .name = "clips", .kind = .chunk, .field = "alternate", .chunk_size = 16 });
-    var changed = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .scope_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    var changed = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration(), .receipt_index = "text" });
     defer changed.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), changed.generated_ref_count);
     var latest = try manager.acquireWritePlanSnapshot();
@@ -160814,13 +160877,16 @@ test "inline resolver replacement producer pages bound physical records bytes an
     defer db.close();
     try db.addIndex(.{ .name = "old", .kind = .graph, .config_json = "{}" });
     try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{\"relations\":[]}" }, .{ .key = "z", .value = "{\"relations\":[]}" } } });
-    // Artifact rows between primary documents must consume the scan budget.
+    // Include several artifact-only owners. Each consumes scan budget
+    // even when the scanner can seek over all of its remaining children.
     for (0..8) |i| {
         const name = try std.fmt.allocPrint(a, "padding:{d}", .{i});
         defer a.free(name);
-        const key = try internal_keys.artifactNamedPrefixAlloc(a, "m", "asset", name);
-        defer a.free(key);
-        try db.core.store.put(key, "{}");
+        for ([_][]const u8{ "first", "second" }) |child| {
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, name, "asset", child);
+            defer a.free(key);
+            try db.core.store.put(key, "{}");
+        }
     }
     const config = "{\"source\":{\"artifact\":\"relations\",\"format\":\"extraction_relation\"},\"artifact\":{\"name\":\"relations\",\"kind\":\"asset\",\"source\":{\"type\":\"field\",\"value\":\"relations\"},\"content_type\":\"application/json\"}}";
     _ = try db.replaceGraphIndex("old", .{ .name = "new", .kind = .graph, .config_json = config });
@@ -161031,7 +161097,7 @@ test "inline resolver replacement source paging stops before replay and identity
     for (0..32) |_| {
         var batch = try db.collectStoredGeneratedReplayBatch(a, lower, total > 0, 32, .{ .max_records = 2 });
         defer batch.deinit(a);
-        total += batch.writes.len;
+        total += batch.documents.len;
         if (batch.complete) {
             complete = true;
             break;
@@ -161047,7 +161113,7 @@ test "inline resolver replacement source paging stops before replay and identity
     var past = try db.collectStoredGeneratedReplayBatch(a, &.{ internal_keys.replay_namespace, 0x77 }, true, 32, .{});
     defer past.deinit(a);
     try std.testing.expect(past.complete);
-    try std.testing.expectEqual(@as(usize, 0), past.writes.len);
+    try std.testing.expectEqual(@as(usize, 0), past.documents.len);
 }
 
 fn inlineResolverReplacementConfigAlloc(a: Allocator, artifact: []const u8, resolution: []const u8, key_template: []const u8) ![]u8 {
