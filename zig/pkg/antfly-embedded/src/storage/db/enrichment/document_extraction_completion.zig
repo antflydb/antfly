@@ -31,6 +31,7 @@ pub const ChunkReceipt = struct {
     pub const Header = struct {
         fingerprint: ?[]const u8 = null,
         children_pending: bool = false,
+        publishing_chunks: bool = false,
         chunk_unit_fingerprint_version: std.json.Value = .null,
         chunk_producers: []const ChunkReceipt = &.{},
         navigation_digest: std.json.Value = .null,
@@ -100,6 +101,7 @@ pub fn retryErrorForName(name: []const u8) anyerror {
 // and retained unit bodies are skipped by the typed streaming JSON parser.
 pub const ManifestHeader = struct {
     const Merge = struct { status: ?[]const u8 = null };
+    manifest_version: u64 = 0,
     source_fingerprint: []const u8 = "",
     unit_count: u64 = 0,
     chunk_count: u64 = 0,
@@ -200,6 +202,19 @@ pub fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Par
     };
 }
 
+/// A malformed optional field disqualifies reuse but must not let an
+/// ordinary replacement restart the generation at one.
+pub fn previousGeneration(a: std.mem.Allocator, manifest: ?[]const u8) !u64 {
+    const raw = manifest orelse return 0;
+    const parsed = std.json.parseFromSlice(struct { generation: u64 = 0 }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.SyntaxError, error.UnexpectedEndOfInput => return 0,
+        else => return error.InvalidDocumentExtractionManifest,
+    };
+    defer parsed.deinit();
+    return parsed.value.generation;
+}
+
 /// An unchanged source may reuse a fully published diagnostic. Keep this
 /// separate from completion: the caller must still publish terminal coverage.
 pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
@@ -210,6 +225,10 @@ pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8
 
 pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
     if (h.source_fingerprint.len != 0 and !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return false;
+    // Version two introduced an explicit owner and merge receipt. Only
+    // older publications may rely on a sidecar alone.
+    if (h.manifest_version >= 2 and (h.generation == 0 or h.source_fingerprint.len == 0 or
+        h._parent_doc_key.len == 0 or h._artifact_name.len == 0 or h.mergeState() != .complete)) return false;
     const coverage = h.coverage();
     if (!coverage.failed) {
         if (h.last_error != null or std.mem.eql(u8, h.route_type orelse "", "error")) return false;
@@ -306,6 +325,21 @@ pub fn snapshotFromHeader(h: *const ManifestHeader) !Snapshot {
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
     return (try snapshot(alloc, manifest)).complete();
+}
+
+test "producer readiness local receipt migration refuses incomplete modern manifests" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"manifest_version":2,"generation":9,"_parent_doc_key":"doc","_artifact_name":"units","source_fingerprint":"rev","route_type":"pdf","merge_status":"converged"}
+    ;
+    try std.testing.expect(try reusableForUnchangedSource(a, manifest, "rev", null));
+    // Older unversioned publications relied solely on their sidecar.
+    try std.testing.expect(try reusableForUnchangedSource(a, "{}", "rev", null));
+    for ([_][]const u8{ "\"generation\":9,", "\"_parent_doc_key\":\"doc\",", "\"_artifact_name\":\"units\",", "\"source_fingerprint\":\"rev\",", ",\"merge_status\":\"converged\"" }) |field| {
+        const missing = try std.mem.replaceOwned(u8, a, manifest, field, "");
+        defer a.free(missing);
+        try std.testing.expect(!try reusableForUnchangedSource(a, missing, "rev", null));
+    }
 }
 
 test "producer readiness local receipt migration binds successful manifests and skips merge payloads" {

@@ -66741,8 +66741,6 @@ const appendInlineFullTextDocument = local_mutation.appendInlineFullTextDocument
 
 const appendFullTextDeleteDocument = local_mutation.appendFullTextDeleteDocument;
 
-const fullTextTargetRefsAlloc = local_mutation.fullTextTargetRefsAlloc;
-
 const appendDocumentUnitStoredFullTextDocuments = local_mutation.appendDocumentUnitStoredFullTextDocuments;
 
 const appendDocumentUnitStoredChunkFullTextDocuments = local_mutation.appendDocumentUnitStoredChunkFullTextDocuments;
@@ -67072,16 +67070,6 @@ const documentExtractionRangeEnd = local_mutation.documentExtractionRangeEnd;
 const findDocumentArtifactChildRange = local_mutation.findDocumentArtifactChildRange;
 
 const documentExtractionRangeRoute = local_mutation.documentExtractionRangeRoute;
-
-const countKeysNotIn = local_mutation.countKeysNotIn;
-
-const unitDescriptorFingerprintMatches = local_mutation.unitDescriptorFingerprintMatches;
-
-const countUnitDescriptorsByFingerprintMatch = local_mutation.countUnitDescriptorsByFingerprintMatch;
-
-const appendDocumentExtractionUnitMergeOperation = local_mutation.appendDocumentExtractionUnitMergeOperation;
-
-const appendDocumentExtractionMergeOperation = local_mutation.appendDocumentExtractionMergeOperation;
 
 const documentExtractionManifestPayloadAlloc = local_mutation.documentExtractionManifestPayloadAlloc;
 
@@ -105226,6 +105214,9 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
         .{ .key = "unit:b", .fingerprint = "old-fingerprint" },
     };
 
+    var operations = try @import("document_extraction_merge.zig").Operations.classify(alloc, &desired_descriptors, &previous_descriptors);
+    try operations.retire(alloc, .unit, &previous_unit_keys, &unit_keys, null);
+    try operations.retire(alloc, .chunk, &previous_chunk_keys, &chunk_keys, null);
     const manifest = try documentExtractionManifestPayloadAlloc(
         alloc,
         "doc:a",
@@ -105234,12 +105225,9 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
         "source-fingerprint",
         extraction,
         &unit_keys,
-        &desired_descriptors,
+        operations,
         &chunk_keys,
         &.{},
-        &previous_unit_keys,
-        &previous_descriptors,
-        &previous_chunk_keys,
         2,
         1,
         2,

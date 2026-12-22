@@ -331,11 +331,9 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendDocumentExtractionDeleteKeys = materialization.appendDocumentExtractionDeleteKeys;
         pub const appendDocumentExtractionFailureManifest = materialization.appendDocumentExtractionFailureManifest;
         pub const appendDocumentExtractionKeyRanges = materialization.appendDocumentExtractionKeyRanges;
-        pub const appendDocumentExtractionMergeOperation = materialization.appendDocumentExtractionMergeOperation;
         pub const appendDocumentExtractionNavigationBackfill = materialization.appendDocumentExtractionNavigationBackfill;
         pub const appendDocumentExtractionRangeDescriptors = materialization.appendDocumentExtractionRangeDescriptors;
         pub const appendDocumentExtractionRangePolicy = materialization.appendDocumentExtractionRangePolicy;
-        pub const appendDocumentExtractionUnitMergeOperation = materialization.appendDocumentExtractionUnitMergeOperation;
         pub const appendDocumentUnitChunkWrites = materialization.appendDocumentUnitChunkWrites;
         pub const appendDocumentUnitStoredChunkFullTextDocuments = materialization.appendDocumentUnitStoredChunkFullTextDocuments;
         pub const appendDocumentUnitStoredFullTextDocuments = materialization.appendDocumentUnitStoredFullTextDocuments;
@@ -494,8 +492,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const containsOwnedKey = materialization.containsOwnedKey;
         pub const containsStoreWriteKey = materialization.containsStoreWriteKey;
         pub const contentPartsJsonAlloc = materialization.contentPartsJsonAlloc;
-        pub const countKeysNotIn = materialization.countKeysNotIn;
-        pub const countUnitDescriptorsByFingerprintMatch = materialization.countUnitDescriptorsByFingerprintMatch;
         pub const currentTimeNs = commit.currentTimeNs;
         pub const decisionName = materialization.decisionName;
         pub const decodeArtifactRefIfKnownAlloc = materialization.decodeArtifactRefIfKnownAlloc;
@@ -581,7 +577,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const freeOwnedConstKeySlice = preparation.freeOwnedConstKeySlice;
         pub const freeOwnedKeySlice = preparation.freeOwnedKeySlice;
         pub const freePrecomputeAssetProducerBatchItem = materialization.freePrecomputeAssetProducerBatchItem;
-        pub const fullTextTargetRefsAlloc = materialization.fullTextTargetRefsAlloc;
         pub const generatedConsumerSetsEqual = materialization.generatedConsumerSetsEqual;
         pub const generatedEmbedBatchBytes = preparation.generatedEmbedBatchBytes;
         pub const generatedEmbedBatchItems = preparation.generatedEmbedBatchItems;
@@ -770,7 +765,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const ttlTimestampNsFromDocumentValue = preparation.ttlTimestampNsFromDocumentValue;
         pub const ttlTimestampNsFromJsonValue = preparation.ttlTimestampNsFromJsonValue;
         pub const ttlTimestampNsFromString = preparation.ttlTimestampNsFromString;
-        pub const unitDescriptorFingerprintMatches = materialization.unitDescriptorFingerprintMatches;
         pub const unlockProfiledApply = commit.unlockProfiledApply;
         pub const upsertOwnedStoreWrite = materialization.upsertOwnedStoreWrite;
         pub const upsertOwnedStoreWriteDupeKey = materialization.upsertOwnedStoreWriteDupeKey;
