@@ -189,7 +189,8 @@ pub const Raft = struct {
     group: u64,
     node: u64,
 
-    const prefix = "antfly/data-raft/wal/v1/";
+    const namespace = "antfly/data-raft/wal/";
+    const prefix = namespace ++ "v1/";
 
     pub fn encode(self: Raft, buffer: []u8) ![]const u8 {
         if (self.root_incarnation == 0 or self.group == 0 or self.node == 0) return error.InvalidReplicaEnrollment;
@@ -240,16 +241,19 @@ pub const QuePaxa = struct {
         };
     }
 
+    fn namespace(role: Role) []const u8 {
+        return switch (role) {
+            .wal => "quepaxa-wal/",
+            .history => "quepaxa-history-archive/",
+            .metadata => "quepaxa-metadata/",
+        };
+    }
+
     pub fn encode(self: QuePaxa, buffer: []u8, role: Role) ![]const u8 {
         // Application zero is a valid opaque, ordered QuePaxa log.
         if (self.group == 0 or self.epoch == 0 or self.node == 0) return error.InvalidReplicaEnrollment;
-        const prefix: []const u8 = switch (role) {
-            .wal => "quepaxa-wal",
-            .history => "quepaxa-history-archive",
-            .metadata => "quepaxa-metadata",
-        };
-        return std.fmt.bufPrint(buffer, "{s}/{s}/{d}/{d}/{d}/{d}", .{
-            prefix, &std.fmt.bytesToHex(self.incarnation, .lower), self.application, self.group, self.epoch, self.node,
+        return std.fmt.bufPrint(buffer, "{s}{s}/{d}/{d}/{d}/{d}", .{
+            namespace(role), &std.fmt.bytesToHex(self.incarnation, .lower), self.application, self.group, self.epoch, self.node,
         });
     }
 };
@@ -258,6 +262,33 @@ pub const Journal = union(enum) {
     raft: Raft,
     quepaxa: QuePaxa,
     history: QuePaxa,
+
+    pub fn forQuePaxa(config: anytype, comptime role: QuePaxa.Role) !Journal {
+        const identity = try QuePaxa.fromConfig(config);
+        return switch (role) {
+            .wal => .{ .quepaxa = identity },
+            .history => .{ .history = identity },
+            .metadata => @compileError("a projection cannot own a journal"),
+        };
+    }
+
+    /// Explicit policy bindings can bypass bind(). Keep opaque policy labels
+    /// usable, but never reinterpret a reserved owner in a different domain.
+    pub fn validateRaftWriter(options: anytype, root: []const u8) !void {
+        try validateBoundWriter(options);
+        const owner = options.directory_keyring.?.owner;
+        inline for (std.meta.tags(QuePaxa.Role)) |role| {
+            if (std.mem.startsWith(u8, owner, QuePaxa.namespace(role))) return error.InvalidReplicaEnrollment;
+        }
+        if (!std.mem.startsWith(u8, owner, Raft.namespace)) return;
+        const identity = Raft.parse(owner) catch return error.InvalidReplicaEnrollment;
+        const parent = std.fs.path.dirname(root) orelse return error.InvalidReplicaEnrollment;
+        var group: [32]u8 = undefined;
+        var node: [32]u8 = undefined;
+        if (!std.mem.eql(u8, std.fs.path.basename(parent), try std.fmt.bufPrint(&group, "group-{d}", .{identity.group})) or
+            !std.mem.eql(u8, std.fs.path.basename(root), try std.fmt.bufPrint(&node, "node-{d}", .{identity.node})))
+            return error.InvalidReplicaEnrollment;
+    }
 
     fn validateOptions(options: anytype, keyring: []const u8, access: Access) !void {
         if (keyring.len == 0 or options.no_sync or options.resolvedBackend() != .lsm or
@@ -352,6 +383,39 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&invalid, &buffer, "keys", .provision));
         try std.testing.expect(invalid.directory_keyring == null);
     }
+}
+
+test "replica protection reserved WAL owners cannot move between backends or voter roots" {
+    const Options = struct {
+        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool } = null,
+        no_sync: bool = false,
+        read_only: bool = false,
+        fn resolvedBackend(_: @This()) enum { lsm } {
+            return .lsm;
+        }
+    };
+    const root = "data/group-42/node-3";
+    const journal: Journal = .{ .raft = .{ .root_incarnation = 1, .group = 42, .node = 3 } };
+    var buffer: OwnerBuffer = undefined;
+    var options = Options{};
+    try journal.bind(&options, &buffer, "ring", .recover);
+    try Journal.validateRaftWriter(&options, root);
+    for ([_][]const u8{ "data/group-41/node-3", "data/group-42/node-4", "group-42/replica-3" }) |bad| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, bad));
+    }
+    options.directory_keyring.?.owner = "antfly/data-raft/wal/v1/malformed";
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, root));
+    options.directory_keyring.?.owner = "opaque-policy-owner";
+    try Journal.validateRaftWriter(&options, root);
+    const config = .{ .incarnation = @as(?[32]u8, @splat(0xab)), .group = 42, .node = 3, .epoch = 1, .application = 8 };
+    inline for ([_]QuePaxa.Role{ .wal, .history }) |role| {
+        const qp = try Journal.forQuePaxa(config, role);
+        options = .{};
+        try qp.bind(&options, &buffer, "ring", .provision);
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, root));
+    }
+    options.directory_keyring.?.owner = try (try QuePaxa.fromConfig(config)).encode(&buffer, .metadata);
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, root));
 }
 
 test "replica protection requires an explicit nonzero deployment scope for checkpoint recovery" {

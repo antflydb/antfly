@@ -148,6 +148,14 @@ fn delimiter(line: []const u8, prefix: []const u8, work: *Context) !bool {
     return true;
 }
 
+// PostgreSQL ends headers when the next line starts with CR or LF.
+// Leave that separator in the payload. A bare CR can be immediately
+// followed by Base64 on the same line, including after mail conversion.
+fn atPayload(lines: *std.mem.SplitIterator(u8, .scalar)) bool {
+    const rest = lines.rest();
+    return rest.len != 0 and (rest[0] == '\r' or rest[0] == '\n');
+}
+
 /// PostgreSQL reads envelope metadata without checking the encoded message
 /// or its CRC. Validate every header before exposing rows, even under LIMIT.
 /// The iterator borrows the input, preserving order and duplicate labels.
@@ -163,12 +171,12 @@ pub const HeaderIterator = struct {
             if (try delimiter(line, "-----BEGIN", work)) break;
         } else return error.InvalidPgpArmor;
         var headers: HeaderIterator = .{ .lines = lines, .remaining = 0 };
-        while (nextLine(&lines)) |line| {
+        while (!atPayload(&lines)) {
+            const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
             try work.pollCheckpoint(line.len + 1);
-            if (line.len == 0) break;
             if (std.mem.indexOf(u8, line, ": ") == null) return error.InvalidPgpArmor;
             headers.remaining += 1;
-        } else return error.InvalidPgpArmor;
+        }
         while (nextLine(&lines)) |line| {
             try work.pollCheckpoint(line.len + 1);
             if (try delimiter(line, "-----END", work)) return headers;
@@ -206,10 +214,10 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     } else return error.InvalidPgpArmor;
     // PostgreSQL dearmor skips the envelope up to the blank line.
     // Only pgp_armor_headers interprets and validates individual labels.
-    while (nextLine(&lines)) |line| {
+    while (!atPayload(&lines)) {
+        const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
         try work.pollCheckpoint(line.len + 1);
-        if (line.len == 0) break;
-    } else return error.InvalidPgpArmor;
+    }
 
     const body = lines.rest();
     var end_offset: usize = undefined;
@@ -304,6 +312,28 @@ test "pgcrypto dearmor skips opaque header lines and accepts whitespace around t
         defer a.free(input);
         try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
     }
+}
+
+test "pgcrypto armor recognizes PostgreSQL bare CR payload separators" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const header = begin ++ "Comment: mail\n";
+    const payload = "YWJj\n=uhx7\n" ++ end;
+    for ([_][]const u8{ header ++ "\r" ++ payload, header ++ "\r\r\n" ++ payload }) |input| {
+        var it = try HeaderIterator.init(input, &work);
+        try std.testing.expectEqualStrings("mail", it.next().?.value);
+        try std.testing.expect(it.next() == null);
+        const bytes = try decode(a, input, 3, &work);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings("abc", bytes);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, decode(a, input, 2, &work));
+    }
+    // After CR a header-like line is payload and must not be skipped.
+    const invalid = header ++ "\rIgnored: text\n\n" ++ payload;
+    const parsed = try HeaderIterator.init(invalid, &work);
+    try std.testing.expectEqual(@as(usize, 1), parsed.remaining);
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, invalid, 64, &work));
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, header ++ "\rYWJj\n=AAAA\n" ++ end, 3, &work));
 }
 
 test "pgcrypto dearmor accepts PostgreSQL reflowed payload padding and checksums" {

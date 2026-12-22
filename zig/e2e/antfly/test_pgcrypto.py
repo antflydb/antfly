@@ -91,6 +91,17 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     body = armored.splitlines()
     body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
     header_query = "SELECT * FROM pgp_armor_headers(%s::text) WITH ORDINALITY"
+    # A bare CR terminates headers even if Base64 starts on that line.
+    for separator in ("\r", "\r\r\n"):
+        mixed = armored.replace("\n\n", "\n" + separator, 1)
+        for conn in (reference, antfly):
+            assert conn.execute(
+                "SELECT dearmor(%s)", (mixed,), prepare=True
+            ).fetchone() == (ciphertext,)
+            assert conn.execute(header_query, (mixed,), prepare=True).fetchall() == [
+                (key, value, i)
+                for i, (key, value) in enumerate(zip(headers, values), start=1)
+            ]
     # dearmor skips mail headers, but pgp_armor_headers parses each one.
     folded = imported.replace("Comment: ", "Comment: mail\r\n continuation ")
     spaced = imported.replace("\r\n=", "\r\n \t=").replace(

@@ -4746,7 +4746,11 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
         for row in docs.values():
             markers.extend(_retained_row_markers(row))
         batch = _batch_cluster_docs_when_writable(
-            cluster, session, table, inserts=docs, sync_level="write"
+            cluster,
+            session,
+            table,
+            inserts=docs,
+            sync_level="write" if order == keys else "full_index",
         )
         assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
         chunks = check(order, docs)

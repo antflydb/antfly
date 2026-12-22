@@ -8208,6 +8208,9 @@ Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
 `character_length`, `overlay`, `repeat`, `chr`, `||`, `regexp_like`,
 `regexp_count`, `regexp_instr`, `regexp_substr` and `regexp_replace`.
+Phonetic comparisons with `soundex` and `difference` check the source
+columns even when the result contains only a code or score. Planning
+and grant checks share a compile-time lookup by function name length.
 All operands require the corresponding grants, including a protected
 pattern, replacement expression, flags, encoding,
 delimiter, padding width, fill string, repetition count, removal length
@@ -8215,6 +8218,11 @@ or slice bound inside a conditional.
 The same checks cover `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`,
 `sqrt`, `power`, `mod`, `concat` and `concat_ws`, including the separator
 and each variadic input.
+
+Stripped Debug CLI `859f914af2a0` passed the encrypted APFS prepared
+left join using `soundex` and `difference`. Revoking access to either
+input blocked the query. The same build passed the standby context
+vector promotion and revocation test.
 
 Stripped Debug CLI `8f887636ac6a` passed the six-process managed range
 test on encrypted APFS. A prepared left join concatenated a prefix with a
@@ -10226,6 +10234,10 @@ queries against `pgp_armor_headers(text)`. Header extraction preserves
 duplicate names and their order. It reads metadata even if the payload
 checksum is invalid. Use `dearmor` for checksum validation.
 Both readers accept PostgreSQL's compact and empty armor labels.
+A carriage return at the start of the next line ends the headers.
+Base64 can start immediately after that carriage return. Stripped Debug
+CLI `859f914af2a0` matched PostgreSQL over pgwire for bare CR and
+CR followed by CRLF, including duplicate header order.
 Control bytes below ASCII space and internal dashes in a label invalidate
 the boundary. Stripped Debug CLI `d36683b6f5d0` passed the
 [pgwire comparison](e2e/antfly/test_pgcrypto.py) against PostgreSQL
@@ -12478,6 +12490,27 @@ These fixtures exercise externally supplied embeddings only. Four
 additional relational cases passed with the same CLI. They checked
 indexed row reads after both handoff directions and both source disk
 loss scenarios, including the post-restore write and cold restart.
+
+Generated vectors have a separate [cold restart
+fixture](e2e/antfly/test_backup_restore.py). It reverses the expected
+ranking on overwrite, denies provider calls during recovery and checks
+encrypted postings after the processes stop. For materialized chunks,
+the receiver records a document outcome only after verifying the closed
+stream. It tracks accepted vector effects across pages separately from
+the physical vector count. A chunk hit identifies its source through
+the parent document key.
+
+Stripped macOS Debug CLI `4e108a7850c4` passed generated and chunked
+QuePaxa recovery and the standalone native and portable chunked restore
+cases on encrypted APFS. Raft did not consistently reach complete
+publication on all voters in that build. These runs do not cover
+generated vectors across membership changes.
+
+For encrypted Raft journals, the canonical owner must match the group
+and stable node directory before the writer opens the WAL. The shared
+[journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves
+separate QuePaxa namespaces for journals, history and metadata. Opaque
+policy labels outside the reserved namespaces remain supported.
 
 On Raft, a follower may advance replica-local repairs while its term,
 leader, voter set and visible storage root remain stable. Joint consensus

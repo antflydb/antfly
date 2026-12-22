@@ -484,7 +484,7 @@ pub const WalReplicaState = struct {
     fn openOwner(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig) !WalReplicaState {
         const managed_wal = cfg.wal.directory_keyring != null;
         if (cfg.managed_row_log and !managed_wal) return error.InvalidReplicaState;
-        if (managed_wal) try @import("../../storage/replica_protection.zig").Journal.validateBoundWriter(&cfg.wal);
+        if (managed_wal) try @import("../../storage/replica_protection.zig").Journal.validateRaftWriter(&cfg.wal, layout.root_dir);
 
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
@@ -2322,6 +2322,8 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         invalid.wal.no_sync = true;
         try std.testing.expectError(error.InvalidConfiguration, WalReplicaState.init(a, layout, invalid));
         invalid.wal.no_sync = false;
+        invalid.wal.directory_keyring.?.owner = "quepaxa-wal/foreign";
+        try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
         invalid.wal.directory_keyring.?.owner = "";
         try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));

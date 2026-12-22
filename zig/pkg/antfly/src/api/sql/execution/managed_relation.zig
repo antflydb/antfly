@@ -69,25 +69,67 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
 const ScalarInputs = struct {
     // Approve row functions here, but let the SQL binder own their
     // arity, including optional slice and trim operands.
+    // Resolve a name in its length bucket on each eligibility and grant
+    // walk. Keep the allowlist closed when the SQL engine grows new calls.
+    const row_functions = std.StaticStringMap(local.sql_scalar.Function).initComptime(.{
+        .{ "abs", .abs },
+        .{ "ascii", .ascii },
+        .{ "bit_length", .bit_length },
+        .{ "btrim", .trim },
+        .{ "ceil", .ceil },
+        .{ "char_length", .length },
+        .{ "character_length", .length },
+        .{ "chr", .chr },
+        .{ "coalesce", .coalesce },
+        .{ "concat", .concat },
+        .{ "concat_ws", .concat_ws },
+        .{ "convert_from", .convert_from },
+        .{ "convert_to", .convert_to },
+        .{ "difference", .difference },
+        .{ "digest", .digest },
+        .{ "floor", .floor },
+        .{ "greatest", .greatest },
+        .{ "hmac", .hmac },
+        .{ "initcap", .initcap },
+        .{ "least", .least },
+        .{ "left", .left },
+        .{ "length", .length },
+        .{ "lower", .lower },
+        .{ "lpad", .lpad },
+        .{ "ltrim", .ltrim },
+        .{ "mod", .mod },
+        .{ "nullif", .nullif },
+        .{ "octet_length", .octet_length },
+        .{ "overlay", .overlay },
+        .{ "power", .power },
+        .{ "regexp_count", .regexp_count },
+        .{ "regexp_instr", .regexp_instr },
+        .{ "regexp_like", .regexp_like },
+        .{ "regexp_replace", .regexp_replace },
+        .{ "regexp_substr", .regexp_substr },
+        .{ "repeat", .repeat },
+        .{ "replace", .replace },
+        .{ "reverse", .reverse },
+        .{ "right", .right },
+        .{ "round", .round },
+        .{ "rpad", .rpad },
+        .{ "rtrim", .rtrim },
+        .{ "sign", .sign },
+        .{ "soundex", .soundex },
+        .{ "split_part", .split_part },
+        .{ "sqrt", .sqrt },
+        .{ "starts_with", .starts_with },
+        .{ "strpos", .strpos },
+        .{ "substr", .substring },
+        .{ "substring", .substring },
+        .{ "translate", .translate },
+        .{ "trim", .trim },
+        .{ "trunc", .trunc },
+        .{ "upper", .upper },
+    });
+
     fn rowFunction(name: []const u8) ?local.sql_scalar.Function {
-        if (std.mem.eql(u8, name, "substr")) return .substring;
-        if (std.mem.eql(u8, name, "btrim")) return .trim;
-        if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
-        for ([_]local.sql_scalar.Function{
-            .length,       .octet_length,  .bit_length,     .lower,       .upper,
-            .nullif,       .digest,        .convert_from,   .convert_to,  .starts_with,
-            .strpos,       .hmac,          .replace,        .split_part,  .coalesce,
-            .greatest,     .least,         .substring,      .left,        .right,
-            .trim,         .ltrim,         .rtrim,          .reverse,     .translate,
-            .abs,          .ceil,          .floor,          .round,       .trunc,
-            .sign,         .sqrt,          .power,          .mod,         .concat,
-            .concat_ws,    .lpad,          .rpad,           .initcap,     .ascii,
-            .overlay,      .repeat,        .chr,            .regexp_like, .regexp_count,
-            .regexp_instr, .regexp_substr, .regexp_replace,
-        }) |builtin| {
-            if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
-        }
-        return null;
+        return row_functions.get(name);
     }
 
     source: ?*const local.sql_ast.Relation,
@@ -1714,4 +1756,30 @@ test "managed regex plans bind concatenation, replacement and optional flags" {
     try std.testing.expect(selected.count() == 4 and !selected.isSet(4));
     const malformed: Scalar = .{ .call = .{ .name = "regexp_replace", .args = args[0..2] } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed phonetic plans bind both private inputs and preserve the closed function list" {
+    const Scalar = local.sql_ast.Scalar;
+    const left: Scalar = .{ .column = "first_name" };
+    const right: Scalar = .{ .column = "alias" };
+    const args = [_]*const Scalar{ &left, &right };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "first_name", "alias", "unused" },
+        .selected = &selected,
+    };
+    const code: Scalar = .{ .call = .{ .name = "soundex", .args = args[0..1] } };
+    try ScalarInputs.visitProjection(inputs, &code);
+    try std.testing.expect(selected.count() == 1 and selected.isSet(0));
+    selected = .empty;
+    const score: Scalar = .{ .call = .{ .name = "difference", .args = &args } };
+    try ScalarInputs.visitProjection(inputs, &score);
+    try std.testing.expect(selected.count() == 2 and !selected.isSet(2));
+    try std.testing.expect(!directAggregate(&score));
+    const malformed: Scalar = .{ .call = .{ .name = "difference", .args = args[0..1] } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+    const denied: Scalar = .{ .call = .{ .name = "current_setting", .args = args[0..1] } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &denied));
 }
