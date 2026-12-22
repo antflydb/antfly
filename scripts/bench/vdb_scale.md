@@ -7803,7 +7803,9 @@ per treatment cannot establish the warm latency bound.
 For a scale comparison, use `--policy broad_directory` with
 `shipping`, `broad`, `broad_flatten` and `broad_directory` in order.
 For `--policy broad_refill`, append a fifth run named `broad_refill`.
-The latter enables both posting residency sampling and refill. The
+The latter explicitly enables both posting residency sampling and refill.
+On Linux builds with refill on by default, this pair isolates sampling.
+Use the `shipping no_refill` scan pair to isolate refill itself. The
 checker requires topology and directory advice on the same installed
 broad rewrite, matching ordered results, and fewer reads per row
 through catch-up and validation than the preceding treatment. It flags
@@ -7847,6 +7849,8 @@ production WAL floor. Keep the 75% experimental cutoff unchanged until
 a sustained test accounts for the later cost of merging deltas. To
 isolate sampled refill on the delta path at scale, compare `shipping`,
 `checkpoint_plan` and `planned_refill` with `--policy planned_refill`.
+On Linux builds with refill on by default, both planner arms refill
+evicted postings and only `planned_refill` enables sampling.
 The comparator requires published delta advice in both planner arms and
 reports read counts and bytes through catch-up and validation.
 

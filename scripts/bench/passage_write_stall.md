@@ -8199,7 +8199,9 @@ before collecting any restart measurements.
 * The dense profile's `constraint_ns` includes the document filter,
   mapping and set operations. Its nested counters are
   `constraint_docs_ns`, `constraint_ordinals_ns`, `constraint_keys_ns`
-  and `constraint_intersect_ns`. Other operations, such as exclusion
+  and `constraint_intersect_ns`. Native key selection contributes to
+  the key timer and intersecting that selection with an existing filter
+  contributes to the intersection timer. Other operations, such as exclusion
   unions and cleanup, contribute to the total.
 
 From `zig/`, run `zig build resource-budget-test`,
