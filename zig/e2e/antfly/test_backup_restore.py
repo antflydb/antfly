@@ -6566,6 +6566,160 @@ def _quepaxa_session_keys(monkeypatch, work):
     return rings
 
 
+def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
+    """Keep the crashed issuer's original disk image as a recovery dependency."""
+    from test_encrypted_volume_recovery import keyring
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.quepaxa import catalog_targets
+
+    assert all(process.poll() is not None for process in cluster.metadata_procs)
+    work = cluster.root
+    scope = cluster.catalog_incarnation.encode().hex()
+    roots = {node: work / f"metadata-{node}-replicas" for node in range(1, 4)}
+    retained = shutil.copytree(roots[issuer], work / "retained-catalog", symlinks=True)
+    profiles = {}
+    copies = {}
+    next_rings = {}
+    for role in ("WAL", "METADATA"):
+        successor = f"{role}-next"
+        next_rings[role] = keyring(work / f"{successor}.json", successor)
+        profiles[role] = {"keyring": str(rings[role])}
+        profiles[successor] = {"keyring": str(next_rings[role])}
+
+    def inventory(root, target, *, rotate):
+        role = target.role.upper()
+        path = root / target.path
+        before = _verify_directory_key(binary, path, target.owner, rings[role], role)
+        if rotate:
+            subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-directory-primary",
+                    path,
+                    target.owner,
+                    rings[role],
+                    next_rings[role],
+                ],
+                capture_output=True,
+                timeout=15,
+                check=True,
+            )
+            current = _verify_directory_key(
+                binary, path, target.owner, next_rings[role], f"{role}-next"
+            )
+            assert before["store_id"] == current["store_id"]
+            assert before["sha256"] != current["sha256"]
+            _verify_directory_key(
+                binary, path, target.owner, rings[role], None, require_unavailable=True
+            )
+        else:
+            current = before
+            _verify_directory_key(
+                binary,
+                path,
+                target.owner,
+                next_rings[role],
+                None,
+                require_unavailable=True,
+            )
+        ref = f"{root.name}-{target.role}"
+        copies[ref] = dict(
+            ref=ref,
+            format="directory_key",
+            path=str((path / "directory.key").resolve()),
+            owner=target.owner,
+            recovery_profile=current["wrapping_key_id"],
+            sha256=current["sha256"],
+        )
+        return ref
+
+    for node, root in roots.items():
+        _assert_markers_absent(root, markers)
+        for target in catalog_targets(node, scope):
+            inventory(root, target, rotate=True)
+    _assert_markers_absent(retained, markers)
+    targets = catalog_targets(issuer, scope)
+    pending = {inventory(retained, target, rotate=False) for target in targets}
+    manifest = work / "catalog-inventory.json"
+    profile_file = work / "catalog-rings.json"
+    profile_file.write_text(json.dumps(profiles))
+
+    def audit(code, *, omit=None):
+        selected = [row for ref, row in copies.items() if ref != omit]
+        manifest.write_text(json.dumps(dict(version=1, copies=selected)))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+                manifest,
+                "--antfly",
+                binary,
+                "--require-key-descriptors",
+                "--keyring-profiles",
+                profile_file,
+                "--retiring-key",
+                "WAL",
+                "--retiring-key",
+                "METADATA",
+                *(
+                    arg
+                    for root in [*roots.values(), retained]
+                    for arg in ("--directory-envelope-root", root)
+                ),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def check_dependencies():
+        full = audit(1 if pending else 0)
+        assert {
+            item["ref"] for item in full["copies"] if item["status"] == "requires_key"
+        } == pending
+        assert [
+            (row["status"], row["envelope_count"])
+            for row in full["directory_envelope_coverage"]
+        ] == [("verified", 2)] * 4
+
+    for target in targets:
+        partial = audit(2, omit=f"{retained.name}-{target.role}")
+        missing = partial["directory_envelope_coverage"][-1]
+        assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
+    check_dependencies()
+
+    # Change only the wrapping envelopes on the disposable retained replica.
+    # Neither a rewritten journal nor a missing checkpoint counts as rewrap.
+    def payload_hashes():
+        hashes = {}
+        for path in retained.rglob("*"):
+            assert not path.is_symlink(), path
+            if path.name != "directory.key" and path.is_file():
+                with path.open("rb") as stream:
+                    hashes[path.relative_to(retained)] = hashlib.file_digest(
+                        stream, "sha256"
+                    ).digest()
+        return hashes
+
+    original = payload_hashes()
+    for target in targets:
+        assert any(path.is_relative_to(target.path) for path in original)
+        pending.remove(inventory(retained, target, rotate=True))
+        check_dependencies()
+    assert payload_hashes() == original
+    for role, ring in next_rings.items():
+        cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
+    # The original issuer stays offline through the first cold quorum.
+    # Only its retained copy will participate in the next cold quorum.
+    roots[issuer].rename(work / "parked-catalog")
+    retained.rename(roots[issuer])
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
@@ -6696,25 +6850,13 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
             assert owner is not None, cluster.debug_logs()
 
             def inspect():
-                scope = cluster.catalog_incarnation.encode().hex()
-                kind = int.from_bytes(b"AFMCATL1", "big")
-                for node in range(1, 4):
-                    replica = cluster.root / f"metadata-{node}-replicas"
-                    identity = f"{scope}/{kind}/{(1 << 63) | 1}/1/{node}"
-                    for role, path in (
-                        ("WAL", "wal"),
-                        ("METADATA", "metadata/metadata-apply-store"),
-                    ):
-                        _verify_directory_key(
-                            binary,
-                            replica / path,
-                            f"quepaxa-{role.lower()}/{identity}",
-                            rings[role],
-                            role,
-                        )
-                    _assert_markers_absent(
-                        replica, [marker.encode(), aborted.encode(), pending.encode()]
-                    )
+                _rotate_stopped_catalog(
+                    binary,
+                    cluster,
+                    rings,
+                    owner + 1,
+                    [marker.encode(), aborted.encode(), pending.encode()],
+                )
 
             # Crash the issuer while a client can still see its private write.
             # Closing the connection first would exercise graceful rollback.
@@ -6749,6 +6891,18 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                 assert db.execute(
                     "SELECT note FROM session_seed WHERE id = 3"
                 ).fetchall() == [(replacement,)]
+
+            # Require the rewrapped retained voter to participate in a quorum
+            # with one voter holding the post-failover write.
+            successor = cluster.quepaxa_metadata_work_owner_once()
+            assert successor is not None and successor != owner
+            cluster.restart_cold_majority(metadata=True, voters=(owner, successor))
+            with cluster.connect() as db:
+                db.execute("BEGIN")
+                assert sorted(
+                    db.execute("SELECT note FROM session_seed").fetchall()
+                ) == sorted([(marker,), (replacement,)])
+                db.execute("COMMIT")
         finally:
             cluster.stop()
     record_volume_evidence(request)

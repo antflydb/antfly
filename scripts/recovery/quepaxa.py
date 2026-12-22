@@ -59,6 +59,21 @@ class Directory(NamedTuple):
     owner: str
 
 
+CATALOG_GROUP = (1 << 63) | 1
+_CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
+CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
+
+
+def catalog_targets(node, incarnation):
+    """Derive the epoch-one WAL and projection owners from the voter roster."""
+    _validate_voter(node, incarnation)
+    suffix = f"{incarnation}/{_CATALOG_APP}/{CATALOG_GROUP}/1/{node}"
+    return [
+        Directory(role, path, f"quepaxa-{role}/{suffix}")
+        for role, path in CATALOG_STORES.items()
+    ]
+
+
 def data_store_count(shards):
     return 2 + 4 * shards
 

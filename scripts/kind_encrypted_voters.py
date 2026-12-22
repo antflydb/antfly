@@ -32,13 +32,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from recovery.kind import main, rotation_evidence, rotation_scripts
-from recovery.kind_receipts import (
-    CATALOG_GROUP,
-    CATALOG_STORES,
-    catalog_targets,
-    verify_reopened,
-)
+from recovery.kind_receipts import verify_reopened
 from recovery.kind_rotation import Rotation
+from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
 sys.path.insert(0, str(ZIG / "bench/consensus"))

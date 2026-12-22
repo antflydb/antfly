@@ -15,7 +15,8 @@
 
 import pytest
 
-from recovery.kind_receipts import catalog_targets, data_targets, verify_receipts
+from recovery.kind_receipts import data_targets, verify_receipts
+from recovery.quepaxa import catalog_targets
 
 
 def add_receipts(report):

@@ -11352,11 +11352,20 @@ The cluster case `test_encrypted_quepaxa_metadata_sessions` rolls back one
 insert, commits another and reads a third private insert through pgwire.
 It crashes the metadata nodes before the third transaction completes,
 checks all three stopped WALs and projections for plaintext markers and
-authenticates the directory keys. A new transaction on a cold quorum
-excluding the original issuer must see only the committed row. The new
-owner must accept a replacement at the abandoned key and a separate
-connection must read it back. This does not establish physical reclamation
-of abandoned sessions or resumption of an in-flight connection.
+authenticates the directory keys. It retains a stopped copy of the issuer
+and rewraps the six live envelopes. The local retirement audit requires
+both historical keys and rejects either missing inventory entry. Rewrapping
+the retained WAL clears only the WAL dependency. Rewrapping the retained
+projection clears the remaining dependency. All other retained files must
+match their original hashes.
+
+The first cold quorum uses successor keys and excludes the original
+issuer. It must return only the committed row and accept a replacement
+at the abandoned key. A second cold quorum includes the rewrapped retained
+copy and one up-to-date voter. A new transaction must see both committed
+rows. This drill covers these stopped directories. It does not establish
+erasure of historical records, cloud retention coverage or resumption of
+an in-flight connection.
 
 The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
 starts with a native checkpoint containing paired current and historical

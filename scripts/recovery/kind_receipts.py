@@ -18,21 +18,7 @@
 import re
 
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
-from recovery.quepaxa import Shard, data_directories, data_store_count
-
-CATALOG_GROUP = (1 << 63) | 1
-_CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
-
-
-CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
-
-
-def catalog_targets(node, incarnation):
-    suffix = f"{incarnation}/{_CATALOG_APP}/{CATALOG_GROUP}/1/{node}"
-    return [
-        (role, path, f"quepaxa-{role}/{suffix}")
-        for role, path in CATALOG_STORES.items()
-    ]
+from recovery.quepaxa import Shard, catalog_targets, data_directories, data_store_count
 
 
 def data_groups(report):
