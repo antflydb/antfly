@@ -973,6 +973,160 @@ Implementation and qualification are tracked separately.
   three queued generations publish in separate turns and the rejected
   append succeeds exactly once. Standalone synchronous durability and
   bulk session policy remain separate from worker scheduling.
+- [x] Parallel timeline admission must retain route order even when
+  completions arrive out of order. Admit, fence, pin and validate in
+  independent windows of at most four tasks. Drain all tasks before
+  propagating failure. Verify cancellation, sibling cleanup, mismatched
+  lineages, disjoint intervals and repair of only incompatible ranges.
+  Physical cuts and cross-table companions still require overlapping
+  fences. The common instant remains a storage proof.
+- [ ] Compare 1092 against concurrent capture using identical #2164 flags.
+  Attribute worker time to the slowest task per window, report scheduling
+  residual separately and preserve individual routed fence profiles.
+  Stage p99 values cannot be summed. Require all 624 decisions retired
+  and exact forced and accelerated responses under sustained load.
+- [x] Project visible authorized rows into bounded typed timestamp batches.
+  Compare compound inclusion, exclusion, missing dates and repeated
+  histogram paths with the ordinary row reducer. Unsupported shapes
+  must use pinned fallback. A dimension absent from the materialization
+  cannot authorize a filtered count. Check old and new group membership
+  on every correction, including moves across two axes and sparse rows.
+- [x] Run 1096 completed 116 build steps and 188 tests including
+  sibling unwind, disjoint intervals, typed projection and group changes.
+  These paths use the existing ordinal visibility mask. The hourly
+  fixture's index lacks the other field and its scalar representation
+  cannot prove JSON string equality. Keep that predicate on projected
+  primary rows. There is no general scalar bitmap planner in this change.
+- [ ] Performance qualification remains open. Runs 1097 and 1098 used
+  the same binary with four readers, 120,000 documents, 16 shards and
+  600 rotations. All responses matched and all 624 decisions retired
+  in each run. Both allowed up to seven commits during one scan.
+
+  | Main experiment | Correct reads | Reads/s | Materialized p99 ms | Forced p99 ms | Batch p99 ms | Peak RSS KiB |
+  |---|---:|---:|---:|---:|---:|---:|
+  | 1097 with fence trace | 5865 | 5.70 | 1527 | 15484 | 7390 | 1205600 |
+  | 1098 without trace | 2782 | 6.06 | 1371 | 5445 | 1363 | 1486272 |
+
+  Run 1097 acquisition p99 was 1234 ms. The slowest routed fence took
+  517388 us and owner acquisition consumed 517089 us. Of 209378 routed
+  fence attempts, 145381 succeeded, 9376 were busy and 54621 failed
+  internally. Sampled failures occurred during frozen proof capture.
+  No internal read-index timeout was logged. Swap usage reached 6461 MiB
+  on the shared host. Load fell during 1098. Neither run isolates the
+  effects of contention, parallelism or instrumentation. Repeat on an
+  idle host before making a release claim.
+- [ ] Qualify advisory Raft progress and bounded owner reuse. The
+  existing applied tracker publishes delivered and completed positions
+  separately. Only completion can wake a ReadIndex waiter. A known gap
+  can skip owner acquisition. An unavailable proof with no known gap
+  permits one fresh capture on the same live shared lease, after dropping
+  the native fence and rechecking admission. Require fresh authority
+  and proof on every success. Mounted QuePaxa keeps its own certificate.
+  Measure avoided acquisitions, successful reuse and both latency tails.
+  Run 1099 built the progress variant and passed 76 tests. Run 1100
+  failed its initial indexed read with 504 after 319 internal fence
+  failures. Run 1101 failed with 409 during seed writes. One participant
+  stayed applied at 303 with commit 304 repeatedly yielding
+  `RaftApplyWriterUnavailable`. ReadIndex timed out and transaction
+  recovery could not establish the outcome. Do not replay this batch.
+  Separate contention during apply admission from late LSM publication
+  before assigning cause. Verify recovery of stale negative progress
+  hints and collect successful fence timing without holding a native
+  fence across stderr writes. Host load exceeded 36 during diagnosis.
+
+#### Contention qualification ladder
+
+Run the next stage only after the preceding one passes on the same build.
+A public success with an internal read-index timeout, ambiguous apply or
+callback failure fails qualification. Keep commit evidence from a failed
+attempt and never resubmit an ambiguous stateless batch.
+
+| Gate | Acceptance | Evidence |
+|---|---|---|
+| Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1107 passed all five cases, including both deterministic wake and timeout schedules |
+| Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1108 passed in 18.05 s, 207 reads and 9 retired decisions |
+| Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1109 passed in 34.39 s, 102 reads and 35 retired decisions |
+| Release | 120,000 rows, 16 shards, 600 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | Open. Run 1103 with only 20 rotations had 326 correct reads and retired all 44 decisions but logged 13 read-index timeouts and 5 uncertain applies |
+
+**Release blocked on 4cb6480c45.** The untraced run 1111 finished
+600 rotations. Of 4,042 concurrent requests, 3,876 materialized and
+165 forced reads matched exactly. One materialized-path request near
+rotation 283 returned `distributed_query_unavailable` after 93 ms.
+The background recovery warning was unrelated to request correlation.
+The fixture asserted on the public failure before checking internal waits.
+Capture both on future runs, including pre-normalization error labels.
+No conclusion about this 503 follows from a subsequent successful run.
+
+All 624 decisions retired. Peak combined RSS was 1,185,280 KiB and
+allocated disk peaked at 400,832 KiB with four metadata WAL drops.
+At most six commits finished during a scan. Throughput was 6.72/s
+including the failed request. Indexed, forced and write p99 were
+1,388, 6,173 and 2,463 ms. Host load varied during the run.
+
+Failure-only diagnostic build 1112 passed 143 steps and 79 tests.
+Run 1113 interrupted the disposable coordinator after commit. All 246
+tagged reads matched and recovery retired all 12 decisions without
+resubmission. Run 1114 held a worker for ten seconds while independent
+work progressed. Runs 1115 and 1116 passed in 10.27 and 35.29 seconds
+without phase tracing. Set `ANTFLY_HOURLY_STRESS_READERS` to 4–16 on
+the small or medium profile to increase contention while retaining one
+forced scan. The release gate always uses four readers.
+
+Run 1117 repeated the untraced 600 rotations. All 2,461 materialized
+and 132 forced reads were correct. No failed phases or internal waits
+were reported and all 624 decisions retired. Eight commits overlapped
+one slow scan. Indexed, forced and write p99 were 1,376, 4,763 and
+1,584 ms at 5.64 reads/s. Peak RSS and disk were 1,709,808 and
+439,648 KiB with four WAL drops. Other compilers were present.
+Keep 1111 open pending a correlated failure and regression.
+
+Run 1118 passed 476 reads with 12 readers in 48.68 seconds. Set
+`ANTFLY_HOURLY_STRESS_REPEAT` to 1–20 to multiply small or medium
+rotations independently of seed size. With 12 readers and repeat 10,
+run 1119 completed 320 rotations in 336 seconds and retired 323/323
+decisions. All 5,560 indexed and 387 exact reads matched. One fence
+reported `TopologyChanged` on a static topology and the hosted query
+recovered. No internal waits were recorded. This does not establish
+the cause of the public 503 in 1111.
+
+Worker build 1107 passed 143 steps and 79 tests. A first attempt
+(1106) exposed a simulated clock race. Exercise the wake and expiry
+transitions explicitly and verify the reader gate reopens in both cases.
+Run 1110 independently passed the VOPR adapter target in both runners.
+The recovery test replaces a coordinator using durable probe fixtures.
+A real leader replacement remains a separate integration requirement.
+
+| Profile | Read p99 ms, indexed / forced | Batch p99 ms | Lease reuse | Skipped acquisitions | Failed proof attempts |
+|---|---|---|---|---|---|
+| 1108 small | 152 / 141 | 433 | 41 | 44 | 61 |
+| 1109 medium | 1245 / 1266 | 631 | 322 | 22 | 243 |
+
+Both profiles recorded zero internal read-index timeouts and uncertain
+applies. Earlier 1104 and 1105 passed in 17.24 and 62.30 seconds on
+a busier host. These samples cannot isolate the effect of writer admission.
+
+Run 1102 built 143 steps and passed 76 tests. Run 1103 on that binary
+skipped 64 owner acquisitions and reused 513 leases. Its successful
+trace output still ran under the native fence. Capture elapsed time
+before returning a fence and emit only after release for later comparisons.
+Run the existing isolated migrate fixture with
+`test_hourly_statement_versions[stress-small]` then
+`test_hourly_statement_versions[stress-medium]`, without a rotation override.
+Set `ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation` and
+`ANTFLY_HOURLY_RETIREMENT=1`. Enable `ANTFLY_STATEMENT_PHASES=1` and
+`ANTFLY_BENCH_WRITE_STALL_TRACE=1` for diagnosis. Compare with both
+unset on an idle host.
+
+Only a dispatched storage worker may register bounded writer intent for
+a prepared participant commit. Consensus callers retain immediate yield.
+The worker rechecks the runtime gate under exclusive apply and follows
+the same receipt, intent revision and schema checks. At late LSM admission
+the worker keeps the primary writer domain and staged overlay while
+waiting for prior publishers to drain. This window precedes commitTracked.
+After entering WAL publication, ordinary outcome recovery applies.
+The scheduling flag is local and excluded from replicated evidence.
+The initial 10 ms apply and 2 ms publication budgets need stress validation.
+
 - [ ] Comparison 1068 used the prior run 1051 binary and the same
   workload, ordered apply gate and deadlines. Seven query 504s occurred
   around batches 87, 100 and 112. The next write failed with 503 and

@@ -328,6 +328,14 @@ fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize)
     }
 }
 
+// Keep the pre-normalization failure visible even in a trace-disabled
+// control run. These fields contain neither query data nor owner IDs.
+fn statementFailure(phase: []const u8, err: anyerror) void {
+    if (comptime trace_statement_phases) {
+        std.log.warn("statement_failure phase={s} cause={s}", .{ phase, @errorName(err) });
+    }
+}
+
 // Record only the failing phase. Never log the table or key bounds.
 const ScanTrace = struct {
     started: u64 = 0,
@@ -3955,6 +3963,7 @@ pub const ProvisionedTableReadSource = struct {
                     }));
                 const installing = err == error.GenerationTransitionActive and prepared.statement_timeline == null and turn.phase == .visibility;
                 if (!displaced and !installing and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) {
+                    statementFailure(@tagName(turn.phase), err);
                     if (err == error.CatalogGenerationChanged) std.log.debug("statement admission generation changed phase={s} timeline={} shards={d}", .{ @tagName(turn.phase), prepared.statement_timeline != null, prepared.group_ids.len });
                     return err;
                 }
@@ -6597,7 +6606,10 @@ pub const ProvisionedTableReadSource = struct {
         const ranked = try statementWindow(statementProjectionInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
-        var merged = try executeRankedStatement(self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation);
+        var merged = executeRankedStatement(self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
+            statementFailure("execution", failure);
+            return failure;
+        };
         defer merged.deinit();
         if (relation == null) try applyQueryPostProcessing(alloc, req, &merged, &meta, runtime);
         const Handoff = struct {
@@ -6630,7 +6642,10 @@ pub const ProvisionedTableReadSource = struct {
         var handoff = Handoff{ .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
-        return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate });
+        return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate }) catch |failure| {
+            statementFailure("delivery", failure);
+            return failure;
+        };
     }
 
     fn queryAttempt(
@@ -9534,6 +9549,7 @@ pub const HostedProvisionedTableReadSource = struct {
         while (attempt < attempt_limit) : (attempt += 1) {
             checkQueryDeadline(req) catch |err| return err;
             return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| {
+                statementFailure("hosted_attempt", err);
                 // The right reader proves admission completed. Never replay
                 // evaluation or delivery against a new routing generation.
                 if (hosted.join_statement) |binding| {
@@ -9561,13 +9577,19 @@ pub const HostedProvisionedTableReadSource = struct {
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        var routing_session = try queryRoutingSession(alloc, hosted.catalog, table_name, req, attempt);
+        var routing_session = queryRoutingSession(alloc, hosted.catalog, table_name, req, attempt) catch |failure| {
+            statementFailure("routing_session", failure);
+            return failure;
+        };
         if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
         const self = &routed_source;
-        var route_snapshot = try requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req));
+        var route_snapshot = requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req)) catch |failure| {
+            statementFailure("span", failure);
+            return failure;
+        };
         defer route_snapshot.deinit(alloc);
         var lookup_groups: ?[]u64 = null;
         defer if (lookup_groups) |groups| alloc.free(groups);

@@ -320,6 +320,26 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
+def statement_failures(lines):
+    # Only capture the internal enum labels. No request text or identifiers.
+    failures = Counter()
+    for line in lines:
+        match = re.search(r"statement_failure phase=(\w+) cause=(\w+)$", line)
+        if match:
+            failures[match.groups()] += 1
+    return dict(failures)
+
+
+def test_statement_failures_exclude_query_text():
+    assert statement_failures(
+        [
+            "warning: statement_failure phase=delivery cause=NotLeader\n",
+            "statement_failure phase=fence cause=ReadUnavailable table=private",
+            "statement_failure phase=fence",
+        ]
+    ) == {("delivery", "NotLeader"): 1}
+
+
 def print_admission_failure(logs):
     admission = re.findall(
         r"statement admission expired err=\w+ local=\w+ shards=\d+ "
@@ -871,9 +891,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     api = stateful_api
     stress = mode == "stress"
     if stress:
-        # Three indexed readers and one exact scan. Keep the shorter runs
-        # eligible for scans that finish before two rotations can commit.
+        # Keep one exact scan. A soak can cross the same number of
+        # commit boundaries as the large fixture without its seed cost.
         mode = "distributed_fallback"
+        repetitions = int(os.getenv("ANTFLY_HOURLY_STRESS_REPEAT", "1"))
+        if not 1 <= repetitions <= 20:
+            pytest.fail("ANTFLY_HOURLY_STRESS_REPEAT must be between 1 and 20")
+        rounds *= repetitions
     if mode == "distributed":
         # Keep the default CI control and let a quiet host run a longer
         # sample without weakening or changing any correctness assertion.
@@ -1437,7 +1461,12 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
     )
     scan_progress = Counter()
-    ready = Barrier(5, timeout=60)
+    # Keep one forced scan while increasing contention among indexed
+    # readers. Only the opt-in short profiles accept a load override.
+    reader_count = int(os.getenv("ANTFLY_HOURLY_STRESS_READERS", "4")) if stress else 4
+    if not 4 <= reader_count <= 16:
+        pytest.fail("ANTFLY_HOURLY_STRESS_READERS must be between 4 and 16")
+    ready = Barrier(reader_count + 1, timeout=60)
     stop = Event()
 
     def reader(index):
@@ -1488,8 +1517,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1" and force_scan
         resource_samples.append(hourly_resources(api._server, 0))
     epoch = time.monotonic_ns()
-    with ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(reader, index) for index in range(4)]
+    with ThreadPoolExecutor(reader_count) as pool:
+        jobs = [pool.submit(reader, index) for index in range(reader_count)]
         try:
             write_latency = Counter()
             start = time.monotonic()
@@ -1589,7 +1618,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         )
     # End-to-end latency includes JSON validation and pending commit checks.
     print(
-        f"hourly {mode} rows={n} shards={shards} readers=4 batches={rounds} "
+        f"hourly {mode} rows={n} shards={shards} readers={reader_count} batches={rounds} "
         f"reads={sum(latency.values())} elapsed_s={elapsed:.3f} "
         f"reads_per_s={sum(latency.values()) / elapsed:.2f} "
         f"read_p99_ms={percentile_99_ms(latency)} "
@@ -1687,20 +1716,24 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             resource_samples.append(hourly_resources(api._server, "resumed"))
         check_hourly_resources(resource_samples)
 
-    # Preserve every failed request, but collect retirement and high-water
-    # evidence even when the workload missed its availability gate.
-    assert sum(results.values()) > 4 and all(map(successful, results)), results
-
     if qualified and (stress or (mode == "distributed" and rounds >= 600)):
         # Include seed, final exact scan and retirement. A successful HTTP
         # response cannot erase a missed internal read deadline.
         with api._server.data_log_path.open(errors="replace") as stream:
             waits = admission_wait_counts(stream)
+            stream.seek(0)
+            print(
+                f"hourly statement_failures={statement_failures(stream)} waits={dict(waits)}"
+            )
         assert not (
             waits["read_index_timeout"]
             or waits["uncertain_apply"]
             or waits["callback_error"]
-        ), waits
+        ), (waits, results)
+
+    # Preserve every failed request, but collect retirement and high-water
+    # evidence even when the workload missed its availability gate.
+    assert sum(results.values()) > 4 and all(map(successful, results)), results
 
     crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
     if qualified and tagged and crash:
