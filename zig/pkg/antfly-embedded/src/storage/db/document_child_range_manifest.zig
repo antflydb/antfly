@@ -64,7 +64,10 @@ pub fn jsonObjectOptionalBool(object: std.json.ObjectMap, field_name: []const u8
 }
 
 pub fn documentArtifactChildRangesFromJsonAlloc(alloc: Allocator, object: std.json.ObjectMap) ![]types.DocumentArtifactChildRange {
-    const value = object.get("child_ranges") orelse return try alloc.alloc(types.DocumentArtifactChildRange, 0);
+    return decodeRanges(alloc, object.get("child_ranges") orelse .null);
+}
+
+fn decodeRanges(alloc: Allocator, value: std.json.Value) ![]types.DocumentArtifactChildRange {
     if (value != .array) return try alloc.alloc(types.DocumentArtifactChildRange, 0);
 
     const out = try alloc.alloc(types.DocumentArtifactChildRange, value.array.items.len);
@@ -109,10 +112,21 @@ pub fn documentArtifactChildRangesFromJsonAlloc(alloc: Allocator, object: std.js
 }
 
 pub fn documentArtifactChildRangesFromManifestJsonAlloc(alloc: Allocator, manifest_json: []const u8) ![]types.DocumentArtifactChildRange {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
+    // Routing only consumes child_ranges. Skip potentially much larger
+    // merge operations, provenance and OCR details in the same manifest.
+    const Header = struct { child_ranges: std.json.Value = .null };
+    const parsed = std.json.parseFromSlice(Header, alloc, manifest_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.UnexpectedToken => {
+            // An arbitrary JSON asset may have a non-object root.
+            var raw = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
+            defer raw.deinit();
+            if (raw.value != .object) return &.{};
+            return documentArtifactChildRangesFromJsonAlloc(alloc, raw.value.object);
+        },
+        else => return err,
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return try alloc.alloc(types.DocumentArtifactChildRange, 0);
-    return try documentArtifactChildRangesFromJsonAlloc(alloc, parsed.value.object);
+    return decodeRanges(alloc, parsed.value.child_ranges);
 }
 
 pub fn freeDocumentArtifactChildRanges(alloc: Allocator, child_ranges: []types.DocumentArtifactChildRange) void {
@@ -130,4 +144,22 @@ test "child range manifest releases partially parsed ranges" {
             try std.testing.expectEqual(@as(usize, 1), ranges.len);
         }
     }.run, .{});
+}
+
+test "producer readiness local receipt migration budgets child ranges independently of merge operations" {
+    const a = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"merge_plan\":{\"operations\":[");
+    for (0..512) |_| try body.appendSlice(a, "{\"op\":\"keep\",\"range_kind\":\"chunk\"},");
+    try body.appendSlice(a,
+        \\{}]},"child_ranges":[{"range_id":"one","range_kind":"unit","child_count":2}]}
+    );
+    var storage: [16384]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const ranges = try documentArtifactChildRangesFromManifestJsonAlloc(fixed.allocator(), body.items);
+    defer freeDocumentArtifactChildRanges(fixed.allocator(), ranges);
+    try std.testing.expectEqual(@as(usize, 1), ranges.len);
+    try std.testing.expectEqualStrings("one", ranges[0].range_id);
+    try std.testing.expectEqual(@as(usize, 2), ranges[0].child_count);
 }
