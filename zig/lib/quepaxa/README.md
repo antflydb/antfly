@@ -1737,8 +1737,21 @@ prepared lock custody passed on both engines.
 An earlier scoped Raft table create was refused during catalog publication.
 The fixture retries creation only with explicit proof of non-admission.
 A separate QuePaxa retirement request returned HTTP 503 `WriteUnavailable`
-once during focused testing. The cause remains unknown. The fixture still
-submits retirement once and records response headers and logs on failure.
+on both scoped and unscoped tables. The original response did not identify
+the failing call. Since `72da6628e3`, the server retries transient status
+reads up to three times within the original deadline, checks cancellation
+before publication, and logs preparation and publication failures separately.
+The fixture submits retirement once. Ten fresh pairs of scoped and unscoped
+cases passed in Debug and another ten pairs passed in ReleaseFast. The
+paired retirement and owner-loss suite also passed all six Debug cases.
+
+At `e2baa972b6`, the production split replay injects leader loss during
+routing and immediately after proposal acceptance. A fresh row batch
+refused before dispatch returns a retryable aborted result with zero
+proposals. After acceptance the gateway reports an unknown outcome and
+the row becomes readable with exactly one proposal. Both exact replays
+passed, including graph reads after cutover. The [matched crash trials](../../bench/consensus/README.md#dispatch-and-recovery-december-22)
+also checked acknowledged and unacknowledged writes on cold quorums.
 
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed

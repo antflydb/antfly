@@ -29,7 +29,7 @@ from graphlib import CycleError, TopologicalSorter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
-from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
+from threading import Barrier, BoundedSemaphore, Condition, Event, Lock, Thread
 from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster, server_command
@@ -983,7 +983,7 @@ def measure_public_voter_crash(
     base = "/db/v1/tables/placed"
     barrier = Barrier(clients + 1)
     lock = Lock()
-    ready_to_crash = Event()
+    ready_to_crash = Condition(lock)
     acknowledgements = []
     in_flight = 0
     cut = None
@@ -1003,6 +1003,9 @@ def measure_public_voter_crash(
                 endpoint = writer if cut is None else alternate
                 dispatched = time.monotonic_ns()
                 in_flight += 1
+                if cut is None and len(acknowledgements) >= crash_after:
+                    ready_to_crash.notify()
+            pending = True
             try:
                 try:
                     status, body, _ = json_response(
@@ -1020,11 +1023,15 @@ def measure_public_voter_crash(
                     ), result
                     finished = time.monotonic_ns()
                     with lock:
+                        # Exclude this finished request before waking the
+                        # fault driver, even if the client still holds the GIL.
+                        in_flight -= 1
+                        pending = False
                         acknowledgements.append(
                             (dispatched, finished, finished - started)
                         )
-                        if len(acknowledgements) >= crash_after:
-                            ready_to_crash.set()
+                        if cut is None and len(acknowledgements) >= crash_after:
+                            ready_to_crash.notify()
                     return True, retries
                 if definite_write_rejection(status, body) is not None:
                     retries += 1
@@ -1046,8 +1053,9 @@ def measure_public_voter_crash(
                         return False, retries
                     raise AssertionError((status, body, key))
             finally:
-                with lock:
-                    in_flight -= 1
+                if pending:
+                    with lock:
+                        in_flight -= 1
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
         raise TimeoutError(f"write was not admitted for {key}")
 
@@ -1082,8 +1090,13 @@ def measure_public_voter_crash(
         futures = [pool.submit(client, index) for index in range(clients)]
         started = time.monotonic_ns()
         barrier.wait()
-        assert ready_to_crash.wait(60), "did not reach the write acknowledgement cut"
-        with lock:
+        # The halfway acknowledgement may drain the last write while all
+        # clients read. Wait for the next dispatch and kill under the same lock.
+        with ready_to_crash:
+            assert ready_to_crash.wait_for(
+                lambda: len(acknowledgements) >= crash_after and in_flight > 0,
+                timeout=60,
+            ), "no active write after the acknowledgement cut"
             assert writer_process.poll() is None, (
                 "initial writer exited before the fault"
             )

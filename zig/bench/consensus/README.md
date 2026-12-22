@@ -755,6 +755,35 @@ In the second pairing the batched build had higher write and read p99.
 * Earlier SHA-256 `99f6744cfccd40049fa4f0df8ee19b419e60bc6ad9b3212dc54f88ceaca06607`
 * Batched SHA-256 `269c7c14fa04ef8be1bb1aba3778cb64c504a93657d7503d3989c71df1bffe0f`
 
+#### Dispatch and recovery, December 22
+
+All [16 trials](results/hosted-paired-failover-2026-12-22-dispatch-macos-arm64.jsonl)
+passed on macOS arm64 with stripped ReleaseFast executable SHA-256
+`c8ea3403af057654d113c4b8028ca7d76d1d97e97dde195aaec6aa81f92783e5`.
+The driver waits for both the halfway acknowledgement count and an active
+write before killing the data voter. The trigger measures a client attempt.
+The production split replay separately injects faults at the server's
+routing and proposal acceptance boundaries.
+
+| Measurement, first / second round | Raft | QuePaxa |
+|---|---:|---:|
+| Independent mixed ops/s | 419 / 377 | 358 / 415 |
+| Shared-key mixed ops/s | 436 / 273 | 236 / 557 |
+| Shared-key write p99 (ms) | 107 / 1383 | 1370 / 68 |
+| Shared-key sampled peak RSS (MiB) | 757 / 1557 | 1146 / 2681 |
+| Metadata loss to first new catalog commit (ms) | 3169 / 3430 | 44 / 23 |
+| Data loss to first new write acknowledgement (ms) | 4993 / 3552 | 30 / 29 |
+| Acknowledged data writes recovered | 397 / 390 | 395 / 395 |
+| Unacknowledged writes present | 3 / 1 | 0 / 0 |
+| Unacknowledged writes absent | 0 / 9 | 5 / 5 |
+
+The cold quorums contained all 1,577 acknowledged writes. Four of the 23
+unacknowledged writes also committed. The driver checks those keys without
+resubmitting them. Both engines recovered all 17 catalog receipts in each
+metadata fault trial. The shared host showed large swings in throughput and
+tail latency across rounds. These measurements support faster QuePaxa
+failover here and leave the steady throughput comparison inconclusive.
+
 #### Matched Raft comparison with counter batching, December 21
 
 All [16 trials](results/hosted-paired-failover-2026-12-21-counters-macos-arm64.jsonl)

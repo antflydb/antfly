@@ -4,16 +4,47 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
     ContendedCounter,
     check_counter_history,
+    measure_public_voter_crash,
     placement_intents_complete,
 )
 from hosted_failover_comparison import PROFILES, arguments, retained_storage, verify
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
+        killed = Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.kill.side_effect = killed.set
+        endpoints = []
+
+        def send(url, method, payload, timeout):
+            endpoints.append(url.split("/")[0])
+            if len(endpoints) == 3:
+                self.assertTrue(killed.wait(5))
+                raise ConnectionResetError()
+            return 201, b'{"status":"committed","inserted":1}', {}
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+        ):
+            receipts, timing = measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        process.kill.assert_called_once()
+        self.assertEqual(endpoints, ["writer", "writer", "writer", "survivor"])
+        self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
+        self.assertEqual(timing["pre_crash_acknowledged"], 2)
+        self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
+        self.assertEqual([ack for _, _, ack in receipts], [True, True, False, True])
+
     def test_partial_placement_waits_only_for_missing_intents(self):
         ids = [100, 101, 102]
 
