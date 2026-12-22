@@ -844,9 +844,12 @@ Decisions by region:
 | `commands`, `plan_segment` | Frame control; the plan executor owns it. |
 | `token_selection.encodeLogitsStats`, `sequence_projection.prepareCrossKv`, `window_attention`, `action_scoring`, `audio_attention` | Plan-representable signatures; candidates for the same promotion as their models move onto plans. |
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
-  run through `plan.runDetached`. The encoder output is detached back to the
-  request's own backend (`PlanCompute.detach`), so the resident handoff to
-  projection sessions is unchanged.
+  can run through `plan.runDetached`, but none does by default:
+  `plan_safe_architectures` in `architecture_session.zig` is empty, so an
+  encoder is planned only when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. The encoder output is
+  detached back to the request's own backend (`PlanCompute.detach`), so the
+  resident handoff to projection sessions is unchanged.
 - `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts, and
   the entry a fallback could not represent.
 
