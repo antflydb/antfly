@@ -352,11 +352,11 @@ pub const Cache = struct {
         removed.value.cached = false;
         if (removed.value.refs == 0) removed.value.destroy(self);
     }
-    /// Native chunk extensions are self-contained arenas. Detach one batch
-    /// in a single pass, then unmap the pages without blocking lookup or
-    /// lease release. Leave composite items to the locked destruction path.
-    pub fn trimIdleExtensions(self: *Cache, target: u64) void {
-        if (target == 0 or !self.mutex.tryLock()) return;
+    /// Native chunk extensions are self-contained arenas. The owner supplies
+    /// its thread-safe page backing and debits the returned byte count only
+    /// after the batch has been freed. Composite items stay on the locked path.
+    pub fn trimIdleExtensions(self: *Cache, target: u64, backing: A) u64 {
+        if (target == 0 or !self.mutex.tryLock()) return 0;
         var keys: [16][32]u8 = undefined;
         var retired: [keys.len]*Item = undefined;
         var count: usize = 0;
@@ -380,7 +380,15 @@ pub const Cache = struct {
         }
         if (count != 0) _ = self.eviction_epoch.fetchAdd(1, .monotonic);
         self.mutex.unlock();
-        for (retired[0..count]) |item| item.destroy(self);
+        for (retired[0..count]) |item| {
+            // create() charges the item and its entire private arena to
+            // self.a. Free both through the same underlying page allocator
+            // without reentering the owner's accounting lock for each page.
+            std.debug.assert(item.budget.backing.ptr == self.a.ptr and item.budget.backing.vtable == self.a.vtable);
+            item.budget.backing = backing;
+            item.destroy(self);
+        }
+        return bytes;
     }
     /// Pressure reclamation never waits for queries or discards pinned values.
     pub fn reclaim(self: *Cache, target: u64) u64 {
