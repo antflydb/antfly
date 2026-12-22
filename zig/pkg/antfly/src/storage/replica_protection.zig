@@ -61,6 +61,50 @@ pub const Backend = enum {
     }
 };
 
+/// Recovery discovery, key binding and enrollment must agree on the physical
+/// table identity. Aliases such as group-07 cannot share group-7's owner.
+pub const TablePath = struct {
+    group: u64,
+    frozen: bool,
+
+    const live_name = "table-db";
+    const frozen_prefix = live_name ++ ".frozen-import-";
+    pub const Marker = [frozen_prefix.len + 64 + ".enrolled".len]u8;
+
+    pub fn groupId(component: []const u8) ?u64 {
+        const prefix = "group-";
+        if (!std.mem.startsWith(u8, component, prefix)) return null;
+        const digits = component[prefix.len..];
+        if (digits.len == 0 or digits[0] == '0') return null;
+        for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+        return std.fmt.parseUnsigned(u64, digits, 10) catch null;
+    }
+
+    pub fn markerName(path: []const u8, buffer: *Marker) ?[]const u8 {
+        const name = std.fs.path.basename(path);
+        if (std.mem.eql(u8, name, live_name)) return "table-directory-key.enrolled";
+        if (name.len != frozen_prefix.len + 64 or !std.mem.startsWith(u8, name, frozen_prefix)) return null;
+        for (name[frozen_prefix.len..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return null,
+        };
+        return std.fmt.bufPrint(buffer, "{s}.enrolled", .{name}) catch unreachable;
+    }
+
+    pub fn resolve(root: []const u8, path: []const u8, expected_group: ?u64, frozen_import: ?[32]u8) !TablePath {
+        const parent = std.fs.path.dirname(path) orelse return error.InvalidManagedApplyIdentity;
+        const actual_root = std.fs.path.dirname(parent) orelse return error.InvalidManagedApplyIdentity;
+        const group = groupId(std.fs.path.basename(parent)) orelse return error.InvalidManagedApplyIdentity;
+        if (!std.mem.eql(u8, root, actual_root) or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
+        const name = std.fs.path.basename(path);
+        if (frozen_import) |digest| {
+            if (!std.mem.startsWith(u8, name, frozen_prefix) or
+                !std.mem.eql(u8, name[frozen_prefix.len..], &std.fmt.bytesToHex(digest, .lower))) return error.InvalidManagedApplyIdentity;
+        } else if (!std.mem.eql(u8, name, live_name)) return error.InvalidManagedApplyIdentity;
+        return .{ .group = group, .frozen = frozen_import != null };
+    }
+};
+
 /// The mount supplies the live table owner. A frozen import becomes the
 /// immutable base of that table and must use its own change journal.
 /// These buffers must outlive the directory options pointing into them.
@@ -388,5 +432,24 @@ test "replica protection keeps live and imported table key domains distinct" {
         try scope.bind(backend, Mount{}, 7, true, &options);
         try std.testing.expectEqualStrings(&scope.frozen, options.primary_backend.lsm.directory_key.?.owner);
         try std.testing.expectEqualStrings(if (raft) "0b5cf2e52797e92b3a18e6fc4c4c6ecc02292d30649ea5a65e466c6d624c5039" else "9785dc25f634396c62f782390439b37af4cd60d8821b7eb908f0666a101eb310", options.change_journal_directory_key.?.owner);
+    }
+}
+
+test "replica protection uses one canonical group for discovery and table enrollment" {
+    const live = "root/group-7/table-db";
+    const frozen = live ++ ".frozen-import-" ++ "abababababababababababababababababababababababababababababababab";
+    var marker: TablePath.Marker = undefined;
+    try std.testing.expectEqual(TablePath{ .group = 7, .frozen = false }, try TablePath.resolve("root", live, null, null));
+    try std.testing.expectEqual(TablePath{ .group = 7, .frozen = true }, try TablePath.resolve("root", frozen, 7, @as([32]u8, @splat(0xab))));
+    try std.testing.expectEqualStrings("table-directory-key.enrolled", TablePath.markerName(live, &marker).?);
+    try std.testing.expectEqualStrings("table-db.frozen-import-" ++ "abababababababababababababababababababababababababababababababab" ++ ".enrolled", TablePath.markerName(frozen, &marker).?);
+    try std.testing.expect(TablePath.markerName(live ++ ".frozen-import-" ++ "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB", &marker) == null);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("other", live, 7, null));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("root", live, 8, null));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("root", frozen, 7, null));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("root", frozen, 7, @as([32]u8, @splat(0xac))));
+    inline for (.{ "group-", "group-0", "group-07", "group-+7", "group-7_0", "group-18446744073709551616", "other-7" }) |name| {
+        try std.testing.expect(TablePath.groupId(name) == null);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("root", "root/" ++ name ++ "/table-db", null, null));
     }
 }

@@ -30215,8 +30215,7 @@ pub const DataServer = struct {
         var iter = dir.iterateAssumeFirstIteration();
         while (try iter.next(io)) |entry| {
             if (entry.kind != .directory) continue;
-            if (!std.mem.startsWith(u8, entry.name, "group-")) continue;
-            const group_id = std.fmt.parseInt(u64, entry.name["group-".len..], 10) catch continue;
+            const group_id = @import("../storage/replica_protection.zig").TablePath.groupId(entry.name) orelse continue;
             try group_ids.append(self.alloc, group_id);
         }
 

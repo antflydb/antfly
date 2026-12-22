@@ -1181,27 +1181,12 @@ const TableDirectoryKeys = struct {
     backend: Backend,
     root: []u8,
     mount: *@import("antfly_local_sources").common_directory_key_mount.Mount,
-    const enrollment_name = "table-directory-key.enrolled";
-
     const Scope = @import("../storage/replica_protection.zig").TableScope;
-
-    const frozen_prefix = "table-db.frozen-import-";
-    const Marker = [frozen_prefix.len + 64 + ".enrolled".len]u8;
-
-    fn markerName(path: []const u8, buffer: *Marker) ?[]const u8 {
-        const name = std.fs.path.basename(path);
-        if (std.mem.eql(u8, name, "table-db")) return enrollment_name;
-        if (name.len != frozen_prefix.len + 64 or !std.mem.startsWith(u8, name, frozen_prefix)) return null;
-        for (name[frozen_prefix.len..]) |c| switch (c) {
-            '0'...'9', 'a'...'f' => {},
-            else => return null,
-        };
-        return std.fmt.bufPrint(buffer, "{s}.enrolled", .{name}) catch unreachable;
-    }
+    const TablePath = @import("../storage/replica_protection.zig").TablePath;
 
     fn enrolled(io: std.Io, path: []const u8) !bool {
-        var buffer: Marker = undefined;
-        const marker = markerName(path, &buffer) orelse return false;
+        var buffer: TablePath.Marker = undefined;
+        const marker = TablePath.markerName(path, &buffer) orelse return false;
         const parent = std.fs.path.dirname(path) orelse return false;
         const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -1218,8 +1203,8 @@ const TableDirectoryKeys = struct {
     fn publishEnrollment(io: std.Io, path: []const u8) !void {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{});
         defer dir.close(io);
-        var buffer: Marker = undefined;
-        const marker = markerName(path, &buffer) orelse return error.InvalidManagedApplyIdentity;
+        var buffer: TablePath.Marker = undefined;
+        const marker = TablePath.markerName(path, &buffer) orelse return error.InvalidManagedApplyIdentity;
         const file = dir.createFile(io, marker, .{ .exclusive = true }) catch |err| switch (err) {
             error.PathAlreadyExists => return fs_paths.syncDirectoryHandlePortable(io, dir),
             else => return err,
@@ -1234,19 +1219,8 @@ const TableDirectoryKeys = struct {
     }
 
     fn configureOwner(self: TableDirectoryKeys, path: []const u8, expected_group: ?u64, frozen_import: ?[32]u8, scope: *Scope, options: *db_mod.OpenOptions) !void {
-        const group_path = std.fs.path.dirname(path) orelse return error.InvalidManagedApplyIdentity;
-        const root = std.fs.path.dirname(group_path) orelse return error.InvalidManagedApplyIdentity;
-        const group_component = std.fs.path.basename(group_path);
-        var buffer: [frozen_prefix.len + 64]u8 = undefined;
-        const expected_name = if (frozen_import) |digest|
-            try std.fmt.bufPrint(&buffer, frozen_prefix ++ "{s}", .{std.fmt.bytesToHex(digest, .lower)})
-        else
-            "table-db";
-        if (!std.mem.eql(u8, self.root, root) or !std.mem.eql(u8, expected_name, std.fs.path.basename(path)) or
-            !std.mem.startsWith(u8, group_component, "group-")) return error.InvalidManagedApplyIdentity;
-        const group = std.fmt.parseInt(u64, group_component["group-".len..], 10) catch return error.InvalidManagedApplyIdentity;
-        if (group == 0 or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
-        try scope.bind(self.backend, self.mount, group, frozen_import != null, options);
+        const table = try TablePath.resolve(self.root, path, expected_group, frozen_import);
+        try scope.bind(self.backend, self.mount, table.group, table.frozen, options);
     }
 };
 

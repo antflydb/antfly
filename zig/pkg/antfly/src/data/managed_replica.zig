@@ -2259,12 +2259,9 @@ pub const Replica = struct {
         const retired_prefix = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-", .{node_leaf});
         var iter = root.iterateAssumeFirstIteration();
         while (try iter.next(io)) |entry| {
-            if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "group-")) continue;
-            const id = entry.name["group-".len..];
-            const group = std.fmt.parseInt(u64, id, 10) catch continue;
-            var group_buf: [32]u8 = undefined;
-            if (!local.common_group_ids.isDataGroupId(group) or
-                !std.mem.eql(u8, entry.name, try std.fmt.bufPrint(&group_buf, "group-{d}", .{group}))) continue;
+            if (entry.kind != .directory) continue;
+            const group = @import("../storage/replica_protection.zig").TablePath.groupId(entry.name) orelse continue;
+            if (!local.common_group_ids.isDataGroupId(group)) continue;
             var group_dir = root.openDir(io, entry.name, .{ .follow_symlinks = false, .iterate = true }) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
                 else => return err,
