@@ -1735,6 +1735,8 @@ pub const Runtime = struct {
         else
             try gemma4_projector.ProjectorStore.open(self.allocator, physical);
         errdefer store.close();
+        store.provider_slot_sources = store.owns_gguf and self.session.backend() == .metal and
+            @import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlots(session_factory.getGptConfig(self.session));
         try proof.finish();
         self.projector_store = store;
         return store;

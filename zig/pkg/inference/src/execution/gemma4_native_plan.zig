@@ -34,6 +34,15 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR", qualified);
 }
 
+/// A decoder that keeps every routed expert resident has the envelope to keep
+/// its projector's prepared linear slots too: the tower's matrices are bound
+/// in place from the model-owned projector mapping and prepared once, instead
+/// of being copied and prepared again for each media request.
+pub fn metalProjectorProviderSlots(config: ?Config) bool {
+    const qualified = if (config) |model| model.resident_experts and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(model) else false;
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS", qualified);
+}
+
 /// Explicit values, including off/invalid values, override automatic policy.
 /// Probe only the same default device used by CudaContext; no context or model
 /// allocation is created. Unknown devices retain the compatibility route.

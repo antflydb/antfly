@@ -1376,6 +1376,7 @@ typedef enum antfly_metal_frame_env_key {
     ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_PREFILL_FFN,
     ANTFLY_METAL_FRAME_DISABLE_SINGLETON_GATE_PAIR,
     ANTFLY_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE,
+    ANTFLY_METAL_FRAME_DISABLE_MPP_H1152_VISION_SHAPES,
     ANTFLY_METAL_FRAME_ENV_COUNT
 } antfly_metal_frame_env_key;
 
@@ -1432,6 +1433,7 @@ static const char *const antfly_metal_frame_env_names[ANTFLY_METAL_FRAME_ENV_COU
     "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
     "ANTFLY_METAL_DISABLE_SINGLETON_GATE_PAIR",
     "ANTFLY_INFERENCE_METAL_DISABLE_PAGED_ATTENTION_ENCODER_REUSE",
+    "ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES",
 };
 _Static_assert(ANTFLY_METAL_FRAME_ENV_COUNT <= 64, "Frame policy bitset capacity");
 
@@ -52524,7 +52526,12 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
                        (in_dim == 9216 && out_dim == 2560) ||
                        // GLiDE-2B (Qwen3.5 2048/6144); no LightOnOCR-3 projection has these shapes.
                        (in_dim == 2048 && (out_dim == 512 || out_dim == 2048 || out_dim == 4096 || out_dim == 6144)) ||
-                       (in_dim == 6144 && out_dim == 2048);
+                       (in_dim == 6144 && out_dim == 2048) ||
+                       // A 1152-wide vision tower with a 4304-wide FFN (the Gemma 4 26B projector),
+                       // inside a vision projection scope: 2,430 rows take the 32x64 tensor-op tile at
+                       // about 7.6 TFLOPS on an M4 Max against 4.5 for the SIMD-group BF16 kernel.
+                       (vision_rows && !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_MPP_H1152_VISION_SHAPES) &&
+                        ((in_dim == 1152 && (out_dim == 1152 || out_dim == 4304)) || (in_dim == 4304 && out_dim == 1152)));
     if (!shape)
         return 0;
     const bool n32 = (in_dim == 4096 && out_dim == 4096) ||

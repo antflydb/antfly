@@ -995,6 +995,12 @@ pub const ProjectorStore = struct {
     /// Scalar clamp bounds per linear prefix, resolved on first use.
     clamp_specs: std.StringHashMapUnmanaged(ClampSpec) = .empty,
     clamp_mutex: std.atomic.Mutex = .unlocked,
+    /// Set by a model that keeps this store open for its lifetime: BF16
+    /// matrices are bound in place under one source identity each, so the
+    /// backend keeps their prepared linear slots between requests instead of
+    /// copying and preparing every matrix again for each media request.
+    provider_slot_sources: bool = false,
+    source_identities: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1016,6 +1022,9 @@ pub const ProjectorStore = struct {
         var it = self.clamp_specs.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.clamp_specs.deinit(allocator);
+        var sources = self.source_identities.keyIterator();
+        while (sources.next()) |key| allocator.free(key.*);
+        self.source_identities.deinit(allocator);
         if (self.owns_gguf) self.gguf.tensorStore().deinit();
         allocator.free(self.path);
         allocator.destroy(self);
@@ -1028,6 +1037,20 @@ pub const ProjectorStore = struct {
         const owned_path = try allocator.dupe(u8, path);
         self.* = .{ .allocator = allocator, .path = owned_path, .gguf = source, .owns_gguf = false, .cache_identity = next_projector_cache_identity.fetchAdd(1, .monotonic) };
         return self;
+    }
+
+    /// The identity every request binds `name` under; null when this store's
+    /// matrices are loaded per request.
+    fn sourceIdentity(self: *ProjectorStore, name: []const u8) !?u64 {
+        if (!self.provider_slot_sources) return null;
+        platform.sync.lockYielding(&self.clamp_mutex);
+        defer self.clamp_mutex.unlock();
+        if (self.source_identities.get(name)) |identity| return identity;
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const identity = @import("../execution/source_identity.zig").next();
+        try self.source_identities.put(self.allocator, key, identity);
+        return identity;
     }
 
     /// Cached scalar clamp bounds for `prefix`; null when the bounds are not
@@ -1174,6 +1197,7 @@ const ProjectorWeights = struct {
             return error.InvalidTensorShape;
         }
         if (try self.cudaCachedWeight(tensor_name, .{ in_dim, out_dim })) |weight| return weight;
+        if (try self.sourceBoundLinear(tensor_name, in_dim, out_dim)) |weight| return weight;
         if (self.gguf) |gguf| {
             var layout: [64]u8 = undefined;
             const compact = self.cb.kind() == .cuda and (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_COMPACT_PROJECTOR") or
@@ -1189,6 +1213,25 @@ const ProjectorWeights = struct {
         errdefer self.cb.free(tensor);
         if (!(try self.cb.tensorShapeMatches(tensor, &.{ @intCast(out_dim), @intCast(in_dim) }) orelse false)) return error.InvalidTensorShape;
         return tensor;
+    }
+
+    /// The tower matrix `loadProjectorLinearWeight` would copy, bound in place
+    /// under the model-owned store's identity for it.
+    fn sourceBoundLinear(self: *ProjectorWeights, name: []const u8, in_dim: usize, out_dim: usize) !?CT {
+        if (comptime !@import("build_options").enable_metal) return null;
+        const owner = self.owner orelse return null;
+        const gguf = self.gguf orelse return null;
+        if (self.cb.kind() != .metal or !owner.provider_slot_sources or owner.gguf != gguf) return null;
+        if (!std.mem.startsWith(u8, name, "v.") and !std.mem.eql(u8, name, "mm.input_projection.weight")) return null;
+        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+        if (!Metal.acceptsEmbeddingStage(self.cb)) return null;
+        const tensors = gguf.tensorStore();
+        var ref = try tensors.describeTensor(self.allocator, name);
+        defer ref.deinit(self.allocator);
+        const mapped = tensors.mappedGgufDense(&ref) orelse return null;
+        if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
+        const identity = (try owner.sourceIdentity(name)) orelse return null;
+        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity);
     }
 
     fn compactBf16Projection(self: *ProjectorWeights, input: CT, name: []const u8, rows: usize, in_dim: usize, out_dim: usize) !?CT {
@@ -7809,6 +7852,35 @@ fn patchEmbedBatchTensor(
         defer cb.free(input);
         const w = try projectorLinearWeightCt(cb, allocator, store, "v.patch_embd.weight", patch_dim, cfg.vision_hidden);
         return sourcePatchProjection(cb, cfg, input, w, geometry, batch);
+    }
+
+    // A convolution whose stride is its kernel is one product over patch
+    // rows: the rows are gathered on the host in the weight's [C, Y, X] order
+    // and take the dense projection kernels instead of the per-output
+    // convolution (2,430 patches: about 1 ms against 13 to 19 on an M4 Max).
+    // ANTFLY_GEMMA4_PATCH_EMBED_CONV=1 keeps the convolution.
+    if (cb.kind() == .metal and cb.vtable.reshapeOp != null and !platform.env.getenvBool("ANTFLY_GEMMA4_PATCH_EMBED_CONV")) {
+        const patch = cfg.patch_size;
+        const dim = patch * patch * 3;
+        const count = batch * geometry.grid_x * geometry.grid_y;
+        const rows = try allocator.alloc(f32, count * dim);
+        defer allocator.free(rows);
+        const plane = geometry.height * geometry.width;
+        for (0..batch) |b| for (0..geometry.grid_y) |gy| for (0..geometry.grid_x) |gx| {
+            const row = rows[((b * geometry.grid_y + gy) * geometry.grid_x + gx) * dim ..][0..dim];
+            for (0..3) |c| for (0..patch) |py| {
+                const source = pixel_values[(b * 3 + c) * plane + (gy * patch + py) * geometry.width + gx * patch ..][0..patch];
+                for (row[(c * patch + py) * patch ..][0..patch], source) |*out, value| out.* = 2.0 * (value - 0.5);
+            };
+        };
+        const input = try deviceResidentFromFloat32(cb, rows, &.{ @intCast(count), @intCast(dim) });
+        defer cb.free(input);
+        const raw = try store.cachedWeightCt("v.patch_embd.weight");
+        if ((try cb.tensorShapeMatches(raw, &.{ @intCast(cfg.vision_hidden), 3, @intCast(patch), @intCast(patch) })) orelse false) {
+            const weight = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(dim) });
+            defer cb.free(weight);
+            return cb.linearNoBias(input, weight, count, dim, cfg.vision_hidden);
+        }
     }
 
     const scaled_pixels = try allocator.dupe(f32, pixel_values);

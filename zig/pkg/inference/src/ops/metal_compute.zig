@@ -6188,6 +6188,25 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return handle;
     }
 
+    /// A BF16 matrix read in place from a mapping its caller keeps open past
+    /// the request, bound under a source identity that names the same bytes
+    /// in every request. The prepared linear slot then stays on the shared
+    /// provider (it holds its own copy of the weight), so a later request
+    /// neither copies the matrix nor prepares the slot again.
+    pub fn bindSourceBf16Matrix(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize, identity: u64) !CT {
+        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
+        const elements = try std.math.mul(usize, rows, cols);
+        if (payload.len != try tensor_mod.DType.bf16.byteCount(elements)) return error.InvalidTensorShape;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const shape = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(cols) });
+        errdefer self.allocator.free(shape);
+        const handle = try self.makeWeightBuf(empty_f32[0..], false, shape, null, null, null);
+        const buf = toBuf(handle);
+        buf.native_dense_bytes = payload;
+        buf.native_dense_dtype = .bf16;
+        return markSessionProjectorSource(handle, identity);
+    }
+
     fn makeWeightBuf(
         self: *MetalCompute,
         data: []f32,
