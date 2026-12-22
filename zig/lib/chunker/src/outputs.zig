@@ -354,7 +354,7 @@ pub const TranscriptSpan = struct {
     end_ns: i64,
     parent_ordinal: u32,
     sub_index: u32,
-    speaker_index: ?u32,
+    speaker_index: ?u32 = null,
     speaker_scope: ?enum { source } = null,
 };
 pub const Projection = struct {

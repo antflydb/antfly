@@ -23,6 +23,39 @@ const Entry = @import("../backend_erased.zig").Entry;
 const Budget = @import("artifact_scan_budget.zig").Budget;
 const ScanPosition = @import("artifact_chunk_scan_position.zig").Position;
 
+/// Match the stored members of a single chunk prefix without copying
+/// their keys. Ordinary chunkers produce dense IDs. Only out-of-position
+/// IDs need an index when a provider returns sparse or reordered chunks.
+pub const DesiredMembers = struct {
+    const Chunk = @import("../../chunking/chunk.zig").Chunk;
+    chunks: []const Chunk,
+    extra: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    pub fn init(a: std.mem.Allocator, chunks: []const Chunk) !@This() {
+        var result = @This(){ .chunks = chunks };
+        errdefer result.deinit(a);
+        for (chunks, 0..) |chunk, i| {
+            if (chunk.chunk_id != i) try result.extra.put(a, chunk.chunk_id, {});
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.extra.deinit(a);
+    }
+
+    /// Null leaves rows belonging to other producers untouched. Unit and
+    /// media members of an older recipe can remain under the same prefix.
+    pub fn contains(self: *const @This(), key: []const u8, prefix_len: usize) ?bool {
+        const suffix = key[prefix_len..];
+        if (suffix.len == 5 and suffix[0] == keys.chunk_record_kind) {
+            const id = std.mem.readInt(u32, suffix[1..5], .big);
+            return (id < self.chunks.len and self.chunks[id].chunk_id == id) or self.extra.contains(id);
+        }
+        return if (keys.isChunkArtifactRecordKey(key)) false else null;
+    }
+};
+
 /// Non-owning facade for runtime algorithms whose store is type-erased. The
 /// caller pins and closes the read; logical chunk iteration owns only cursors.
 pub const BorrowedRead = struct {

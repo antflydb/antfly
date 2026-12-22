@@ -7336,20 +7336,24 @@ pub const IndexManager = struct {
         }
     };
 
+    /// Pin an already compiled epoch without waiting for the catalog or
+    /// triggering plan construction in a worker or storage callback.
+    pub fn cachedWritePlanSnapshot(self: *IndexManager) ?WritePlanSnapshotView {
+        self.write_plan_cache_mutex.lockUncancelable(self.checkpointIo());
+        defer self.write_plan_cache_mutex.unlock(self.checkpointIo());
+        const cached = self.write_plan_cache orelse return null;
+        if (cached.value.generation != self.writePlanGeneration()) return null;
+        cached.retain();
+        return .{ .epoch = cached };
+    }
+
     /// Pin the immutable extraction generation. The expensive owned clone is
     /// shared by all requests in a catalog epoch and rebuilt lazily only after
     /// a durable index/enrichment publication advances the generation.
     pub fn acquireWritePlanSnapshot(self: *IndexManager) !WritePlanSnapshotView {
         while (true) {
+            if (self.cachedWritePlanSnapshot()) |pin| return pin;
             const target_generation = self.writePlanGeneration();
-            self.write_plan_cache_mutex.lockUncancelable(self.checkpointIo());
-            if (self.write_plan_cache) |cached| if (cached.value.generation == target_generation) {
-                cached.retain();
-                self.write_plan_cache_mutex.unlock(self.checkpointIo());
-                return .{ .epoch = cached };
-            };
-            self.write_plan_cache_mutex.unlock(self.checkpointIo());
-
             if (self.write_plan_build_generation.cmpxchgStrong(
                 0,
                 target_generation,

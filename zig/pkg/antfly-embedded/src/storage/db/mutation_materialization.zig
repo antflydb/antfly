@@ -2972,39 +2972,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             db: anytype,
             doc_key: []const u8,
             artifact_name: []const u8,
-            desired_chunk_keys: []const []u8,
+            chunks: []const chunker_mod.Chunk,
+            pending: *execution_resources.PendingChunkDeleteIndex,
             artifact_delete_keys: anytype,
         ) !void {
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", artifact_name);
             defer alloc.free(prefix);
-            var desired = std.StringHashMapUnmanaged(void).empty;
-            defer desired.deinit(alloc);
-            for (desired_chunk_keys) |key| try desired.put(alloc, key, {});
-            var deleted = std.StringHashMapUnmanaged(void).empty;
-            defer deleted.deinit(alloc);
-            for (artifact_delete_keys.items) |key| try deleted.put(alloc, key, {});
-
-            var cursor: ?[]u8 = null;
-            defer if (cursor) |key| alloc.free(key);
-            while (true) {
-                const existing = try S.ownerField(db, "core").*.store.scanPrefixKeysPage(alloc, prefix, cursor, 256);
-                defer freeOwnedKeySlice(alloc, existing);
-                if (existing.len == 0) break;
-                for (existing) |entry| {
-                    // A chunk producer may finish before a deferred embedding provider.
-                    // Keep derived embeddings until their own consumer has successfully
-                    // prepared the replacement in this commit or a later replay window.
-                    if (internal_keys.isDerivedEmbeddingArtifactKey(entry) or desired.contains(entry) or deleted.contains(entry)) continue;
-                    const key = try alloc.dupe(u8, entry);
-                    errdefer alloc.free(key);
-                    try deleted.put(alloc, key, {});
-                    errdefer _ = deleted.remove(key);
-                    try artifact_delete_keys.append(alloc, key);
-                }
-                const next_cursor = try alloc.dupe(u8, existing[existing.len - 1]);
-                if (cursor) |key| alloc.free(key);
-                cursor = next_cursor;
-                if (existing.len < 256) break;
+            const store = S.ownerField(db, "core").*.store;
+            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            var cursor = try read.openPhysicalKeyCursorAdapter();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(prefix);
+            if (row == null or !std.mem.startsWith(u8, row.?.key, prefix)) return;
+            var members = try @import("artifact_chunk_cursor.zig").DesiredMembers.init(alloc, chunks);
+            defer members.deinit(alloc);
+            const before = artifact_delete_keys.items.len;
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                // Keep derived embeddings until their own consumer has
+                // successfully prepared a replacement. Only retired chunk
+                // keys outlive the cursor, even for very large vector sets.
+                if (members.contains(entry.key, prefix.len) orelse continue) continue;
+                // One cursor visits each member once. Index earlier batches
+                // only on actual deletion, sharing the embedding lookup.
+                if (pending.indexed_count < before) try pending.extend(alloc, artifact_delete_keys.items[0..before]);
+                if (!pending.keys.contains(entry.key)) try @import("owned_keys.zig").appendOwnedKey(alloc, artifact_delete_keys, entry.key);
             }
         }
 
@@ -4049,12 +4042,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             chunk: chunker_mod.Chunk,
             include_payload: bool,
         ) ![]u8 {
-            var obj = std.json.ObjectMap.empty;
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_doc_key"), .{ .string = try alloc.dupe(u8, doc_key) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_name"), .{ .string = try alloc.dupe(u8, artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_field"), .{ .string = try alloc.dupe(u8, source_field) });
-            try chunk_artifact_mod.appendArtifactFields(alloc, &obj, source_field, chunk, include_payload);
-            return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
+            return @import("artifact_chunk_manifest.zig").encodeRowAlloc(alloc, alloc, doc_key, artifact_name, source_field, chunk, include_payload);
         }
 
         pub noinline fn buildDerivedBatch(
@@ -4367,25 +4355,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 out[idx * 2 + 1] = std.fmt.digitToChar(byte & 0x0f, .lower);
             }
             return out;
-        }
-
-        pub fn chunkArtifactKeysForChunksAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            artifact_name: []const u8,
-            chunks: []const chunker_mod.Chunk,
-        ) ![][]u8 {
-            const keys = try alloc.alloc([]u8, chunks.len);
-            var initialized: usize = 0;
-            errdefer {
-                for (keys[0..initialized]) |key| alloc.free(key);
-                alloc.free(keys);
-            }
-            for (chunks, 0..) |chunk, i| {
-                keys[i] = try internal_keys.chunkArtifactKeyAlloc(alloc, doc_key, artifact_name, @intCast(chunk.chunk_id));
-                initialized += 1;
-            }
-            return keys;
         }
 
         pub fn chunkCacheTupleKeyAlloc(alloc: Allocator, components: []const []const u8) ![]u8 {
@@ -5382,7 +5351,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer routing_arena.deinit();
             var changed_embedding_names = std.StringHashMapUnmanaged(void).empty;
             defer changed_embedding_names.deinit(alloc);
-            for (batch.changed_artifact_keys) |artifact_key| {
+            // A standalone chunk publication only changes members of one
+            // chunk collection. Neither embeddings nor asset manifests
+            // can occur in this list, including on full retirement.
+            const routing_keys = if (batch.local_chunks == null) batch.changed_artifact_keys else &.{};
+            for (routing_keys) |artifact_key| {
                 var identity = (artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, artifact_key) catch continue) orelse continue;
                 defer identity.deinit(alloc);
                 if (changed_embedding_names.contains(identity.embedding_name)) continue;
@@ -5392,7 +5365,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Publication metadata needs the same durable target as projection
             // rows. Otherwise the executor may consider this lane caught up
             // before the manifest's repair-ledger effect has been applied.
-            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
+            const has_asset_publication = for (routing_keys) |key| {
                 if (internal_keys.isAssetArtifactKey(key)) break true;
             } else false;
             const source_upsert = journal_enrichment_hint == null and batchContainsSourceUpsert(batch);
@@ -5888,6 +5861,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             db: anytype,
             doc_value: []const u8,
             request: enrichment_types.GeneratedEnrichmentRequest,
+            needs_inventory: bool,
+            pending: *execution_resources.PendingChunkDeleteIndex,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
             documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
@@ -5897,57 +5872,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const artifact_name = requestArtifactName(request);
             const chunks = try getOrCreateChunks(alloc, db, doc_value, request, cache);
-            const desired_chunk_keys = try chunkArtifactKeysForChunksAlloc(alloc, request.doc_key, artifact_name, chunks);
-            defer freeChunkArtifactKeys(alloc, desired_chunk_keys);
-
-            const persist_chunks = try shouldStoreChunkArtifacts(alloc, request);
-            if (persist_chunks) {
-                try appendChunkArtifactWrites(alloc, request.doc_key, request.source_field, artifact_name, chunks, artifact_writes, true);
+            const persist_chunks = needs_inventory or try shouldStoreChunkArtifacts(alloc, request);
+            const text_indexes = request.consumer_indexes;
+            const inventory = @import("artifact_chunk_manifest.zig");
+            var builder = if (needs_inventory) inventory.Builder.init() else null;
+            if (chunks.len != 0 and (persist_chunks or text_indexes.len != 0)) {
+                const payload_required = !needs_inventory or try enrichment_runtime_mod.retainChunkPayload(alloc, request, text_indexes.len != 0);
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                for (chunks) |chunk| {
+                    const project = text_indexes.len != 0 and chunk.isText();
+                    if (!persist_chunks and !project) continue;
+                    // Serialize once. The receipt, stored value and text
+                    // projection must all describe the same chunk bytes.
+                    const key = try internal_keys.chunkArtifactKeyAlloc(arena.allocator(), request.doc_key, artifact_name, chunk.chunk_id);
+                    const payload = try buildChunkArtifactPayloadAlloc(arena.allocator(), request.doc_key, artifact_name, request.source_field, chunk, payload_required);
+                    if (builder) |*set| try set.append(chunk.chunk_id, payload);
+                    if (persist_chunks) try result_collectors.appendArtifact(alloc, artifact_writes, key, payload);
+                    if (project) try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, payload, text_indexes);
+                    _ = arena.reset(.retain_capacity);
+                }
+            }
+            if (builder) |set| {
+                const key = try inventory.keyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                try result_collectors.appendArtifact(alloc, artifact_writes, key, &set.finish().encode());
             }
             try appendStaleChunkArtifactDeleteKeys(
                 alloc,
                 db,
                 request.doc_key,
                 artifact_name,
-                desired_chunk_keys,
+                chunks,
+                pending,
                 artifact_delete_keys,
             );
-            if (chunks.len == 0) return;
-
-            const text_indexes: []const []const u8 = request.consumer_indexes;
-            if (text_indexes.len == 0) return;
-
-            var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer arena_state.deinit();
-            const scratch = arena_state.allocator();
-
-            for (chunks) |chunk| {
-                if (!chunk.isText()) continue;
-                const key = try internal_keys.chunkArtifactKeyAlloc(alloc, request.doc_key, artifact_name, @intCast(chunk.chunk_id));
-                defer alloc.free(key);
-
-                const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                errdefer {
-                    for (targets) |target| alloc.free(target.index_name);
-                    alloc.free(targets);
-                }
-                for (text_indexes, 0..) |index_name, i| {
-                    targets[i] = .{
-                        .kind = .full_text,
-                        .index_name = try alloc.dupe(u8, index_name),
-                    };
-                }
-                const payload = try buildChunkArtifactPayloadAlloc(scratch, request.doc_key, artifact_name, request.source_field, chunk, true);
-
-                try documents.append(alloc, .{
-                    .key = try alloc.dupe(u8, key),
-                    .action = .upsert,
-                    .cleaned_value = try alloc.dupe(u8, payload),
-                    .targets = targets,
-                });
-
-                _ = arena_state.reset(.retain_capacity);
-            }
         }
 
         pub fn computeDenseMaterializedChunkRequestImpl(
@@ -8473,11 +8432,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return err;
                 };
             }
-        }
-
-        pub fn freeChunkArtifactKeys(alloc: Allocator, keys: []const []u8) void {
-            for (keys) |key| alloc.free(key);
-            alloc.free(keys);
         }
 
         pub fn freeGraphWrites(alloc: Allocator, writes: []types.GraphEdgeWrite) void {

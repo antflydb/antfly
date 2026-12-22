@@ -821,7 +821,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 preparation_alloc,
                                 effective_req,
                                 extracted_rows,
-                                preparation.write_plan.?.plan().*,
+                                preparation.write_plan.?.plan(),
                             );
                         }
                     }

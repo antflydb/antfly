@@ -2140,6 +2140,34 @@ pub const Store = struct {
     pub fn refreshIndexPublicationCheckpoint(self: *Store, header: native.Header) !void {
         lockStore(self);
         defer self.mutex.unlock();
+        return self.refreshIndexPublicationCheckpointAssumeLocked(header);
+    }
+
+    /// The owner holds the writer lease after a generated commit. An
+    /// unchanged index generation needs no file reopen or catalog diff.
+    /// Never hold both store locks at once.
+    pub fn tryAdoptPublication(self: *Store, writer: *Store) bool {
+        const tip = capture: {
+            lockStore(writer);
+            defer writer.mutex.unlock();
+            const file = &writer.file;
+            if (writer.secret_store_uncertain or file.checkpoint_publication_uncertain or
+                file.transaction_header != null or file.durable_header != null) return false;
+            break :capture (file.allocatorProofReceipt() catch return false) orelse return false;
+        };
+        lockStore(self);
+        defer self.mutex.unlock();
+        if ((self.file.file.stat(self.file.runtime()) catch return false).inode != tip.inode) return false;
+        const before = self.file.activeCheckpoint();
+        const after = tip.header.checkpoints[tip.header.active_checkpoint];
+        if (after.commit_sequence < before.commit_sequence or before.index_catalog_root_page != after.index_catalog_root_page or
+            !std.mem.eql(u8, &before.logical.indexes, &after.logical.indexes)) return false;
+        self.refreshIndexPublicationCheckpointAssumeLocked(tip.header) catch return false;
+        self.file.inheritAllocatorProofReceipt(tip) catch {};
+        return true;
+    }
+
+    fn refreshIndexPublicationCheckpointAssumeLocked(self: *Store, header: native.Header) !void {
         if (self.file.transaction_header != null or self.file.durable_header != null or
             self.file.checkpoint_publication_uncertain or self.secret_store_uncertain or
             self.file.header.page_size != header.page_size or
