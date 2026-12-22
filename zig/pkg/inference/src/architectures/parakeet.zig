@@ -75,6 +75,30 @@ const batch_norm_eps: f32 = 1e-5;
 // ---------------------------------------------------------------------------
 // Small helpers
 
+/// The resident tensor to go on with in place of `input`, or null to keep
+/// `input`. Through `residentInput` the backend answers a tensor either way,
+/// which a plan records without ending its segment: a forward recorded for a
+/// new length otherwise stops at each of these calls.
+/// `ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0` asks `ensureDeviceResident`.
+fn residentHandle(cb: *const ComputeBackend, input: CT) !?CT {
+    if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_DEFERRED_RESIDENCY", true)) return cb.residentInput(input);
+    return cb.ensureDeviceResident(input);
+}
+
+/// `residentHandle` for a tensor this call owns, like
+/// `ensureDeviceResidentOwned`.
+fn residentOwned(cb: *const ComputeBackend, tensor: CT) !CT {
+    const resident = residentHandle(cb, tensor) catch |err| {
+        cb.free(tensor);
+        return err;
+    };
+    if (resident) |value| {
+        cb.free(tensor);
+        return value;
+    }
+    return tensor;
+}
+
 const Weights = struct {
     cb: *const ComputeBackend,
     /// When set, time spent in `linear` is also charged to `linear_ns`.
@@ -107,7 +131,7 @@ const Weights = struct {
     fn linearUntimed(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
         const w = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(w);
-        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try residentHandle(self.cb, input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         const activation = uploaded orelse input;
         if (!bias) return self.cb.linearNoBias(activation, w, rows, in_dim, out_dim);
@@ -162,7 +186,7 @@ const Weights = struct {
     }
 
     fn normalize(self: *Weights, input: CT, gamma: CT, beta: CT, dim: usize) !CT {
-        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try residentHandle(self.cb, input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         return self.cb.layerNorm(uploaded orelse input, gamma, beta, dim, layer_norm_eps);
     }
@@ -508,7 +532,7 @@ fn pointwiseRelu(cb: *const ComputeBackend, input: CT, weight: CT, bias: CT, cha
     const rows = try cb.primTranspose(planes, &.{ 1, 0 }, &shapeI64(.{ channels, pixels }));
     defer cb.free(rows);
     // A lazy weight handle cannot be reshaped in place.
-    const resident = try cb.ensureDeviceResident(weight);
+    const resident = try residentHandle(cb, weight);
     defer if (resident) |value| cb.free(value);
     const matrix = try cb.primReshape(resident orelse weight, &shapeI64(.{ channels, channels }));
     defer cb.free(matrix);
@@ -688,9 +712,9 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 
     // Metal's lazy weight handles pin checkpoint storage and cannot be
     // reshaped into independent aliases. Materialize them before flattening.
-    const bias_u = try cb.ensureDeviceResidentOwned(try w.get("encoder.layers.{d}.self_attn.bias_u", .{layer}));
+    const bias_u = try residentOwned(cb, try w.get("encoder.layers.{d}.self_attn.bias_u", .{layer}));
     defer cb.free(bias_u);
-    const bias_v = try cb.ensureDeviceResidentOwned(try w.get("encoder.layers.{d}.self_attn.bias_v", .{layer}));
+    const bias_v = try residentOwned(cb, try w.get("encoder.layers.{d}.self_attn.bias_v", .{layer}));
     defer cb.free(bias_v);
     const bias_u_flat = try cb.primReshape(bias_u, &shapeI64(.{d}));
     defer cb.free(bias_u_flat);
@@ -1367,10 +1391,23 @@ pub fn rowArgmax(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits
     return ids;
 }
 
+/// Index of the first largest value. A block none of whose values exceeds
+/// the best so far is passed over in one vector comparison, which is most
+/// of a vocabulary row; the result is the scalar loop's.
 fn argmax(values: []const f32) usize {
+    const lanes = 16;
+    const Block = @Vector(lanes, f32);
     var best: usize = 0;
-    for (values, 0..) |value, i| {
-        if (value > values[best]) best = i;
+    var i: usize = 0;
+    while (i + lanes <= values.len) : (i += lanes) {
+        const block: Block = values[i..][0..lanes].*;
+        if (!@reduce(.Or, block > @as(Block, @splat(values[best])))) continue;
+        for (values[i..][0..lanes], i..) |value, j| {
+            if (value > values[best]) best = j;
+        }
+    }
+    for (values[i..], i..) |value, j| {
+        if (value > values[best]) best = j;
     }
     return best;
 }
@@ -2134,6 +2171,41 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
     if (config.head == .ctc) timing.decode_steps = t;
     return .{ .tokens = tokens, .timing = timing };
+}
+
+test "parakeet argmax matches the scalar scan with ties, NaN and ragged lengths" {
+    const Scalar = struct {
+        fn argmax(values: []const f32) usize {
+            var best: usize = 0;
+            for (values, 0..) |value, i| {
+                if (value > values[best]) best = i;
+            }
+            return best;
+        }
+    };
+    var values: [8198]f32 = undefined;
+    var seed: u32 = 7;
+    for ([_]usize{ 1, 5, 15, 16, 17, 31, 32, 33, 640, 8192, 8198 }) |len| {
+        const row = values[0..len];
+        for (0..24) |round| {
+            for (row) |*value| {
+                seed = seed *% 1664525 +% 1013904223;
+                // Few distinct values: ties in most rows.
+                value.* = @floatFromInt(@as(i32, @intCast((seed >> 16) % 23)) - 11);
+            }
+            switch (round % 6) {
+                0 => {},
+                1 => row[0] = std.math.nan(f32),
+                2 => row[len / 2] = std.math.nan(f32),
+                3 => row[len - 1] = 100,
+                4 => for (row, 0..) |*value, i| {
+                    value.* = @floatFromInt(i);
+                },
+                else => row[len / 3] = std.math.inf(f32),
+            }
+            try std.testing.expectEqual(Scalar.argmax(row), argmax(row));
+        }
+    }
 }
 
 test "row argmax on the device matches the host, ties included, inside a plan" {

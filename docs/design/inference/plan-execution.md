@@ -914,6 +914,15 @@ ended it before, each with a switch that restores the old calls:
   set they are a linear over `[height * width, channels]` rows
   (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
 
+A plan is recorded per window length, and served windows are cut at pauses,
+so most requests record one. `ensureDeviceResident` answers by where a
+tensor lives, which a plan never predicts: a recording forward asked the
+backend at each of some 345 calls and ended a segment every time. The
+encoder now calls `residentInput`, which always answers a tensor (the
+resident copy, or a second handle to the same one) and is recorded like any
+other operator. A recording forward is then a handful of segments, about
+the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
+
 Decoding runs on a host backend, so a chunk's decode overlaps the next
 chunk's encoder forward: `transcribePcmWithOptions` starts the decode on a
 second thread and encodes the following chunk meanwhile. Across calls the

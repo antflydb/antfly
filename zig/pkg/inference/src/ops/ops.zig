@@ -3852,6 +3852,11 @@ pub const ComputeBackend = struct {
         addLayerNormSumCentered: ?*const fn (ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?AddLayerNormSumResult = null,
         packedQkvRope: ?*const fn (ctx: *anyopaque, input: CT, positions: CT, hidden: usize, head_dim: usize, theta: f32) anyerror!?SplitLastDim3Result = null,
         ensureDeviceResident: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!?CT = null,
+        /// `ensureDeviceResident` that always answers a tensor: the resident
+        /// copy, or a second handle to `tensor`. Its answer does not depend
+        /// on where the tensor lives, so a plan records it like any other
+        /// operator instead of asking in the middle of a segment.
+        residentInput: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!CT = null,
         conv1dIm2col: ?*const fn (ctx: *anyopaque, input: CT, batch: usize, in_channels: usize, time_steps: usize, kernel_size: usize, stride: usize, padding: usize, time_major: bool) anyerror!?CT = null,
         embeddingLookupDeviceToken: ?*const fn (ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT = null,
 
@@ -5985,6 +5990,14 @@ pub const ComputeBackend = struct {
     pub fn ensureDeviceResident(self: *const ComputeBackend, tensor: CT) !?CT {
         if (self.vtable.ensureDeviceResident) |f| return f(self.ptr, tensor);
         return null;
+    }
+
+    /// `ensureDeviceResident` for a caller that goes on with whichever
+    /// tensor is resident. With the backend's `residentInput` the answer is
+    /// always a tensor the caller frees; without it, `ensureDeviceResident`'s.
+    pub fn residentInput(self: *const ComputeBackend, tensor: CT) !?CT {
+        if (self.vtable.residentInput) |f| return try f(self.ptr, tensor);
+        return self.ensureDeviceResident(tensor);
     }
 
     /// `ensureDeviceResident` for a tensor this call owns. A successful

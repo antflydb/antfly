@@ -25332,6 +25332,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(device_tensor);
     }
 
+    fn residentInputOp(ctx: *anyopaque, tensor: CT) anyerror!CT {
+        if (try ensureDeviceResidentOp(ctx, tensor)) |resident| return resident;
+        // Already resident, or staying on the host: the same tensor again.
+        const buf = toBuf(tensor);
+        const flat = [_]i64{@intCast(bufElemCount(buf))};
+        return primReshapeOp(ctx, tensor, buf.logical_shape orelse &flat);
+    }
+
     fn whisperLogitsStatsEncodeOp(ctx: *anyopaque, logits: CT, params: *const ops.WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const logits_buf = toBuf(logits);
@@ -42136,6 +42144,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.addLayerNorm = addLayerNormOp;
         vt.addLayerNormSum = addLayerNormSumOp;
         vt.ensureDeviceResident = ensureDeviceResidentOp;
+        vt.residentInput = residentInputOp;
         vt.conv1dIm2col = conv1dIm2colOp;
         vt.regions.token_selection.encodeLogitsStats = whisperLogitsStatsEncodeOp;
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
