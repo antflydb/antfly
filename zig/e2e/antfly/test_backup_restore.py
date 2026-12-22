@@ -62,7 +62,6 @@ from conftest import (
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
-from encrypted_indexes import verify_dense_postings, verify_index_lsm
 from encrypted_volumes import record_volume_evidence
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
@@ -72,6 +71,17 @@ from recovery_files import assert_no_cleartext as _assert_markers_absent
 from recovery_files import contains_marker, file_sha256
 
 BACKUP_CONNECTION = "e2e-backups"
+
+
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from recovery.encrypted_indexes import (
+        GraphEdge,
+        text_segments,
+        verify_dense_postings,
+        verify_graph_files,
+        verify_index_lsm,
+    )
 
 
 def _table_directory_stores(root, group, identity, backend="quepaxa"):
@@ -4011,9 +4021,8 @@ def test_retained_marker_scan_detects_embedded_rows(tmp_path):
 
 
 def _assert_protected_text_segments(primary):
-    index = primary / "indexes" / "full_text_index_v0"
-    segments = list((index / "segments").glob("*.seg"))
-    assert segments, index
+    segments = text_segments(primary)
+    assert segments, primary
     for segment in segments:
         with segment.open("rb") as stream:
             stream.seek(-84, os.SEEK_END)
@@ -4363,6 +4372,49 @@ def _restart_index_voters(cluster, group, markers, verify, *, rotate, previous):
     return observed, key_ids
 
 
+def _create_graph_index(session, api_url, table):
+    index = {"type": "graph", "name": "links", "edge_types": [{"name": "cites"}]}
+    assert_created_index(
+        _check_response(
+            session.post(
+                f"{api_url}/tables/{table}/indexes/links",
+                json=index,
+                timeout=30,
+            )
+        ),
+        "links",
+        "graph",
+    )
+
+
+def _check_graph_edge(session, cluster, apis, table, edge):
+    assert apis
+    query = edge.query()
+    last = {}
+
+    def visible(api_url):
+        response = session.post(
+            f"{api_url}/tables/{table}/query", json=query, timeout=5
+        )
+        if response.status_code in (404, 409, 503):
+            last[api_url] = response.status_code
+            return False
+        body = _check_response(response)
+        if edge.matches(body):
+            return True
+        last[api_url] = {
+            name: len(result["nodes"])
+            for name, result in body["responses"][0]["graph_results"].items()
+        }
+        return False
+
+    for api in apis:
+        assert wait_until(lambda: visible(api), timeout_s=45), (
+            last,
+            cluster.debug_logs(),
+        )
+
+
 def _exercise_graph_cold_restart(cluster):
     table = f"graph_store_{time.time_ns()}"
     start, end, replacement = (secrets.token_hex(24) for _ in range(3))
@@ -4377,94 +4429,35 @@ def _exercise_graph_cold_restart(cluster):
         )
         assert topology is not None, cluster.debug_logs()
         (group,) = topology[1]
-        index = {"type": "graph", "name": "links", "edge_types": [{"name": "cites"}]}
-        assert_created_index(
-            _check_response(
-                session.post(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/indexes/links",
-                    json=index,
-                    timeout=30,
-                )
-            ),
-            "links",
-            "graph",
-        )
-
-        def check(target):
-            # Require the old reverse entry to disappear even while its
-            # destination document remains present after the edge move.
-            probes = [("out", "out", start, [target]), ("in", "in", target, [start])]
-            if target == replacement:
-                probes.append(("previous", "in", end, []))
-
-            def visible(api_url):
-                response = session.post(
-                    f"{api_url}/tables/{table}/query",
-                    json={
-                        "graph_queries": {
-                            name: {
-                                "index": "links",
-                                "traverse": {
-                                    "start": {"keys": [key]},
-                                    "direction": direction,
-                                    "edge_types": ["cites"],
-                                    "max_depth": 1,
-                                },
-                            }
-                            for name, direction, key, _ in probes
-                        },
-                        "limit": 10,
-                    },
-                    timeout=5,
-                )
-                if response.status_code in (404, 409, 503):
-                    return False
-                result = _check_response(response)["responses"][0]["graph_results"]
-                return all(
-                    [node["key"] for node in result[name]["nodes"]] == expected
-                    for name, _, _, expected in probes
-                )
-
-            for api in cluster.data_api_urls:
-                assert wait_until(lambda: visible(api), timeout_s=45), (
-                    cluster.debug_logs()
-                )
-
-        def verify(binary, primary, owner, ring):
-            for direction in ("forward", "reverse"):
-                verify_index_lsm(
-                    binary,
-                    primary,
-                    owner,
-                    ring,
-                    "links",
-                    f"graph_{direction}",
-                    direction,
-                )
-
+        _create_graph_index(session, cluster.data_api_urls[0], table)
         previous = None
-        for target in (end, replacement):
+        for edge in (GraphEdge(start, end), GraphEdge(start, replacement, (end,))):
             batch = _batch_cluster_docs_when_writable(
                 cluster,
                 session,
                 table,
-                inserts={
-                    start: {"_edges": {"links": {"cites": [{"target": target}]}}},
-                    target: {"title": "destination"},
-                },
+                inserts=edge.documents(),
                 sync_level="full_index",
             )
             # Document reads cannot establish an acknowledged index barrier.
             assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
-            check(target)
+            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
             previous = _restart_index_voters(
-                cluster, group, markers, verify, rotate=True, previous=previous
+                cluster,
+                group,
+                markers,
+                verify_graph_files,
+                rotate=True,
+                previous=previous,
             )
-            check(target)
+            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
             _assert_group_local_rows(
                 cluster,
                 topology,
-                {key: {"title": "destination"} for key in (end, target)},
+                {
+                    key: {"title": "destination"}
+                    for key in (*edge.previous, edge.target)
+                },
             )
 
 
@@ -5706,6 +5699,12 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     for prefix in ("0", "z")[:shards]
                 }
 
+            # Create the index on an empty table so this drill exercises
+            # voter transfer independently of a concurrent backfill.
+            graph = shards == 1
+            if graph:
+                _create_graph_index(requests, cluster.live_data_api_urls[0], table)
+
             initial = documents("seed")
             fresh = documents("new")
             _insert_docs(cluster, table, initial)
@@ -5753,6 +5752,46 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     (table_id, groups),
                     docs,
                 )
+
+            # Keep edges in the same group. Cross-shard traversal has a
+            # separate routing contract from replacement of a single voter.
+            if graph:
+                source, destination, redirect = (
+                    secrets.token_hex(24) for _ in range(3)
+                )
+
+                original_edge = GraphEdge(source, destination)
+                moved_edge = GraphEdge(source, redirect, (destination,))
+
+                def check_edge(voters, edge):
+                    _check_graph_edge(
+                        requests,
+                        cluster,
+                        [cluster.data_api_url_for_node(nodes[node]) for node in voters],
+                        table,
+                        edge,
+                    )
+                    check_local(
+                        voters,
+                        {
+                            key: {"title": "destination"}
+                            for key in (*edge.previous, edge.target)
+                        },
+                    )
+
+                def write_edge(voters, edge):
+                    # A write acknowledgment alone does not establish the
+                    # pre-replacement index cut, especially during repair.
+                    api = cluster.data_api_url_for_node(nodes[min(voters)])
+                    response = requests.post(
+                        f"{api}/tables/{table}/batch",
+                        json={"inserts": edge.documents(), "sync_level": "full_index"},
+                        timeout=35,
+                    )
+                    assert _check_response(response)["inserted"] == 2
+
+                write_edge(before, original_edge)
+                check_edge(before, original_edge)
 
             check_local(before, initial)
             if outage:
@@ -5811,6 +5850,10 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
             )
+            if graph:
+                check_edge(majority, original_edge)
+                write_edge(majority, moved_edge)
+                check_edge(majority, moved_edge)
             if transfer:
                 # Cold voters must renegotiate transfer on the new roster.
                 # Keep the removed voter down throughout the new admission.
@@ -5898,6 +5941,16 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                 )
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
+            if graph:
+                markers.extend(
+                    _retained_row_markers(
+                        {
+                            "source": source,
+                            "original": destination,
+                            "redirect": redirect,
+                        }
+                    )
+                )
             stores = set()
             stores_per_node = 2 + 4 * shards
 
@@ -5927,6 +5980,12 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                         original_keys[path] = report
                         other = "PRIMARY" if role == "DATA" else "DATA"
                         _verify_directory_key(binary, path, owner, rings[other], None)
+                if graph:
+                    (graph_group,) = groups
+                    primary, owner = _table_directory_stores(
+                        replica, graph_group, identity, "raft"
+                    )[0]
+                    verify_graph_files(binary, primary, owner, rings["PRIMARY"])
                 _assert_markers_absent(replica, markers)
 
             if outage:
@@ -6179,6 +6238,8 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     cluster.debug_logs()
                 )
                 check_local(after, initial | fresh | tail)
+            if graph:
+                check_edge(after if outage else majority, moved_edge)
             for node in after:
                 cluster.stop_data_node(node)
             if not rotate:

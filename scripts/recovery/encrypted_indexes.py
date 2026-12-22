@@ -13,13 +13,65 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Authenticate physical index files on stopped encrypted replicas."""
+"""Shared graph recovery probes and physical checks for encrypted indexes."""
 
+import hashlib
 import json
 import subprocess
+from dataclasses import dataclass
 from functools import partial
 
-from recovery_files import file_sha256
+
+@dataclass(frozen=True)
+class GraphEdge:
+    """One live edge and all its former destinations, which remain readable."""
+
+    source: str
+    target: str
+    previous: tuple[str, ...] = ()
+
+    def documents(self):
+        return {
+            self.source: {"_edges": {"links": {"cites": [{"target": self.target}]}}},
+            self.target: {"title": "destination"},
+        }
+
+    def probes(self):
+        yield "forward", "out", self.source, [self.target]
+        yield "reverse", "in", self.target, [self.source]
+        for i, old in enumerate(self.previous):
+            yield f"previous{i}", "in", old, []
+
+    def query(self):
+        return {
+            "graph_queries": {
+                name: {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "direction": direction,
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+                for name, direction, key, _ in self.probes()
+            },
+            "limit": 10,
+        }
+
+    def matches(self, body):
+        (response,) = body["responses"]
+        assert not response.get("error"), "graph recovery query failed"
+        results = response["graph_results"]
+        return all(
+            [node["key"] for node in results[name]["nodes"]] == expected
+            for name, _, _, expected in self.probes()
+        )
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
 
 
 def _verify_index_file(binary, primary, owner, ring, name, command, path, *args):
@@ -170,3 +222,38 @@ def verify_dense_postings(binary, primary, owner, ring, name):
         assert "committed_bytes" not in report, path
         assert report["generation"] == generation, path
         assert report["aes256_gcm_records"] > 0, path
+
+
+def verify_graph_files(binary, primary, owner, ring, name="links"):
+    for direction in ("forward", "reverse"):
+        verify_index_lsm(
+            binary, primary, owner, ring, name, f"graph_{direction}", direction
+        )
+
+
+def text_segments(primary, name="full_text_index_v0"):
+    # Published repair generations can live outside the original indexes root.
+    return sorted(primary.rglob(f"indexes/{name}/segments/*.seg"))
+
+
+def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"):
+    segments = text_segments(primary, name)
+    assert segments, primary
+    for path in segments:
+        segment_id = int(path.stem)
+        report = _verify_index_file(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            "index-artifact",
+            path,
+            "text_segment",
+            str(segment_id),
+            name,
+        )
+        assert (
+            report["artifact_id"] == segment_id
+            and report["index_cipher"] == "aes256-gcm"
+        ), path

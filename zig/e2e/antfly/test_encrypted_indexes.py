@@ -15,9 +15,13 @@
 
 """Authenticate physical index files on stopped encrypted replicas."""
 
+from pathlib import Path
+
 import pytest
 
-import encrypted_indexes
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+    from recovery import encrypted_indexes
 
 
 def test_dense_audit_accounts_for_payloads_without_current(tmp_path, monkeypatch):
@@ -105,3 +109,45 @@ def test_dense_audit_binds_authenticated_segment_to_control(
     descriptor[field] = 8
     with pytest.raises(AssertionError, match="segment-9.afps"):
         encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+
+
+def test_text_audit_covers_direct_and_repaired_generations(tmp_path, monkeypatch):
+    segments = []
+    for root in (tmp_path, tmp_path / ".repair-shadow-123-0"):
+        segment = root / "indexes/full_text_index_v0/segments/1.seg"
+        segment.parent.mkdir(parents=True)
+        segment.touch()
+        segments.append(segment)
+    seen = []
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        assert command == "index-artifact"
+        assert args == ("text_segment", "1", "full_text_index_v0")
+        seen.append(path)
+        return {"index_cipher": "aes256-gcm", "artifact_id": 1}
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    encrypted_indexes.verify_text_segments(None, tmp_path, None, None)
+    assert sorted(segments) == seen
+
+
+def test_replacement_graph_rejects_stale_reverse_entries():
+    edge = encrypted_indexes.GraphEdge("source", "new", ("first", "second"))
+    queries = edge.query()["graph_queries"]
+    assert queries["forward"]["traverse"]["start"]["keys"] == ["source"]
+    assert queries["reverse"]["traverse"]["start"]["keys"] == ["new"]
+    results = {
+        "forward": {"nodes": [{"key": "new"}]},
+        "reverse": {"nodes": [{"key": "source"}]},
+        "previous0": {"nodes": []},
+        "previous1": {"nodes": []},
+    }
+    body = {"responses": [{"graph_results": results}]}
+    assert edge.matches(body)
+    for i, key in enumerate(edge.previous):
+        name = f"previous{i}"
+        assert queries[name]["traverse"]["start"]["keys"] == [key]
+        nodes = results[name]["nodes"]
+        nodes.append({"key": "source"})
+        assert not edge.matches(body)
+        nodes.clear()

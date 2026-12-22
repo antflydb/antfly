@@ -1175,6 +1175,12 @@ preserves an incorrect role fails verification.
 Use `--scenario five-drain` or `--scenario five-outage` for a five-voter
 replacement without a split. Both cases retain ten copies across six
 data roots, including five or four sealed journals respectively.
+In the encrypted document drill with a single package version, the
+predecessor writes a graph edge. The replacement redirects it on a cold
+majority and again after key rotation. Forward and reverse traversals must
+agree after each restart. The verifier authenticates both adjacency
+stores and the full-text segments with each voter's replacement keyring
+while that voter is stopped. It includes published repair generations.
 Run from a checkout with `scripts/recovery` and the retirement verifiers
 available. The container needs no cloud credentials or external network.
 

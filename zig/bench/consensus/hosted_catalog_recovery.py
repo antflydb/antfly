@@ -38,6 +38,12 @@ from history_recovery import (
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from recovery.encrypted_indexes import (  # noqa: E402
+    GraphEdge,
+    text_segments,
+    verify_graph_files,
+    verify_text_segments,
+)
 from recovery.key_dependency import EnvelopeDependency, valid_name  # noqa: E402
 from recovery.quepaxa import Shard, data_directories, data_store_count  # noqa: E402
 
@@ -2619,6 +2625,55 @@ def require_split_projection(cluster, endpoint, voter, group, key, expected):
         time.sleep(0.2)
 
 
+class ReplacementGraph:
+    """Follow one edge through predecessor, successor and rewrapped cuts."""
+
+    table = "/db/v1/tables/placed"
+
+    def __init__(self, endpoint):
+        self.source = secrets.token_hex(24)
+        self.targets = []
+        status, body = json_request(
+            endpoint + self.table + "/indexes/links",
+            "POST",
+            {"type": "graph", "name": "links", "edge_types": [{"name": "cites"}]},
+            timeout=35,
+        )
+        assert status in (200, 201), (status, body)
+        created = json.loads(body)
+        assert created["type"] == "graph" and created["name"] == "links"
+        self.move(endpoint)
+
+    def move(self, endpoint):
+        edge = GraphEdge(self.source, secrets.token_hex(24), tuple(self.targets))
+        status, body = json_request(
+            endpoint + self.table + "/batch",
+            "POST",
+            {"inserts": edge.documents(), "sync_level": "full_index"},
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["inserted"] == 2, (status, body)
+        self.edge = edge
+        self.targets.append(edge.target)
+        self.check(endpoint)
+
+    def check(self, endpoint):
+        payload = self.edge.query()
+        deadline = time.monotonic() + 30
+        while True:
+            status, body = json_request(
+                endpoint + self.table + "/query", "POST", payload
+            )
+            if status == 200 and self.edge.matches(json.loads(body)):
+                return
+            assert status in (200, 404, 409, 503) and time.monotonic() < deadline, (
+                endpoint,
+                status,
+                "graph recovery mismatch",
+            )
+            time.sleep(0.2)
+
+
 def require_encrypted_contents(envelopes, *labels):
     """Bound scan memory even when a split carries large segments or WALs."""
     markers = tuple(label.encode() for label in labels)
@@ -3728,15 +3783,13 @@ def assert_initial_placement(
             require_relational_index_rows(endpoint, rows, absent_labels)
             return
 
-        index_root = (
+        primary = (
             cluster.root
             / f"data-{voter}"
             / "data"
             / "replicas"
             / f"group-{group}"
             / "table-db"
-            / "indexes"
-            / "full_text_index_v0"
         )
         probes = [(row["label"], [key]) for key, row in rows.items()]
         probes.extend((label, []) for label in absent_labels)
@@ -3761,11 +3814,15 @@ def assert_initial_placement(
                         break
                 assert time.monotonic() < deadline, (voter, status, body)
                 time.sleep(0.2)
-        segments = list((index_root / "segments").glob("*.seg"))
-        assert segments, index_root
+        # A routed search can succeed while this voter's local index is
+        # still being published after replay.
+        deadline = time.monotonic() + 15
+        while not (segments := text_segments(primary)):
+            assert time.monotonic() < deadline, primary
+            time.sleep(0.2)
         assert all(
             sealed_segment(path) == protected_voter(voter) for path in segments
-        ), index_root
+        ), primary
 
     def verify_archive(
         voter,
@@ -4041,6 +4098,13 @@ def assert_initial_placement(
             first["label"] = secrets.token_hex(24)
             removed = {"count": 3, "label": secrets.token_hex(24)}
             payload["inserts"]["removed"] = removed
+        graph = (
+            ReplacementGraph(stores[ids[0]]["api_url"])
+            if verify_encrypted_replacement
+            and not relational_replacement
+            and not previous_replacement_data_binary
+            else None
+        )
         headers = {"Idempotency-Key": f"{group}:before-five-voter-replacement"}
         status, body = json_request(
             stores[ids[0]]["api_url"] + batch_path,
@@ -4337,6 +4401,8 @@ def assert_initial_placement(
                 require_recovered_index(
                     group, voter, restarted[voter]["api_url"], payload["inserts"]
                 )
+                if graph:
+                    graph.check(restarted[voter]["api_url"])
             recovered_ids = {entry["store_id"] for entry in recovered.values()}
             assert (
                 len(recovered_ids) == len(recovered) == VOTER_ENVELOPE_COUNT * len(cold)
@@ -4379,6 +4445,8 @@ def assert_initial_placement(
             )
 
         if verify_encrypted_replacement:
+            if graph:
+                graph.move(restarted[spare]["api_url"])
             assert json.loads(body)["deleted"] == 1, body
             (physical_name,) = [
                 quote(row["name"], safe="")
@@ -4442,6 +4510,8 @@ def assert_initial_placement(
                         {"first": expected},
                         absent_labels=(first["label"], removed["label"], *extra_absent),
                     )
+                    if graph:
+                        graph.check(endpoint)
                     envelopes.update(verify_member(voter, 2))
                 return envelopes
 
@@ -4532,6 +4602,18 @@ def assert_initial_placement(
                     reopened,
                 )
                 replacement_keyrings[voter] = fresh
+                if graph:
+                    ((primary, owner),) = [
+                        (path, owner)
+                        for path, owner, _ in directories
+                        if path.name == "table-db"
+                    ]
+                    verify_graph_files(
+                        verify_encrypted_replacement, primary, owner, fresh["PRIMARY"]
+                    )
+                    verify_text_segments(
+                        verify_encrypted_replacement, primary, owner, fresh["PRIMARY"]
+                    )
                 rotated_envelopes.update(checked)
                 start_data(voter)
                 restarted = await_data_restarts(restarted, (voter,), read_path, 2)
@@ -4550,6 +4632,8 @@ def assert_initial_placement(
                 status,
                 body,
             )
+            if graph:
+                graph.move(restarted[spare]["api_url"])
             live = {
                 v: voter_directory_owners(
                     cluster.root, v, group, 2, application, incarnation
@@ -4600,6 +4684,12 @@ def assert_initial_placement(
                 removed["label"],
                 latest["label"],
             )
+            if graph:
+                require_encrypted_contents(
+                    rotated_envelopes | archived | predecessor_envelopes,
+                    graph.source,
+                    *graph.targets,
+                )
             reconcile_replacement(
                 Shard(group, application),
                 incarnation,
