@@ -44133,7 +44133,7 @@ const RemoteMetadataSource = struct {
                 }
                 return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
             }
-        }.call, .{ .alloc = alloc, .request = request, .input = input }, if (direct_owner) request else null, if (direct_owner) .direct else .forwardable) catch |err| {
+        }.call, .{ .alloc = alloc, .request = request, .input = input }, if (direct_owner or input == .transaction_session_compare) request else null, if (direct_owner) .direct else .forwardable) catch |err| {
             // Discovery can exhaust capacity before sending the mutation.
             // NotLeader here also proves non-admission: the forwarding client
             // requires an explicit owner response or proof of non-delivery.

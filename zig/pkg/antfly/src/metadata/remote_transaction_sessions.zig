@@ -84,11 +84,25 @@ pub const Runtime = struct {
         const a = self.store.allocator;
         const frame = try wire.encodeBytes(a, bytes);
         defer a.free(frame);
-        var request = context;
+        // Keep the exact compare (including the original incarnation and
+        // expected values) across one fresh discovery pass. Only an explicit
+        // pre-proposal refusal permits replay. A lost reply is terminal.
+        var request = try context.platformDeadline();
+        const budget_ns = @as(u64, @import("../api/raft_mutation_forwarding.zig").max_remaining_ms) * std.time.ns_per_ms;
+        const limit = @import("antfly_platform").time.monotonicNs() +| budget_ns;
+        request.deadline_ns = @min(request.deadline_ns orelse limit, limit);
+        request.deadline_io = null;
         request.sql_completion_submission = submitted;
-        const response = self.call(a, request, .{ .transaction_session_compare = .{ .identity = identity, .frame = frame } }) catch |err| {
-            if (err == error.MetadataMutationOutcomeUnknown) submitted.* = true;
-            return err;
+        const input: catalog.Call = .{ .transaction_session_compare = .{ .identity = identity, .frame = frame } };
+        var retried = false;
+        const response = while (true) {
+            try request.ensureActive();
+            break self.call(a, request, input) catch |err| {
+                if (err == error.MetadataMutationOutcomeUnknown) submitted.* = true;
+                if (err != error.NotLeader or submitted.* or retried) return err;
+                retried = true;
+                continue;
+            };
         };
         defer a.free(response);
         if (std.mem.eql(u8, response, "true")) return true;
@@ -543,4 +557,55 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     defer opened.deinit();
     try std.testing.expectEqual(.beginning, opened.value.state);
     try std.testing.expectEqual(begin.begin.txn_id, opened.value.active_txn.?);
+}
+
+test "remote transaction compare retries only a proven refusal within the original budget" {
+    const Fixture = struct {
+        calls: usize = 0,
+        submitted: bool = false,
+        failure: anyerror = error.NotLeader,
+        refuse_again: bool = false,
+        deadline: ?u64 = null,
+        const identity: wire.Identity = .{ .group = 7, .incarnation = @splat(1) };
+
+        fn call(raw: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const compare = input.transaction_session_compare;
+            try std.testing.expectEqualDeep(identity, compare.identity);
+            const decoded = try wire.decodeBytes(a, compare.frame, 128);
+            defer a.free(decoded);
+            try std.testing.expectEqualStrings("same compare", decoded);
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.deadline = request.deadline_ns.?;
+                request.sql_completion_submission.?.* = self.submitted;
+                return self.failure;
+            }
+            try std.testing.expectEqual(self.deadline, request.deadline_ns);
+            if (self.refuse_again and self.calls == 2) return error.NotLeader;
+            return a.dupe(u8, "true");
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime: Runtime = undefined;
+    runtime.init(std.testing.allocator, .{ .ptr = &fixture, .call = Fixture.call });
+    defer runtime.deinit();
+    var submitted = false;
+    try std.testing.expect(try Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture = .{ .refuse_again = true };
+    try std.testing.expectError(error.NotLeader, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture = .{};
+    try std.testing.expectError(error.DeadlineExceeded, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    fixture = .{ .submitted = true };
+    try std.testing.expectError(error.NotLeader, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .failure = error.MetadataMutationOutcomeUnknown };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
