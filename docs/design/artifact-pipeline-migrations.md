@@ -71,6 +71,10 @@ Managed admission records one resumable source scan for each new consumer.
 Each scan selects the requested page or chunk outputs and their transitive
 inputs. The journal preserves that selection across restart. A page index
 does not request every chunk, embedding or caption derived from the page.
+If a row arrived between page and chunk registration, the chunk scan can
+build its missing output from the verified stored pages. It preserves the
+page payloads and existing chunk sets. Adding chunks advances the manifest
+generation, so restart any traversal pinned to the previous generation.
 The worker may create missing outputs and check existing fingerprints as
 usual. Attaching an index can therefore process **all** missing sources for
 that index. Finish a bounded pilot before attaching either consumer.
@@ -100,7 +104,9 @@ retain their original behavior.
 
 When a document extraction already exists, receipt recovery checks the source
 and recipe fingerprint, publication identity, saved unit descriptors and
-navigation summary. It leaves the navigation blocks and saved state intact.
+navigation summary. A receipt check alone leaves saved state and navigation
+blocks intact. A selected chunk producer with no output can still run from
+these verified pages.
 Source templates run locally for this check. A conditional branch that
 needs a remote helper requires an explicit reprocess.
 If it cannot prove reuse locally, it preserves the output and
