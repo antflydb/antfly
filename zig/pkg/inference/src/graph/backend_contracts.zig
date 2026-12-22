@@ -936,6 +936,10 @@ pub const DecoderRuntimeEnsureLinearSlotRequest = struct {
     /// Keep a dense half-precision mirror of the weight for multi-row inputs
     /// (Metal: an F16 MPS mirror), as prepared encoder slots do.
     prefer_dense_mirror: bool = false,
+    /// A published model slot that only ever projects many rows at once
+    /// (Metal: the F32 weight runs the MPS matrix product). Ignored by
+    /// request slots and by a reuse of an already published slot.
+    many_rows: bool = false,
 };
 
 pub const DecoderRuntimeApplyLinearRequest = struct {

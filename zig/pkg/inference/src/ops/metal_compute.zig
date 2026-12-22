@@ -7932,7 +7932,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Request aliases keep no payload ownership. The provider's model cache
     /// owns the charge and declaration until eviction or close.
-    fn ensureModelDenseLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize, publish: bool) !?usize {
+    fn ensureModelDenseLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize, publish: bool, many_rows: bool) !?usize {
         const weight_buf = toBuf(weight);
         const bias_buf = toBuf(bias);
         if (!isBorrowedImmutableF32(weight_buf) or
@@ -7983,6 +7983,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (!try self.prepareLinearWithF32Storage(&.{ .slot = next, .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_dim, .retain_dense_fallback = false }, .private)) return null;
             const bytes = metal_runtime.antfly_metal_dense_f32_slot_allocated_bytes(raw, next);
             if (bytes == 0 or bytes > reserved) return null;
+            // Same F32 storage and charge; only the multi-row product changes.
+            if (many_rows and metal_runtime.antfly_metal_decode_runtime_prefer_linear_mps(raw, next) != 0) return null;
             const owner = try provider.createLinearSlotOwner(next, reserved);
             defer if (!committed) owner.discardUnpublished();
             provider.publishLinearCacheAssumeCapacity(owned_name, .{ .slot = next, .in_dim = in_dim, .out_dim = out_dim, .bytes = reserved, .owner = owner, .immutable_sources = sources });
@@ -39853,7 +39855,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var zero_bias_shape: [1]i64 = undefined;
         const bias = request.bias orelse try self.borrowedZeroBiasBuf(&zero_bias_view, &zero_bias_shape, request.out_dim);
         if (request.model_slot != .request) {
-            if (try self.ensureModelDenseLinearSlot(request.weight, bias, request.in_dim, request.out_dim, request.model_slot == .publish)) |slot| return slot;
+            if (try self.ensureModelDenseLinearSlot(request.weight, bias, request.in_dim, request.out_dim, request.model_slot == .publish, request.many_rows)) |slot| return slot;
             if (request.model_slot == .publish) return null;
         }
         return self.ensureDynamicLinearSlotForPreparation(request.weight, bias, request.in_dim, request.out_dim, request.preparation_scope, request.prefer_dense_mirror);

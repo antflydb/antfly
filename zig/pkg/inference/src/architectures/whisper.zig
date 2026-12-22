@@ -1115,8 +1115,16 @@ pub const PreparedDecoderWeights = struct {
         const width = config.d_model;
         var count: usize = 0;
         for (0..config.decoder_layers) |layer| {
-            for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj", "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
+            for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj" }) |suffix| {
                 if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, suffix, &name), width, width, .publish)) return count;
+                count += 1;
+            }
+            // The cross K/V projections run once per window over every
+            // encoder row and never on a single decode row.
+            const many_rows = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_CROSS_KV_MATRIX_PRODUCT");
+            for ([_][]const u8{ "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
+                const linear = try fetcher.linear(layer, suffix, &name);
+                if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = many_rows })) == null) return count;
                 count += 1;
             }
             if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc1", &name), width, config.decoder_ffn_dim, .publish)) return count;
