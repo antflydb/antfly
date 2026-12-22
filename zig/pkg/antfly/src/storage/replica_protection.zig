@@ -36,6 +36,13 @@ pub const Backend = enum {
     raft,
     quepaxa,
 
+    pub fn tableRoot(self: Backend, buffer: []u8, incarnation: u128) ![]const u8 {
+        if (incarnation == 0) return error.InvalidReplicaEnrollment;
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, incarnation, .little);
+        return std.fmt.bufPrint(buffer, "antfly/{s}/table-root/v1/{s}", .{ @tagName(self), &std.fmt.bytesToHex(bytes, .lower) });
+    }
+
     pub fn transfer(self: Backend, comptime lookup: anytype) !?Transfer {
         return Transfer.init(
             try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"),
@@ -51,6 +58,38 @@ pub const Backend = enum {
             try lookup("ANTFLY_RAFT_WAL_KEYRING"),
             try self.transfer(lookup),
         );
+    }
+};
+
+/// The mount supplies the live table owner. A frozen import becomes the
+/// immutable base of that table and must use its own change journal.
+/// These buffers must outlive the directory options pointing into them.
+pub const TableScope = struct {
+    primary: [64]u8,
+    journal: [64]u8,
+    frozen: [64]u8,
+
+    fn derive(backend: Backend, comptime role: []const u8, owner: *const [64]u8) [64]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/");
+        hash.update(@tagName(backend));
+        hash.update("/" ++ role ++ "/v1\x00");
+        hash.update(owner);
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+
+    pub fn bind(self: *TableScope, backend: Backend, mount: anytype, group: u64, frozen_import: bool, options: anytype) !void {
+        if (group == 0) return error.InvalidManagedApplyIdentity;
+        const primary = mount.table(group, &self.primary);
+        self.frozen = derive(backend, "frozen-primary", &self.primary);
+        self.journal = derive(backend, "change-journal", if (frozen_import) &self.frozen else &self.primary);
+        var history = mount.root();
+        history.owner = &self.frozen;
+        var journal = mount.root();
+        journal.owner = &self.journal;
+        options.primary_backend.lsm.directory_key = if (frozen_import) history else primary;
+        options.frozen_directory_key = history;
+        options.change_journal_directory_key = journal;
     }
 };
 
@@ -315,4 +354,39 @@ test "replica protection keeps live and retained transfer namespaces aligned" {
     try std.testing.expectEqual(retained.scope, donor.transfer.scope);
     try std.testing.expectEqualStrings(retained.keyring_path, donor.transfer.keyring_path);
     try std.testing.expect(donor.apply_keyring == null);
+}
+
+test "replica protection keeps live and imported table key domains distinct" {
+    const Key = struct { owner: []const u8 };
+    const Mount = struct {
+        pub fn root(_: @This()) Key {
+            return .{ .owner = "root" };
+        }
+
+        pub fn table(_: @This(), group: u64, out: *[64]u8) Key {
+            std.debug.assert(group == 7);
+            out.* = @splat('a');
+            return .{ .owner = out };
+        }
+    };
+    var options: struct {
+        primary_backend: struct { lsm: struct { directory_key: ?Key = null } = .{} } = .{},
+        frozen_directory_key: ?Key = null,
+        change_journal_directory_key: ?Key = null,
+    } = .{};
+    var root: [80]u8 = undefined;
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Backend.raft.tableRoot(&root, 0));
+    var scope: TableScope = undefined;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, scope.bind(.raft, Mount{}, 0, false, &options));
+    for ([_]Backend{ .raft, .quepaxa }) |backend| {
+        const raft = backend == .raft;
+        try std.testing.expectEqualStrings(if (raft) "antfly/raft/table-root/v1/01000000000000000000000000000000" else "antfly/quepaxa/table-root/v1/01000000000000000000000000000000", try backend.tableRoot(&root, 1));
+        try scope.bind(backend, Mount{}, 7, false, &options);
+        try std.testing.expectEqualStrings(&scope.primary, options.primary_backend.lsm.directory_key.?.owner);
+        try std.testing.expectEqualStrings(if (raft) "2d6a0a2207edbff8e72c57ffa14ee14145625739db60cce2b7aebf754cebb3c4" else "b6cca34ee5a4653e7c8dd341d0532af25689e23f7702b97afd877b3aff454476", options.frozen_directory_key.?.owner);
+        try std.testing.expectEqualStrings(if (raft) "b11c94af3d2a8e2484852abf2e61e7fa15f01adcc787e2cd522a18ef0306fbcd" else "2792df1a4444e2b37dd09a0d623e5ae2efe3c7f853585a82bf2f62f345f36fb9", options.change_journal_directory_key.?.owner);
+        try scope.bind(backend, Mount{}, 7, true, &options);
+        try std.testing.expectEqualStrings(&scope.frozen, options.primary_backend.lsm.directory_key.?.owner);
+        try std.testing.expectEqualStrings(if (raft) "0b5cf2e52797e92b3a18e6fc4c4c6ecc02292d30649ea5a65e466c6d624c5039" else "9785dc25f634396c62f782390439b37af4cd60d8821b7eb908f0666a101eb310", options.change_journal_directory_key.?.owner);
+    }
 }

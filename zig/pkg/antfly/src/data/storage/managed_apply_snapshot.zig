@@ -17,6 +17,7 @@
 //! configuration selects the wrapping authority. Unlike the underlying
 //! directory keys, this scope can be shared by replicas of the same group.
 const std = @import("std");
+const Backend = @import("../../storage/replica_protection.zig").Backend;
 const local = @import("antfly_local_sources");
 const record = local.common_secret_record;
 const codec = local.storage_encrypted_backup;
@@ -483,17 +484,12 @@ pub const Authority = struct {
         frozen: [128]u8,
     };
 
-    pub fn portableNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope) !native_snapshot.ManagedCutKeys {
-        return self.transferNativeKeys(io, group, index, has_frozen, scope, false);
-    }
-
-    pub fn transferNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope, raft: bool) !native_snapshot.ManagedCutKeys {
-        const backend: []const u8 = if (raft) "raft" else "quepaxa";
+    pub fn transferNativeKeys(self: Authority, io: std.Io, group: u64, index: u64, has_frozen: bool, scope: *PortableNativeScope, backend: Backend) !native_snapshot.ManagedCutKeys {
         var cut_buffer: [96]u8 = undefined;
         const cut = try self.name(&cut_buffer, group, index);
         return .{
-            .primary = .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.primary, "{s}/native/{s}/primary", .{ backend, cut }) },
-            .frozen = if (has_frozen) .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.frozen, "{s}/native/{s}/frozen", .{ backend, cut }) } else null,
+            .primary = .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.primary, "{s}/native/{s}/primary", .{ @tagName(backend), cut }) },
+            .frozen = if (has_frozen) .{ .io = io, .provider = self.provider, .owner = try std.fmt.bufPrint(&scope.frozen, "{s}/native/{s}/frozen", .{ @tagName(backend), cut }) } else null,
         };
     }
 
@@ -531,7 +527,7 @@ pub const Authority = struct {
 
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
-    pub fn verifyBackendTransferKeys(self: Authority, backend: enum { raft, quepaxa }, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+    pub fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
@@ -577,7 +573,7 @@ pub const Authority = struct {
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
-            const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, backend == .raft);
+            const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, backend);
             keys.primary = try input.checkpointDependency(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, &keys.ciphers.primary);
             if (native.frozen) |frozen| {
                 var count: [8]u8 = undefined;

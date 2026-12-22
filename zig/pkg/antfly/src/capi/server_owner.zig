@@ -1177,17 +1177,13 @@ pub fn storageOwnerContextConfigureSecrets(context: ?*anyopaque, store: ?*anyopa
 }
 
 const TableDirectoryKeys = struct {
-    const Backend = enum { raft, quepaxa };
+    const Backend = @import("../storage/replica_protection.zig").Backend;
     backend: Backend,
     root: []u8,
     mount: *@import("antfly_local_sources").common_directory_key_mount.Mount,
     const enrollment_name = "table-directory-key.enrolled";
 
-    const Scope = struct {
-        primary: [64]u8,
-        journal: [64]u8,
-        frozen: [64]u8,
-    };
+    const Scope = @import("../storage/replica_protection.zig").TableScope;
 
     const frozen_prefix = "table-db.frozen-import-";
     const Marker = [frozen_prefix.len + 64 + ".enrolled".len]u8;
@@ -1250,30 +1246,7 @@ const TableDirectoryKeys = struct {
             !std.mem.startsWith(u8, group_component, "group-")) return error.InvalidManagedApplyIdentity;
         const group = std.fmt.parseInt(u64, group_component["group-".len..], 10) catch return error.InvalidManagedApplyIdentity;
         if (group == 0 or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
-        options.primary_backend.lsm.directory_key = self.mount.table(group, &scope.primary);
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(switch (self.backend) {
-            .raft => "antfly/raft/frozen-primary/v1\x00",
-            .quepaxa => "antfly/quepaxa/frozen-primary/v1\x00",
-        });
-        hash.update(&scope.primary);
-        scope.frozen = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        var history = self.mount.root();
-        history.owner = &scope.frozen;
-        // A frozen import becomes the immutable base opened by the live
-        // table. Its journal must be distinct from the live journal too.
-        if (frozen_import != null) options.primary_backend.lsm.directory_key = history;
-        options.frozen_directory_key = history;
-        hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(switch (self.backend) {
-            .raft => "antfly/raft/change-journal/v1\x00",
-            .quepaxa => "antfly/quepaxa/change-journal/v1\x00",
-        });
-        hash.update(options.primary_backend.lsm.directory_key.?.owner);
-        scope.journal = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        var journal = self.mount.root();
-        journal.owner = &scope.journal;
-        options.change_journal_directory_key = journal;
+        try scope.bind(self.backend, self.mount, group, frozen_import != null, options);
     }
 };
 
@@ -1303,10 +1276,8 @@ fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, 
     const local = @import("antfly_local_sources");
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
     const identity = try local.storage_db_root_identity.loadOrCreate(context.alloc, io, root);
-    var bytes: [16]u8 = undefined;
-    std.mem.writeInt(u128, &bytes, identity.incarnation, .little);
     var owner_buffer: [80]u8 = undefined;
-    const owner = try std.fmt.bufPrint(&owner_buffer, "antfly/{s}/table-root/v1/{s}", .{ @tagName(backend), &std.fmt.bytesToHex(bytes, .lower) });
+    const owner = try backend.tableRoot(&owner_buffer, identity.incarnation);
     const owned_root = try context.alloc.dupe(u8, root);
     errdefer context.alloc.free(owned_root);
     const mount = try local.common_directory_key_mount.Mount.init(context.alloc, .{
@@ -10019,7 +9990,7 @@ pub fn prepareQuePaxaEnrollmentSnapshot(
     var target = destination;
     if (identity.frozen_base == null) target.frozen = null;
     return prepareNativeStorageSnapshotWithContext(request, state, .{ .quepaxa_enrollment = admitted }, .{
-        .source = if (admitted.managed_native) try authority.portableNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, identity.frozen_base != null, &scope) else null,
+        .source = if (admitted.managed_native) try authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, identity.frozen_base != null, &scope, .quepaxa) else null,
         .destination = target,
         .activated_protocol = try state.batchProtocolVersion(request.group_id),
     }, null);
@@ -10072,7 +10043,7 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
         try keys.configure(path, request.group_id, &destination_scope, &options);
         var source_scope: @import("../data/storage/managed_apply_snapshot.zig").Authority.PortableNativeScope = undefined;
         const prepared = try prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = verified }, .{
-            .source = try transfer.authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, frozen, &source_scope, true),
+            .source = try transfer.authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, frozen, &source_scope, .raft),
             .destination = .{
                 .primary = options.primary_backend.lsm.directory_key.?,
                 .frozen = if (frozen) options.frozen_directory_key else null,
@@ -10262,8 +10233,10 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
 pub const NativeSnapshotCapture = struct {
     capture: antfly.capi_dependencies.storage_db_native_raft_snapshot.Capture,
     managed_source: ?antfly.capi_dependencies.storage_db_native_raft_snapshot.ManagedCutKeys = null,
-    raft_transfer: bool = false,
-    portable_authority: ?@import("../data/storage/managed_apply_snapshot.zig").Authority = null,
+    transfer: ?struct {
+        backend: TableDirectoryKeys.Backend,
+        authority: @import("../data/storage/managed_apply_snapshot.zig").Authority,
+    } = null,
     lease_ctx: ?*anyopaque = null,
     release_lease: ?*const fn (?*anyopaque) callconv(.c) void = null,
     stream_receipt: ?antfly.capi_dependencies.storage_db_native_raft_snapshot.StreamReceipt = null,
@@ -10313,10 +10286,11 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         pub fn measurePortable(ptr: *anyopaque) anyerror!u64 {
             const value: *NativeSnapshotCapture = @ptrCast(@alignCast(ptr));
             if (value.capture.portable == null) {
-                const authority = value.portable_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+                const transfer = value.transfer orelse return error.ManagedApplySnapshotProtectionRequired;
+                const authority = transfer.authority;
                 var scope: @TypeOf(authority).PortableNativeScope = undefined;
                 const identity = value.capture.identity;
-                const target = try authority.transferNativeKeys(value.capture.io, identity.group_id, identity.through_index, value.capture.archive != null, &scope, value.raft_transfer);
+                const target = try authority.transferNativeKeys(value.capture.io, identity.group_id, identity.through_index, value.capture.archive != null, &scope, transfer.backend);
                 try value.capture.makePortable(value.managed_source orelse return error.LsmDirectoryKeyRequired, target);
             }
             return value.capture.encodedSize();
@@ -10358,8 +10332,10 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         capture.capture.identity.origin = null;
         capture.capture.identity.schema_header = null;
     }
-    capture.raft_transfer = prepared.portable_backend == .raft;
-    capture.portable_authority = if (prepared.portable_backend != null) prepared.prepared.owner.snapshot_authority else null;
+    capture.transfer = if (prepared.portable_backend != null and capture.managed_source != null) .{
+        .backend = prepared.portable_backend.?,
+        .authority = prepared.prepared.owner.snapshot_authority.?,
+    } else null;
     const byte_size = capture.capture.encodedSize() catch |err| {
         capture.capture.activated_protocol = original_protocol;
         capture.capture.identity.origin = original_origin;
@@ -10372,7 +10348,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         .applied_index = capture.capture.identity.through_index,
         .size = byte_size,
         .byte_range = capture.capture.byte_range,
-        .measure_protected = if (capture.portable_authority != null and capture.managed_source != null) Adapter.measurePortable else null,
+        .measure_protected = if (capture.transfer != null) Adapter.measurePortable else null,
         .write = Adapter.write,
         .application_manifest = Adapter.applicationManifest,
         .deinit = Adapter.destroy,

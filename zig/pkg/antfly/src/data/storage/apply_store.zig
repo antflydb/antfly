@@ -4087,11 +4087,11 @@ test "data raft apply store migrates a plaintext projection with encrypted snaps
 }
 
 test "data raft apply store managed snapshot seals spool and logical export for an independent recipient" {
-    try testManagedSnapshotTransfer(true);
-    try testManagedSnapshotTransfer(false);
+    try testManagedSnapshotTransfer(.raft);
+    try testManagedSnapshotTransfer(.quepaxa);
 }
 
-fn testManagedSnapshotTransfer(raft_transfer: bool) !void {
+fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protection.zig").Backend) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4311,7 +4311,7 @@ fn testManagedSnapshotTransfer(raft_transfer: bool) !void {
     var frozen_ring = ring;
     frozen_ring.wrapping_key_id = "frozen";
     var scope: apply_snapshot.Authority.PortableNativeScope = undefined;
-    var destination = try authority.transferNativeKeys(io, 31, cut, true, &scope, raft_transfer);
+    var destination = try authority.transferNativeKeys(io, 31, cut, true, &scope, backend);
     destination.primary.provider = primary_ring.provider();
     destination.frozen.?.provider = frozen_ring.provider();
     try capture.capture.makePortable(.{ .primary = donor, .frozen = archive_key }, destination);
@@ -4321,9 +4321,9 @@ fn testManagedSnapshotTransfer(raft_transfer: bool) !void {
     const proof = try with_native.writeProtectedTo(a, authority, &portable.writer);
     defer a.free(proof);
     var reader: std.Io.Reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(if (raft_transfer) .quepaxa else .raft, a, io, 31, cut, 2, &reader, proof, portable.written().len));
+    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(if (backend == .raft) .quepaxa else .raft, a, io, 31, cut, 2, &reader, proof, portable.written().len));
     reader = .fixed(portable.written());
-    const keys = try authority.verifyBackendTransferKeys(if (raft_transfer) .raft else .quepaxa, a, io, 31, cut, 2, &reader, proof, portable.written().len);
+    const keys = try authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len);
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("k", keys.payload.key_id);
     try std.testing.expectEqualStrings("k", keys.witness.?.key_id);
@@ -4345,11 +4345,11 @@ fn testManagedSnapshotTransfer(raft_transfer: bool) !void {
         }
     }
     reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(if (raft_transfer) .raft else .quepaxa, a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
+    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
     for ([_][]const u8{ active ++ primary_entry ++ "]}", active ++ frozen_entry ++ "]}" }) |incomplete| {
         try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data = incomplete });
         reader = .fixed(portable.written());
-        try std.testing.expectError(error.Unavailable, authority.verifyBackendTransferKeys(if (raft_transfer) .raft else .quepaxa, a, io, 31, cut, 2, &reader, proof, portable.written().len));
+        try std.testing.expectError(error.Unavailable, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len));
     }
 }
 
