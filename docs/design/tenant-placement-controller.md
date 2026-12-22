@@ -432,3 +432,51 @@ build with whole-relation placement. To reproduce the latter run, set
 `ANTFLY_TENANT_CLUSTER_SAMPLE=3000` for `test_tenant_cluster_capacity`.
 Omitting the sample size exercises every registered tenant. Sampling
 includes both ends of the ID range and leaves registration unchanged.
+
+### Local migration measurements
+
+These runs used the six-process Raft fixture and a local debug build.
+Each run registered the indicated number of tenants, then moved two
+128-row relations for the hot tenant. The number of reads reflects the
+duration of each phase. Half the reads target the hot tenant. The other
+half rotate through the remaining identities. Large registrations exercise
+a sample during migration.
+
+Every returned top result matched the expected tenant. Each phase
+achieved 100% recall at one. Each dedicated phase included indexed hot reads.
+The rows per second figure covers both migrations and the placement round trip.
+The denominator for the write ratio was 16,932 logical source bytes in
+each run. The process counters include replicated control traffic and
+index work across all six processes. The large ratios for these small
+payloads warrant a separate steady-state write test before sizing storage.
+
+| Registered | Reads | Retries | Rows/s | Mapping bytes | Peak RSS bytes | Process writes in bytes | Write ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 3,630 | 2 | 1.29 | 42,368 | 3,190,276,096 | 996,655,104 | 58,862× |
+| 10,000 | 3,938 | 2 | 1.35 | 42,752 | 3,195,256,832 | 939,921,408 | 55,512× |
+| 100,000 | 4,044 | 1 | 1.34 | 42,752 | 4,343,988,224 | 1,331,798,016 | 78,656× |
+
+| Registered | Phase | Reads | Reads/s | Hot p99 ms | Other p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Baseline | 32 | 26.82 | 91.75 | 83 |
+| 1,000 | Conversion | 1,594 | 17.11 | 628.25 | 669 |
+| 1,000 | Promotion | 1,858 | 24.89 | 159.5 | 131 |
+| 1,000 | Indexed | 26 | 3.97 | 568 | 74.25 |
+| 1,000 | Demotion | 110 | 4.93 | 772 | 125.75 |
+| 1,000 | Validation | 10 | 18.73 | 109.75 | 76 |
+| 10,000 | Baseline | 32 | 25.17 | 99.75 | 101.75 |
+| 10,000 | Conversion | 2,112 | 24.73 | 128.5 | 133.5 |
+| 10,000 | Promotion | 1,648 | 22.53 | 201.5 | 173 |
+| 10,000 | Indexed | 26 | 3.88 | 594.25 | 82 |
+| 10,000 | Demotion | 110 | 4.96 | 759.75 | 205.25 |
+| 10,000 | Validation | 10 | 16.61 | 147 | 92.75 |
+| 100,000 | Baseline | 32 | 25.41 | 124 | 107.75 |
+| 100,000 | Conversion | 2,140 | 24.92 | 163 | 143.75 |
+| 100,000 | Promotion | 1,722 | 23.54 | 195.75 | 180.75 |
+| 100,000 | Indexed | 26 | 4.08 | 517.5 | 102.5 |
+| 100,000 | Demotion | 114 | 4.88 | 795.5 | 392 |
+| 100,000 | Validation | 10 | 17.67 | 141.25 | 105.5 |
+
+These are single local observations. Other builds and tests ran on the
+same machine. Baseline and indexed windows were short. The runs do not
+establish a throughput target or a trend with tenant count.
