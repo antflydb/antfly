@@ -19,6 +19,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const pages = @import("protected_text_segment.zig");
+const framing = @import("../common/authenticated_pages.zig");
 const Source = @import("../segment_source.zig").Source;
 const wal = @import("lsm_backend/wal_cipher.zig");
 const Storage = @import("lsm_backend/storage_io.zig").Storage;
@@ -100,7 +101,14 @@ pub const Segment = struct {
         errdefer self.source.close();
         if (self.source.len() > if (is_base) max_segment else max_bytes) return error.ProtectedPostingGenerationTooLarge;
         std.crypto.hash.sha2.Sha256.hash(&protection.key, &self.scope_hash, .{});
-        self.reader = try posting.Reader.initRange(a, .{ .context = self, .length = @intCast(self.source.len()), .read_into = read, .max_index_bytes = @intCast(max_bytes), .borrow_value = borrow });
+        self.reader = try posting.Reader.initRange(a, .{
+            .context = self,
+            .length = @intCast(self.source.len()),
+            .read_into = read,
+            .pages = .{ .start = framing.prefix_len, .size = framing.block_len },
+            .max_index_bytes = @intCast(max_bytes),
+            .borrow_value = borrow,
+        });
         errdefer {
             std.crypto.secureZero(u8, @constCast(self.reader.data));
             a.free(self.reader.data);

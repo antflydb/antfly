@@ -3339,3 +3339,85 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     defer a.free(untouched);
     try std.testing.expectEqualSlices(u8, sealed, untouched);
 }
+
+test "enrolled HBC posting metadata reuses authenticated index pages" {
+    const vectors = vectorindex.hbc_vector_directory;
+    const clock = @import("antfly_platform").time;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try checkpointSegmentPathAlloc(a, root, 1);
+    defer a.free(path);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var key = protected.Protection.initForStore(io, &@splat(51), @splat(17));
+    defer key.deinit();
+    var writer = try vectors.Writer.init(a);
+    defer writer.deinit();
+    const count = 16384;
+    for (1..count + 1) |id| {
+        var metadata: [16]u8 = @splat(43);
+        std.mem.writeInt(u64, metadata[0..8], id, .little);
+        try writer.appendRow(id, "leaf-001", &metadata);
+    }
+    const directory = try writer.build();
+    defer a.free(directory);
+    var outer = posting_segment.Writer.init(a);
+    defer outer.deinit();
+    try outer.appendValueBorrowedAt(0, .vector_directory, 1, directory);
+    const bytes = try outer.build();
+    defer a.free(bytes);
+    try protected.publish(a, storage, path, &key, 1, bytes, max_segment_bytes);
+    const segment = try protected.Segment.open(a, storage, path, &key, 1, protected.max_generation_bytes, true, max_segment_bytes);
+    defer segment.deinit();
+    const reader = segment.vector_directory.?;
+    try std.testing.expect(reader.range.?.source.range.?.pages != null);
+    const bench = std.c.getenv("ANTFLY_BENCH_PROTECTED_POSTING_PAGES") != null;
+    const iterations: usize = if (bench) 128 else 1;
+    const allocator = if (bench) std.heap.smp_allocator else a;
+    for (0..@as(usize, if (bench) 6 else 1)) |round| {
+        for (0..2) |mode| {
+            const reuse = mode != round % 2;
+            var view = reader.borrow();
+            if (!reuse) view.range.?.source.range.?.pages = null;
+            const start = clock.monotonicNs();
+            for (0..iterations) |iteration| {
+                var rows: vectors.QueryRows = .{};
+                defer rows.deinit(allocator);
+                for (0..64) |block| {
+                    const id = block * 256 + iteration + 1;
+                    const value = (try rows.get(allocator, view, .metadata, id, vectors.max_query_bytes)).?;
+                    try std.testing.expectEqual(id, std.mem.readInt(u64, value[0..8], .little));
+                }
+                try std.testing.expect(rows.charge() < 32 * 1024);
+            }
+            const elapsed = clock.monotonicNs() - start;
+            if (bench) std.debug.print("PROTECTED_POSTING_PAGES reuse={} round={d} probes={d} ns={d}\n", .{ reuse, round, iterations * 64, elapsed });
+        }
+    }
+
+    // In block two the metadata begins on page two and ends on page
+    // three alongside the index. Neither half can publish a partial row.
+    const wire = try storage.readFileAlloc(a, path, protected.max_generation_bytes);
+    defer a.free(wire);
+    const pages = @import("../common/authenticated_pages.zig");
+    const stride = pages.batch_bytes / pages.batch_blocks;
+    for ([_]usize{ 2, 3 }) |page| {
+        wire[page * stride] ^= 1;
+        try generation_publication.replaceColdImmutable(a, storage, path, wire);
+        wire[page * stride] ^= 1;
+        const damaged = try protected.Segment.open(a, storage, path, &key, 1, protected.max_generation_bytes, true, max_segment_bytes);
+        defer damaged.deinit();
+        var rows: vectors.QueryRows = .{};
+        defer rows.deinit(a);
+        const view = damaged.vector_directory.?;
+        try std.testing.expectError(error.AuthenticationFailed, rows.get(a, view, .metadata, 257, vectors.max_query_bytes));
+        try std.testing.expectEqual(@as(usize, 0), rows.charge());
+        const last = (try rows.get(a, view, .metadata, count, vectors.max_query_bytes)).?;
+        try std.testing.expectEqual(count, std.mem.readInt(u64, last[0..8], .little));
+    }
+}

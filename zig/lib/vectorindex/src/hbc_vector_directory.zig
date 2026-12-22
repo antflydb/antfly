@@ -531,7 +531,11 @@ pub const Reader = struct {
         if (d.index_len > limit) return error.ResourceBudgetExceeded;
         var block: OwnedBlock = .{ .alloc = alloc, .id = block_index, .kind = kind, .root = self.root_bytes.ptr, .descriptor = d, .index = try alloc.alloc(u8, d.index_len) };
         errdefer block.deinit();
-        try source.readInto(d.index_offset, block.index);
+        // Metadata ends exactly where the index begins. The index must
+        // validate before we know how much of that page belongs to it.
+        var scratch: [4096]u8 = undefined;
+        const prefix = try source.readWithPrefix(d.index_offset, block.index, if (kind == .metadata and d.metadata_count != 0) &scratch else scratch[0..0]);
+        defer std.crypto.secureZero(u8, prefix);
         var flags: [3]CheckWord = @splat(.init(0));
         var view = block.view(self);
         view.verified_indexes = flags[0..1];
@@ -544,7 +548,10 @@ pub const Reader = struct {
             const length = if (plane == .leaf) leaf_bytes else d.data_len - leaf_bytes;
             if (length > limit - d.index_len) return error.ResourceBudgetExceeded;
             block.values = try alloc.alloc(u8, length);
-            try source.readInto(d.data_offset + offset, block.values);
+            const reused = @min(prefix.len, length);
+            const unread = length - reused;
+            if (unread != 0) try source.readInto(d.data_offset + offset, block.values[0..unread]);
+            @memcpy(block.values[unread..], prefix[prefix.len - reused ..]);
             if (plane == .leaf) view.block_view.?.leaf = block.values else view.block_view.?.metadata = block.values;
             try view.validateBlock(0, d, plane);
         }
@@ -1471,4 +1478,58 @@ test "metadata read windows coalesce requested neighbors and retain independent 
     bytes[next.index_offset - 1] ^= 1;
     try std.testing.expectError(error.VectorDirectoryChecksumMismatch, reader.validateBlockWithAdvice(1, next, .metadata, true));
     try std.testing.expect(!isVerified(reader.verified_metadata_data, 1));
+}
+
+test "HBC vector directory authenticates the shared metadata and index page once" {
+    const posting = @import("posting_segment.zig");
+    const Fixture = struct {
+        data: []u8,
+        pages: usize = 0,
+        const start = 20;
+        const base = 37;
+        fn read(ptr: *anyopaque, offset: usize, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (offset < base or out.len == 0) return error.UnexpectedRead;
+            self.pages += (offset + out.len - 1 - start) / 4096 - (offset - start) / 4096 + 1;
+            @memcpy(out, self.data[offset - base ..][0..out.len]);
+        }
+        fn noPayload(_: *anyopaque, _: usize, _: usize, _: usize) ![]const u8 {
+            return error.UnexpectedPayloadRead;
+        }
+    };
+    const a = std.testing.allocator;
+    const metadata: [8200]u8 = @splat(73);
+    // A tiny value, a partial last page, a split index, and an aligned index.
+    for ([_]usize{ 18, 8000, 8158, 8159 }) |size| {
+        var writer = try Writer.init(a);
+        defer writer.deinit();
+        try writer.appendRow(7, "leaf-007", metadata[0..size]);
+        const bytes = try writer.build();
+        defer a.free(bytes);
+        var fixture: Fixture = .{ .data = bytes };
+        var source: posting.Reader = .{ .data = &.{}, .index_offset = 0, .directory_offset = 0, .entry_count = 0, .index_crc = Crc32.init() };
+        source.range = .{
+            .context = &fixture,
+            .length = Fixture.base + bytes.len,
+            .read_into = Fixture.read,
+            .borrow_value = Fixture.noPayload,
+            .pages = .{ .start = Fixture.start, .size = 4096 },
+        };
+        var reader = try Reader.initRange(a, .{ .source = source, .offset = Fixture.base, .len = bytes.len }, 4096);
+        defer reader.deinit();
+        const d = try reader.descriptor(0);
+        fixture.pages = 0;
+        var block = try reader.readBlock(a, 0, .metadata, d.index_len + size);
+        defer block.deinit();
+        try std.testing.expectEqualSlices(u8, metadata[0..size], block.values);
+        try std.testing.expectEqual(size + d.index_len, block.residentBytes());
+        const end = Fixture.base + d.index_offset + d.index_len - Fixture.start;
+        try std.testing.expectEqual((end + 4095) / 4096, fixture.pages);
+        try std.testing.expectError(error.ResourceBudgetExceeded, reader.readBlock(a, 0, .metadata, d.index_len + size - 1));
+        bytes[d.index_offset - 1] ^= 1;
+        try std.testing.expectError(error.VectorDirectoryChecksumMismatch, reader.readBlock(a, 0, .metadata, max_query_bytes));
+        const leaf = (try reader.readOwned(a, .leaf, 7)).?;
+        defer a.free(leaf);
+        try std.testing.expectEqualStrings("leaf-007", leaf);
+    }
 }

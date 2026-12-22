@@ -495,6 +495,9 @@ pub const Reader = struct {
         length: usize,
         read_into: *const fn (*anyopaque, usize, []u8) anyerror!void,
         max_index_bytes: usize = std.math.maxInt(usize),
+        /// Logical boundaries of independently authenticated pages. Only
+        /// sources that already read a full page for each probe supply this.
+        pages: ?struct { start: usize, size: usize } = null,
         borrow_value: *const fn (*anyopaque, usize, usize, usize) anyerror![]const u8,
     };
 
@@ -939,6 +942,32 @@ pub const VerifiedReader = struct {
             const start = try std.math.add(usize, self.offset, relative);
             if (self.source.range) |range| return range.read_into(range.context, start, out);
             @memcpy(out, self.source.data[start..][0..out.len]);
+        }
+
+        /// Keep the bytes immediately preceding a read when they share its
+        /// first page. Never cross the nested value boundary. The caller owns
+        /// and erases the returned slice of scratch.
+        pub fn readWithPrefix(self: ValueRange, relative: usize, out: []u8, scratch: []u8) ![]u8 {
+            if (relative > self.len or out.len > self.len - relative) return error.CorruptedPostingSegment;
+            if (self.source.range) |range| if (range.pages) |pages| {
+                const absolute = try std.math.add(usize, self.offset, relative);
+                if (out.len != 0 and pages.size != 0 and pages.size <= scratch.len and absolute > pages.start) {
+                    const within = (absolute - pages.start) % pages.size;
+                    const prefix = @min(relative, within);
+                    if (prefix != 0) {
+                        const first = @min(out.len, pages.size - within);
+                        const page = scratch[0 .. prefix + first];
+                        errdefer std.crypto.secureZero(u8, page);
+                        try self.readInto(relative - prefix, page);
+                        @memcpy(out[0..first], page[prefix..]);
+                        std.crypto.secureZero(u8, page[prefix..]);
+                        if (first < out.len) try self.readInto(relative + first, out[first..]);
+                        return page[0..prefix];
+                    }
+                }
+            };
+            try self.readInto(relative, out);
+            return scratch[0..0];
         }
     };
 

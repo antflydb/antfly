@@ -13000,6 +13000,34 @@ warmed the filesystem cache. The two pairs cannot establish a general
 speedup or a regression threshold. Dense read cost and the shared sparse
 posting warrant separate profiling.
 
+The encrypted HBC directory now uses the authenticated page containing
+the start of a block index to supply the adjoining metadata tail. It
+validates the index before using the tail and checks the metadata checksum
+over the complete plane. Each lookup erases the used bytes of its 4 KiB
+scratch buffer before returning. No plaintext page cache survives the lookup.
+
+The [posting segment test](pkg/antfly-embedded/src/storage/posting_segment_store.zig)
+compares both paths against one encrypted segment of 16,384 rows with
+16-byte metadata. Each round probes one row per block over 128 query
+leases, checking all 8,192 returned IDs. Across six alternating pairs on
+macOS arm64, stripped ReleaseFast median time fell from 65.23 ms to
+52.76 ms (19.1%). A second six-pair run measured 65.384 ms and 52.745 ms
+(19.3%). Both runs exclude vector scoring, routing, and SDK overhead.
+The full search timings above predate page reuse.
+
+The test also damages the shared page and the preceding metadata page
+separately. Both reads fail authentication without retaining partial rows,
+and a lookup in an unaffected block still succeeds.
+
+To repeat the comparison from `zig/`, run
+
+```sh
+ANTFLY_BENCH_PROTECTED_POSTING_PAGES=1 zig build lsm-backend-test \
+  -j1 -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dcuda=false \
+  --cache-dir ../.zig-cache --summary all \
+  -Dtest-filter='enrolled HBC posting metadata reuses'
+```
+
 Set `ANTFLY_LIBRARY` and `ANTFLY_BIN` to the stripped library and CLI.
 From the repository root, use a disposable encrypted volume for both
 `TMPDIR` and `--work-dir`.
