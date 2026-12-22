@@ -7700,6 +7700,11 @@ pub const DB = struct {
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *DB) ?u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("nextLsmMaintenanceWakeDelayNsBestEffort", .{self}) catch @panic("incompatible storage owner");
         var delay_ns = self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort();
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.nextTrimDelayNs()) |candidate| {
+                delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
+            }
+        }
         if (self.core.index_manager.nextLsmMaintenanceWakeDelayNsBestEffort()) |candidate| {
             delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         }
@@ -8093,6 +8098,7 @@ pub const DB = struct {
         };
         const cancellation: ?types.CancellationToken = if (manager) |m| .fromAtomic(&m.physical_maintenance_stopping) else null;
         if (cancellation) |token| try token.check();
+        if (manager) |m| _ = m.trimAfterIngest();
         var replication_mutation = if (self.replicationMutationBarrier()) |barrier|
             if (cancellation) |token| try barrier.acquireSharedChecked(Stop{ .token = token }) else barrier.acquireShared()
         else
@@ -8146,6 +8152,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStepBestEffort", .{self});
         if (self.core.index_manager.resource_manager) |manager| {
             if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+            _ = manager.trimAfterIngest();
         }
         // Use the same debt and due-work signals as the admitted path. Idle
         // polls must not advance the replay revision seen by hybrid readers.
@@ -61351,8 +61358,23 @@ pub const DB = struct {
             if (!RelationalProjectionPlan.supports(req.fields, req.include_all_fields)) return "special_fields";
         }
         if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
+        // Membership predicates need the guarded graph/vector rewrite
+        // before ordinary filter lowering can interpret the request.
+        if (membershipPredicateMayBePresent(req)) return "membership_predicate";
         // Default-deny future request fields.
         var remaining = req;
+        // Shard and HTTP decode attach parse-once views of these same
+        // predicates. Only normalize the comparison copy. All actual
+        // filters still have to lower completely while apply is held.
+        remaining.parsed_filter = null;
+        remaining.parsed_exclusion = null;
+        remaining.parsed_filters = null;
+        // Plain HTTP searches default to member results. They have the
+        // same row identity as parent results on a document-only index.
+        // beginSearchRead rejects chunk, page and multi-source indexes
+        // under apply before capture. Preserve the actual request mode.
+        if (req.return_mode == .member and req.document_authority_mode == .none)
+            remaining.return_mode = .parent;
         // Retained HTTP requests explicitly bind the unprotected serving
         // version. Never normalize a real policy digest (including ASCII 0).
         if (req.privacy_policy_version) |version| {
@@ -61626,6 +61648,9 @@ pub const DB = struct {
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return DetachedSearchRead.decline("filter_residual");
         }
+        scope.req.parsed_filter = null;
+        scope.req.parsed_exclusion = null;
+        scope.req.parsed_filters = null;
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (!transferred) if (schema_view) |*view| view.release();
@@ -166273,6 +166298,18 @@ test "query snapshot eligibility declines residual and future request features" 
     try std.testing.expectEqualStrings("graph_index_complete_snapshot", DB.snapshotDenseRequestBlocker(decoded).?);
     decoded.graph_index_complete_snapshot = false;
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.return_mode = .member;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.document_authority_mode = .candidates;
+    decoded.document_authority_group = 1;
+    try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.document_authority_mode = .none;
+    decoded.document_authority_group = 0;
+    for ([_]types.ReturnMode{ .chunk, .unit, .parent_with_chunks, .unit_with_chunks }) |mode| {
+        decoded.return_mode = mode;
+        try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    }
+    decoded.return_mode = .parent;
     decoded.privacy_policy_version = @splat('0');
     try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);
     var changed = req;
@@ -166295,6 +166332,24 @@ test "query snapshot eligibility declines residual and future request features" 
     changed = req;
     changed.filter_query_json = "{\"match_all\":{}}";
     try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
+    const alloc = std.testing.allocator;
+    const parsed = try filter_predicate.parseOwned(alloc, changed.filter_query_json);
+    defer filter_predicate.destroyOwned(alloc, parsed);
+    changed.parsed_filter = parsed;
+    changed.exclusion_query_json = "{\"doc_id\":[\"private\"]}";
+    const exclusion = try filter_predicate.parseOwned(alloc, changed.exclusion_query_json);
+    defer filter_predicate.destroyOwned(alloc, exclusion);
+    changed.parsed_exclusion = exclusion;
+    changed.doc_filter_bindings = &.{.{ .name = "visible", .filter_query_json = changed.filter_query_json }};
+    const set = (try filter_predicate.parseOwnedSet(alloc, &.{changed.filter_query_json})).?;
+    defer filter_predicate.destroyOwnedSet(alloc, set);
+    changed.parsed_filters = set;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
+    changed.authorization_filter_query_json = changed.filter_query_json;
+    try std.testing.expectEqualStrings("authorization_filter_query_json", DB.snapshotDenseRequestBlocker(changed).?);
+    changed.authorization_filter_query_json = "";
+    changed.exclusion_query_json = "{\"reachable\":{}}";
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
 }
 
 test "db prepared posting refresh rejects index replacement and releases capture ownership" {

@@ -13506,6 +13506,7 @@ pub const DataServer = struct {
             self.lsm_maintenance_obsolete_reclaim_due_ns.store(0, .release);
             return true;
         }
+        if (self.provisioned_storage.resource_manager.nextTrimDelayNs() == 0) return true;
         if (self.densePostingMaintenanceDue(now_ns)) return true;
         if (self.vectorBlockMaintenanceDue(now_ns)) return true;
         const obsolete_due_ns = self.lsm_maintenance_obsolete_reclaim_due_ns.load(.monotonic);
@@ -13568,7 +13569,8 @@ pub const DataServer = struct {
 
     fn resourcePressureDefersMaintenanceWake(self: *DataServer, now_ns: u64) bool {
         return self.resourcePressureDefersBackgroundMaintenance() and
-            !self.vectorBlockMaintenanceDue(now_ns);
+            !self.vectorBlockMaintenanceDue(now_ns) and
+            self.provisioned_storage.resource_manager.nextTrimDelayNs() != 0;
     }
 
     fn deferLsmMaintenance(self: *DataServer, now_ns: u64, delay_ns: u64) void {
@@ -13680,6 +13682,9 @@ pub const DataServer = struct {
                 }
             }
             if (self.lsmMaintenanceWorkerStopping()) break;
+            // Aggregate pressure may itself block compaction. Give idle
+            // caches a chance to release it before reserving LSM workspace.
+            _ = self.provisioned_storage.resource_manager.trimAfterIngest();
             if (self.resourcePressureDefersBackgroundMaintenance()) {
                 self.deferLsmMaintenance(now_ns, lsm_maintenance_worker_pressure_defer_ns);
                 _ = self.lsm_maintenance_capacity_denied.fetchAdd(1, .monotonic);
@@ -61474,6 +61479,12 @@ fn consumerTests() type {
             // Soft LSM pressure still suppresses an LSM-only wake, but it cannot
             // starve the separately-accounted exact-vector readiness lane.
             server.vector_block_maintenance_next_eligible_ns.store(101, .release);
+            try std.testing.expect(server.resourcePressureDefersMaintenanceWake(100));
+            const manager = &server.provisioned_storage.resource_manager;
+            manager.post_ingest_reclaim = true;
+            manager.foreground_write_quiet_until_ns.store(1, .release);
+            try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
+            _ = manager.trimAfterIngest();
             try std.testing.expect(server.resourcePressureDefersMaintenanceWake(100));
             server.vector_block_maintenance_next_eligible_ns.store(100, .release);
             try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
