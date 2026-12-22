@@ -1195,6 +1195,25 @@ pub const PreparedDecoderWeights = struct {
         return count;
     }
 
+    const ExactF16DecoderScope = if (@import("build_options").enable_metal) ?@import("../ops/metal_compute.zig").MetalCompute.ExactF16LinearScope else void;
+
+    /// A decode step reads every decoder projection once per token and is
+    /// bound by the bytes it reads. A checkpoint whose weights are exact F16
+    /// values (the released Whisper checkpoints are) is published at half the
+    /// bytes with unchanged results. ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER=1
+    /// keeps F32 slots. The self Q/K/V and cross K/V slots stay F32: their
+    /// fused and matrix-product kernels read F32.
+    fn beginExactF16DecoderScope(cb: *const ComputeBackend) ExactF16DecoderScope {
+        if (comptime !@import("build_options").enable_metal) return {};
+        if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
+        return @import("../ops/metal_compute.zig").MetalCompute.beginExactF16LinearScope(cb);
+    }
+
+    fn endExactF16DecoderScope(scope: ExactF16DecoderScope) void {
+        if (comptime !@import("build_options").enable_metal) return;
+        if (scope) |active| active.deinit();
+    }
+
     /// Publish the decode schedule's remaining projections (attention
     /// outputs, cross Q/K/V, the FFN pair and the token head) as model slots,
     /// so a request aliases them instead of copying the decoder's weights
@@ -1207,9 +1226,13 @@ pub const PreparedDecoderWeights = struct {
         const width = config.d_model;
         var count: usize = 0;
         for (0..config.decoder_layers) |layer| {
-            for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj" }) |suffix| {
-                if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, suffix, &name), width, width, .publish)) return count;
-                count += 1;
+            {
+                const exact = beginExactF16DecoderScope(cb);
+                defer endExactF16DecoderScope(exact);
+                for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj" }) |suffix| {
+                    if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, suffix, &name), width, width, .publish)) return count;
+                    count += 1;
+                }
             }
             // The cross K/V projections run once per window over every
             // encoder row and never on a single decode row.
@@ -1219,6 +1242,8 @@ pub const PreparedDecoderWeights = struct {
                 if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = many_rows })) == null) return count;
                 count += 1;
             }
+            const exact = beginExactF16DecoderScope(cb);
+            defer endExactF16DecoderScope(exact);
             if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc1", &name), width, config.decoder_ffn_dim, .publish)) return count;
             if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc2", &name), config.decoder_ffn_dim, width, .publish)) return count + 1;
             count += 2;
@@ -1227,6 +1252,8 @@ pub const PreparedDecoderWeights = struct {
             error.MissingWeight, error.WeightNotFound => try fetcher.fetch("model.decoder.embed_tokens.weight"),
             else => return err,
         };
+        const exact = beginExactF16DecoderScope(cb);
+        defer endExactF16DecoderScope(exact);
         if (try prepareScheduleLinear(cb, .{ .w = head, .b = null }, width, config.vocab_size, .publish)) count += 1;
         return count;
     }

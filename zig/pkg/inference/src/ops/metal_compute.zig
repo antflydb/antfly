@@ -1883,6 +1883,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     require_f32_linears: bool = false,
     prefer_vendor_batched_f32: bool = false,
     prefer_lossless_f16_linears: bool = false,
+    /// Largest F32 weight, in elements, the lossless F16 preference scans.
+    lossless_f16_linear_limit: usize = default_lossless_f16_linear_limit,
     require_prepared_vision: bool = false,
     require_qwen_vision_resident: bool = false,
     embedding_stage_suspended: bool = false,
@@ -24343,6 +24345,31 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return cache.retirementDomainMatches(pin);
     }
 
+    const default_lossless_f16_linear_limit: usize = 8 * 1024 * 1024;
+
+    /// Slots prepared inside hold any F32 weight whose every value is an
+    /// exact F16 in F16, whatever its size, and keep the kernels they would
+    /// run with F32 storage. The caller owns the provider operation.
+    pub const ExactF16LinearScope = struct {
+        receiver: *MetalCompute,
+        previous_lossless: bool,
+        previous_limit: usize,
+
+        pub fn deinit(self: ExactF16LinearScope) void {
+            self.receiver.prefer_lossless_f16_linears = self.previous_lossless;
+            self.receiver.lossless_f16_linear_limit = self.previous_limit;
+        }
+    };
+
+    pub fn beginExactF16LinearScope(cb: *const ops.ComputeBackend) ?ExactF16LinearScope {
+        if (!acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const scope = ExactF16LinearScope{ .receiver = self, .previous_lossless = self.prefer_lossless_f16_linears, .previous_limit = self.lossless_f16_linear_limit };
+        self.prefer_lossless_f16_linears = true;
+        self.lossless_f16_linear_limit = std.math.maxInt(usize);
+        return scope;
+    }
+
     pub const DenseLinearScope = struct {
         receiver: *MetalCompute,
         previous_mps: bool,
@@ -39887,7 +39914,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const compact_weight = if (self.prefer_lossless_f16_linears and runtime_quantized_storage == null and
             !has_native_f16 and !has_native_bf16 and isBorrowedImmutableF32(weight_buf) and
             shape.len == 2 and shape[0] == request.out_dim and shape[1] == request.in_dim and
-            weight_buf.data.len <= 8 * 1024 * 1024)
+            weight_buf.data.len <= self.lossless_f16_linear_limit)
             compactExactF16(std.heap.c_allocator, weight_buf.data)
         else
             null;
@@ -56725,6 +56752,37 @@ test "Metal short-query cross attention uses tuned kernels with masked keys" {
         defer a.free(values);
         for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 3), value, 1e-5);
     }
+}
+
+test "Metal exact F16 linear scope lifts the size limit and restores the enclosing preference" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    try std.testing.expect(!compute.prefer_lossless_f16_linears);
+    const limit = compute.lossless_f16_linear_limit;
+    {
+        const outer = MetalCompute.beginDenseLinearScope(&cb, false) orelse return error.SkipZigTest;
+        defer outer.deinit();
+        {
+            const exact = MetalCompute.beginExactF16LinearScope(&cb) orelse return error.SkipZigTest;
+            defer exact.deinit();
+            try std.testing.expect(compute.prefer_lossless_f16_linears);
+            try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), compute.lossless_f16_linear_limit);
+        }
+        try std.testing.expect(!compute.prefer_lossless_f16_linears);
+        try std.testing.expectEqual(limit, compute.lossless_f16_linear_limit);
+    }
+    // A value F16 cannot hold keeps the whole weight F32.
+    const exact_values = [_]f32{ 0.5, -1.25, 65504, 0 };
+    const compact = MetalCompute.compactExactF16(a, &exact_values) orelse return error.TestUnexpectedResult;
+    defer a.free(compact);
+    for (exact_values, compact) |value, half| try std.testing.expectEqual(value, @as(f32, half));
+    try std.testing.expect(MetalCompute.compactExactF16(a, &.{ 0.5, 0.1 }) == null);
+    try std.testing.expect(MetalCompute.compactExactF16(a, &.{1.0e6}) == null);
 }
 
 test "Metal dense F32 cross attention runs the shared decode schedule for one and several queries" {
