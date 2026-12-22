@@ -38,9 +38,19 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
 /// its projector's prepared linear slots too: the tower's matrices are bound
 /// in place from the model-owned projector mapping and prepared once, instead
 /// of being copied and prepared again for each media request.
+///
+/// The slots live on the model's provider, which is destroyed with the
+/// model's weight store, and are charged to the model's load lease
+/// (`load_plan.withMetalProjectorSlotAdmission`) rather than to each request.
+/// The switch can therefore only turn them off: nothing funds them for a
+/// model whose load plan did not.
 pub fn metalProjectorProviderSlots(config: ?Config) bool {
-    const qualified = if (config) |model| model.resident_experts and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(model) else false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS", qualified);
+    const model = config orelse return false;
+    return model.resident_experts and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(model) and metalProjectorProviderSlotsAllowed();
+}
+
+pub fn metalProjectorProviderSlotsAllowed() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS", true);
 }
 
 /// Explicit values, including off/invalid values, override automatic policy.

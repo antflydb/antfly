@@ -7231,6 +7231,9 @@ pub fn projectorRunAdmissionAmounts(
 ) !runtime.tier.memory.AdmissionAmounts {
     const projector = session_factory.getSessionProjector(session);
     var amounts = try projectorRunAdmissionAmountsForOwnership(man, projector != null, backend, media);
+    // Provider-kept projector slots are funded by the model's load lease.
+    if (session.backend() == .metal and @import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlots(session_factory.getGptConfig(session)))
+        amounts.backend_weight_bytes = 0;
     if (projector) |shared| {
         amounts.host_scratch_bytes = std.math.add(usize, amounts.host_scratch_bytes, shared.request_host_scratch) catch return error.ResourceLimitExceeded;
     }
@@ -7284,6 +7287,13 @@ test "A4B GPU admission lease equals the configured memory envelope" {
     const metal_plan = a4bGpuModelLoadAdmission(config, 1234, .metal);
     try std.testing.expectEqual(@as(usize, @intCast(config.memory_budget_bytes)), metal_plan.resident.backendTotalBytes());
     try std.testing.expectEqual(metal_plan.resident, metal_plan.peak);
+    // Provider-kept projector slots add their bytes to the lease and the floor.
+    const with_slots = try load_plan.withMetalProjectorSlotAdmission(metal_plan, 4096);
+    try std.testing.expectEqual(metal_plan.resident.backendTotalBytes() + 4096, with_slots.resident.backendTotalBytes());
+    try std.testing.expectEqual(with_slots.resident, with_slots.peak);
+    try std.testing.expectEqual(metal_plan.limit_floor.backend_limit_bytes + 4096, with_slots.limit_floor.backend_limit_bytes);
+    try std.testing.expectEqual(metal_plan.limit_floor.combined_limit_bytes + 4096, with_slots.limit_floor.combined_limit_bytes);
+    try std.testing.expectEqual(metal_plan.limit_floor.kv_limit_bytes, with_slots.limit_floor.kv_limit_bytes);
     const cuda_plan = a4bGpuModelLoadAdmission(config, 1234, .cuda);
     try std.testing.expectEqual(cuda_plan.resident.backendTotalBytes(), cuda_plan.peak.backendTotalBytes());
     try std.testing.expectEqual(@as(usize, 1234), cuda_plan.peak.host_weight_bytes);

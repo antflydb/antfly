@@ -368,6 +368,21 @@ pub fn a4bGpuModelLoadAdmission(
     };
 }
 
+/// A resident Metal decoder keeps its projector's prepared linear slots on
+/// the model's provider for the model's lifetime. Their device copies are
+/// outside the decoder's own envelope, so the load lease and the serving
+/// floor grow by the projector's bytes; media requests then charge no device
+/// weights of their own (`model_manager.projectorRunAdmissionAmounts`).
+pub fn withMetalProjectorSlotAdmission(plan: ModelLoadAdmissionPlan, projector_bytes: usize) !ModelLoadAdmissionPlan {
+    var result = plan;
+    const slots = runtime.tier.memory.AdmissionAmounts{ .backend_weight_bytes = projector_bytes };
+    result.resident = try result.resident.merge(slots);
+    result.peak = try result.peak.merge(slots);
+    result.limit_floor.backend_limit_bytes = try std.math.add(usize, result.limit_floor.backend_limit_bytes, projector_bytes);
+    result.limit_floor.combined_limit_bytes = try std.math.add(usize, result.limit_floor.combined_limit_bytes, projector_bytes);
+    return result;
+}
+
 pub fn onnxModelLoadAdmission(
     weights: usize,
     backend_runtime: backends.BackendRuntime,
@@ -1113,7 +1128,11 @@ pub fn estimateBaseModelLoadAdmission(
                 a4b_request,
             );
         if (config) |resolved| {
-            return a4bGpuModelLoadAdmission(resolved, weights, backend_runtime.backend);
+            const plan = a4bGpuModelLoadAdmission(resolved, weights, backend_runtime.backend);
+            if (backend_runtime.backend != .metal or resolved.residency_mode != .resident or
+                !@import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlotsAllowed()) return plan;
+            const path = man.gguf_projector_path orelse return plan;
+            return withMetalProjectorSlotAdmission(plan, std.math.cast(usize, try c_file.fileSize(man.allocator, path)) orelse return error.ResourceLimitExceeded);
         }
     }
     const extra_backend_resident = if (backend_runtime.backend == .metal)

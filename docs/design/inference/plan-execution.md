@@ -1577,7 +1577,9 @@ the pipeline lane uses) and debug timing remain.
   under one source identity each, so the provider keeps their prepared
   linear slots between requests instead of copying 1.2 GB and preparing 190
   slots per image (`ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS=0`,
-  841 ms); the 1152- and 4304-wide projections take the 32x64 tensor-op
+  841 ms; each slot holds a device snapshot made on the first image
+  request, the model's load lease is charged the projector's bytes for
+  them and media requests charge no device weights); the 1152- and 4304-wide projections take the 32x64 tensor-op
   tile (`ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES=1`, 929 ms); the
   head-dimension-72 attention runs as `attention.sdpa_f32_tensor`, 16 query
   rows by 96 keys on three SIMD groups with `matmul2d` products over rows

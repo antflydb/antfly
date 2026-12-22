@@ -1566,6 +1566,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         native_dense_dtype: ?tensor_mod.DType = null,
         native_dense_bytes_owned: bool = false,
         native_dense_mmap_source_bytes: ?[]const u8 = null,
+        /// A prepared slot takes its own device snapshot of these bytes and
+        /// never wraps them in a no-copy buffer: the bytes need not be page
+        /// aligned, and the slot may outlive their mapping.
+        native_dense_snapshot: bool = false,
         /// Owned f32 peer for consumers that cannot use native dense bytes.
         /// Host aliases retain its data independently of the original bytes
         /// and lazy-weight pin. Never copied into aliases; freed by freeOp.
@@ -6191,8 +6195,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// A BF16 matrix read in place from a mapping its caller keeps open past
     /// the request, bound under a source identity that names the same bytes
     /// in every request. The prepared linear slot then stays on the shared
-    /// provider (it holds its own copy of the weight), so a later request
-    /// neither copies the matrix nor prepares the slot again.
+    /// provider, so a later request neither copies the matrix nor prepares
+    /// the slot again. The slot holds its own device snapshot: a tensor in a
+    /// mapped file starts at its element's alignment, not a page's, which a
+    /// no-copy Metal buffer does not allow, and the provider outlives the
+    /// mapping when the model is torn down.
     pub fn bindSourceBf16Matrix(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize, identity: u64) !CT {
         if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
         const elements = try std.math.mul(usize, rows, cols);
@@ -6204,6 +6211,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(handle);
         buf.native_dense_bytes = payload;
         buf.native_dense_dtype = .bf16;
+        buf.native_dense_snapshot = true;
         return markSessionProjectorSource(handle, identity);
     }
 
@@ -40002,7 +40010,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             weight_buf.native_dense_bytes
         else
             null;
-        const dense_bf16_no_copy_safe = dense_bf16_bytes != null and !weight_buf.native_dense_bytes_owned;
+        const dense_bf16_no_copy_safe = dense_bf16_bytes != null and !weight_buf.native_dense_bytes_owned and !weight_buf.native_dense_snapshot;
         if (getenvBool("ANTFLY_METAL_TRACE_DENSE_LINEAR_PREPARE") and runtime_quantized_storage == null) {
             std.debug.print(
                 "metal_dense_prepare_request: slot={d} in={d} out={d} has_native_bf16={} native_bytes={d} no_copy_safe={} compact_f16={}\n",
@@ -62941,18 +62949,34 @@ test "Metal source-bound BF16 matrices keep one provider linear slot across requ
     const width = 32;
     const rows = 2;
     // BF16 0.25 in every element: each output is 32 * 0.25 * 0.25.
-    // One element past the allocation's start: a mapped tensor is only
-    // guaranteed the alignment of its element.
-    const backing = try a.alloc(u16, width * width + 1);
-    defer a.free(backing);
-    const payload = backing[1..];
-    @memset(payload, 0x3E80);
+    // The payload is what a GGUF projector gives: a read-only shared file
+    // mapping, at an offset that is aligned for the element and nothing more.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const offset = 34;
+    const file_bytes = try a.alloc(u8, offset + width * width * @sizeOf(u16));
+    defer a.free(file_bytes);
+    @memset(file_bytes[0..offset], 0xA5);
+    for (0..width * width) |i| std.mem.writeInt(u16, file_bytes[offset + 2 * i ..][0..2], 0x3E80, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "matrix", .data = file_bytes });
+    const file = try tmp.dir.openFile(io, "matrix", .{});
+    defer file.close(io);
+    const mapping = try std.posix.mmap(null, file_bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    var mapped = true;
+    defer if (mapped) std.posix.munmap(mapping);
+    const payload: []const u8 = mapping[offset..];
+    // Constant data of the test binary is read-only too, and shares its
+    // pages with unrelated constants: a no-copy buffer over it left those
+    // pages unreadable.
+    const constant: [width * width]u16 = @splat(0x3E80);
+    const constant_identity = source_identity.next();
     const identity = source_identity.next();
     for (0..2) |_| {
         var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
         defer cb.deinitWithCleanup(.{ .outside_execution = true });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const weight = try MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(payload), width, width, identity);
+        const weight = try MetalCompute.bindSourceBf16Matrix(&cb, payload, width, width, identity);
         defer cb.free(weight);
         const input_data: [rows * width]f32 = @splat(0.25);
         const input = try auditDeviceTensor(compute, &cb, &input_data, &.{ rows, width });
@@ -62965,12 +62989,48 @@ test "Metal source-bound BF16 matrices keep one provider linear slot across requ
         for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 2.0), value, 0.001);
         try std.testing.expectEqual(@as(usize, 1), compute.provider_impl.projector_linear_slots.count());
         try std.testing.expectEqual(@as(usize, 0), compute.dynamic_linear_slots.count());
-        for (payload) |bits| try std.testing.expectEqual(@as(u16, 0x3E80), bits);
+        try std.testing.expectEqualSlices(u8, file_bytes, mapping);
+    }
+    {
+        var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer cb.deinitWithCleanup(.{ .outside_execution = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const weight = try MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(&constant), width, width, constant_identity);
+        defer cb.free(weight);
+        const input_data: [rows * width]f32 = @splat(0.5);
+        const input = try auditDeviceTensor(compute, &cb, &input_data, &.{ rows, width });
+        defer cb.free(input);
+        const projected = try cb.linearNoBias(input, weight, rows, width, width);
+        defer cb.free(projected);
+        const values = try cb.toFloat32(projected, a);
+        defer a.free(values);
+        for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 4.0), value, 0.001);
+        try std.testing.expectEqual(@as(usize, 2), compute.provider_impl.projector_linear_slots.count());
+        for (constant) |bits| try std.testing.expectEqual(@as(u16, 0x3E80), bits);
+    }
+    // The slot holds its own snapshot, so it serves a request after the
+    // mapping is gone, as it must between a projector store closing and its
+    // provider's teardown.
+    std.posix.munmap(mapping);
+    mapped = false;
+    {
+        var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer cb.deinitWithCleanup(.{ .outside_execution = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const slot = compute.provider_impl.projector_linear_slots.get(.{ .weight = identity, .bias = 0, .in_dim = width, .out_dim = width, .dense_mirror = false }) orelse return error.ExpectedProviderSlot;
+        const input_data: [rows * width]f32 = @splat(0.25);
+        const input = try auditDeviceTensor(compute, &cb, &input_data, &.{ rows, width });
+        defer cb.free(input);
+        const projected = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot.slot, .input = input, .in_dim = width, .out_dim = width })) orelse return error.ExpectedActualProjection;
+        defer cb.free(projected);
+        const values = try cb.toFloat32(projected, a);
+        defer a.free(values);
+        for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 2.0), value, 0.001);
     }
     try std.testing.expectError(error.InvalidTensorShape, blk: {
         var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
         defer cb.deinitWithCleanup(.{ .outside_execution = true });
-        break :blk MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(payload[0 .. width * width - 1]), width, width, identity);
+        break :blk MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(constant[0 .. constant.len - 1]), width, width, constant_identity);
     });
 }
 
