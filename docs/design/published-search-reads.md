@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1165 at `e07105fe58` returned 15,171 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1165 passed internal and public deadline gates. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1165 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1169 at `719511ab8a` returned 12,246 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1165 and 1169 passed internal and public deadline gates. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1169 retired 1,224 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -74,6 +74,57 @@ Main split acceptance requires a preserved document namespace, independent
 child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
+
+### December 22 physical admission and placement
+
+- [x] Main `221cc4dc31`, run 1166. The three QuePaxa placement tests
+  passed. Under a rollback-only metadata transaction, legacy log entries
+  still ignore mounted preparations. A changed voter roster and a stale
+  predecessor cannot replace an intent. An exact successor preserves one
+  active transition and advances the generation only once.
+- [ ] Keep mounted activation off. A versioned command, verification of
+  every voter's decoder and durable downgrade protection are required
+  before production can use the mounted CAS. This test does not qualify
+  automatic activation, split or handoff.
+- [x] Main `719511ab8a`, run 1167, `scripts/ci/zig-statement-ladder.sh isolation`.
+  For a physical interval, reject an already moved primary before each
+  authority attempt and check again after certification. An authenticated
+  quorum at 9 supersedes the physical cut at 8 even when apply is still
+  at 8. A prefix read still waits for completion at 9. Neither a progress
+  hint nor a successful early check is read authority.
+  All 119 components passed with no skips or leaks. Small passed in
+  20.16 s (225 correct reads, 55 forced) and medium in 40.36 s
+  (152 correct, 25 forced). All 9 and 35 decisions retired respectively.
+  No internal waits or statement failures were reported. The two parked
+  worker tests passed in 28.31 and 22.98 s, the continuous and paced
+  activation tests in 5.63 and 5.85 s and the cold restart in 15.34 s.
+  These results cover the avoidable wait. Run 1162's cause remains open.
+- [x] Run 1168 verified the SHA-256 of the 1167 executable,
+  `73c4dde81a66ecb2a333084406b6154ec3291a075bd18547c3d4a1305d698cb8`,
+  and continued with the three interrupted-coordinator cases. Prepare,
+  commit and seal recovered without client resubmission in 335.95,
+  22.68 and 23.65 s. The prepared case completed 61 checks before
+  abort and retirement. All three ended with no pending decisions.
+- [x] Run 1169 verified the same binary digest and completed the final
+  release workload in 1,893.71 s. Four readers checked 12,246 exact
+  histograms during 1,200 atomic replacements of the 120,000-row,
+  16-shard dataset. The measurement window lasted 1,702.319 s
+  (7.19 reads/s). Up to eight commits completed during a forced scan.
+  All 1,224 decisions retired. No mixed versions, incorrect buckets,
+  statement failures or internal waits were reported.
+  Combined RSS peaked at 1,450,304 KiB and allocated disk at 607,048 KiB.
+  After ten WAL size drops and the idle/resume check, RSS and disk
+  measured 498,656 and 582,588 KiB respectively.
+
+  | Run | Materialized p99 | Forced scan p99 | Overall read p99 | Batch p99 | Slowest batch |
+  |---|---:|---:|---:|---:|---:|
+  | 1165 | 1,324 ms | 5,020 ms | 3,793 ms | 7,019 ms | 10,083 ms |
+  | 1169 | 1,315 ms | 4,572 ms | 3,596 ms | 6,054 ms | 11,338 ms |
+
+  Run 1169 used 11,741 materialized reads and 505 forced scans.
+  One-minute host load reached 30.74 on 14 CPUs. Both runs qualify
+  correctness under pressure. Neither controls for external work.
+  Keep tail latency open until a quiet comparison isolates the cost.
 
 ### December 22 independent-window qualification
 
