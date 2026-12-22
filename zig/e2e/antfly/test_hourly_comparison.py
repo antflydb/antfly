@@ -166,6 +166,7 @@ def test_hourly_comparison(stateful_api):
     loads, rss, disk = [], [], []
     sample(0)
     batches = Counter()
+    stopped = None
     with ThreadPoolExecutor(4) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
         try:
@@ -173,7 +174,19 @@ def test_hourly_comparison(stateful_api):
             start = time.monotonic()
             for i in range(rounds):
                 before = time.monotonic_ns()
-                write(range(120 if i % 2 else 24), i + 1)
+                try:
+                    write(range(120 if i % 2 else 24), i + 1)
+                except (requests.RequestException, AssertionError) as exc:
+                    # A pending write may already be durable. Do not retry it
+                    # or overwrite its keys after an unknown confirmation.
+                    response = getattr(exc, "response", None)
+                    stopped = dict(
+                        batch=i + 1,
+                        error=type(exc).__name__,
+                        status=getattr(response, "status_code", None),
+                        elapsed_ms=(time.monotonic_ns() - before) // 1000000,
+                    )
+                    break
                 batches[(time.monotonic_ns() - before + 999999) // 1000000] += 1
                 if (i + 1) % 10 == 0:
                     sample(i + 1)
@@ -185,27 +198,32 @@ def test_hourly_comparison(stateful_api):
     for i, future in enumerate(futures):
         times, counts, routes = future.result()
         route_counts.append(routes)
-        assert times
         (scan if i == 3 else normal).update(times)
         outcomes.update(counts)
-    final = [
-        check_read(api.s.post(url, json=q, timeout=180), expected, active, bool(i))
-        for i, q in enumerate(queries)
-    ]
+    final = (
+        []
+        if stopped
+        else [
+            check_read(api.s.post(url, json=q, timeout=180), expected, active, bool(i))
+            for i, q in enumerate(queries)
+        ]
+    )
     report = dict(
         arm=arm,
         rows=rows,
         shards=shards,
-        batches=rounds,
+        batches=sum(batches.values()),
+        requested=rounds,
+        stopped=stopped,
         outcomes=outcomes,
         routes=route_counts,
         final=final,
         seconds=seconds,
         reads_s=sum(outcomes.values()) / seconds,
         correct_reads_s=outcomes["ok"] / seconds,
-        write_p99_ms=percentile_99_ms(batches),
-        normal_p99_ms=percentile_99_ms(normal),
-        scan_p99_ms=percentile_99_ms(scan),
+        write_p99_ms=percentile_99_ms(batches) if batches else None,
+        normal_p99_ms=percentile_99_ms(normal) if normal else None,
+        scan_p99_ms=percentile_99_ms(scan) if scan else None,
         load1=loads,
         peak_rss_kib=max(rss),
         peak_disk_kib=max(disk),
@@ -213,4 +231,5 @@ def test_hourly_comparison(stateful_api):
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
+    assert stopped is None and all(route_counts), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
