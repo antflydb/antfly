@@ -402,7 +402,9 @@ library and add `--include-recovery` to the same command. This also runs
 recovery after a cold restart, grouped sources, foreign keys, row policies,
 credential-filtered document projections after revocation and restart,
 schema publication with a lost reply or coordinator crash, SQL extension
-loading, SQL population and lock recovery, catalog lifecycle, temporary
+loading, SQL population and lock recovery, collation rename, security
+labels, role grants and revocation, publication capture, schema evolution,
+guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
 rolling restarts and tenant isolation. The changefeed cases check expiry
 after losing the catalog worker and distinguish a delayed quota report

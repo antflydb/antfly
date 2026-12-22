@@ -1133,6 +1133,28 @@ catalog path. Both survivors must return the original receipt for each
 operation after the source is gone.
 [Catalog receipt recovery](../../bench/consensus/README.md#metadata-catalog-replies-after-writer-loss)
 
+### Public catalog admission
+
+The [QuePaxa catalog adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
+checks the operation at the point where it enters the shared catalog.
+Compare these paths when a new SQL or REST action is added.
+
+| Entry point | Public operations and admission |
+| --- | --- |
+| [Resource HTTP](../../pkg/antfly/src/api/system_catalog_http.zig) and [table creation](../../pkg/antfly/src/api/httpx_handler.zig) | Ordinary mutations cover tables, databases, namespaces, tablespaces, graphs and query sources. Tablespace assignment and clearing have routes for tables, namespaces and databases. Graph definition changes require decoder activation. |
+| [Ordinary SQL](../../pkg/antfly/src/api/sql/catalog/ordinary_catalog.zig) | Database and schema comments use ordinary mutations. Table and column descriptions use relation commands. Views and security labels carry their typed payloads. Collation create, rename and drop go through preparation and durable admission. |
+| [SQL lifecycle](../../pkg/antfly/src/api/sql/catalog/catalog.zig) | Coordinated database retirement owns SQL DROP DATABASE. The ordinary REST restricted drop has a separate content and owner check. |
+| [Replication DDL](../../pkg/antfly/src/api/sql/catalog/replication_ddl.zig) | Publication DDL carries its own envelope. Subscription create, alter and drop use prepared commands. |
+
+The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
+cold recovery for these SQL payloads. Connected subscriptions require
+a dedicated PostgreSQL logical publisher. Both engines passed initial
+copy, WAL replay, credential issuer loss, disable across cold restarts,
+re-enable and slot removal against PostgreSQL 18. These external cases
+run separately from the self-contained recovery matrix.
+
+### Rolling recovery
+
 The shared rolling restart test runs the full metadata and data stack on
 each engine. It requires a document commit, SQL DDL commit, and strong read
 while each voter is offline, then verifies acknowledged state and exact

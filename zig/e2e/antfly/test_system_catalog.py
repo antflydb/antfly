@@ -2220,7 +2220,18 @@ def test_distributed_connected_subscription_recovers_with_credential_issuer(
     _exercise_connected_subscription(three_by_three_backup_cluster, pg_cdc_source)
 
 
-def _exercise_connected_subscription(cluster, pg_cdc_source):
+@_replication_backends(metadata_auth_enabled=False, shared_document_artifacts=True)
+@pytest.mark.postgres_integration
+def test_distributed_disabled_subscription_survives_cold_majorities(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    _exercise_connected_subscription(
+        three_by_three_backup_cluster, pg_cdc_source, pause=True
+    )
+
+
+def _exercise_connected_subscription(cluster, pg_cdc_source, *, pause=False):
     from test_cdc import _pg_dsn, _psql_scalar_best_effort, _run_psql
 
     cluster._enroll_store_roots()
@@ -2277,10 +2288,29 @@ def _exercise_connected_subscription(cluster, pg_cdc_source):
         )
         expect_rows(writer, [["streamed"], ["second"]])
 
+        if pause:
+            ddl(writer, f"ALTER SUBSCRIPTION {subscription} DISABLE")
+            assert wait_until(
+                lambda: (
+                    _psql_scalar_best_effort(
+                        "SELECT active FROM pg_replication_slots "
+                        f"WHERE slot_name = '{subscription}'"
+                    )
+                    == "f"
+                ),
+                timeout_s=30,
+            ), cluster.debug_logs()
+
         cluster.restart_cold_majority(metadata=True, voters=(1, 2))
         cluster.restart_cold_majority(metadata=False, voters=(1, 2))
         survivor = cluster.data_api_urls[1]
         _run_psql(f"DELETE FROM {table} WHERE id = 'user-2'")
+        if pause:
+            expect_rows(survivor, [["streamed"], ["second"]])
+            assert not wait_until(
+                lambda: rows_match(survivor, [["streamed"]]), timeout_s=5
+            ), "disabled subscription applied WAL after restart"
+            ddl(survivor, f"ALTER SUBSCRIPTION {subscription} ENABLE")
         if cluster.auth_enabled:
             expect_rows(survivor, [["streamed"], ["second"]])
             assert not wait_until(
