@@ -1574,6 +1574,60 @@ wider-tile description beside `prefill_sg8`, as `paged_causal_prefill_f16`
 was on CUDA. Prefill runs in chunks of about 1,800 rows whatever
 `--prefill-chunk-size` asks for.
 
+Measured again on 2026-12-21 (M4 Max, prompts of 2,990 Gemma tokens and
+3,616 Qwen3 tokens, greedy, same token ids before and after on long and
+short prompts):
+
+| Model | Prefill before | After | llama.cpp |
+| --- | --- | --- | --- |
+| Qwen3-0.6B Q4_K_M | 1,147–1,180 ms | 629–630 ms | 534 ms |
+| Gemma 4 E2B | 551–557 ms | 445–450 ms | 415 ms |
+| Gemma 4 E4B | 1,721–1,748 ms | 1,472–1,488 ms | 1,430 ms |
+| Gemma 4 A4B | 4,280–4,299 ms | 3,665–3,999 ms | 2,269–2,312 ms |
+
+A4B wall time moved with memory pressure from other work on the host;
+its prefill GPU time went from 3,990 to 3,255 ms. These are one-shot
+`generate` runs, which pay the one-time weight preparation; the llama.cpp column is `llama-bench` prompt processing.
+Through both servers' chat endpoints with one output token, the E2B
+prompt takes 385 ms against 436 for `llama-server` and the E4B prompt
+1,285 against 1,467; at 15, 53, 191 and 805 prompt tokens both models
+are level with it or ahead, as is decode (E2B 135 tok/s against 128, E4B
+79.5 against 80.0).
+
+- A prefill that runs alone asks the LM head for the last row only
+  (`ANTFLY_METAL_PREFILL_LAST_ROW_HEAD=0` restores every row), and paged
+  slot attention with several query rows joins the active frame instead
+  of submitting per layer. Qwen3: 1,147 to 819 ms.
+- The SIMD-group prefill attention kernels (`prefill_sg8` and the
+  split-head-dim one) take their K/V row strides as function constants,
+  load four tiles ahead of the multiply-accumulates and unroll the tile
+  loops; the accumulation order is unchanged. A pipeline is specialized
+  per stride pair, four per runtime, and
+  `ANTFLY_METAL_DISABLE_PREFILL_SG8_STRIDE_CONSTANTS=1` keeps the kernel
+  that reads its parameters. Unrolling without constant strides gains
+  nothing (834 ms against 819 on Qwen3); with them the kernel reaches
+  8.5–8.8 TFLOPS at head_dim 128 against 4.1, where llama.cpp's flash
+  attention op measures 8.8–9.0.
+- The ordered row RMS kernels (`metalSerialRms`, `packedRowRms`) stage a
+  row's values across the 32 lanes of a SIMD group and replay them in
+  index order with `simd_shuffle`, which keeps the serial sum bit for bit:
+  0.286 to 0.051 ms for 2,048 rows of 1,536
+  (`ANTFLY_METAL_DISABLE_STAGED_ROW_RMS=1`). On A4B the packed kernel's
+  612 calls cost 391 ms before and 56 after.
+- The F32 to F16 pack ahead of the tiled projection converts four values
+  per thread.
+
+A4B after these, by kernel (GPU 3,353 ms with a command encoder per
+kernel): the scalar Q4_0 K/V pair `antfly_q4_0_pair_linear` 807 ms in 72
+calls, `antfly_q4_0_linear_mm_sg_aligned` 548, the routed and grouped
+expert projections 546 and 271, split-head-dim attention 222, 570 not
+attributed to a kernel. Sending the K/V pair of a resident chunk through
+`q4_0_f32_dense_pair_32x64`, as the long-prefill lane does for 896- and
+166-row chunks, gives 2,745 ms (GPU 2,310) and is not adopted: it rounds
+the activations to F16, and the greedy ids change on the 2,990-token
+prompt (to the ids `--mode eager` and llama.cpp give) and on a 340-token
+one (to ids neither gives).
+
 On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
 legacy replay, eager), and the time was on the device: with a stream
 synchronize after every launch, 7 ms of it sat in the 70 one-row Q4_K
