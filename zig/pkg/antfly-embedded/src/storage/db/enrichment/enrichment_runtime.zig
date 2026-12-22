@@ -21911,6 +21911,53 @@ fn embeddingReprocessGenerationWithAllocator(runtime: *EnrichmentRuntime, alloc:
     return if (raw) |bytes| try intent.generation(bytes) else 0;
 }
 
+// A missing consumer receipt cannot authorize navigation repair. Validate
+// the saved descriptors and summary without rebuilding or pruning any blocks.
+fn receiptNavigationMatches(
+    runtime: *EnrichmentRuntime,
+    doc: []const u8,
+    artifact: []const u8,
+    manifest_key: []const u8,
+    state: []const u8,
+    fingerprint: []const u8,
+    generation: u64,
+    unit_count: u32,
+) !bool {
+    const State = struct {
+        kind: []const u8,
+        fingerprint: []const u8,
+        children_pending: bool = false,
+        chunk_unit_fingerprint_version: std.json.Value,
+        unit_keys: []const []const u8,
+        unit_descriptors: []const DocumentExtractionUnitDescriptor,
+        navigation_digest: []const u8,
+        navigation_block_count: u32,
+        navigation_block_size: u32,
+    };
+    const alloc = runtime.alloc;
+    var parsed = std.json.parseFromSlice(State, alloc, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const saved = parsed.value;
+    if (!std.mem.eql(u8, saved.kind, "document_extraction_state_v1") or saved.children_pending or
+        !std.mem.eql(u8, saved.fingerprint, fingerprint) or !document_unit_fingerprint.stateVersionIsCurrent(saved.chunk_unit_fingerprint_version) or
+        saved.unit_keys.len != unit_count or saved.unit_descriptors.len != unit_count or saved.navigation_block_size != hierarchy_navigation.block_size) return false;
+    for (saved.unit_keys, saved.unit_descriptors) |key, unit| {
+        if (unit.fingerprint.len == 0 or !std.mem.eql(u8, key, unit.key) or
+            !std.mem.startsWith(u8, key, manifest_key) or !internal_keys.isDocumentUnitArtifactRecordKey(key)) return false;
+    }
+    const digest = try hierarchy_navigation.artifactDigestAlloc(alloc, saved.unit_descriptors);
+    defer alloc.free(digest);
+    if (!std.mem.eql(u8, saved.navigation_digest, digest)) return false;
+    const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, doc, artifact);
+    defer alloc.free(summary_key);
+    const summary = try storeGetOptionalAllocWithRetry(runtime, summary_key) orelse return false;
+    defer alloc.free(summary);
+    return hierarchy_navigation.summaryMatches(alloc, summary, generation, digest, saved.navigation_block_count, unit_count);
+}
+
 fn skipRuntimeDocumentExtractionByFingerprint(
     runtime: *EnrichmentRuntime,
     doc_key: []const u8,
@@ -21996,20 +22043,27 @@ fn processDocumentExtractionAsset(
     // unchanged document cannot strand private rows forever.
     try clearRuntimeDocumentUnitSpoolAttempts(runtime, request.doc_key, artifact_name);
 
-    const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(runtime.alloc, source_url, config_json, config);
-    defer if (metadata_fingerprint) |fingerprint| runtime.alloc.free(fingerprint);
     // Missing consumer receipts do not authorize replacing a publication.
     // Require the immutable source/recipe, manifest and sidecar to agree
     // before reusing it. A missing output or an explicit job can still run.
     const receipt_only = !force_reprocess and (existing_manifest != null or existing_state != null) and
         receiptRequested(runtime, artifact_name);
-    if (receipt_only and !try @import("document_extraction_completion.zig").matchesReceipt(
-        runtime.alloc,
-        existing_manifest orelse return error.ExtractionReprocessRequired,
-        request.doc_key,
-        artifact_name,
-        metadata_fingerprint orelse return error.ExtractionReprocessRequired,
-    )) return error.ExtractionReprocessRequired;
+    const metadata_fingerprint = document_extraction_mod.metadataFingerprintAlloc(runtime.alloc, source_url, config_json, config) catch |err| {
+        if (receipt_only and err == error.InvalidChecksumDigest) return error.ExtractionReprocessRequired;
+        return err;
+    };
+    defer if (metadata_fingerprint) |fingerprint| runtime.alloc.free(fingerprint);
+    if (receipt_only) {
+        const fingerprint = metadata_fingerprint orelse return error.ExtractionReprocessRequired;
+        const manifest = existing_manifest orelse return error.ExtractionReprocessRequired;
+        const state = existing_state orelse return error.ExtractionReprocessRequired;
+        const units = try extraction_completion.receiptUnitCount(runtime.alloc, manifest, request.doc_key, artifact_name, fingerprint) orelse
+            return error.ExtractionReprocessRequired;
+        if (!try receiptNavigationMatches(runtime, request.doc_key, artifact_name, manifest_key, state, fingerprint, from_generation, units))
+            return error.ExtractionReprocessRequired;
+        runtime.skip_by_hash_count += 1;
+        return;
+    }
     // Checksum opt-in must establish verified provenance once. Never accept
     // legacy metadata-only evidence as a digest-verified extraction.
     if (metadata_fingerprint) |fingerprint| {
@@ -22024,8 +22078,6 @@ fn processDocumentExtractionAsset(
             request.execution_json,
         )) return;
     }
-
-    if (receipt_only) return error.ExtractionReprocessRequired;
 
     var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
     defer freeDocumentArtifactChildRanges(runtime.alloc, previous_child_ranges);

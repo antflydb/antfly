@@ -93,21 +93,39 @@ pub fn indexMetadataMatches(
     if (expected_generation == 0) return false;
     var state = std.json.parseFromSlice(std.json.Value, alloc, state_raw, .{}) catch return false;
     defer state.deinit();
-    var summary = std.json.parseFromSlice(std.json.Value, alloc, summary_raw, .{}) catch return false;
-    defer summary.deinit();
-    if (state.value != .object or summary.value != .object) return false;
+    if (state.value != .object) return false;
     const state_digest = state.value.object.get("navigation_digest") orelse return false;
     const state_blocks = state.value.object.get("navigation_block_count") orelse return false;
     const state_block_size = state.value.object.get("navigation_block_size") orelse return false;
+    if (state_digest != .string or state_blocks != .integer or state_block_size != .integer or state_block_size.integer != block_size) return false;
+    const blocks = std.math.cast(u32, state_blocks.integer) orelse return false;
+    return summaryMatches(alloc, summary_raw, expected_generation, state_digest.string, blocks, null);
+}
+
+/// Receipt recovery can also check the exact unit count from the manifest.
+/// Block counts alone cannot distinguish different lengths in the last block.
+pub fn summaryMatches(
+    alloc: std.mem.Allocator,
+    summary_raw: []const u8,
+    expected_generation: u64,
+    expected_digest: []const u8,
+    expected_blocks: u32,
+    expected_units: ?u32,
+) !bool {
+    if (!digestIsValid(expected_digest)) return false;
+    var summary = std.json.parseFromSlice(std.json.Value, alloc, summary_raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer summary.deinit();
+    if (summary.value != .object) return false;
     const kind = summary.value.object.get("kind") orelse return false;
     const generation = summary.value.object.get("generation") orelse return false;
     const digest = summary.value.object.get("digest") orelse return false;
     const unit_count = summary.value.object.get("unit_count") orelse return false;
     const blocks = summary.value.object.get("block_count") orelse return false;
     const summary_block_size = summary.value.object.get("block_size") orelse return false;
-    if (state_digest != .string or !digestIsValid(state_digest.string) or
-        state_blocks != .integer or state_block_size != .integer or
-        kind != .string or !std.mem.eql(u8, kind.string, "document_unit_navigation_summary_v1") or
+    if (kind != .string or !std.mem.eql(u8, kind.string, "document_unit_navigation_summary_v1") or
         generation != .integer or generation.integer <= 0 or
         digest != .string or unit_count != .integer or blocks != .integer or summary_block_size != .integer)
     {
@@ -117,9 +135,8 @@ pub fn indexMetadataMatches(
     const block_count = std.math.cast(u32, blocks.integer) orelse return false;
     const summary_generation = std.math.cast(u64, generation.integer) orelse return false;
     return summary_generation == expected_generation and
-        std.mem.eql(u8, state_digest.string, digest.string) and
-        state_blocks.integer == blocks.integer and
-        state_block_size.integer == summary_block_size.integer and
+        std.mem.eql(u8, expected_digest, digest.string) and
+        expected_blocks == block_count and (expected_units == null or expected_units.? == count) and
         summary_block_size.integer == block_size and
         block_count == blockCount(count);
 }

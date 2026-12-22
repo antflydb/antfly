@@ -120512,13 +120512,16 @@ test "producer readiness local receipt migration protects unverified extraction 
         .field = "url",
         .content_type = "application/json",
         .producer_json =
-        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        \\{"type":"document_extraction","config":{"checksum_algorithm":"sha256","source":{"version_field":"version","content_type_field":"mime","checksum_field":"checksum"}}}
         ,
     });
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     try db.addIndex(.{ .name = "healthy", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     const row = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
-    try db.batch(.{ .writes = &.{ .{ .key = "verified", .value = row }, .{ .key = "legacy", .value = row }, .{ .key = "absent", .value = row }, .{ .key = "empty", .value = row }, .{ .key = "malformed", .value = row } }, .sync_level = .full_index });
+    const docs = [_][]const u8{ "verified", "legacy", "absent", "empty", "malformed", "sidecar", "count", "summary", "checksum" };
+    var writes: [docs.len]types.BatchWrite = undefined;
+    for (docs, &writes) |doc, *write| write.* = .{ .key = doc, .value = row };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
     try db.runUntilIdle();
     const readiness = @import("artifact_producer_readiness.zig");
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();
@@ -120528,7 +120531,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     const generation = db.core.index_manager.coverageGenerationForIndex("text").?;
     const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
     defer alloc.free(count);
-    for ([_][]const u8{ "verified", "legacy", "absent", "empty", "malformed" }) |key| {
+    for (docs) |key| {
         const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, key);
         defer alloc.free(marker);
         const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
@@ -120548,7 +120551,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     try db.core.store.put(key, old);
     // Simulate restored rows whose source is no longer available, without
     // adding an ordinary mutation wake that would authorize deletion.
-    for ([_][]const u8{ "absent", "empty" }, [_][]const u8{ "{}", "{\"url\":\"\"}" }) |doc, raw| {
+    for ([_][]const u8{ "absent", "empty", "checksum" }, [_][]const u8{ "{}", "{\"url\":\"\"}", "{\"url\":\"data:text/plain,silver%20submarine\",\"checksum\":\"invalid\"}" }) |doc, raw| {
         const primary = try internal_keys.documentKeyAlloc(alloc, doc);
         defer alloc.free(primary);
         try db.core.store.put(primary, raw);
@@ -120556,6 +120559,38 @@ test "producer readiness local receipt migration protects unverified extraction 
     const broken = try internal_keys.artifactNamedPrefixAlloc(alloc, "malformed", "asset", "units");
     defer alloc.free(broken);
     try db.core.store.put(broken, "{");
+    // A matching source fingerprint is insufficient when the sidecar lost
+    // its units. Normal navigation repair would replace the published
+    // summary with an empty one and delete its block.
+    const state_key = try assetStateKeyAlloc(alloc, "sidecar", "units");
+    defer alloc.free(state_key);
+    const state = try db.core.store.get(alloc, state_key);
+    defer alloc.free(state);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
+    defer parsed.deinit();
+    for ([_][]const u8{ "unit_keys", "unit_descriptors", "navigation_digest" }) |field|
+        try std.testing.expect(parsed.value.object.orderedRemove(field));
+    const damaged = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+    defer alloc.free(damaged);
+    try db.core.store.put(state_key, damaged);
+    const block_key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, "sidecar", "units", 0);
+    defer alloc.free(block_key);
+    const block = try db.core.store.get(alloc, block_key);
+    defer alloc.free(block);
+    // Reject either inconsistent count, even when both lengths fit in
+    // the same navigation block.
+    const count_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "count", "asset", "units");
+    defer alloc.free(count_key);
+    const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, "summary", "units");
+    defer alloc.free(summary_key);
+    for ([_][]const u8{ count_key, summary_key }) |bad_key| {
+        const mismatched = try db.core.store.get(alloc, bad_key);
+        defer alloc.free(mismatched);
+        const unit_count = "\"unit_count\":1";
+        const offset = std.mem.indexOf(u8, mismatched, unit_count) orelse return error.MissingUnitCount;
+        mismatched[offset + unit_count.len - 1] = '2';
+        try db.core.store.put(bad_key, mismatched);
+    }
     try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(alloc));
     const id = (try db.indexRepairIdForIndex(alloc, "text")).?;
     _ = try db.advanceIndexRepairIntent(alloc, id, .{});
@@ -120565,11 +120600,17 @@ test "producer readiness local receipt migration protects unverified extraction 
     const after = try db.core.store.get(alloc, key);
     defer alloc.free(after);
     try std.testing.expectEqualStrings(old, after);
+    const retained_state = try db.core.store.get(alloc, state_key);
+    defer alloc.free(retained_state);
+    try std.testing.expectEqualStrings(damaged, retained_state);
+    const retained_block = try db.core.store.get(alloc, block_key);
+    defer alloc.free(retained_block);
+    try std.testing.expectEqualStrings(block, retained_block);
     var issues = try db.listIndexEnrichmentFailures(alloc, "text");
     defer issues.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 4), issues.issues.len);
+    try std.testing.expectEqual(docs.len - 1, issues.issues.len);
     for (issues.issues) |issue| try std.testing.expectEqualStrings("ExtractionReprocessRequired", issue.generation_error);
-    for ([_][]const u8{ "absent", "empty", "malformed" }) |doc| {
+    for ([_][]const u8{ "absent", "empty", "malformed", "checksum" }) |doc| {
         const manifest = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", "units");
         defer alloc.free(manifest);
         const retained = try db.core.store.get(alloc, manifest);
@@ -120585,7 +120626,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     try std.testing.expect(held.intent.candidate_relative_path == null and held.intent.phase == .detected);
     var search = try db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = .member, .limit = 10 });
     defer search.deinit();
-    try std.testing.expectEqual(@as(usize, 5), search.hits.len);
+    try std.testing.expectEqual(docs.len, search.hits.len);
     const produced = try db.core.store.get(alloc, count);
     defer alloc.free(produced);
     try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, produced[0..8], .little));

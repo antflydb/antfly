@@ -95,12 +95,13 @@ current per-source completion records. Startup checks bounded pages of primary
 keys. It skips live rows with current receipts for the index generation, recipe
 and primary revision. Each remaining journal entry combines the missing producers
 and their prerequisites for a document. An ordinary write still runs the
-normal plan. Previously queued journal
-entries without this information retain their original behavior.
+normal plan. Previously queued journal entries without this information
+retain their original behavior.
 
 When a document extraction already exists, receipt recovery checks the source
-and recipe fingerprint, publication identity, saved state and navigation before
-acknowledging it. If it cannot prove reuse locally, it preserves the output and
+and recipe fingerprint, publication identity, saved unit descriptors and
+navigation summary. It leaves the navigation blocks and saved state intact.
+If it cannot prove reuse locally, it preserves the output and
 records `ExtractionReprocessRequired` in the repair inventory. Compare the
 source and the published text before requesting an explicit reprocess. A
 missing output can still require inference. Strict drains report unresolved

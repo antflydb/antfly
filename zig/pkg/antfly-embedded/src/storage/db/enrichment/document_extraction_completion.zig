@@ -350,13 +350,14 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
 // these exact bytes. A stable locator or metadata fingerprint is insufficient.
 /// A receipt-only scan must bind the publication itself, in addition to
 /// checking the sidecar state and the navigation index.
-pub fn matchesReceipt(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, fingerprint: []const u8) !bool {
+pub fn receiptUnitCount(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, fingerprint: []const u8) !?u32 {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
     const h = parsed.value;
-    return h.state() == .complete and h.generation > 0 and
-        std.mem.eql(u8, h._parent_doc_key, doc) and std.mem.eql(u8, h._artifact_name, artifact) and
-        fingerprint.len != 0 and std.mem.eql(u8, h.source_fingerprint, fingerprint);
+    if (h.state() != .complete or h.generation == 0 or
+        !std.mem.eql(u8, h._parent_doc_key, doc) or !std.mem.eql(u8, h._artifact_name, artifact) or
+        fingerprint.len == 0 or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
+    return std.math.cast(u32, h.unit_count);
 }
 
 pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, url: []const u8, fingerprint: []const u8, digest: *const [64]u8) !bool {
