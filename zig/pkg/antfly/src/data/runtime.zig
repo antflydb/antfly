@@ -12652,7 +12652,7 @@ pub const DataServer = struct {
         // The production control ticker schedules only. This explicit seam is
         // also used by deterministic workloads that require the result before
         // advancing their next operation; let their borrowed I/O run the worker.
-        if (self.store_report_worker_future) |*future| future.await(self.store_report_worker_lease.?.io());
+        self.awaitStoreReportWorker();
         const failure = self.store_report_failure.swap(0, .acq_rel);
         if (failure != 0) try self.handleStoreStatusReportError(@errorFromInt(failure));
     }
@@ -30739,6 +30739,19 @@ pub const DataServer = struct {
         self.store_report_worker_future = try io.concurrent(storeReportWorkerMain, .{self});
     }
 
+    /// Join the current worker under the same lock that replaces it. The
+    /// control ticker can start the next worker from another thread, and that
+    /// path awaits and replaces this future too. An unlocked join could await
+    /// the same future twice, freeing it while the replacement is queued.
+    fn awaitStoreReportWorker(self: *DataServer) void {
+        lockAtomic(&self.store_report_worker_mutex);
+        defer self.store_report_worker_mutex.unlock();
+        if (self.store_report_worker_future) |*future| {
+            future.await(self.store_report_worker_lease.?.io());
+            self.store_report_worker_future = null;
+        }
+    }
+
     fn stopStoreReportWorker(self: *DataServer) void {
         lockAtomic(&self.store_report_worker_mutex);
         defer self.store_report_worker_mutex.unlock();
@@ -47661,7 +47674,7 @@ fn consumerTests() type {
             _ = server.local_group_status_generation.fetchAdd(1, .acq_rel);
             server.markStoreStatusDirtyImmediate();
             fake.release.store(true, .release);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expectError(error.StaleLocalGroupStatusGeneration, server.reportStoreStatus());
             try std.testing.expectEqual(@as(usize, 0), fake.writes.load(.acquire));
             try std.testing.expect(server.store_report_collection == null);
@@ -47676,14 +47689,14 @@ fn consumerTests() type {
             const kind = chooseStoreStatusReportKind(store_status_report_interval_ticks, false, 42, false, false, true);
             try std.testing.expectEqual(StoreStatusReportKind.heartbeat, kind);
             try Fake.dispatch(&server, kind);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expectEqual(observations, fake.observations.load(.acquire));
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
             // A rejected retained base is handled by the worker and consumed
             // by the exact dispatch/error path used by the control loop.
             fake.reject_next.store(true, .release);
             try Fake.dispatch(&server, .heartbeat);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expect(server.store_report_publisher.cursor == null);
             try std.testing.expectEqual(@intFromError(error.StoreReportRepairRequired), server.store_report_failure.load(.acquire));
             try server.reportStoreStatusForControl(.full);
@@ -47707,7 +47720,7 @@ fn consumerTests() type {
             // never publication of the cached generation or a fatal control error.
             server.invalidateLocalGroupStatusCache();
             try Fake.dispatch(&server, .heartbeat);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try server.reportStoreStatusForControl(.full);
             server.store_report_update_retry_at_ms = 0;
             try Fake.fullRound(&server);
