@@ -514,7 +514,11 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             try tx.put(a, fence, route);
         } else try tx.put(a, fence, Handoff{ .target = x.table.id });
     }
-    const finish_job = if (req.attempt) |attempt| caught_up and !attempt.continuous() and (!grouped or req.op != .cutover or handoff) else false;
+    // A final event can catch up this member without transferring the
+    // group. Keep CUTOVER in replay until a quiet step can check all
+    // members and commit the handoff. SYNC still reports its local head.
+    const step_complete = caught_up and (!grouped or req.op != .cutover or handoff);
+    const finish_job = if (req.attempt) |attempt| step_complete and !attempt.continuous() else false;
     if (finish_job or handoff or prior == null or !std.meta.eql(previous, pos)) {
         phase.* = "admit";
         if (managed != null and budget != null) try controller.charge(x, dest, &tx, fence, data, caught_up);
@@ -535,6 +539,6 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     } else if (req.attempt) |attempt| {
         try acknowledgeIdle(job_access, dest, attempt, cuts, adapter, &tx);
     }
-    const status: S = if (handoff) "cutover" else if (caught_up) "caught_up" else if (pos.copied) "replaying" else "copying";
+    const status: S = if (handoff) "cutover" else if (step_complete) "caught_up" else if (pos.copied) "replaying" else "copying";
     return progress(a, status, pos.sequence, origin.state.sequence, n);
 }

@@ -344,9 +344,11 @@ old route by writing its cached checkpoint.
   eight root IDs, destination IDs and source names, mode, worker and
   generation on all members. With external workers, stage each member
   with `SYNC TENANT REPLICA`. Managed workers stage their own copies.
-  A cutover that replays a final write can return `caught_up`. The Go SDK
-  requests a quiet confirmation step and reports an error if the server
-  again returns `caught_up` without transferring ownership.
+  Sync reports `caught_up` when a member reaches its local head. A grouped
+  cutover stays in `replaying` while it applies new events, even if each
+  step reaches the current head. It needs a quiet step to verify all
+  members and return `cutover`. The Go SDK also allows one confirmation
+  after `caught_up` for compatibility with earlier servers.
   The publishing worker resolves every relation again and checks
   permissions and checkpoints in the same direction. Publish all owner
   records and invalidate the positions in one control transaction. A

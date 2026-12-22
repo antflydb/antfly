@@ -225,8 +225,8 @@ func TestTenantDelivery(t *testing.T) {
 	}
 }
 
-// TestTenantNativeGroupHandoff starts after a staged group receives a
-// final write. Replay that write, then confirm the atomic owner change.
+// TestTenantNativeGroupHandoff starts one event behind. Race the quiet
+// confirmation with another committed write on the initiating member.
 func TestTenantNativeGroupHandoff(t *testing.T) {
 	args := flag.Args()
 	if len(args) != 2 || args[0] != "tenant-group-handoff" {
@@ -239,9 +239,32 @@ func TestTenantNativeGroupHandoff(t *testing.T) {
 	c := tenantFixtureClient(t, args[1], "tenant-worker", password)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	writer := tenantFixtureClient(t, args[1], "tenant-worker", password)
+	calls := 0
+	c.client.RequestEditors = append(c.client.RequestEditors, func(ctx context.Context, _ *http.Request) error {
+		calls++
+		if calls != 2 {
+			return nil
+		}
+		result, err := writer.ExecuteSQL(ctx, SQLRequest{
+			Statement:  "UPDATE tenant_docs SET label='concurrent' WHERE _id=$1",
+			Parameters: []json.RawMessage{json.RawMessage(`"t/dDA/YQ"`)},
+		})
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("missing concurrent group write")
+		}
+		return nil
+	})
 	progress, err := c.CutoverTenantReplica(ctx, "tenant_docs", "tenant_copy")
-	if err != nil || progress.Status != "cutover" || progress.RowsAffected != 0 {
-		t.Fatal(progress, err)
+	if err != nil || progress.Status != "cutover" || progress.RowsAffected != 0 || calls != 3 {
+		t.Fatal(progress, err, calls)
+	}
+	rows, err := writer.ExecuteSQL(ctx, SQLRequest{Statement: "SELECT label FROM tenant_copy"})
+	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || string(rows.Rows[0][0]) != `"concurrent"` {
+		t.Fatal("lost concurrent group write", rows, err)
 	}
 }
 
