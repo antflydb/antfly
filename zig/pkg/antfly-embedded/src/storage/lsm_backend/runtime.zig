@@ -466,7 +466,7 @@ fn writePublicationAttempts(backend: anytype) u64 {
     return if (@hasField(@TypeOf(backend.*), "write_publication_attempts")) backend.write_publication_attempts else 0;
 }
 
-fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
+pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
     if (incoming.entryCount() == 0) return;
     if (comptime @TypeOf(backend.mutable) == ActiveMemTable) {
         var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
@@ -5035,17 +5035,13 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             if ((self.backend.mutable.entryCount() != 0 or self.backend.activeImmutableMemtableCount() != 0) and
                 @hasDecl(BackendType, "shouldDrainMutableBeforeDirectBulkIngest") and
                 self.backend.shouldDrainMutableBeforeDirectBulkIngest(&self.mutable) and
-                @hasDecl(BackendType, "directIngestCombinedMutable"))
+                @hasDecl(BackendType, "tryCommitCombinedBulkIngest"))
             {
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
-                errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-                const sort_start_ns = platform_time.monotonicNs();
-                if (!try self.backend.directIngestCombinedMutable(&self.mutable)) {
+                if (!try self.backend.tryCommitCombinedBulkIngest(&self.mutable)) {
                     if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
                     return false;
                 }
-                if (@hasDecl(BackendType, "recordDirectBulkIngestSuccess")) self.backend.recordDirectBulkIngestSuccess(entries, elapsedNs(sort_start_ns));
                 notePotentialMaintenanceDebtLocked(self.backend);
                 return true;
             }
@@ -9613,17 +9609,13 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             if ((self.backend.mutable.entryCount() != 0 or self.backend.activeImmutableMemtableCount() != 0) and
                 @hasDecl(BackendType, "shouldDrainMutableBeforeDirectBulkIngest") and
                 self.backend.shouldDrainMutableBeforeDirectBulkIngest(&self.mutable) and
-                @hasDecl(BackendType, "directIngestCombinedMutable"))
+                @hasDecl(BackendType, "tryCommitCombinedBulkIngest"))
             {
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
-                errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-                const sort_start_ns = platform_time.monotonicNs();
-                if (!try self.backend.directIngestCombinedMutable(&self.mutable)) {
+                if (!try self.backend.tryCommitCombinedBulkIngest(&self.mutable)) {
                     if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
                     return false;
                 }
-                if (@hasDecl(BackendType, "recordDirectBulkIngestSuccess")) self.backend.recordDirectBulkIngestSuccess(entries, elapsedNs(sort_start_ns));
                 notePotentialMaintenanceDebtLocked(self.backend);
                 return true;
             }
