@@ -1095,8 +1095,7 @@ Run 1118 passed 476 reads with 12 readers in 48.68 seconds. Set
 rotations independently of seed size. With 12 readers and repeat 10,
 run 1119 completed 320 rotations in 336 seconds and retired 323/323
 decisions. All 5,560 indexed and 387 exact reads matched. One fence
-reported `TopologyChanged` on a static topology and the hosted query
-recovered. No internal waits were recorded. This does not establish
+reported `TopologyChanged` and the hosted query recovered. No internal waits were recorded. This does not establish
 the cause of the public 503 in 1111.
 
 Run 1120 exercised the default runner at cb48aeaffa. All 79 component
@@ -1104,6 +1103,18 @@ tests passed. Small completed 200 reads in a 9.95 s fixture and retired
 9 decisions. Medium completed 75 reads in a 35.68 s fixture and retired
 35 decisions. Three commits overlapped one exact scan. Both reported
 empty failure and wait counters with zero pending decisions.
+
+Run 1121 isolated timeline activation with no seed or rotation. Sixteen
+legacy probes and one active probe passed in a 7 s fixture. The process
+reported the same fence and hosted-attempt `TopologyChanged` pair as
+1119. Installing a timeline changes the topology epoch even with constant
+shard membership. The old whole-log counters cannot place 1119's pair in
+the rotation window. Split diagnostics at activation completion, the first
+reader launch and the final reader join. Count deadline and uncertain
+apply failures across the whole process. Run the activation probe with
+`test_hourly_statement_versions[activation-0-16-0]` under the same local
+migrate settings as the ladder. This result explains a possible source of
+recovered errors only. The mid-rotation 503 in 1111 remains unassigned.
 
 Worker build 1107 passed 143 steps and 79 tests. A first attempt
 (1106) exposed a simulated clock race. Exercise the wake and expiry

@@ -612,11 +612,16 @@ pub const ParallelCapture = struct {
     }
 };
 
-fn captureFailurePriority(err: anyerror) u8 {
+// Select the failure together with its phase. Discovery can restart
+// before capture, but losing a leader later may invalidate a capability.
+// A retryable sibling must never mask a terminal rejection.
+fn captureFailurePriority(turn: *const CaptureQueue.Turn, err: anyerror) u8 {
+    if (turn.canRediscoverOwner(err)) return 1;
     return switch (err) {
-        error.Cancelled, error.Timeout => 3,
+        error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => 4,
+        error.TopologyChanged => 2,
         error.ReadUnavailable, error.Backpressured, error.IndexRebuilding, error.CatalogGenerationChanged => 1,
-        else => 2,
+        else => 3,
     };
 }
 
@@ -672,6 +677,8 @@ fn acquireTimeline(comptime Pin: type, participants: []const Participant(Pin), r
         group.await(pool.io) catch |err| {
             failure = err;
         };
+        // A failed join takes precedence regardless of sibling order.
+        var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
         var longest: usize = 0;
         for (slots, start..) |*slot, i| {
             if (slot.elapsed > slots[longest].elapsed) longest = i - start;
@@ -685,7 +692,9 @@ fn acquireTimeline(comptime Pin: type, participants: []const Participant(Pin), r
             } else {
                 // A busy sibling must not hide a permanent denial.
                 const cause = slot.failure orelse error.Cancelled;
-                if (failure) |prior| if (captureFailurePriority(prior) >= captureFailurePriority(cause)) continue;
+                const next = captureFailurePriority(&slot.turn, cause);
+                if (priority >= next) continue;
+                priority = next;
                 failure = cause;
                 if (opts.capture_turn) |turn| turn.enter(slot.turn.phase, slot.turn.group);
             }
@@ -2812,7 +2821,7 @@ test "retained read client search cohort drains timeline siblings on failed admi
     var options = Fixture.options;
     options.required_lineage = @splat(1);
     options.parallel = pool;
-    for (0..4) |trial| {
+    for (0..6) |trial| {
         const x = visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6);
         const y = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(if (trial == 1) 8 else 5), .upper = T.tick(10) }, 40, 41);
         var first = Fixture{ .independent = true, .width = 1, .windows = .{ x, x } };
@@ -2825,7 +2834,17 @@ test "retained read client search cohort drains timeline siblings on failed admi
                 return error.ReadUnavailable;
             }
         }.reject;
-        if (trial == 3) {
+        if (trial == 4) parts[0].admit = struct {
+            fn reject(_: *anyopaque) !void {
+                return error.GroupLeaderUnavailable;
+            }
+        }.reject;
+        if (trial == 5) parts[0].admit = struct {
+            fn reject(_: *anyopaque) !void {
+                return error.TopologyChanged;
+            }
+        }.reject;
+        if (trial >= 3) {
             parts[1].admit = struct {
                 fn reject(_: *anyopaque) !void {
                     return error.InvalidQueryRequest;

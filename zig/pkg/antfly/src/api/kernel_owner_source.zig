@@ -1836,6 +1836,12 @@ test "source owner fenced descriptor disappearance is availability not absence" 
     point_vtable.free_routing_snapshot = Fixture.freePoint;
     source.catalog.vtable = &point_vtable;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ProvisionedKernelOwnerSource.queryGroupLocalRouted(&source, std.testing.allocator, fence, 7, "rows", .{}, .stale));
+    // The same applied projection miss during a nonblocking statement
+    // capture is an unissued fence. A changed route must still fail.
+    try std.testing.expect(try ProvisionedKernelOwnerSource.tryStatementReadFenceRouted(&source, std.testing.allocator, fence, 7, "rows", .{}, .stale) == null);
+    var stale = fence;
+    stale.topology_epoch += 1;
+    try std.testing.expectError(error.TopologyChanged, ProvisionedKernelOwnerSource.tryStatementReadFenceRouted(&source, std.testing.allocator, stale, 7, "rows", .{}, .stale));
 }
 
 test "SQL relation lifetime draining admits only exact retained external host control" {
@@ -12816,7 +12822,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         var controls = ReadControls.from(opts).withRoute(route);
         controls.statement_capture = true;
         var owner = self.acquireWithControls(group, table, controls) catch |err| switch (err) {
-            error.Backpressured => {
+            // No owner or fence has been issued. A missing applied
+            // descriptor or a draining owner is a busy capture, just like
+            // a busy native gate. The cohort will validate the route again
+            // under its original budget, locally or through capture RPC.
+            error.Backpressured, error.StorageReadTemporarilyUnavailable => {
                 if (trace) |*t| t.outcome = .busy;
                 return null;
             },

@@ -320,24 +320,42 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
-def statement_failures(lines):
-    # Only capture the internal enum labels. No request text or identifiers.
+def statement_failures(lines, boundaries):
+    # Boundaries are byte offsets in the disposable process log. Attribute
+    # split lines to their start, never to the next workload phase.
     failures = Counter()
+    offset = 0
+    phases = iter(boundaries)
+    phase = "activation"
+    next_boundary = next(phases, None)
     for line in lines:
-        match = re.search(r"statement_failure phase=(\w+) cause=(\w+)$", line)
+        while next_boundary and offset >= next_boundary[0]:
+            phase = next_boundary[1]
+            next_boundary = next(phases, None)
+        offset += len(line)
+        match = re.search(rb"statement_failure phase=(\w+) cause=(\w+)$", line)
         if match:
-            failures[match.groups()] += 1
+            failures[phase, *[value.decode("ascii") for value in match.groups()]] += 1
     return dict(failures)
 
 
 def test_statement_failures_exclude_query_text():
+    probe = b"\xff statement_failure phase=fence cause=TopologyChanged\n"
+    seed = b"statement_failure phase=delivery cause=NotLeader\n"
     assert statement_failures(
         [
-            "warning: statement_failure phase=delivery cause=NotLeader\n",
-            "statement_failure phase=fence cause=ReadUnavailable table=private",
-            "statement_failure phase=fence",
-        ]
-    ) == {("delivery", "NotLeader"): 1}
+            probe,
+            seed,
+            probe,
+            b"statement_failure phase=fence cause=ReadUnavailable table=private",
+            b"statement_failure phase=fence",
+        ],
+        [(len(probe), "seed"), (len(probe + seed), "rotation")],
+    ) == {
+        ("activation", "fence", "TopologyChanged"): 1,
+        ("seed", "delivery", "NotLeader"): 1,
+        ("rotation", "fence", "TopologyChanged"): 1,
+    }
 
 
 def print_admission_failure(logs):
@@ -928,6 +946,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     if qualified:
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
+    boundaries = []
     if qualified:
         # Admission happens on the metadata maintenance worker. Wait for
         # the actual reader proof before beginning the measured workload.
@@ -994,9 +1013,16 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     f" probes={dict(probes)}",
                     flush=True,
                 )
-                check_activation_probes(probes)
+                path = api._server.data_log_path
                 if mode == "activation":
+                    with path.open("rb") as stream:
+                        print(
+                            f"hourly statement_failures={statement_failures(stream, boundaries)}"
+                        )
+                    check_activation_probes(probes)
                     return
+                check_activation_probes(probes)
+                boundaries.append((path.stat().st_size, "seed"))
                 break
             if mode != "activation" or state != "legacy":
                 time.sleep(min(0.25, deadline - now))
@@ -1516,6 +1542,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert qualified and rounds >= 600 and n == 120000 and shards == 16
         assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1" and force_scan
         resource_samples.append(hourly_resources(api._server, 0))
+    if qualified:
+        boundaries.append((api._server.data_log_path.stat().st_size, "rotation"))
     epoch = time.monotonic_ns()
     with ThreadPoolExecutor(reader_count) as pool:
         jobs = [pool.submit(reader, index) for index in range(reader_count)]
@@ -1541,6 +1569,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         finally:
             stop.set()
     elapsed = time.monotonic() - start
+    if qualified:
+        boundaries.append((api._server.data_log_path.stat().st_size, "retirement"))
     results, latency = Counter(), Counter()
     by_route = {}
     for job in jobs:
@@ -1721,9 +1751,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         # response cannot erase a missed internal read deadline.
         with api._server.data_log_path.open(errors="replace") as stream:
             waits = admission_wait_counts(stream)
-            stream.seek(0)
+        with api._server.data_log_path.open("rb") as stream:
             print(
-                f"hourly statement_failures={statement_failures(stream)} waits={dict(waits)}"
+                f"hourly statement_failures={statement_failures(stream, boundaries)} waits={dict(waits)}"
             )
         assert not (
             waits["read_index_timeout"]
