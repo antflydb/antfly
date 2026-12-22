@@ -81780,24 +81780,13 @@ static uint64_t antfly_metal_active_frame_encoded_mark(const antfly_metal_decode
 // has finished encoding runs several times slower than the same commands fed
 // while the host is still working. Returns 1 when a command buffer was
 // committed and 0 when the frame has to stay whole.
-// ANTFLY_METAL_DISABLE_STREAMED_PREPARED_USES=1 keeps a frame that holds
-// prepared uses whole until it is submitted.
-static bool antfly_metal_stream_prepared_uses_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) cached = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_STREAMED_PREPARED_USES")) ? 0 : 1;
-    return cached == 1;
-}
-
 int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime *runtime) {
     if (runtime == NULL) return -1;
     id<MTLCommandBuffer> cb = runtime->active_frame_cb;
     if (cb == nil || !runtime->active_frame_streamable || runtime->submitted_frame_cb != nil) return 0;
-    // Stage samples and encoder timing each belong to the frame's one
-    // command buffer. Prepared uses move with the part that encoded them:
-    // each part's completion releases its own tickets, and open scopes take
-    // new ones on the next part.
-    const bool prepared_uses = runtime->active_frame_prepared_uses != NULL || runtime->prepared_use_scope_count != 0;
-    if ((prepared_uses && !antfly_metal_stream_prepared_uses_enabled()) || runtime->active_stage_sample.selected != 0 ||
+    // Prepared uses, stage samples and encoder timing each belong to the
+    // frame's one command buffer.
+    if (runtime->active_frame_prepared_uses != NULL || runtime->active_stage_sample.selected != 0 ||
         runtime->workload_profile_active != 0 || antfly_metal_encoder_timing_enabled()) return 0;
     const uint64_t mark = antfly_metal_active_frame_encoded_mark(runtime);
     if (runtime->active_planned_compute_encoder == nil && mark == runtime->active_frame_streamed_mark) return 0;
@@ -81808,12 +81797,7 @@ int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime 
         if (runtime->active_frame_streamed_cbs == nil) runtime->active_frame_streamed_cbs = [NSMutableArray new];
         if (runtime->active_frame_streamed_cbs == nil) return 0;
         antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
-        antfly_metal_prepared_uses_mark_submitted(runtime->active_frame_prepared_uses);
         antfly_metal_commit(cb);
-        if (runtime->active_frame_prepared_uses != NULL) {
-            CFRelease(runtime->active_frame_prepared_uses);
-            runtime->active_frame_prepared_uses = NULL;
-        }
         [runtime->active_frame_streamed_cbs addObject:cb];
         {
             // Same frame, same owner and allocation epoch: only the command
@@ -81830,12 +81814,6 @@ int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime 
         }
         for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
             if (runtime->lightonocr3_vision_pack_owners[i] == cb) runtime->lightonocr3_vision_pack_owners[i] = next;
-        }
-        if (antfly_metal_prepared_uses_inherit_scopes(runtime) != 0) {
-            // The committed part cannot be recalled, and a scope without a
-            // ticket on the next part has no completion proof.
-            fprintf(stderr, "Metal streamed frame lost a prepared use scope\n");
-            abort();
         }
         runtime->active_frame_streamed_mark = mark;
         runtime->frame_cb_count += 1;

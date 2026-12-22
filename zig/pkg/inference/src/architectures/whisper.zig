@@ -754,6 +754,12 @@ fn whisperMetalStreamLayers() usize {
     return std.fmt.parseInt(usize, value, 10) catch default_layers;
 }
 
+/// `ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS=1` keeps the ordered
+/// one-row kernels in decoder frames.
+fn whisperMetalParallelRowKernels() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS");
+}
+
 fn whisperMetalProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_WHISPER_METAL_PROFILE");
 }
@@ -2233,6 +2239,11 @@ fn decodeBlockCached(
     const pipelined = output == .pipelined;
     var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined, true);
     errdefer frame.deinit();
+    // The projections of a decoder frame take the kernels that spread one
+    // input row over every SIMD group; the choice is made as each is encoded.
+    const parallel_rows = frame.owns and whisperMetalParallelRowKernels();
+    if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(true);
+    defer if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(false);
     if (pipelined and (!frame.owns or n != 1)) {
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
