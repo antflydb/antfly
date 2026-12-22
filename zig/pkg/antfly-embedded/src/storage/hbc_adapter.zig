@@ -122,8 +122,9 @@ fn hotPostingLimit() usize {
     if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
     const mib = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return 0;
-    // Extra headroom is available only when the LSM experiment returns
-    // at least that much memory. Posting admission still charges the manager.
+    // Bound the increase by the requested LSM offset. HotLeaves uses
+    // its own process-wide counter. The actual elastic LSM reduction
+    // depends on the configured limit and its minimum.
     const released = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_LSM_RELEASE_MIB") orelse 0;
     return postingLimitBytes(mib, released);
 }
