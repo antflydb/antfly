@@ -614,6 +614,12 @@ Implementation and qualification are tracked separately.
   one runtime protocol preflight. Mounted inspection distinguishes
   legacy, drained and installed ranges. Require the accepted preparation
   before draining and recheck the mount before returning evidence.
+- [x] Main builds 1139 and 1140 exercised protocol-specific decision
+  refresh. Read the mounted participant and proof in one quorum snapshot.
+  Reject a different mount, configuration, incarnation or same-slot hash.
+  A newer slot requires validation of the retained prefix before reusing
+  votes. A failed validation leaves the prior sample intact. The unit test
+  injects the history response. End-to-end mounted recovery remains open.
 - [ ] Connect discovery and the replicated preparation CAS end to end.
   Preserve the Raft-only split and rollback guards. Qualify pre-drain
   owner loss, partial installation and coordinator loss through activation
@@ -1087,7 +1093,7 @@ attempt and never resubmit an ambiguous stateless batch.
 
 | Gate | Acceptance | Evidence |
 |---|---|---|
-| Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1131 and 1132 passed all five cases in 87 tests with zero skips or leaks. Warm component command took 23.76 s. |
+| Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1139 and 1140 passed 112 tests with zero skips or leaks. Warm run took 52.13 s including mounted QuePaxa tests. Removing the cold coordinator case from the log failed the gate. |
 | Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1126 passed in 21.20 s, 205 reads and 9 retired decisions |
 | Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1127 passed in 35.57 s, 94 reads and 35 retired decisions |
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1127 recovery passed prepare, commit and seal in 329.56, 25.70 and 26.47 seconds. |

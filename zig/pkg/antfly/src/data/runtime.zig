@@ -8409,13 +8409,32 @@ pub const DataServer = struct {
         probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         digest: [32]u8,
 
-        fn refreshDecision(self: *@This(), next: @This()) !void {
+        fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
+            if (self.before.native != null or next.before.native != null) return error.ReadUnavailable;
             if (self.before.term != next.before.term or self.before.incarnation != next.before.incarnation or
                 self.before.local_mount != next.before.local_mount or self.before.local_catalog != next.before.local_catalog or
                 next.before.applied_index < self.before.applied_index or
                 !std.meta.eql(self.probe.binding, next.probe.binding) or
                 !std.meta.eql(self.probe.progress.owner, next.probe.progress.owner) or
                 !std.meta.eql(self.digest, next.digest) or !std.meta.eql(self.participant, next.participant))
+                return error.ReadUnavailable;
+            // A larger QuePaxa slot alone says nothing about ancestry.
+            // Validate the old prefix on the same live mount before reusing
+            // peer votes. An unchanged slot must still have the same hash.
+            if (self.before.quepaxa) |prior| {
+                const current = next.before.quepaxa orelse return error.ReadUnavailable;
+                const reads = barrier orelse return error.ReadUnavailable;
+                if (self.before.term != 0 or self.before.incarnation != 0 or
+                    prior.configuration == 0 or self.before.applied_index == 0 or
+                    self.probe.progress.position.index != self.before.applied_index or self.probe.progress.position.term != prior.configuration or
+                    next.probe.progress.position.index != next.before.applied_index or next.probe.progress.position.term != current.configuration or
+                    prior.mount_generation == 0 or prior.mount_generation != current.mount_generation or
+                    prior.configuration != current.configuration or !std.meta.eql(prior.incarnation, current.incarnation) or
+                    (self.before.applied_index == next.before.applied_index and !std.meta.eql(prior.prefix, current.prefix)))
+                    return error.ReadUnavailable;
+                if (self.before.applied_index != next.before.applied_index)
+                    try reads.validateRetainedProof(group, self.before, deadline, .none);
+            } else if (next.before.quepaxa != null or barrier != null or self.before.term == 0 or self.before.incarnation == 0)
                 return error.ReadUnavailable;
             self.before = next.before;
             self.probe = next.probe;
@@ -8504,7 +8523,12 @@ pub const DataServer = struct {
             // still requires this exact new prefix under the Raft mutex.
             if (sample.decision != null) {
                 const refreshed = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
-                try sample.refreshDecision(refreshed);
+                const barrier: ?antfly.raft.ReadSafetyBarrier = if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
+                    .unavailable => return error.ReadUnavailable,
+                    .mounted => |mounted| mounted.readSafetyBarrier(),
+                    .raft => null,
+                } else null;
+                try sample.refreshDecision(refreshed, group_id, barrier, probe_deadline);
             }
         }
         return sample;
@@ -8514,9 +8538,30 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const before = try captureFrozenReadProof(self, group);
         const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(alloc);
+        if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+            .unavailable => return error.ReadUnavailable,
+            .mounted => |mounted| {
+                const cut = try mounted.observeStatement(.{
+                    .owner = owner,
+                    .table = table,
+                    .descriptor = desc,
+                    .fence = fence.*,
+                    .participant = id,
+                    .deadline_ns = deadline,
+                });
+                switch (shards.route(group)) {
+                    .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                    else => return error.ReadUnavailable,
+                }
+                if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .digest = digest };
+            },
+            .raft => {},
+        };
+        const before = try captureFrozenReadProof(self, group);
+        if (before.quepaxa != null) return error.ReadUnavailable;
         const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline);
         return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest };
     }
@@ -61334,12 +61379,56 @@ fn consumerTests() type {
                     6 => changed.probe.binding.root += 1,
                     else => changed.before.local_catalog = 9,
                 }
-                try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(changed));
+                try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(changed, 2, null, 0));
                 try std.testing.expectEqual(10, original.before.applied_index);
             }
-            try original.refreshDecision(advanced);
+            try original.refreshDecision(advanced, 2, null, 0);
             try std.testing.expectEqual(11, original.before.applied_index);
             try std.testing.expectEqual(T.tick(8), original.probe.progress.closed);
+
+            const Barrier = antfly.raft.ReadSafetyBarrier;
+            const History = struct {
+                calls: usize = 0,
+                available: bool = false,
+
+                fn wait(_: *anyopaque, _: u64, _: []const u8) anyerror!void {
+                    return error.UnexpectedReadIndex;
+                }
+                fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, _: antfly.db.types.CancellationToken) anyerror!void {
+                    const state: *@This() = @ptrCast(@alignCast(ptr));
+                    state.calls += 1;
+                    try std.testing.expect(group == 2 and proof.applied_index == 11 and deadline == 99);
+                    if (!state.available) return error.ReadUnavailable;
+                }
+            };
+            var history: History = .{};
+            const barrier: Barrier = .{ .ptr = &history, .vtable = &.{ .wait_read_safe = History.wait, .validate_retained = History.validate } };
+            var mounted = original;
+            mounted.probe.progress.position.term = 5;
+            mounted.before = .{ .applied_index = 11, .quepaxa = .{ .mount_generation = 3, .incarnation = @splat(2), .configuration = 5, .prefix = @splat(9) } };
+            try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(mounted, 2, barrier, 99));
+            try mounted.refreshDecision(mounted, 2, barrier, 99);
+            for (0..4) |i| {
+                var changed = mounted;
+                switch (i) {
+                    0 => changed.before.quepaxa.?.configuration += 1,
+                    1 => changed.before.quepaxa.?.mount_generation += 1,
+                    2 => changed.before.quepaxa.?.incarnation = @splat(1),
+                    else => changed.before.quepaxa.?.prefix = @splat(8),
+                }
+                try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(changed, 2, barrier, 99));
+            }
+            try std.testing.expectEqual(0, history.calls);
+            var later = mounted;
+            later.before.applied_index += 1;
+            later.probe.progress.position.index += 1;
+            later.before.quepaxa.?.prefix = @splat(10);
+            try std.testing.expectError(error.ReadUnavailable, mounted.refreshDecision(later, 2, barrier, 99));
+            try std.testing.expectEqual(11, mounted.before.applied_index);
+            history.available = true;
+            try mounted.refreshDecision(later, 2, barrier, 99);
+            try std.testing.expectEqual(12, mounted.before.applied_index);
+            try std.testing.expectEqual(2, history.calls);
         }
 
         test "transaction route protocol preflight never falls back to a cached diagnostic epoch" {

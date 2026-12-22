@@ -22,16 +22,43 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|recovery|release)
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test)
+targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test quepaxa-mounted-table-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
+mkdir -p .zig-cache
+reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
+echo "Statement qualification reports in $reports"
 zig build "${targets[@]}" \
+    -Dtest-filter="protocol preflight" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
     -Dtest-filter="lsm backend ordered late publication" \
-    -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1
+    -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+# Some test owners permit empty filters. A renamed or moved regression
+# must not silently remove a release gate.
+for required in \
+    "frozen proof never waits for apply owner" \
+    "ordered worker drains overlapping readers without blocking driver" \
+    "ordered late publication contention preserves the staged batch before WAL" \
+    "recovers a completed cursor without another callback" \
+    "restarts every completion phase from durable state" \
+    "cold coordinator rejects a partial batch and recovers one instant" \
+    "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
+    "QuePaxa shard work transfers between voters after a durable statement drain" \
+    "statement decision protocol preflight reuses votes only across same-owner progress"; do
+    # The test runner prints warnings between the header and the result.
+    if ! awk -v required="$required" '
+        /^[0-9]+\/[0-9]+ / { selected = index($0, required "...") > 0 }
+        selected && ($0 == "OK" || /\.\.\.OK$/) { passed = 1 }
+        selected && /^(FAIL|SKIP)/ { selected = 0 }
+        END { exit !passed }
+    ' "$reports/component.log"; then
+        echo "Missing passing component regression: $required" >&2
+        exit 1
+    fi
+done
 [[ "$stage" != component ]] || exit 0
 
 unset ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
@@ -43,8 +70,6 @@ export ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TEST_ORDERED_APPLY=1 \
     ANTFLY_HOURLY_ACTIVATION_SCAN=migrate ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
     ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
 [[ -x "$ANTFLY_BIN" ]]
-reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
-echo "JUnit reports in $reports"
 runner=(uv run --project e2e/antfly python)
 if [[ -n "${ANTFLY_TEST_PYTHON:-}" ]]; then
     runner=("$ANTFLY_TEST_PYTHON")
