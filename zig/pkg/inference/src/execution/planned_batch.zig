@@ -21,6 +21,11 @@
 //! projections take every row at once, and each sequence's rows rotate at
 //! its own position and attend over its own cache. The plan is keyed by
 //! batch size and takes the positions as dynamic inputs.
+//!
+//! A backend whose wide rows do not compute what its single rows do runs the
+//! step's rows one at a time instead (`Rows.each`): the step is still one
+//! scheduled step over every sequence, and each sequence gets the tokens it
+//! would get alone.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
@@ -41,6 +46,7 @@ pub const PlannedBatch = struct {
     cb: ComputeBackend,
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
+    rows: Rows = .wide,
     /// Steps run; with plan stats requested they are logged every 64, since
     /// a server's batch lives until shutdown.
     steps: u64 = 0,
@@ -49,12 +55,32 @@ pub const PlannedBatch = struct {
     /// sequence ids recur across requests.
     const Key = u64;
 
+    /// How a step's rows reach the backend.
+    pub const Rows = enum {
+        /// One forward over every row.
+        wide,
+        /// One forward per row. CUDA's K-quant decode kernels are
+        /// single-row: they read the q8_1 activations the preceding norm
+        /// wrote, and a wider call takes the f32-activation kernels instead.
+        /// The two agree to rounding, which is enough to flip a near-tied
+        /// greedy choice, so a sequence decoded in a wide step can leave the
+        /// text it produces alone.
+        each,
+
+        /// ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE=1 takes wide rows on
+        /// CUDA for measurement; its tokens are not the single-row ones.
+        fn of(cb: *const ComputeBackend) Rows {
+            if (cb.kind() != .cuda or platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE")) return .wide;
+            return .each;
+        }
+    };
+
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend) !*PlannedBatch {
         const self = try allocator.create(PlannedBatch);
         errdefer allocator.destroy(self);
         var options = plan_mod.optionsFor(&cb);
         options.adopt_foreign = true;
-        self.* = .{ .allocator = allocator, .cb = cb, .plan = try plan_mod.PlanCompute.create(allocator, cb, options) };
+        self.* = .{ .allocator = allocator, .cb = cb, .plan = try plan_mod.PlanCompute.create(allocator, cb, options), .rows = Rows.of(&cb) };
         return self;
     }
 
@@ -169,22 +195,51 @@ pub const PlannedBatch = struct {
             sorted_ids[row] = ids[orig];
         }
         self.prune(caches[0..items.len]);
-        const views: []const *const gpt_arch.PlainKvCache = @ptrCast(caches[0..items.len]);
+        const out = switch (self.rows) {
+            .wide => try self.forwardRows(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
+            .each => try self.forwardEach(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
+        };
+        self.steps += 1;
+        if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
+        return unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
+            allocator.free(out);
+            return err;
+        };
+    }
+
+    /// `forwardRows` over one row at a time, joined in row order.
+    fn forwardEach(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, positions: []const usize, ids: []const i64) ![]f32 {
+        if (caches.len == 1) return self.forwardRows(allocator, config, caches, positions, ids);
+        var joined: ?[]f32 = null;
+        errdefer if (joined) |rows| allocator.free(rows);
+        for (0..caches.len) |row| {
+            const one = try self.forwardRows(allocator, config, caches[row..][0..1], positions[row..][0..1], ids[row..][0..1]);
+            defer allocator.free(one);
+            if (joined == null) joined = try allocator.alloc(f32, one.len * caches.len);
+            if (joined.?.len != one.len * caches.len) return error.InvalidBatchDecodeState;
+            @memcpy(joined.?[row * one.len ..][0..one.len], one);
+        }
+        return joined.?;
+    }
+
+    /// One planned forward over `caches`, each written at its position.
+    fn forwardRows(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, positions: []const usize, ids: []const i64) ![]f32 {
+        const views: []const *const gpt_arch.PlainKvCache = @ptrCast(caches);
         const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views };
         var backend = self.plan.backend();
         var attempt: usize = 0;
         // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY also splits a step's wall
         // time between `gpt_arch.forward` (host encode, GPU execution and the
         // logits readback together) and this function's own bookkeeping
-        // (`plan.end`, `unpermuteRows`), so a host-bound step is attributed
+        // (`plan.end`), so a host-bound step is attributed
         // to one side or the other rather than left at the whole-step total
         // `decoder_step_executor.zig`'s call site already reports.
         const traced = platform.env.getenvBool("ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY");
         while (true) : (attempt += 1) {
-            self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{items.len}), positions[0..items.len]);
+            self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{caches.len}), positions);
             const failure: anyerror = blk: {
                 const forward_started_ns = if (traced) platform.time.monotonicNs() else 0;
-                const out = gpt_arch.forward(&backend, allocator, config.*, sorted_ids[0..items.len], items.len, 1, &ctx) catch |err| break :blk err;
+                const out = gpt_arch.forward(&backend, allocator, config.*, ids, caches.len, 1, &ctx) catch |err| break :blk err;
                 const forward_ns = if (traced) platform.time.monotonicNs() -| forward_started_ns else 0;
                 const end_started_ns = if (traced) platform.time.monotonicNs() else 0;
                 self.plan.end() catch |err| {
@@ -192,22 +247,12 @@ pub const PlannedBatch = struct {
                     break :blk err;
                 };
                 const end_ns = if (traced) platform.time.monotonicNs() -| end_started_ns else 0;
-                for (caches[0..items.len], positions[0..items.len]) |cache, position| cache.positions = position + 1;
-                self.steps += 1;
-                if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
-                const unpermute_started_ns = if (traced) platform.time.monotonicNs() else 0;
-                const result = unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
-                    allocator.free(out);
-                    return err;
-                };
-                if (traced) {
-                    const unpermute_ns = platform.time.monotonicNs() -| unpermute_started_ns;
-                    std.debug.print(
-                        "metal_planned_step_breakdown: rows={d} forward_us={d} plan_end_us={d} unpermute_us={d}\n",
-                        .{ items.len, @divTrunc(forward_ns, std.time.ns_per_us), @divTrunc(end_ns, std.time.ns_per_us), @divTrunc(unpermute_ns, std.time.ns_per_us) },
-                    );
-                }
-                return result;
+                for (caches, positions) |cache, position| cache.positions = position + 1;
+                if (traced) std.debug.print(
+                    "metal_planned_step_breakdown: rows={d} forward_us={d} plan_end_us={d}\n",
+                    .{ caches.len, @divTrunc(forward_ns, std.time.ns_per_us), @divTrunc(end_ns, std.time.ns_per_us) },
+                );
+                return out;
             };
             self.plan.abandon();
             if (self.plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
