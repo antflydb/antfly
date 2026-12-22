@@ -781,16 +781,16 @@ pub fn decodeManifestAlloc(alloc: Allocator, raw: []const u8) !DecodedManifest {
     if (parsed.value != .object) return error.InvalidDependencyState;
     const version = parsed.value.object.get("version") orelse return error.InvalidDependencyState;
     const generation = parsed.value.object.get("generation") orelse return error.InvalidDependencyState;
-    if (version != .integer or generation != .integer) return error.InvalidDependencyState;
+    if (version != .integer or generation != .integer or version.integer < 0 or generation.integer < 0) return error.InvalidDependencyState;
     return .{ .parsed = parsed, .version = @intCast(version.integer), .generation = @intCast(generation.integer) };
 }
 
-pub fn membershipDigest(members: []const ctx.ConsumedInput) Digest {
+pub fn membershipDigest(members: []const ManifestInput) Digest {
     var h = Sha256.init(.{});
     for (members) |m| {
         h.update(m.key);
         h.update(&.{0});
-        h.update(&m.revision());
+        h.update(&m.revision);
     }
     var out: Digest = undefined;
     h.final(&out);
@@ -884,16 +884,13 @@ pub fn applyPlanToTxn(txn: anytype, plan: *const Plan) !void {
 }
 
 pub fn prefixUpperAlloc(alloc: Allocator, prefix: []const u8) ![]u8 {
-    var upper = try alloc.dupe(u8, prefix);
-    var i = upper.len;
-    while (i > 0) {
-        i -= 1;
-        if (upper[i] != 0xff) {
-            upper[i] += 1;
-            return alloc.realloc(upper, i + 1);
-        }
+    var len = prefix.len;
+    while (len > 0 and prefix[len - 1] == 0xff) len -= 1;
+    if (len != 0) {
+        const upper = try alloc.dupe(u8, prefix[0..len]);
+        upper[len - 1] += 1;
+        return upper;
     }
-    alloc.free(upper);
     return alloc.dupe(u8, "\xff\xff\xff\xff\xff\xff\xff\xff");
 }
 
@@ -1370,9 +1367,9 @@ fn planDropVersion(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
     defer alloc.free(hkey);
     const raw = (try reader.get(alloc, hkey)) orelse return;
     defer alloc.free(raw);
-    var manifest = decodeManifestAlloc(alloc, raw) catch {
-        try plan.delete(hkey);
-        return;
+    var manifest = decodeManifestAlloc(alloc, raw) catch |err| switch (err) {
+        error.InvalidDependencyState => return plan.delete(hkey),
+        else => return err,
     };
     defer manifest.deinit();
     if (manifest.value().object.get("inputs")) |inputs| if (inputs == .array) for (inputs.array.items) |item| {
@@ -1485,6 +1482,7 @@ fn planInvalidateRange(
 ) !InvalidatePage {
     _ = spec;
     _ = tuple;
+    if (options.max_targets == 0) return error.InvalidArgument;
     var page = InvalidatePage{};
     errdefer page.deinit(alloc);
     const upper = try prefixUpperAlloc(alloc, prefix);
@@ -1653,6 +1651,7 @@ pub fn queryImpact(
     range_lower: []const u8,
     range_upper: []const u8,
 ) !ImpactPage {
+    if (limit == 0) return error.InvalidArgument;
     var page = ImpactPage{};
     errdefer page.deinit(alloc);
     const prefix = try impactInputPrefixAlloc(alloc, table_id, input_key, revision);
@@ -1693,7 +1692,10 @@ pub fn queryImpact(
         defer alloc.free(hkey);
         const raw = (try reader.get(alloc, hkey)) orelse continue;
         defer alloc.free(raw);
-        var manifest = decodeManifestAlloc(alloc, raw) catch continue;
+        var manifest = decodeManifestAlloc(alloc, raw) catch |err| switch (err) {
+            error.InvalidDependencyState => continue,
+            else => return err,
+        };
         defer manifest.deinit();
         if (!manifest.consumed(table_id, input_key, hint.revision)) continue;
         var state = try loadState(alloc, reader, null, hint.doc_key, hint.artifact);
@@ -2294,6 +2296,44 @@ test "fan-out invalidation is paged, range-filtered, and coalesces reasons" {
     defer state.deinit(alloc);
     try testing.expectEqual(@as(usize, max_reasons), state.reasons.len);
     try testing.expect(state.dropped_reasons >= 4);
+}
+
+test "context receipt manifest pruning and reverse lookup propagate allocation failures" {
+    const alloc = testing.allocator;
+    var store = MemoryStore{ .alloc = alloc };
+    defer store.deinit();
+    var plan = Plan.init(alloc);
+    defer plan.deinit();
+    const t = testTuple(1);
+    const capture = try planRegister(alloc, store.reader(), &plan, "doc", "summary", &.{t}, @splat(1));
+    try commit(&store, &plan);
+    _ = try planPublish(alloc, store.reader(), &plan, "doc", "summary", .{
+        .capture = capture,
+        .tuples = &.{t},
+        .input_fingerprint = @splat(3),
+        .inputs = &.{.{ .source = "items", .table_id = "t", .key = "input", .revision = @splat(2) }},
+    });
+    try commit(&store, &plan);
+
+    const Case = struct {
+        fn drop(a: Allocator, reader: Reader) !void {
+            var pending = Plan.init(a);
+            defer pending.deinit();
+            try planDropVersion(a, reader, &pending, "doc", "summary", 1);
+            try testing.expectEqual(@as(usize, 2), pending.deletes.count());
+        }
+        fn lookup(a: Allocator, reader: Reader) !void {
+            var page = try queryImpact(a, reader, "t", "input", null, "", 1, "", "");
+            defer page.deinit(a);
+            try testing.expectEqual(@as(usize, 1), page.rows.items.len);
+        }
+    };
+    try testing.expectError(error.InvalidArgument, planInvalidateTuple(alloc, store.reader(), &plan, t.spec, t.tuple, .{ .source = "items", .change = .member_changed, .table_id = "t", .key = "input", .max_targets = 0 }));
+    try testing.expectError(error.InvalidArgument, queryImpact(alloc, store.reader(), "t", "input", null, "", 0, "", ""));
+    try testing.expectError(error.InvalidDependencyState, decodeManifestAlloc(alloc, "{\"version\":1,\"generation\":-1}"));
+    const check = @import("antfly_platform").allocator.checkAllAllocationFailures;
+    try check(alloc, Case.drop, .{store.reader()});
+    try check(alloc, Case.lookup, .{store.reader()});
 }
 
 test "versioned manifests are retained, pruned with their impact hints, and confirmed on lookup" {
