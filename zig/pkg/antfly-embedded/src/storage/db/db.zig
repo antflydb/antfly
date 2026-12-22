@@ -54747,6 +54747,11 @@ pub const DB = struct {
             if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
         }
         if (cut == null and opts.isRelational()) return self.scanRelationalRowsVisit(alloc, from_key, to_key, opts, visitor);
+        // A recovered voter may have applied the serving decision without
+        // seeing a receipt probe. Finish it before admitting a new signed
+        // scan, just as for lookups. Retained snapshots keep their old cut.
+        if (cut == null and document_cut == null and opts.row_policy_principal_proof.len != 0)
+            try self.maybeFinalizePendingRowPolicyPublication();
         var row_policy_lease = if (cut != null or opts.row_policy_principal_proof.len != 0) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
         const projection_plan = db_query_projection.buildLookupFieldSelectionPlan(.{
