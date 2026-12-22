@@ -5804,11 +5804,16 @@ pub const Backend = struct {
             self.storage != null;
     }
 
+    /// Batch eligibility is independent of any older epochs that must be
+    /// drained before admitting this state to the WAL.
+    pub fn shouldTryDirectBulkAppend(self: *const Backend, state: *const State) bool {
+        return self.options.direct_bulk_ingest and self.stateMeetsDirectBulkIngestThreshold(state);
+    }
+
     pub fn shouldDirectIngestBulkState(self: *const Backend, state: *const State) bool {
-        if (!self.options.direct_bulk_ingest) return false;
         if (self.activeImmutableMemtableCount() != 0 and
             !self.canQueueDirectBulkStateWithPendingImmutable()) return false;
-        return self.stateMeetsDirectBulkIngestThreshold(state);
+        return self.shouldTryDirectBulkAppend(state);
     }
 
     pub fn shouldDirectIngestBulkMutable(self: *const Backend, mutable: *const ActiveMemTable) bool {
@@ -15725,6 +15730,45 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 0), backend.compaction_stats.compactions);
             try std.testing.expectEqualStrings("A", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("B", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:b"));
+        }
+
+        test "lsm backend small bulk appends coalesce before direct ingest or immutable rotation" {
+            const alloc = std.testing.allocator;
+            inline for (.{ false, true }) |bound| for ([_]u64{ 0, 1024 * 1024 }) |window| {
+                var storage = storage_io.MemoryStorage.init(alloc);
+                defer storage.deinit();
+                var backend = try Backend.open(alloc, "/small-append", .{
+                    .storage = storage.storage(),
+                    .flush_threshold_bytes = 1024 * 1024,
+                    .direct_bulk_ingest_min_bytes = 64 * 1024,
+                    .immutable_flush_window_bytes = window,
+                });
+                defer backend.close();
+                try backend.beginBulkIngestSession();
+                errdefer if (backend.bulkIngestActive()) backend.abortBulkIngestSession();
+                const keys = [_][]const u8{ "a", "b", "c", "d" };
+                for (keys) |key| {
+                    const opts: backend_types.BatchOptions = .{ .mode = .bulk_ingest };
+                    var write = if (bound) try Backend.BoundWriteTxn.openWithOptions(&backend, .{}, opts) else try backend.beginBatchWithOptions(opts);
+                    errdefer write.abort();
+                    if (bound) {
+                        try write.appendPut("shared", key);
+                        try write.appendPut(key, "value");
+                    } else {
+                        try write.appendPut(.{}, "shared", key);
+                        try write.appendPut(.{}, key, "value");
+                    }
+                    try write.commit();
+                }
+                try std.testing.expectEqual(@as(usize, 0), backend.runs.count());
+                try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
+                try std.testing.expectEqual(@as(usize, keys.len + 1), backend.mutable.entryCount());
+                try std.testing.expectEqual(@as(u64, keys.len), backend.write_stats.wal_append_records);
+                try backend.finishBulkIngestSessionWithOptions(.{ .compact = false, .flush = true });
+                try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
+                try std.testing.expectEqualStrings("d", try backend.getMergedWithMutable(&backend.mutable, .{}, "shared"));
+                for (keys) |key| try std.testing.expectEqualStrings("value", try backend.getMergedWithMutable(&backend.mutable, .{}, key));
+            };
         }
 
         test "lsm backend rechecks direct bulk admission after an unlocked WAL checkpoint" {
