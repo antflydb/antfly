@@ -3849,7 +3849,28 @@ pub const ResourceManager = struct {
         if (source == destination) return error.InvalidArgument;
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        return self.transferUsageLocked(slice, source, source_next, destination, destination_next);
+    }
 
+    /// A voluntary eviction may detach a batch only if it can move the
+    /// entire charge without waiting on foreground admission.
+    pub fn tryDetachUsage(self: *ResourceManager, slice: Slice, source: *u64, destination: *u64, bytes: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        if (source == destination or bytes > source.*) return false;
+        const next = std.math.add(u64, destination.*, bytes) catch return false;
+        self.transferUsageLocked(slice, source, source.* - bytes, destination, next) catch return false;
+        return true;
+    }
+
+    fn transferUsageLocked(
+        self: *ResourceManager,
+        slice: Slice,
+        source: *u64,
+        source_next: u64,
+        destination: *u64,
+        destination_next: u64,
+    ) !void {
         const source_key = ObserverKey{ .slice = slice, .identity = @intFromPtr(source) };
         const destination_key = ObserverKey{ .slice = slice, .identity = @intFromPtr(destination) };
         const source_owned = self.observer_identities.get(source_key) orelse {
@@ -4240,7 +4261,18 @@ pub const ResourceManager = struct {
     pub fn hbcCachePolicy(self: *ResourceManager) HbcCachePolicy {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        return self.hbcCachePolicyLocked();
+    }
 
+    /// Idle eviction already holds the cache's reader fence. Let it
+    /// decline the turn if foreground accounting owns the ledger.
+    pub fn tryHbcCachePolicy(self: *ResourceManager) ?HbcCachePolicy {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        return self.hbcCachePolicyLocked();
+    }
+
+    fn hbcCachePolicyLocked(self: *const ResourceManager) HbcCachePolicy {
         const state = self.slices[sliceIndex(.hbc_node_metadata_cache)];
         const target_bytes = if (state.budget.soft_limit_bytes > 0)
             state.budget.soft_limit_bytes
