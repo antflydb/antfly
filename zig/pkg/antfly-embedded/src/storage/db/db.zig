@@ -163768,21 +163768,25 @@ fn completeVectorMigrationForTest(db: *DB, job_id: []const u8) !void {
         var state = (try vector_migration.load(std.testing.allocator, db.core.store)).?;
         defer state.deinit();
         if (state.value.phase == .complete) return;
-        if (platform_time.monotonicNs() >= deadline) {
-            std.debug.print("migration deadline: phase={s} scanned={d} rewritten={d} reclamation={}\n", .{
-                @tagName(state.value.phase), state.value.scanned_rows, state.value.rewritten_artifacts, state.value.primary_reclamation_requested,
-            });
-            return error.VectorMigrationDidNotFinish;
-        }
-        if (state.value.phase == .ready) {
-            try db.publishVectorMigration(job_id);
-        } else try db.advanceVectorMigration(job_id);
-        // Reclamation retains ordinary timed admission retries. A fixed count
-        // of tight iterations can finish before a retry becomes due on a fast
-        // filesystem; yielding also lets admitted asynchronous work progress.
-        if (state.value.phase == .reclaiming)
-            try db.core.index_manager.checkpointIo().sleep(.fromMilliseconds(1), .awake);
+        try advanceVectorMigrationForTest(db, job_id, state.value, deadline);
     }
+}
+
+fn advanceVectorMigrationForTest(db: *DB, job_id: []const u8, state: vector_migration.contract.Job, deadline: u64) !void {
+    if (platform_time.monotonicNs() >= deadline) {
+        std.debug.print("migration deadline: phase={s} scanned={d} rewritten={d} reclamation={}\n", .{
+            @tagName(state.phase), state.scanned_rows, state.rewritten_artifacts, state.primary_reclamation_requested,
+        });
+        return error.VectorMigrationDidNotFinish;
+    }
+    if (state.phase == .ready) {
+        try db.publishVectorMigration(job_id);
+    } else try db.advanceVectorMigration(job_id);
+    // Reclamation retains ordinary timed admission retries. A fixed count
+    // of tight iterations can finish before a retry becomes due on a fast
+    // filesystem; yielding also lets admitted asynchronous work progress.
+    if (state.phase == .reclaiming)
+        try db.core.index_manager.checkpointIo().sleep(.fromMilliseconds(1), .awake);
 }
 
 test "source vector migration waits for an admitted artifact catalog transition" {
@@ -166872,7 +166876,8 @@ test "source vector migration consolidates ANN serving while preserving queries 
     try db.startVectorMigration(request);
     try std.testing.expectError(error.VectorMigrationActive, db.deleteIndex(cfg.name));
     var checked_reclamation_admission = false;
-    for (0..256) |_| {
+    const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+    while (true) {
         var status = (try vector_migration.load(alloc, db.core.store)).?;
         defer status.deinit();
         var result = try db.search(alloc, .{ .index_name = "semantic", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 2 }, .limit = 2 });
@@ -166896,8 +166901,8 @@ test "source vector migration consolidates ANN serving while preserving queries 
             checked_reclamation_admission = true;
             continue;
         }
-        if (status.value.phase == .ready) try db.publishVectorMigration(request.job_id) else try db.advanceVectorMigration(request.job_id);
-    } else return error.VectorMigrationDidNotFinish;
+        try advanceVectorMigrationForTest(&db, request.job_id, status.value, deadline);
+    }
     try std.testing.expect(checked_reclamation_admission);
     try std.testing.expect(db.core.index_manager.sourceMigrationServingComplete());
     try std.testing.expect(try db.deleteIndex(cfg.name));
