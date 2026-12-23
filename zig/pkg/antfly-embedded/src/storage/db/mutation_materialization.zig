@@ -120,6 +120,86 @@ fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.Conflic
     return found;
 }
 
+const VectorSeed = union(enum) {
+    dense: []const f32,
+    sparse: artifact_seeds.SparseVector,
+};
+
+/// Only output for the same input can conflict. Allocation failure during
+/// ordered apply must never turn an identical vector into a replacement.
+fn compareStoredVector(read: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+    const codec = enrichment_artifact_codec;
+    const raw = read.getLeased(key) catch |err| if (err == error.NotFound) return null else return err;
+    const header = codec.decodeHeader(raw) catch return null;
+    const kind: codec.Kind = switch (seed) {
+        .dense => .dense_embedding,
+        .sparse => .sparse_embedding,
+    };
+    if (header.kind != kind) return null;
+    if (!header.flags.authored) {
+        const expected = source_hash orelse return null;
+        if (!header.flags.has_source_hash or header.source_hash != expected) return null;
+    }
+    const same = switch (seed) {
+        .dense => |vector| codec.denseEmbeddingEquals(raw, vector),
+        .sparse => |vector| codec.sparseEmbeddingEquals(raw, vector.indices, vector.values),
+    };
+    return .{
+        .outcome = if (same) .unchanged else .conflict,
+        .existing_origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated,
+    };
+}
+
+test "db artifact seed comparison borrows unaligned vectors and propagates read errors" {
+    const a = std.testing.allocator;
+    const codec = enrichment_artifact_codec;
+    const Probe = struct {
+        result: error{ OutOfMemory, NotFound }![]const u8,
+        fn getLeased(self: *@This(), _: []const u8) ![]const u8 {
+            return self.result;
+        }
+    };
+    var storage: [128]u8 align(4) = undefined;
+    var probe = Probe{ .result = error.OutOfMemory };
+    var values = [_]f32{ 1, -0.0, 2 };
+    const dense: VectorSeed = .{ .dense = &values };
+    try std.testing.expectError(error.OutOfMemory, compareStoredVector(&probe, "v", 42, dense));
+    probe.result = error.NotFound;
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+
+    const encoded = try codec.encodeProducedDenseEmbeddingAlloc(a, 42, true, &.{ 1, 0, 2 });
+    defer a.free(encoded);
+    @memcpy(storage[1..][0..encoded.len], encoded);
+    probe.result = storage[1..][0..encoded.len];
+    const match = seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace);
+    try std.testing.expectEqual(.unchanged, match.outcome);
+    try std.testing.expectEqual(.generated, match.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 43, dense) == null);
+    values[2] = 4;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace).outcome);
+    values[2] = 2;
+    const stub = try codec.encodeElidedDenseEmbeddingAlloc(a, try codec.decodeHeader(encoded), 3, 0);
+    defer a.free(stub);
+    probe.result = stub;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .keep).outcome);
+
+    var indices = [_]u32{ 1, 3, 9 };
+    const sparse: VectorSeed = .{ .sparse = .{ .indices = &indices, .values = &values } };
+    const authored = try codec.encodeAuthoredSparseEmbeddingAlloc(a, &indices, &values);
+    defer a.free(authored);
+    @memcpy(storage[1..][0..authored.len], authored);
+    probe.result = storage[1..][0..authored.len];
+    const same = seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace);
+    try std.testing.expectEqual(.unchanged, same.outcome);
+    try std.testing.expectEqual(.external, same.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+    indices[2] = 10;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .keep).outcome);
+    indices[2] = 9;
+    values[2] = 3;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace).outcome);
+}
+
 /// Preparation can race a delete before the document revision is checked.
 /// Copy the output we compared directly into the packet while its probe
 /// lease is valid. A second lookup could return a different value or none.
@@ -7624,7 +7704,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try artifact_seeds.requireSourceHash(binding, source_hash);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 // Existing accepted output stays; consumers attach to it.
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, request.doc_key, null, existing_key, &.{}, consumer_indexes);
@@ -7636,24 +7716,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return decision;
         }
 
-        /// Compares a seed with output already stored under `artifact_key`.
-        /// Only output accepted for the same input identity can conflict;
-        /// output for another input is stale and the seed simply replaces it.
-        fn seededDenseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: ?u64, vector: []const f32) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .dense_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored) {
-                const expected = source_hash orelse return null;
-                if (!header.flags.has_source_hash or header.source_hash != expected) return null;
-            }
-            const existing = enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, raw) catch
-                return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(existing);
-            if (std.mem.eql(f32, existing, vector)) return .{ .outcome = .unchanged, .existing_origin = origin };
-            return .{ .outcome = .conflict, .existing_origin = origin };
+        fn seededVectorExisting(db: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+            var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+            defer read.abort();
+            return compareStoredVector(&read, key, source_hash, seed);
         }
 
         /// Seeded document-level sparse vector, bound like generated output to
@@ -7697,7 +7763,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, request.doc_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -7765,23 +7831,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        /// Output already accepted for this sparse input, compared with the seed.
-        fn seededSparseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: u64, sparse: artifact_seeds.SparseVector) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .sparse_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored and (!header.flags.has_source_hash or header.source_hash != source_hash)) return null;
-            const stored = enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, raw) catch return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(stored.indices);
-            defer alloc.free(stored.values);
-            return .{
-                .outcome = if (std.mem.eql(u32, stored.indices, sparse.indices) and std.mem.eql(f32, stored.values, sparse.values)) .unchanged else .conflict,
-                .existing_origin = origin,
-            };
-        }
-
         /// Writes one seeded sparse chunk vector bound to `source_hash`, or
         /// attaches consumers to accepted output for the same input.
         fn applySeededSparseChunkVector(
@@ -7798,7 +7847,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !artifact_seeds.Result {
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, chunk_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -7961,7 +8010,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     enrichment_artifact_codec.hashEmbeddingSourceForGeneration(source.text, request.producer_json, request.reprocess_generation);
                 const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, source.key, embedding_name);
                 defer alloc.free(existing_key);
-                const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+                const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
                 result = if (result) |prior| prior.merge(decision) else decision;
                 if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                     try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, source.key, request.doc_key, existing_key, &.{}, consumer_indexes);
@@ -8375,7 +8424,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(synthetic_request, chunk_text, generation.revision);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, pending.embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, chunk_key, doc_key, existing_key, &.{}, pending.consumer_indexes);
