@@ -88,7 +88,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-pub const abi_version: u32 = 148;
+// Version 149 carries cache occupancy and post-ingest trim counters.
+pub const abi_version: u32 = 149;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -347,6 +348,9 @@ pub const ContextMaintenanceResult = extern struct {
 };
 
 pub const ContextCacheKindStats = extern struct {
+    transient_serves: u64 = 0,
+    policy_bypasses: u64 = 0,
+    peak_used_bytes: u64 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
     inserts: u64 = 0,
@@ -361,6 +365,10 @@ pub const ContextCacheKindStats = extern struct {
 pub const ContextMetricsResult = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
+    read_trim_bytes: u64 = 0,
+    lsm_cache_peak_used_bytes: u64 = 0,
+    lsm_cache_data_block_used_bytes: u64 = 0,
+    lsm_cache_data_block_peak_used_bytes: u64 = 0,
     lsm_cache_used_bytes: u64 = 0,
     lsm_cache_entry_count: u64 = 0,
     lsm_run_state: ContextCacheKindStats = .{},
@@ -2228,6 +2236,7 @@ pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) 
 /// Internal linked-kernel edge notification. A null callback detaches
 /// the matching target synchronously before the consumer may be destroyed.
 pub extern fn antfly_storage_context_checkpoint_relay(context: ?*anyopaque, target: *anyopaque, wake: ?*const fn (*anyopaque) callconv(.c) void) callconv(.c) Status;
+pub extern fn antfly_storage_context_trim_during_queries(context: ?*anyopaque) callconv(.c) u64;
 pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed

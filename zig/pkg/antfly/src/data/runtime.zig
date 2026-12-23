@@ -4229,6 +4229,9 @@ fn asyncMutexMetricValue(stats: antfly.db.types.DBMutexStats, field: AsyncMutexM
 fn storageOwnerLsmCacheStats(metrics: *const kernel_owner_client.ContextMetricsResult) lsm_backend_mod.CacheStats {
     return .{
         .used_bytes = @intCast(metrics.lsm_cache_used_bytes),
+        .peak_used_bytes = @intCast(metrics.lsm_cache_peak_used_bytes),
+        .data_block_used_bytes = @intCast(metrics.lsm_cache_data_block_used_bytes),
+        .data_block_peak_used_bytes = @intCast(metrics.lsm_cache_data_block_peak_used_bytes),
         .entry_count = @intCast(metrics.lsm_cache_entry_count),
         .run_state = storageOwnerLsmCacheKindStats(metrics.lsm_run_state),
         .run_table_raw = storageOwnerLsmCacheKindStats(metrics.lsm_run_table_raw),
@@ -4367,6 +4370,9 @@ fn storageOwnerLsmCacheKindStats(stats: anytype) lsm_backend_mod.CacheKindStats 
         .hits = stats.hits,
         .misses = stats.misses,
         .inserts = stats.inserts,
+        .transient_serves = stats.transient_serves,
+        .policy_bypasses = stats.policy_bypasses,
+        .peak_used_bytes = @intCast(stats.peak_used_bytes),
         .evictions = stats.evictions,
         .invalidations = stats.invalidations,
         .waits = stats.waits,
@@ -9289,6 +9295,7 @@ pub const DataServer = struct {
     /// Sum the two ledgers using the kernel's limits. Peaks remain an upper
     /// bound, since independently recorded peaks need not occur together.
     fn mergeStorageOwnerResourceStats(stats: *resource_manager_mod.Stats, metrics: *const kernel_owner_client.ContextMetricsResult) void {
+        stats.read_trim_bytes +|= metrics.read_trim_bytes;
         mergeStorageOwnerBudgetStats(&stats.memory, metrics.resource_memory);
         const count = @min(@min(stats.slices.len, metrics.resource_slices.len), @as(usize, metrics.resource_slice_count));
         for (stats.slices[0..count], metrics.resource_slices[0..count]) |*slice, kernel| mergeStorageOwnerBudgetStats(slice, kernel);
@@ -13643,8 +13650,15 @@ pub const DataServer = struct {
             // Use the existing worker tick. Do not wake unrelated compactions
             // just because foreground searches prevent a normal idle trim.
             const resources = &self.provisioned_storage.resource_manager;
-            if (resources.post_ingest_read_trim and self.hotStandbyOwnerJobCanRun(.compaction_publish))
-                _ = resources.trimDuringQueries();
+            if (resources.post_ingest_read_trim and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+                // Only the manager that owns the block cache observes both
+                // foreground sessions and the corresponding write epoch.
+                if (comptime linked_storage) {
+                    if (self.kernel_owner_source) |source| _ = source.trimDuringQueries();
+                } else {
+                    _ = resources.trimDuringQueries();
+                }
+            }
             // Consume accepted work only when its retry boundary is eligible.
             const woke = self.lsm_maintenance_wake.swap(false, .acq_rel);
             if (!woke and !self.backgroundMaintenanceDue(now_ns)) {
@@ -55696,6 +55710,33 @@ fn consumerTests() type {
             var node_hard: resource_manager_mod.MemoryStats = .{ .pressure = .hard };
             DataServer.mergeStorageOwnerBudgetStats(&node_hard, .{});
             try std.testing.expectEqual(resource_manager_mod.Pressure.hard, node_hard.pressure);
+        }
+
+        test "data runtime kernel resource metrics carry linked cache pressure and reclamation" {
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            defer manager.deinit(std.testing.allocator);
+            var snapshot = manager.snapshot();
+            snapshot.read_trim_bytes = 11;
+            const owner: kernel_owner_client.ContextMetricsResult = .{
+                .read_trim_bytes = 37,
+                .lsm_cache_used_bytes = 400,
+                .lsm_cache_peak_used_bytes = 620,
+                .lsm_cache_data_block_used_bytes = 300,
+                // Peaks may not be simultaneous. Never sum per-kind peaks.
+                .lsm_cache_data_block_peak_used_bytes = 450,
+                .lsm_run_table_index = .{ .used_bytes = 100 },
+                .lsm_run_table_block = .{ .used_bytes = 240, .peak_used_bytes = 390, .transient_serves = 12, .policy_bypasses = 7 },
+                .lsm_run_table_physical_block = .{ .used_bytes = 60, .peak_used_bytes = 80 },
+            };
+            DataServer.mergeStorageOwnerResourceStats(&snapshot, &owner);
+            try std.testing.expectEqual(48, snapshot.read_trim_bytes);
+            const stats = storageOwnerLsmCacheStats(&owner);
+            try std.testing.expectEqual(620, stats.peak_used_bytes);
+            try std.testing.expectEqual(300, stats.data_block_used_bytes);
+            try std.testing.expectEqual(450, stats.data_block_peak_used_bytes);
+            try std.testing.expectEqual(390, stats.run_table_block.peak_used_bytes);
+            try std.testing.expectEqual(12, stats.run_table_block.transient_serves);
+            try std.testing.expectEqual(7, stats.run_table_block.policy_bypasses);
         }
 
         test "data runtime kernel resource metrics preserve accounting counters" {
