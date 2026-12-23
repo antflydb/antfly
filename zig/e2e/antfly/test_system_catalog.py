@@ -494,7 +494,13 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             )
             assert [column["name"] for column in rows["columns"]] == columns, rows
             assert rows["rows"] == [row], rows
-        sql(observer, "INSERT INTO retirement_parent(id,payload) VALUES (2,'new')")
+        _execute_distributed_sql(
+            cluster,
+            session,
+            observer,
+            "INSERT INTO retirement_parent(id,payload) VALUES (2,'new')",
+            retry_precommit_read=True,
+        )
         rows = _execute_distributed_sql(
             cluster,
             session,

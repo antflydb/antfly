@@ -295,6 +295,9 @@ def retryable_precommit_read(diagnostic):
         diagnostic.get("code") == "53300"
         and diagnostic.get("retryable") is True
         and diagnostic.get("transaction_status") == "idle"
+        and "rows" not in diagnostic
+        and "rows_affected" not in diagnostic
+        and diagnostic.get("catalog_receipt") is None
         and diagnostic.get("ddl_receipt") is None
         and diagnostic.get("transaction_id") is None
         and diagnostic.get("message")
