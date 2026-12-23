@@ -224,7 +224,9 @@ pub fn add(
     physical_imports.boundary_profile = .owner;
     physical_imports.configureStorage(b, physical_module, true);
     @import("../../../build_support/embedded/storage.zig").configureLmdb(b, physical_module, lmdb_engine, true);
-    physical_imports.storage_boundary.configureProfile(physical_module, true, true, .owner);
+    // This fixture opens the physical DB to seed the handoff before using
+    // the linked owner. Keep the ordinary control consumers opaque.
+    physical_imports.storage_boundary.configureProfile(physical_module, false, true, .all);
     const handoff_tests = @import("linked_tests.zig").add(b, .{
         .name = "storage-owner-handoff-reopen-tests",
         .root_module = physical_module,
