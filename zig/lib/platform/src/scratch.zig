@@ -387,6 +387,9 @@ pub fn BlockSpool(comptime page_size: usize) type {
         pub fn read(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
             if (offset > total or out.len > total - offset) return error.EndOfStream;
             var done: usize = 0;
+            // A later frame may fail after an authenticated prefix has
+            // already been copied into the caller's pooled buffer.
+            errdefer std.crypto.secureZero(u8, out[0..done]);
             while (done < out.len) {
                 const at = offset + done;
                 const start = at - at % page_size;
@@ -502,6 +505,7 @@ pub fn BufferedFile(comptime size: usize) type {
                 }
             };
             var remaining = out;
+            errdefer std.crypto.secureZero(u8, out[0 .. out.len - remaining.len]);
             try self.visitRange(file, io, total, offset, out.len, &remaining, Copy.write);
         }
 
@@ -1134,7 +1138,11 @@ test "scratch rejects all reuse after a failed mutation, checksum or page load" 
             .patch => try std.testing.expectError(error.AuthenticationFailed, file.patch(63, "ab")),
             .checksum => try std.testing.expectError(error.EndOfStream, file.checksum(1, std.math.maxInt(usize), std.hash.Crc32)),
             .truncate => try std.testing.expectError(error.AuthenticationFailed, file.truncate(65)),
-            .read => try std.testing.expectError(error.AuthenticationFailed, file.read(64, &byte)),
+            .read => {
+                var sample: [4]u8 = @splat(9);
+                try std.testing.expectError(error.AuthenticationFailed, file.read(62, &sample));
+                try std.testing.expectEqualSlices(u8, &.{ 0, 0, 9, 9 }, &sample);
+            },
             .replay => {
                 try raw.setLength(io, 0);
                 try std.testing.expectError(error.EndOfStream, file.replay(&sink));

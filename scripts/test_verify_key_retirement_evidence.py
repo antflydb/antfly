@@ -8723,6 +8723,78 @@ def test_archive_reconciliation_keeps_independent_evidence():
 
 
 @pytest.mark.parametrize(
+    "fault", ["manifest", "blob", "file", "missing", "other_scope"]
+)
+def test_mounted_repository_after_last_manifest_destroyed(tmp_path, fault):
+    base = tmp_path.resolve()
+    root = base / "repo"
+    manifests = root / "manifests"
+    blobs = root / "blobs" / "sha256"
+    manifests.mkdir(parents=True)
+    blobs.mkdir(parents=True)
+    identity = dict(ref="retired", format="native_repository")
+    digest = hashlib.sha256(b"manifest").hexdigest()
+    copies = [dict(**identity, path=root.name, sha256=digest, disposition="destroyed")]
+    rows = [dict(**identity, expected_sha256=digest, status="destruction_confirmed")]
+    # The orphan is still required even after destruction of the last manifest.
+    orphan = hashlib.sha256(b"orphan").hexdigest()
+    (blobs / orphan).write_bytes(b"orphan")
+    identity = dict(ref="orphan", format="afe")
+    copies.append(
+        dict(**identity, path=str((blobs / orphan).relative_to(base)), sha256=orphan)
+    )
+    rows.append(
+        dict(
+            **identity,
+            expected_sha256=orphan,
+            object_id="ab" * 16,
+            status="verified_other_key",
+        )
+    )
+    coverage = dict(path=str(root), status="verified", manifest_count=0, blob_count=1)
+    pins = evidence.SnapshotPaths()
+    evidence.match_local_inventory(
+        json.dumps(dict(version=1, copies=copies)).encode(),
+        dict(copies=rows, repository_coverage=[coverage]),
+        inventory_dir=base,
+        snapshot_paths=pins,
+    )
+    merged = evidence.SnapshotPaths()
+    merged.include(pins)
+
+    def verify():
+        return evidence.verify_mounted_files(
+            {root: "repo"}, {"repo"}, {}, inventory=merged
+        )
+
+    assert verify()["verified_payloads"] == 1
+    if fault == "manifest":
+        (manifests / digest).write_bytes(b"manifest")
+    elif fault in {"blob", "other_scope"}:
+        (blobs / digest).write_bytes(b"manifest")
+        if fault == "other_scope":
+            other = evidence.SnapshotPaths()
+            other.register(blobs, dict(format="afe", path=digest, sha256=digest), {})
+            merged.include(other)
+    else:
+        manifests.rmdir()
+        if fault == "file":
+            manifests.touch()
+    with pytest.raises(ValueError, match="mounted (repository|payload)"):
+        verify()
+
+
+def test_overlapping_mounted_repository_audits_must_agree(tmp_path):
+    root = tmp_path.resolve() / "repo"
+    first = evidence.SnapshotPaths()
+    second = evidence.SnapshotPaths()
+    first.register_repository(root, (), ())
+    second.register_repository(root, (), ["ab" * 32])
+    with pytest.raises(ValueError, match="conflicting mounted inventory"):
+        first.include(second)
+
+
+@pytest.mark.parametrize(
     "fault", [None, "blob", "manifest", "missing", "unlisted", "lock"]
 )
 @pytest.mark.parametrize("restored", [True, False])

@@ -1370,7 +1370,9 @@ def match_local_artifact(item, row):
             raise ValueError(f"retained {fmt} {field} differs from inventory")
 
 
-def match_repository_coverage(inventory_dir, expected, copies, coverage):
+def match_repository_coverage(
+    inventory_dir, expected, copies, coverage, snapshot_paths=None
+):
     """Recompute each covered repository's distinct retained objects."""
     manifests, blobs = {}, {}
     for item in expected:
@@ -1405,6 +1407,10 @@ def match_repository_coverage(inventory_dir, expected, copies, coverage):
             or row["blob_count"] != len(blobs.get(root, ()))
         ):
             raise ValueError("native repository coverage differs from inventory")
+        if snapshot_paths is not None:
+            snapshot_paths.register_repository(
+                root, manifests[root], blobs.get(root, ())
+            )
 
 
 def match_local_inventory(
@@ -1440,7 +1446,9 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
-        if snapshot_paths is not None:
+        # Register repository members once from the full root audit below,
+        # including orphaned blobs and repositories with no live manifest.
+        if snapshot_paths is not None and item["format"] != "native_repository":
             snapshot_paths.register(inventory_dir, item, row)
         if item["format"] in (
             "aflite",
@@ -1521,7 +1529,9 @@ def match_local_inventory(
     if coverage := report.get("repository_coverage"):
         if inventory_dir is None:
             raise ValueError("missing native repository inventory location")
-        match_repository_coverage(inventory_dir, expected, copies, coverage)
+        match_repository_coverage(
+            inventory_dir, expected, copies, coverage, snapshot_paths
+        )
     # Replay control membership in inventory order. Never modify the supplied
     # evidence when the local auditor invalidates a control or a linked file.
     reconcile_index_control_members(controls, members)

@@ -381,7 +381,7 @@ class SnapshotPaths:
         self.paths = set()
         self.envelopes = {}
         self.payloads = {}
-        self.namespaces = set()
+        self.namespaces = {}
         self.raft_snapshots = {}
         self.checkpoints = {}
         self.trees = {}
@@ -395,11 +395,25 @@ class SnapshotPaths:
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
             (self.raft_snapshots, inventory.raft_snapshots),
+            (self.namespaces, inventory.namespaces),
         ):
             for path, pin in pins.items():
                 if target.setdefault(path, pin) != pin:
                     raise ValueError("conflicting mounted inventory commitments")
-        self.namespaces.update(inventory.namespaces)
+
+    def register_repository(self, root, manifests, blobs):
+        # Bind both namespaces even after the last manifest was destroyed.
+        # An independent scope's payload pin cannot expand this audit.
+        self.paths.add(root)
+        for directory, names in (
+            (root / "manifests", manifests),
+            (root / "blobs" / "sha256", blobs),
+        ):
+            members = self.namespaces.setdefault(directory, set())
+            for digest in names:
+                if self.payloads.setdefault(directory / digest, digest) != digest:
+                    raise ValueError("conflicting snapshot payload digests")
+                members.add(digest)
 
     def register_raft_snapshots(self, voters, payloads):
         """Keep the exact audited names, including a voter's empty snapshot set."""
@@ -452,13 +466,11 @@ class SnapshotPaths:
                 raise ValueError("duplicate snapshot generation root")
             self.trees[path] = (MOUNTED_TREES[item["format"]], item, audit)
         elif item["format"] == "native_repository":
-            manifests = path / "manifests"
-            blobs = path / "blobs" / "sha256"
-            self.namespaces.update((manifests, blobs))
-            self.payloads[manifests / item["sha256"]] = item["sha256"]
-            for wrapper in audit["wrappers"]:
-                digest = wrapper["content_sha256"]
-                self.payloads[blobs / digest] = digest
+            self.register_repository(
+                path,
+                [item["sha256"]],
+                (wrapper["content_sha256"] for wrapper in audit["wrappers"]),
+            )
         elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
             if item["format"] == "lake_cache_key":
                 path = path / "encrypted-v1" / "lake-range.key"
@@ -564,9 +576,12 @@ def verify_mounted_files(
             raise ValueError("mounted snapshot scan limit exceeded")
         info = path.lstat()
         if path.parent in inventory.namespaces:
-            if repository_member_digest(path, info) and path not in payloads:
+            digest = repository_member_digest(path, info)
+            if digest and digest not in inventory.namespaces[path.parent]:
                 raise ValueError("unlisted mounted repository member")
         directory = stat.S_ISDIR(info.st_mode)
+        if path in inventory.namespaces and not directory:
+            raise ValueError("invalid mounted repository directory")
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
         if not isinstance(aggregate, MountedArtifact) and path.name in {
@@ -667,7 +682,7 @@ def verify_mounted_files(
         aggregate.verify()
     if (
         checked_payloads + local_payloads != len(payloads)
-        or not inventory.namespaces <= observed.keys()
+        or not inventory.namespaces.keys() <= observed.keys()
     ):
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):

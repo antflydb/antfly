@@ -37,6 +37,11 @@ pub const ScratchStorage = struct {
         state: artifact.Spool.State,
         length: usize,
         poisoned: bool = false,
+
+        fn poison(self: *Entry) error{AuthenticationFailed} {
+            self.poisoned = true;
+            return error.AuthenticationFailed;
+        }
     };
 
     pub fn init(a: A, io: std.Io) !*ScratchStorage {
@@ -90,11 +95,11 @@ pub const ScratchStorage = struct {
     // enrolled file must never fall through to an older remote generation.
     fn open(self: *ScratchStorage, path: []const u8, entry: *Entry, writable: bool) !std.Io.File {
         const file = std.Io.Dir.cwd().openFile(self.io, path, .{ .mode = if (writable) .read_write else .read_only }) catch |err| switch (err) {
-            error.FileNotFound => return error.AuthenticationFailed,
+            error.FileNotFound => return entry.poison(),
             else => return err,
         };
         errdefer file.close(self.io);
-        if (try file.length(self.io) != artifact.wireLength(entry.length)) return error.AuthenticationFailed;
+        if (try file.length(self.io) != artifact.wireLength(entry.length)) return entry.poison();
         return file;
     }
 
@@ -104,12 +109,17 @@ pub const ScratchStorage = struct {
     }
 
     fn read(self: *ScratchStorage, path: []const u8, entry: *Entry, offset: u64, out: []u8) !void {
-        if (offset > entry.length) return error.EndOfStream;
+        // Caller bounds errors are recoverable. A short physical read after
+        // this check means the enrolled file changed during verification.
+        if (offset > entry.length or out.len > entry.length - offset) return error.EndOfStream;
         const file = try self.open(path, entry, false);
         defer file.close(self.io);
         self.exchange(entry);
         defer self.exchange(entry);
-        try self.workspace.read(file, self.io, entry.length, @intCast(offset), out);
+        self.workspace.read(file, self.io, entry.length, @intCast(offset), out) catch |err| switch (err) {
+            error.AuthenticationFailed, error.EndOfStream => return entry.poison(),
+            else => return err,
+        };
     }
 
     fn readAll(raw: *anyopaque, a: A, path: []const u8, limit: usize) ![]u8 {
@@ -424,10 +434,26 @@ test "scratch storage seals atomic patches, protects appends and retires keys wi
     try std.testing.expectEqualSlices(u8, data[artifact.block_size - 4 ..][0..16], &sample);
     const file = try tmp.dir.openFile(io, "other", .{ .mode = .read_write });
     defer file.close(io);
+    try std.testing.expectError(error.EndOfStream, fs.readFileRangeInto(a, other, joined.len - 1, &sample));
+    try std.testing.expectEqual(joined.len, try fs.fileSize(other));
     try file.writePositionalAll(io, raw[raw.len - 87 ..], raw.len - 87);
-    try std.testing.expectError(error.AuthenticationFailed, fs.readFileRangeInto(a, other, artifact.block_size * 2, &sample));
-    try file.setLength(io, 1);
-    try std.testing.expectError(error.AuthenticationFailed, fs.readFileRangeInto(a, other, 0, &sample));
+    @memset(&sample, 9);
+    try std.testing.expectError(error.AuthenticationFailed, fs.readFileRangeInto(a, other, artifact.block_size * 2 - 4, &sample));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 9 }, sample[0..5]);
+    // Do not let an unaffected page, a new lease, or a tail append revive
+    // the failed generation. Only a fresh atomic publication may replace it.
+    var second = try fs.acquireLease();
+    defer second.deinit();
+    try std.testing.expectError(error.AuthenticationFailed, second.view.readFileRangeInto(a, other, 0, &sample));
+    try std.testing.expectError(error.AuthenticationFailed, fs.appendFileAbsolute(a, other, "new tail", false));
+    try std.testing.expectError(error.AuthenticationFailed, fs.renameAbsolute(other, path));
+    try fs.writeFileAbsolute(other, "fresh");
+    try std.testing.expectEqual(5, try fs.fileSize(other));
+    const replacement = try tmp.dir.openFile(io, "other", .{ .mode = .read_write });
+    defer replacement.close(io);
+    try replacement.setLength(io, 1);
+    try std.testing.expectError(error.AuthenticationFailed, fs.readFileRangeInto(a, other, 0, sample[0..5]));
+    try std.testing.expectError(error.AuthenticationFailed, fs.fileSize(other));
     try fs.deleteFileAbsolute(other);
     try fs.appendFileAbsolute(a, path, "new", false);
     // Replacing a file must retire its previous key even at the same
