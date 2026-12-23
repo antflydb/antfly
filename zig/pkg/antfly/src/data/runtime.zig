@@ -50861,6 +50861,7 @@ fn consumerTests() type {
 
         test "data raft read safety barrier frozen proof never waits for apply owner" {
             var server: DataServer = undefined;
+            server.quepaxa_shards = null;
             server.data_raft_mutex = .unlocked;
             server.data_raft = null;
             server.data_raft_apply = null;
