@@ -79,6 +79,19 @@ def test_distributed_terminal_pdf(three_by_three_backup_cluster, replicated_api)
 
 
 @both_replication_backends
+def test_distributed_replay_after_terminal_pdf(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_terminal_pdf(
+        replicated_api,
+        (),
+        "MissingRoot",
+        three_by_three_backup_cluster,
+        wait_for_failure=True,
+    )
+
+
+@both_replication_backends
 def test_distributed_manifest_and_job(three_by_three_backup_cluster, replicated_api):
     _assert_manifest_and_reprocess_job(replicated_api, three_by_three_backup_cluster)
 

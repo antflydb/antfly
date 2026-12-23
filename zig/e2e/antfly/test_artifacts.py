@@ -272,7 +272,13 @@ def test_failed_extraction_retains_published_units(stateful_api):
 
 
 def _assert_terminal_pdf(
-    stateful_api, objects, error_code, cluster=None, *, retain=False
+    stateful_api,
+    objects,
+    error_code,
+    cluster=None,
+    *,
+    retain=False,
+    wait_for_failure=False,
 ):
     table_name = f"malformed_pdf_{time.time_ns()}"
     stateful_api.create_table(
@@ -318,6 +324,16 @@ def _assert_terminal_pdf(
         sync_level="write",
     )
     path = _document_artifact_path(table_name, "doc", DOCUMENT_UNITS_ARTIFACT)
+    if wait_for_failure:
+        # A first failure has a published root but no successful unit state.
+        # Force the retry to observe that root instead of racing the worker.
+        initial = wait_until(
+            lambda: stateful_api.get(f"{path}?detail=raw"),
+            timeout_s=60,
+            ready_when=lambda value: value and value.get("merge_status") == "failed",
+            retry_not_found=True,
+        )
+        assert initial and initial["unit_count"] == 0, initial
     response = _request_artifact_replay(stateful_api, path, cluster)
     sequence = response["accepted_sequence"]
     # Reprocessing acknowledges durable submission. A fresh artifact can still
@@ -337,6 +353,8 @@ def _assert_terminal_pdf(
             stateful_api, path, cluster, f"Replay {response} did not publish"
         )
     assert manifest["merge_status"] == "failed"
+    if wait_for_failure:
+        assert manifest["generation"] > initial["generation"]
     if prior is None:
         assert manifest["unit_count"] == 0
     else:

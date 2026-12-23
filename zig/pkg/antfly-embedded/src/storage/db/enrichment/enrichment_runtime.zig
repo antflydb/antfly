@@ -24614,9 +24614,14 @@ fn writeDocumentExtractionFailureManifest(
     const from_generation = reuse.header.generation;
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
+    // A first ordered failure publishes only a root. Scanning for a
+    // nonexistent sidecar would mark it as recovered and defer every retry.
+    // Ordered apply verifies the prior generation and retained unit set.
+    const root_only_failure = ordered != null and reuse.manifest != null and
+        reuse.header.terminalFailure() and reuse.header.unit_count == 0 and reuse.header.chunk_count == 0;
     if (reuse.state) |state| {
         previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, doc_key, artifact_name, state);
-    } else if (reuse.manifest != null) {
+    } else if (reuse.manifest != null and !root_only_failure) {
         previous_state = try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, doc_key, artifact_name);
     }
 
