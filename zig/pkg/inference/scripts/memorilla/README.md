@@ -12,6 +12,67 @@ flags to `-Dcuda=false -Dmetal=true`.
 RUN=zig/zig-out/bin/antfly-memorilla
 ```
 
+## Use the inference server
+
+Both readers run through the existing `POST /ai/v1/generate` handler and
+`Node.generateMessagesDirect`. The server only accepts aliases configured by
+its operator. Set `ANTFLY_INFERENCE_MEMORY_READERS` on the inference process
+before starting it, or supply `NodeConfig.memory_readers` when embedding a
+node. A nonempty node configuration takes precedence. The default list is
+empty. Use absolute local paths accessible to the worker.
+
+```sh
+export ANTFLY_INFERENCE_MEMORY_READERS='[
+  {
+    "name":"facts","kind":"gemmarilla","backend":"cuda",
+    "encoder":"/models/embeddinggemma-2","decoder":"/models/gemma-4-E4B-it",
+    "reader":"/models/gemmarilla/model.safetensors",
+    "prompts":"/models/gemmarilla/prompts.json","task":"triviaqa",
+    "head":"/models/gemmarilla/span"
+  },
+  {
+    "name":"notes","kind":"memorilla_hybrid","backend":"cuda",
+    "encoder":"/models/qwen-encoder","decoder":"/models/qwen-decoder",
+    "reader":"/models/memorilla/span","released_reader":"/models/memorilla/stage3"
+  }
+]'
+```
+
+Send a single user message. The first text part is the question. Each
+remaining part is one source passage, in retrieval order. Select
+`memory:notes` with the same message for the Qwen hybrid reader.
+
+```sh
+curl -sS http://127.0.0.1:8090/ai/v1/generate \
+  -H 'Content-Type: application/json' -d '{
+    "model":"memory:facts","max_tokens":32,"temperature":0,
+    "messages":[{"role":"user","content":[
+      {"type":"text","text":"Which city hosted the annual research retreat?"},
+      {"type":"text","text":"The trustees held their annual budget meeting in Rome, Italy."},
+      {"type":"text","text":"The annual research retreat took place in Berlin. The group spent a week in Berlin."}
+    ]}]
+  }'
+```
+
+| Profile kind | Reader inputs | Backends |
+| --- | --- | --- |
+| `gemmarilla` | Pooled weights, prompts and task. Omit `head` for pooled-only generation. | `cuda`, `native` |
+| `memorilla` | Released bundle and stored vectors | `cuda` |
+| `memorilla_copy` | Copy bundle, merged encoder and passages | `cuda` |
+| `memorilla_hybrid` | Copy or span bundle, a separate `released_reader` and passages | `cuda`, or `metal` for span bundles |
+
+For stored vectors, use a string as the user message content. Serialize
+the local Memorilla request object described below into that string. The
+outer `max_tokens` caps the inner `max_new_tokens`. The server validates
+the producer identity before using supplied vectors.
+
+The existing response contains the answer in `choices[0].message.content`
+and token counts in `usage`. Use the local runners for detailed evidence
+and token IDs. Server generation is greedy and non-streaming. Batch, tools,
+media, prompt caching and checkpoint transfer are unsupported. Each Gemmarilla
+alias loads on first use and serializes requests against its resident weights.
+Restart the worker to change profiles or reload Gemmarilla weights.
+
 ## Model directories
 
 Use the managed directories from the following Antfly model variants. The

@@ -1,6 +1,6 @@
 # Gemmarilla in Antfly's native inference runtime
 
-The native `antfly-gemmarilla` runner accepts the four released Gemmarilla
+Use [the inference server](README.md#use-the-inference-server) for requests through Antfly. The native `antfly-gemmarilla` runner accepts the four released Gemmarilla
 readers. It accepts text, JSONL requests or precomputed vectors. Run the following from the repository root.
 
 ```sh
