@@ -10128,6 +10128,58 @@ def test_standby_recovery_rechecks_files_before_clearance(
         )
 
 
+@pytest.mark.parametrize("change", ["binary", "checkpoint", "archive", "unapproved"])
+def test_standby_rechecks_pending_pairs_before_dispatch(
+    standby_plan, standby_cli, monkeypatch, change
+):
+    import subprocess
+
+    plan, document, write, now, checkpoint, archive = standby_plan
+    binary, _ = standby_cli
+    second = checkpoint.with_name("second-checkpoint")
+    sidecar = archive.with_name("second-archive")
+    second.write_bytes(checkpoint.read_bytes())
+    sidecar.write_bytes(archive.read_bytes())
+    document["copies"].append(
+        dict(
+            document["copies"][0],
+            ref="seed-b",
+            checkpoint=second.name,
+            archive=sidecar.name,
+        )
+    )
+    path = write(binary)
+    plan["standby_recovery"]["refs"].append("seed-b")
+    path.write_text(json.dumps(plan))
+    verify = subprocess.run
+    calls = []
+
+    def swap(*args, **kwargs):
+        calls.append(args)
+        result = verify(*args, **kwargs)
+        target = {"binary": binary, "checkpoint": second, "archive": sidecar}[change]
+        original = target.read_bytes()
+        target.rename(target.with_suffix(".previous"))
+        target.write_bytes(original)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", swap)
+    if change == "unapproved":
+        sidecar.write_bytes(b"unapproved")
+        _assert_standby_blocks_retirement(
+            evidence.reconcile(
+                path, lambda: now, antfly=binary, dependency_manifest=True
+            )
+        )
+        assert not calls
+    else:
+        with pytest.raises(ValueError, match="changed during fleet reconciliation"):
+            evidence.reconcile(
+                path, lambda: now, antfly=binary, dependency_manifest=True
+            )
+        assert len(calls) == 1
+
+
 def test_standby_archive_is_required_through_rotation_resume(
     rolling_plan, standby_files, standby_cli, tmp_path
 ):

@@ -21,7 +21,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from .evidence import string_set, unique_fields
+from .evidence import file_generation, string_set, unique_fields
 from .snapshots import snapshot_identities
 
 
@@ -133,12 +133,14 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
         if identity in seen:
             raise ValueError("reused physical standby recovery file")
         seen.add(identity)
-        return generation[2]
+        return generation
 
-    register(binary)
+    # Bind the entire roster before starting any recovery subprocess. A
+    # second pair must not silently select a replacement during a long scan.
+    binary_generation = register(binary)
     _check_digest(binary, pin["antfly_sha256"])
     base = pin["path"].parent
-    verified = []
+    pending = []
     for ref in pin["refs"]:
         row = copies[ref]
         checkpoint = base / row["checkpoint"]
@@ -153,9 +155,20 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
                 reports,
                 mounts,
             )
-        size = register(checkpoint)
-        register(archive)
+        inputs = {
+            binary: binary_generation,
+            checkpoint: register(checkpoint),
+            archive: register(archive),
+        }
         _check_digest(archive, row["archive_sha256"])
+        pending.append((row, checkpoint, archive, inputs, links))
+
+    verified = []
+    for row, checkpoint, archive, inputs, links in pending:
+        ref = row["ref"]
+        size = inputs[checkpoint][2]
+        if any(file_generation(path.stat()) != gen for path, gen in inputs.items()):
+            raise ValueError(f"standby inputs changed before verification for {ref}")
         try:
             result = subprocess.run(
                 [

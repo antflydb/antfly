@@ -1741,7 +1741,10 @@ python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN" \
 ```
 
 Inspect `fleet.standby_recovery`. Each reference requires distinct files.
-The verifier checks the pinned executable and archive, then streams the
+Before starting the first CLI process, the verifier checks the approved
+executable digest and every public archive digest. It records each file's
+device, inode, size and timestamps. Immediately before each invocation it
+rechecks the executable and that pair of files. The CLI streams the
 checkpoint through `verify-checkpoint-verifiers`. The result must match
 the original digest, current size and both enrollment counts. Even a
 recoverable absence blocks clearance when `restored_rows` is nonzero.
