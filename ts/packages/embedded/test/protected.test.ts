@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   copyFileSync,
   mkdtempSync,
@@ -24,12 +24,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stringify } from "lossless-json";
 import { expect, it, onTestFinished } from "vitest";
 import { type Database, openWithOptions } from "../src/database.js";
 import { InvalidArgumentError, NotFoundError, VersionConflictError } from "../src/errors.js";
 import { Profile, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
+import { bytes, issuer } from "./protected-issuer.js";
 
 const schema = {
   storage_mode: "protected_document",
@@ -70,52 +70,6 @@ function fixture() {
     return db;
   }
   return { dir, secret, open, ring };
-}
-
-type Table = ReturnType<Database["protectedTable"]>;
-function bytes(data: string | number[]) {
-  return typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
-}
-
-// Model an external issuer. Preserve the full uint64 table ID and bind
-// every grant to the physical enrollment returned by the native library.
-async function issuer(table: Table, secret: Buffer, sql = false) {
-  const { policy: p } = await table.policy();
-  const derived = createHmac("sha256", secret)
-    .update("antfly/row-policy-principal/key/v1")
-    .digest();
-  expect(bytes(p.id)).toHaveLength(16);
-  return (
-    access: "write" | "read",
-    grants: string[],
-    projection: { sql_projection?: number; document_projection?: string[] } = {},
-    revision = 7
-  ) => {
-    const claims = stringify({
-      principal: "test-user",
-      roles: sql ? grants.map((id) => `$antfly.sql.role:${id}`) : grants,
-      sql_roles: sql ? grants : [],
-      auth_revision: revision,
-      table_id: p.table_id,
-      table: p.table,
-      database: p.database,
-      policy_generation: p.generation,
-      catalog_epoch: p.catalog_epoch,
-      access,
-      expires: Math.floor(Date.now() / 1000) + 25,
-      ...projection,
-    });
-    if (!claims) throw new Error("empty grant");
-    const body = Buffer.from(claims).toString("base64url");
-    const tag = createHmac("sha256", derived)
-      .update("antfly/managed-policy-principal/v1\0")
-      .update(bytes(p.id))
-      .update(
-        [p.proof_binding.namespace, p.proof_binding.physical_name, "hospital", body].join("\0")
-      )
-      .digest("hex");
-    return `m1:${body}:${tag}`;
-  };
 }
 
 describeWithLibrary("protected tables", () => {

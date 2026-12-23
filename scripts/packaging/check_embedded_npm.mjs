@@ -67,10 +67,15 @@ async function qualify(directory, version) {
       { cwd, stdio: "inherit" },
     );
     copyFileSync(entry, join(cwd, "verify.mjs"));
+    copyFileSync(resolve(deps, "../test/protected-issuer.ts"), join(cwd, "issuer.mts"));
+    copyFileSync(
+      resolve(dirname(entry), "../../go/pkg/embedded/testdata/field-v0.3.10.afb"),
+      join(cwd, "released.afb"),
+    );
     const env = { ...process.env };
     for (const name of ["ANTFLY_LIBRARY", "ANTFLY_LIB_DIR", "NODE_PATH", "NODE_OPTIONS"])
       delete env[name];
-    for (const phase of ["write", "restore", "read"]) {
+    for (const phase of ["stage", "write", "restore", "rotate", "read"]) {
       execFileSync(process.execPath, ["verify.mjs", phase, version], {
         cwd,
         env,
@@ -99,6 +104,201 @@ function ring(path) {
     JSON.stringify({ active: id, keys: [{ id, key: randomBytes(32).toString("hex") }] }),
     { mode: 0o600, flag: "wx" },
   );
+}
+
+// Each phase runs in a new process. The only TypeScript fixture copied
+// into the installation is the test issuer. It imports SDK types only.
+async function managedRecovery(af, phase) {
+  const { issuer } = await import("./issuer.mts");
+  const source = resolve("released.afb");
+  const pin = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954";
+  const archive = "managed.afe";
+  const transfer = "managed-transfer.json";
+  const schema = {
+    storage_mode: "protected_document",
+    managed_encryption: {
+      field: "notes",
+      read_role: "reader",
+      write_role: "writer",
+      decrypt_role: "doctor",
+    },
+  };
+  const roles = ["1", "2", "3", "4"].map((digit) => digit.repeat(32));
+  const [reader, writer, notes, attachment] = roles;
+  const authority = {
+    database: "main",
+    issuer: "hospital",
+    auth_revision: 7,
+    catalog_epoch: 4,
+    file_keyring: resolve("managed-files.json"),
+    field_keyring: resolve("managed-fields.json"),
+  };
+  if (phase === "stage") {
+    assert.equal(await digest(source), pin);
+    ring(authority.file_keyring);
+    ring(authority.field_keyring);
+    ring(transfer);
+    writeFileSync("issuer.key", randomBytes(32), { mode: 0o600, flag: "wx" });
+    writeFileSync("private.bin", Buffer.concat([Buffer.from([0, 255]), randomBytes(48)]), {
+      mode: 0o600,
+      flag: "wx",
+    });
+  }
+  const secret = readFileSync("issuer.key");
+  const data = readFileSync("private.bin");
+  const path = phase === "stage" || phase === "write" ? "managed-writer" : "managed-reader";
+  const options = { storage: af.Storage.Directory, profile: af.Profile.Hosted };
+  const checkFiles = () => {
+    for (const file of readdirSync(path, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const bytes = readFileSync(join(file.parentPath, file.name));
+      assert(!bytes.includes("released-test-value") && !bytes.includes(data), file.name);
+    }
+  };
+  if (phase === "read") checkFiles();
+  if (phase === "restore") {
+    const invalid = await af.openWithOptions(path, options);
+    try {
+      const before = await invalid.listTables();
+      const request = { sourceSha256: await digest(archive) };
+      await assert.rejects(invalid.importEncryptedFile(archive, transfer, request));
+      assert.deepEqual(await invalid.listTables(), before);
+      await invalid.configureProtectedTables(authority, randomBytes(32));
+      await assert.rejects(invalid.importEncryptedFile(archive, transfer, request));
+      assert.deepEqual(await invalid.listTables(), before);
+    } finally {
+      await invalid.close();
+    }
+  }
+  const db = await af.openWithOptions(path, {
+    ...options,
+    ...(phase === "read" && { mode: af.OpenMode.Readonly }),
+  });
+  try {
+    await db.configureProtectedTables(authority, secret);
+    const docs = db.protectedTable("visits");
+    if (phase === "stage") {
+      await docs.stagePlaintext(secret, schema, source, pin);
+    } else if (phase === "write") {
+      const pending = await db.pendingProtectedMigrations(secret);
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].state, "verified");
+      const receipt = await docs.migratePlaintext(secret, schema, source, pin);
+      assert.equal(receipt.file_id, pending[0].file_id);
+      const policy = JSON.stringify({
+        fields: ["notes", "attachment"],
+        read_role: reader,
+        write_role: writer,
+        decrypt_roles: [notes, attachment],
+      });
+      await db.sqlJson({
+        statement: `CREATE TABLE reports(visits BIGINT NOT NULL, attachment BYTEA NOT NULL, notes BYTEA NOT NULL)
+          WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='${policy}')`,
+      });
+      const table = db.protectedTable("reports");
+      const sign = await issuer(table, secret, true);
+      await table.putColumns(
+        sign("write", [writer]),
+        "item",
+        { visits: 4 },
+        {
+          attachment: Buffer.alloc(0),
+          notes: data,
+        },
+      );
+      await db.backupEncryptedFile(archive, transfer);
+      writeFileSync("managed.sha256", await digest(archive));
+    } else if (phase === "restore") {
+      await db.importEncryptedFile(archive, transfer, {
+        sourceSha256: readFileSync("managed.sha256", "utf8"),
+      });
+    } else if (phase === "rotate") {
+      const tables = [docs, db.protectedTable("reports")];
+      const { bytes } = await import("./issuer.mts");
+      // Rotate fields first. The predecessor retained by the file rewrap
+      // then depends on the replacement field key and the old file key.
+      for (const scope of ["field", "file"]) {
+        const path = authority[scope + "_keyring"];
+        const ring = JSON.parse(readFileSync(path, "utf8"));
+        const next = { id: scope + "-next", key: randomBytes(32).toString("hex") };
+        ring.keys.push(next);
+        writeFileSync(path, JSON.stringify(ring));
+        for (const table of tables) {
+          const request = { scope, key_id: next.id };
+          const key = scope + "_wrapping_key_id";
+          assert.equal((await table.keyDependencies(secret))[key], ring.active);
+          assert.equal(await table.rewrapKey(secret, request), true);
+          assert.equal(await table.rewrapKey(secret, request), false);
+          assert.equal((await table.keyDependencies(secret))[key], next.id);
+          if (scope !== "file") continue;
+          const retired = (await table.policy()).retired_generations.files;
+          assert.equal(retired.length, 1);
+          assert.equal(retired[0].keys.file_wrapping_key_id, ring.active);
+          assert.equal(retired[0].keys.field_wrapping_key_id, "field-next");
+          const pin = bytes(retired[0].keys.file_envelope_sha256);
+          await table.verifyRetiredFile(secret, "");
+          await assert.rejects(table.reclaimRetiredFile(secret, "", Buffer.alloc(32)));
+          assert.equal(await table.reclaimRetiredFile(secret, "", pin), true);
+          assert.equal(await table.reclaimRetiredFile(secret, "", pin), false);
+          // Physical inventory requires the exclusive writer lease.
+          const inventory = await table.fileInventory(secret);
+          assert.deepEqual(
+            inventory.file_generations.map(({ role, presence }) => [role, presence]),
+            [
+              ["active", "file"],
+              ["retired", "missing"],
+            ],
+          );
+        }
+        writeFileSync(path, JSON.stringify({ active: next.id, keys: [next] }));
+      }
+    } else {
+      for (const table of [docs, db.protectedTable("reports")]) {
+        const deps = await table.keyDependencies(secret);
+        assert.equal(deps.file_wrapping_key_id, "file-next");
+        assert.equal(deps.field_wrapping_key_id, "field-next");
+      }
+      const sign = await issuer(docs, secret);
+      const publicRead = sign("read", ["reader"]);
+      const privateRead = sign("read", ["reader", "doctor"]);
+      assert.deepEqual((await docs.get(publicRead, "a")).value, { count: 1 });
+      await assert.rejects(docs.get(publicRead, "a", true));
+      assert.deepEqual((await docs.get(privateRead, "a", true)).value, {
+        count: 1,
+        notes: "released-test-value",
+      });
+      const table = db.protectedTable("reports");
+      const grant = await issuer(table, secret, true);
+      const selected = grant("read", [reader, notes]);
+      assert.deepEqual((await table.getColumns(selected, "item", true)).columns, { notes: data });
+      const sql = "SELECT visits FROM reports WHERE octet_length(notes) = $1";
+      await assert.rejects(
+        table.selectDecrypted(grant("read", [reader, attachment]), sql, [data.length]),
+      );
+      assert.deepEqual((await table.selectDecrypted(selected, sql, [data.length])).rows, [["4"]]);
+      await db.setProtectedTableRevisions(8, 4);
+      await assert.rejects(docs.get(privateRead, "a", true));
+      await assert.rejects(table.selectDecrypted(selected, sql, [data.length]));
+      assert.deepEqual(
+        (await table.getColumns(grant("read", [reader, notes], {}, 8), "item", true)).columns,
+        { notes: data },
+      );
+    }
+  } finally {
+    secret.fill(0);
+    await db.close();
+  }
+  if (phase === "stage") rmSync(source);
+  if (phase === "write") {
+    checkFiles();
+    const bytes = readFileSync(archive);
+    assert(!bytes.includes("released-test-value") && !bytes.includes(data));
+    rmSync(path, { recursive: true });
+  }
+  if (phase === "restore") {
+    rmSync(archive);
+    rmSync(transfer);
+  }
 }
 
 async function exercise(phase, version) {
@@ -130,6 +330,8 @@ async function exercise(phase, version) {
     process.report.getReport().sharedObjects.includes(library),
     "bundled libantfly was not loaded",
   );
+  await managedRecovery(af, phase);
+  if (phase === "stage" || phase === "rotate") return;
   const archive = "records.afe";
   const target = "restored.aflite";
   if (phase === "write") {

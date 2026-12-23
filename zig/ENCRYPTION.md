@@ -7505,7 +7505,7 @@ CommonJS process restores into both a Lite file and a directory under
 independent keys. Both destinations must reject an incorrect digest,
 a wrong key and a damaged archive pinned to its own digest. The test
 checks that the failed imports leave no document or SQL table visible.
-After removing the archive and transfer key, a third process checks the
+After removing the archive and transfer key, a fresh process checks the
 stored files for a plaintext marker, rejects missing or mismatched
 credentials and reads both records. Each process checks the binding
 entry point and the loaded native library path.
@@ -7515,6 +7515,22 @@ library `060eb0af9c5c`. The binding and platform tarball SHA-256 prefixes
 were `26a8828f978f` and `7be779b311ba`. The Linux x86-64 packaging job
 runs this check before sealing its snapshot. Registry installation and
 other host platforms need separate evidence.
+
+The same gate stages a v0.3.10 plaintext export, removes the source and
+publishes the verified copy after restart. It adds two protected binary
+columns and backs up both tables. A CommonJS reader checks that missing
+or incorrect authority leaves the target catalog unchanged. After restore,
+the gate deletes the archive and transfer key. It rewraps both field and
+file keys, verifies the retained predecessor dependencies, rejects a wrong
+reclamation digest and checks the removed generation is recorded as
+missing. A read-only process with only the successor keys checks both
+active dependencies, public redaction, selective decryption, private SQL
+predicates and grant revocation. This fixture has no other retained copies.
+A production retirement requires separate fleet reconciliation.
+
+Local Node 24.16.0 checks passed with macOS arm64 binding `f89a16291d6c`,
+platform package `75492280357b` and stripped Debug library `bae0b6dbf47f`.
+The hosted profile did not start artifact repair or graph cleanup workers.
 
 #### Packaged Rust and Python recovery
 
