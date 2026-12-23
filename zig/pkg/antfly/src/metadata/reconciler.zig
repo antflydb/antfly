@@ -125,6 +125,7 @@ pub const CurrentMetadataState = struct {
     /// projection. Never upsert these tables/ranges into the public catalog.
     initial_fk_owner_group_ids: []const u64 = &.{},
     admission_reader_group_ids: []const u64 = &.{},
+    nodes: []const table_manager.NodeRecord = &.{},
     stores: []const table_manager.StoreRecord = &.{},
     merged_group_statuses: []const MergedGroupStatus = &.{},
     restore_progresses: []const table_manager.RestoreProgressRecord = &.{},
@@ -654,7 +655,7 @@ pub const Reconciler = struct {
                             effective.record.local_node_id,
                             existing,
                         ),
-                        .expected_target_drain_requested = placementTargetDrainRequested(current.stores, effective),
+                        .expected_target_drain_requested = evidence.placementTargetDrainRequested(effective),
                     });
                 }
             }
@@ -899,7 +900,7 @@ pub const Reconciler = struct {
                                 intent.record.local_node_id,
                                 intent,
                             ),
-                            .expected_target_drain_requested = placementTargetDrainRequested(current.stores, intent),
+                            .expected_target_drain_requested = evidence.placementTargetDrainRequested(intent),
                         });
                     }
                 }
@@ -1484,7 +1485,7 @@ fn clonePlacementIntent(alloc: std.mem.Allocator, intent: raft_reconciler.Placem
     return try raft_reconciler.cloneIntentOwned(alloc, intent);
 }
 
-fn placementIntentsEqual(a: raft_reconciler.PlacementIntent, b: raft_reconciler.PlacementIntent) bool {
+pub fn placementIntentsEqual(a: raft_reconciler.PlacementIntent, b: raft_reconciler.PlacementIntent) bool {
     return a.record.group_id == b.record.group_id and
         a.record.replica_id == b.record.replica_id and
         a.record.local_node_id == b.record.local_node_id and
@@ -1607,21 +1608,6 @@ fn findPlacementIntent(intents: []const raft_reconciler.PlacementIntent, group_i
         if (intent.record.group_id == group_id and intent.record.local_node_id == local_node_id) return intent;
     }
     return null;
-}
-
-fn placementTargetDrainRequested(
-    stores: []const table_manager.StoreRecord,
-    intent: raft_reconciler.PlacementIntent,
-) bool {
-    for (stores) |store| {
-        if (intent.store_id != 0) {
-            if (store.store_id != intent.store_id) continue;
-        } else if (store.node_id != intent.record.local_node_id) {
-            continue;
-        }
-        return store.drain_requested;
-    }
-    return false;
 }
 
 fn rangeCarriesNativeRestoreIdentity(range: table_manager.RangeRecord) bool {
@@ -1881,6 +1867,7 @@ const StoreEvidenceIndex = struct {
     };
 
     alloc: std.mem.Allocator,
+    draining_nodes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     stores_by_id: std.AutoHashMapUnmanaged(u64, ?*const table_manager.StoreRecord) = .empty,
     stores_by_node: std.AutoHashMapUnmanaged(u64, ?*const table_manager.StoreRecord) = .empty,
     reports_by_store_group: std.AutoHashMapUnmanaged(u128, StoreGroupEvidence) = .empty,
@@ -1902,6 +1889,10 @@ const StoreEvidenceIndex = struct {
             const entry = self.merged_status_by_group.getOrPutAssumeCapacity(status.group_id);
             if (entry.found_existing) return error.DuplicateMergedGroupStatus;
             entry.value_ptr.* = status;
+        }
+        for (current.nodes) |node| {
+            if (!table_manager.nodeLifecycleActive(node.lifecycle))
+                try self.draining_nodes.put(alloc, node.node_id, {});
         }
         for (current.stores) |*store| {
             const by_id = try self.stores_by_id.getOrPut(alloc, store.store_id);
@@ -1980,6 +1971,7 @@ const StoreEvidenceIndex = struct {
     }
 
     pub fn deinit(self: *StoreEvidenceIndex) void {
+        self.draining_nodes.deinit(self.alloc);
         self.stores_by_id.deinit(self.alloc);
         self.stores_by_node.deinit(self.alloc);
         self.reports_by_store_group.deinit(self.alloc);
@@ -1990,6 +1982,16 @@ const StoreEvidenceIndex = struct {
         self.relocation_source_by_group.deinit(self.alloc);
         self.relocation_watermark_by_group.deinit(self.alloc);
         self.* = undefined;
+    }
+
+    // Match placementTargetDrainRequestedTxn. Only a store-bound intent
+    // observes its store header. The committed node lifecycle fences both
+    // kinds, including legacy replicas with no store status channel.
+    fn placementTargetDrainRequested(self: *const StoreEvidenceIndex, intent: raft_reconciler.PlacementIntent) bool {
+        if (self.draining_nodes.contains(intent.record.local_node_id)) return true;
+        if (intent.store_id == 0) return false;
+        const store = self.storeForIntent(intent) orelse return false;
+        return store.drain_requested;
     }
 
     fn storeForIntent(self: *const StoreEvidenceIndex, intent: raft_reconciler.PlacementIntent) ?*const table_manager.StoreRecord {
@@ -5668,6 +5670,52 @@ test "metadata reconciler keeps in-flight group placement sticky across repeated
     try std.testing.expectEqual(raft_reconciler.PlacementServingState.bootstrapping, repeated_plan.placement_upserts[0].serving_state);
     try std.testing.expectEqual(@as(usize, 0), repeated_plan.placement_removals.len);
     try std.testing.expect(repeated_plan.clear_reallocation_request == null);
+}
+
+test "metadata reconciler matches the apply drain fence for node-only and store-backed placements" {
+    const alloc = std.testing.allocator;
+    var manager = table_manager.TableManager.init(alloc);
+    defer manager.deinit();
+    try manager.upsertTable(.{ .table_id = 1, .name = "docs", .desired_replica_count = 1 });
+    try manager.upsertRange(.{ .group_id = 11, .table_id = 1, .start_key = "", .end_key = null });
+    var reconciler = Reconciler.init(alloc);
+    defer reconciler.deinit();
+    const Case = struct {
+        lifecycle: []const u8 = table_manager.node_lifecycle_active,
+        store_id: u64 = 0,
+        drain_store: bool = false,
+        expect_drain: bool,
+    };
+    for ([_]Case{
+        .{ .lifecycle = table_manager.node_lifecycle_draining, .expect_drain = true },
+        .{ .lifecycle = table_manager.node_lifecycle_finalizing, .store_id = 17, .expect_drain = true },
+        .{ .store_id = 17, .drain_store = true, .expect_drain = true },
+        // A legacy node-only intent has no store header in its CAS.
+        .{ .drain_store = true, .expect_drain = false },
+        .{ .store_id = 17, .expect_drain = false },
+    }) |case| {
+        var plan = try reconciler.computePlan(&manager, &.{2}, &.{}, .{
+            .placement_intents = &.{.{
+                .record = .{ .group_id = 11, .replica_id = 1, .local_node_id = 1 },
+                .peer_node_ids = &.{1},
+                .store_id = case.store_id,
+            }},
+            .nodes = &.{ .{ .node_id = 1, .role = "data", .lifecycle = case.lifecycle }, .{ .node_id = 2, .role = "data" } },
+            .stores = if (case.store_id == 0 and !case.drain_store) &.{} else &.{.{
+                .node_id = 1,
+                .store_id = 17,
+                .role = "data",
+                .live = true,
+                .drain_requested = case.drain_store,
+            }},
+        });
+        defer plan.deinit(alloc);
+        try std.testing.expectEqual(2, plan.placement_upserts.len);
+        try std.testing.expectEqual(0, plan.placement_removals.len);
+        for (plan.placement_upserts, plan.placement_upsert_preconditions) |intent, precondition| {
+            try std.testing.expectEqual(intent.record.local_node_id == 1 and case.expect_drain, precondition.expected_target_drain_requested);
+        }
+    }
 }
 
 test "metadata reconciler keeps relocation source serving while target bootstraps" {

@@ -340,6 +340,7 @@ pub const MetadataState = struct {
                 .ranges = ranges,
                 .initial_fk_owner_group_ids = self.initial_fk_owner_group_ids,
                 .admission_reader_group_ids = self.admission_reader_group_ids,
+                .nodes = self.committed_nodes.items,
                 .stores = self.committed_stores.items,
                 .merged_group_statuses = merged_group_statuses,
                 .restore_progresses = restore_progresses,
