@@ -94,6 +94,7 @@ for required in \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \
     "restarts every completion phase from durable state" \
+    "aligns sparse logical windows in bounded waves" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa routed rows survive a linked owner restart" \
