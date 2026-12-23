@@ -4938,6 +4938,7 @@ def assert_initial_placement(
     mixed_catalog_kind="sequence",
     mixed_catalog_crash=None,
     follower_data_binary=None,
+    snapshot_receiver_binary=None,
     write_admission_limit=None,
     read_concurrency=None,
     read_voters=1,
@@ -5293,6 +5294,11 @@ def assert_initial_placement(
         executable = binary
         if node_id in previous_data_voters:
             executable = previous_replacement_data_binary
+        elif snapshot_receiver_binary and node_id == ids[-1] and node_id in processes:
+            # Start on the original build. Change only the offline receiver,
+            # keeping the same selected store across install and cold reopen.
+            executable = snapshot_receiver_binary
+            print(f"Reopening voter {node_id} with {executable}.", flush=True)
         elif follower_data_binary and node_id in (101, 102):
             executable = follower_data_binary
         # Keep the other endpoints available across metadata failure.
@@ -6227,10 +6233,17 @@ def assert_initial_placement(
             raw = hashlib.shake_256(key.encode()).digest(192 * 1024)
             return base64.b64encode(raw).decode("ascii")
 
+        def snapshot_label(batch):
+            # One exact result set per 64 documents, well below the hit cap.
+            return f"snapshotmarker{batch // 16}"
+
         retries = Counter()
         for batch in range(snapshot_repair_mib):
             keys = [f"snapshot-{batch}-{i}" for i in range(4)]
-            rows = {key: {"payload": payload(key)} for key in keys}
+            rows = {
+                key: {"payload": payload(key), "label": snapshot_label(batch)}
+                for key in keys
+            }
             receipt = write_identified_batch(
                 writer,
                 group,
@@ -6408,8 +6421,40 @@ def assert_initial_placement(
                 for i in range(4):
                     key = f"snapshot-{batch}-{i}"
                     assert local_read(key)["payload"] == payload(key), key
+            # Search the same local projection. A successful primary lookup
+            # alone says nothing about the rebuilt full-text segments.
+            for start in range(0, snapshot_repair_mib, 16):
+                expected = {
+                    f"snapshot-{batch}-{i}"
+                    for batch in range(start, min(start + 16, snapshot_repair_mib))
+                    for i in range(4)
+                }
+                status, body = json_request(
+                    base.removesuffix("documents/") + "query",
+                    "POST",
+                    {
+                        "full_text_index": "full_text_index_v0",
+                        "full_text_search": {
+                            "match": snapshot_label(start),
+                            "field": "label",
+                        },
+                        "fields": ["label"],
+                        "limit": len(expected) + 1,
+                    },
+                    timeout=request_timeout,
+                    headers={
+                        "X-Antfly-Trusted-Principal": service_token(cluster.credentials)
+                    },
+                )
+                assert status == 200, (start, status, body[:512])
+                (response,) = json.loads(body)["responses"]
+                hits = response["hits"]["hits"]
+                assert (
+                    len(hits) == len(expected)
+                    and {hit["_id"] for hit in hits} == expected
+                ), (start, body[:512])
             print(
-                f"Verified {snapshot_repair_mib * 4} documents after cold restart on voter {voter}.",
+                f"Verified {snapshot_repair_mib * 4} documents and full-text hits after cold restart on voter {voter}.",
                 flush=True,
             )
 
@@ -12146,6 +12191,11 @@ if __name__ == "__main__":
         help="Replace one reserved successor root after sealing and recover with the other two",
     )
     parser.add_argument(
+        "--snapshot-receiver-binary",
+        type=Path,
+        help="Upgrade the offline receiving voter before live snapshot installation",
+    )
+    parser.add_argument(
         "--snapshot-repair-relay",
         action="store_true",
         help="Require a restarted snapshot receiver to repair another lagging voter alone",
@@ -12488,6 +12538,11 @@ if __name__ == "__main__":
         help="Sample data and metadata voter CPU and RSS during --mixed-rows (requires psutil)",
     )
     args = parser.parse_args()
+    if (
+        args.snapshot_receiver_binary
+        and args.voter_replacement != "live-snapshot-repair"
+    ):
+        parser.error("--snapshot-receiver-binary requires --live-voter-snapshot-repair")
     if args.snapshot_repair_relay and not args.snapshot_repair_mib:
         parser.error(
             "--snapshot-repair-relay requires --snapshot-repair-mib for a cold receiver"
@@ -12878,6 +12933,9 @@ if __name__ == "__main__":
                 snapshot_repair_mib=args.snapshot_repair_mib,
                 snapshot_repair_pressure=args.snapshot_repair_pressure,
                 snapshot_repair_relay=args.snapshot_repair_relay,
+                snapshot_receiver_binary=args.snapshot_receiver_binary.resolve()
+                if args.snapshot_receiver_binary
+                else None,
                 voter_replacement=five_voter_modes.get(
                     args.voter_replacement, args.voter_replacement
                 ),

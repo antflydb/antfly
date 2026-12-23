@@ -2167,6 +2167,16 @@ The fixture compares the selected snapshot sizes and anchors, checks a
 lost-reply retry and a fresh write, then restarts the repaired voter. It
 checks every document directly on that voter's group endpoint using the
 physical table name. A gateway could otherwise read from the donor.
+The fixture also queries the local full-text index for each group of up
+to 64 documents and checks the exact matching IDs after cold restart.
+
+Use `--snapshot-receiver-binary PATH` to change only the receiving
+voter's executable while it is offline. The voter starts on the original
+build and reopens its existing root on the candidate for both live repair
+and cold verification. A 17 MiB macOS arm64 run with a stripped ReleaseFast
+donor and a stripped Debug receiver verified all 68 documents and local
+search results on both repaired voters using the relay schedule below.
+This exercises a build change within the first release cycle.
 
 Add `--snapshot-repair-relay` with `--snapshot-repair-mib N` to test a
 second repair. The first receiver restarts and serves every document
