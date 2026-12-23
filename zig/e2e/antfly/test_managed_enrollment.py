@@ -7082,6 +7082,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_escape():
+            # Only the pattern and escape depend on private columns. Check
+            # both grants on every execution, including after revocation.
+            return reads.execute(
+                "SELECT 'a_b' ILIKE (CASE WHEN r.notes = %s THEN 'A!_b' ELSE 'A^_c' END) "
+                "ESCAPE (CASE WHEN l.notes = %s THEN '!' ELSE '^' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_text_part():
             # Public source text still needs both grants when the private
             # values control only the separator and the field number.
@@ -7156,6 +7169,25 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_array_predicates():
+            # The subscript and search value are protected independently
+            # from the array. A miss must require the same grants as a hit.
+            return reads.execute(
+                "SELECT (string_to_array(CASE WHEN r.notes = %s THEN 'a,b' ELSE 'c,d' END, ','))"
+                "[CASE WHEN l.notes = %s THEN 2 ELSE 1 END], "
+                "(CASE WHEN l.notes = %s THEN 'b' ELSE 'x' END) "
+                "= SOME(string_to_array(CASE WHEN r.notes = %s THEN 'a,b' ELSE 'c,d' END, ',')), "
+                "(CASE WHEN l.notes = %s THEN 'b' ELSE 'x' END) "
+                "<> ALL(string_to_array(CASE WHEN r.notes = %s THEN 'a,b' ELSE 'c,d' END, ',')), "
+                "(CASE WHEN l.notes = %s THEN 'B' ELSE 'x' END) "
+                "ILIKE ANY(string_to_array(CASE WHEN r.notes = %s THEN 'a,b' ELSE 'c,d' END, ',')) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker) + (label_marker, rows[0][2]) * 3,
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -7658,6 +7690,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (None, None),
                 (None, None),
             ]
+            assert protected_escape() == [(True,), (False,), (False,)]
             assert protected_text_part() == [
                 ("second",),
                 ("first-second",),
@@ -7671,6 +7704,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
             assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
+            assert protected_array_predicates() == [
+                ("b", True, False, True),
+                ("c", False, True, False),
+                ("c", False, True, False),
+            ]
             assert protected_array_concat() == [
                 ("p-a-b-q",),
                 ("x-a-b-y",),
@@ -7892,11 +7930,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_escape,
             protected_text_part,
             protected_text_slice,
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_predicates,
             protected_array_concat,
             protected_json_operators,
             protected_tokens,
@@ -8018,11 +8058,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_escape,
             protected_text_part,
             protected_text_slice,
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_predicates,
             protected_array_concat,
             protected_json_operators,
             protected_tokens,
@@ -8222,6 +8264,24 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 reads.execute(
                     f"SELECT _id, visits, notes FROM range_records WHERE _id {operator} %s ORDER BY _id",
                     (pattern,),
+                    prepare=True,
+                ).fetchall()
+                == expected
+            )
+
+        for pattern, escape, expected in (
+            ("0!-%", "!", rows[:1]),
+            ("z雪-%", "雪", rows[-1:]),
+            ("z-__per", "", rows[-1:]),
+            ("0-lower", "", rows[:1]),
+            ("%", "", rows),
+            ("missing!", None, []),
+        ):
+            assert (
+                reads.execute(
+                    "SELECT _id, visits, notes FROM range_records "
+                    "WHERE _id LIKE %s ESCAPE %s ORDER BY _id",
+                    (pattern, escape),
                     prepare=True,
                 ).fetchall()
                 == expected
@@ -8799,11 +8859,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_escape,
             protected_text_part,
             protected_text_slice,
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_predicates,
             protected_array_concat,
             protected_json_operators,
             protected_tokens,

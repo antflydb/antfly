@@ -72,6 +72,10 @@ const ScalarInputs = struct {
     // Resolve a name in its length bucket on each eligibility and grant
     // walk. Keep the allowlist closed when the SQL engine grows new calls.
     const row_functions = std.StaticStringMap(local.sql_scalar.Function).initComptime(.{
+        .{ "$array_pattern_quantified", .@"$array_pattern_quantified" },
+        .{ "$array_quantified", .@"$array_quantified" },
+        .{ "$array_subscript", .@"$array_subscript" },
+        .{ "$like_escape", .@"$like_escape" },
         .{ "abs", .abs },
         .{ "array_append", .array_append },
         .{ "array_cat", .array_cat },
@@ -1653,6 +1657,15 @@ test "managed pattern matching binds both the text and pattern" {
         };
         try ScalarInputs.visitProjection(inputs, &expr);
         try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+        const quote: Scalar = .{ .column = "unused" };
+        const mode: Scalar = .{ .literal = .{ .boolean = op == .ilike } };
+        const args = [_]*const Scalar{ &text, &pattern, &quote, &mode };
+        const escaped: Scalar = .{ .call = .{ .name = "$like_escape", .args = &args } };
+        selected = .empty;
+        try ScalarInputs.visitProjection(inputs, &escaped);
+        try std.testing.expectEqual(@as(usize, 3), selected.count());
+        const incomplete: Scalar = .{ .call = .{ .name = "$like_escape", .args = args[0..3] } };
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &incomplete));
     }
 }
 
@@ -1838,6 +1851,19 @@ test "managed array plans bind private delimiters, null markers and lookup argum
     try ScalarInputs.visitProjection(inputs, &position);
     try std.testing.expect(selected.count() == 5 and !selected.isSet(5));
     try std.testing.expect(!directAggregate(&position));
+    selected = .empty;
+    const cell: Scalar = .{ .call = .{ .name = "$array_subscript", .args = &.{ &split, &start } } };
+    try ScalarInputs.visitProjection(inputs, &cell);
+    try std.testing.expect(selected.count() == 4 and selected.isSet(4) and !selected.isSet(3));
+    const mode: Scalar = .{ .literal = .{ .boolean = false } };
+    const comparison: Scalar = .{ .literal = .{ .integer = 0 } };
+    const any: Scalar = .{ .call = .{ .name = "$array_quantified", .args = &.{ &needle, &split, &comparison, &mode } } };
+    const like: Scalar = .{ .call = .{ .name = "$array_pattern_quantified", .args = &.{ &needle, &split, &mode, &mode, &mode } } };
+    for ([_]*const Scalar{ &any, &like }) |expr| {
+        selected = .empty;
+        try ScalarInputs.visitProjection(inputs, expr);
+        try std.testing.expect(selected.count() == 4 and selected.isSet(3) and !selected.isSet(4));
+    }
     selected = .empty;
     const append: Scalar = .{ .call = .{ .name = "array_append", .args = &.{ &split, &needle } } };
     const prepend: Scalar = .{ .call = .{ .name = "array_prepend", .args = &.{ &start, &split } } };

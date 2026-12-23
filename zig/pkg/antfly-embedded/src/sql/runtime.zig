@@ -1186,31 +1186,27 @@ pub const Context = struct {
             };
         }
 
-        fn prefixInterval(ctx: Context, input: ast.Value, like: bool) !KeyInterval {
+        // null selects a literal prefix. SQL ESCAPE '' disables quoting.
+        fn prefixInterval(ctx: Context, input: ast.Value, like_escape: ?[]const u8) !KeyInterval {
             var interval = try comparison(ctx, .gte, input);
             var prefix = (interval.bounds.lower orelse return interval).key;
-            if (like) {
-                // Default, case-sensitive LIKE only. ESCAPE and ILIKE have
-                // separate AST forms. Preserve malformed-pattern errors by
-                // declining to prune on a dangling escape even after a wildcard.
+            if (like_escape) |escape| {
                 if (prefix.len > 1024 or !std.unicode.utf8ValidateSlice(prefix)) return .{};
                 var wildcard = false;
-                if (std.mem.indexOfScalar(u8, prefix, '\\') != null) {
+                if (escape.len != 0 and std.mem.indexOf(u8, prefix, escape) != null) {
                     const decoded = try ctx.arena.alloc(u8, prefix.len);
                     var used: usize = 0;
-                    var i: usize = 0;
-                    // Escape and wildcard bytes never occur inside a UTF-8
-                    // codepoint. Copy all remaining bytes verbatim.
-                    while (i < prefix.len) : (i += 1) {
-                        if (prefix[i] == '\\') {
-                            i += 1;
-                            if (i == prefix.len) return .{};
-                        } else if (prefix[i] == '%' or prefix[i] == '_') {
-                            wildcard = true;
-                        }
+                    var chars = std.unicode.Utf8View.initUnchecked(prefix).iterator();
+                    // Consume quoted codepoints before checking wildcards.
+                    // Validate the suffix too so pruning cannot hide a
+                    // dangling escape error from the residual expression.
+                    while (chars.nextCodepointSlice()) |raw| {
+                        const quoted = std.mem.eql(u8, raw, escape);
+                        const ch = if (quoted) chars.nextCodepointSlice() orelse return .{} else raw;
+                        if (!quoted and (ch[0] == '%' or ch[0] == '_')) wildcard = true;
                         if (!wildcard) {
-                            decoded[used] = prefix[i];
-                            used += 1;
+                            @memcpy(decoded[used..][0..ch.len], ch);
+                            used += ch.len;
                         }
                     }
                     prefix = decoded[0..used];
@@ -1250,13 +1246,30 @@ pub const Context = struct {
                 call.args.len < 2 or call.args[0].* != .column or !std.mem.eql(u8, call.args[0].column, "_id") or
                 call.args[1].* != .literal) return .{};
             const rhs = equals orelse {
+                if (std.mem.eql(u8, call.name, "$like_escape")) {
+                    if (call.args.len != 4 or call.args[2].* != .literal or call.args[3].* != .literal or
+                        call.args[3].literal != .boolean or call.args[3].literal.boolean) return .{};
+                    const escape = switch (call.args[2].literal) {
+                        .string => |text| text,
+                        .parameter => |position| blk: {
+                            if (position == 0) return .{};
+                            const datum = try ctx.parameterDatum(position - 1);
+                            if (datum.sql_null or datum.value != .string) return .{};
+                            break :blk datum.value.string;
+                        },
+                        else => return .{},
+                    };
+                    // Leave malformed escapes and NULL handling to SQL.
+                    if (escape.len > 4 or (std.unicode.utf8CountCodepoints(escape) catch return .{}) > 1) return .{};
+                    return prefixInterval(ctx, call.args[1].literal, escape);
+                }
                 if (call.args.len != 2 or !std.mem.eql(u8, call.name, "starts_with")) return .{};
-                return prefixInterval(ctx, call.args[1].literal, false);
+                return prefixInterval(ctx, call.args[1].literal, null);
             };
             if (std.mem.eql(u8, call.name, "strpos")) {
                 // Other positions and the zero miss sentinel imply no bounds.
                 if (op != .eq or call.args.len != 2 or rhs != .integer or rhs.integer != 1) return .{};
-                const interval = try prefixInterval(ctx, call.args[1].literal, false);
+                const interval = try prefixInterval(ctx, call.args[1].literal, null);
                 if (interval.bounds.lower) |lo| {
                     if (lo.key.len > 1024 or !std.unicode.utf8ValidateSlice(lo.key)) return .{};
                 }
@@ -1266,7 +1279,7 @@ pub const Context = struct {
             // occurs. Keep the residual to check the component boundary.
             if (std.mem.eql(u8, call.name, "split_part")) {
                 if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or integerLiteral(call.args[2]) != 1) return .{};
-                return prefixInterval(ctx, rhs, false);
+                return prefixInterval(ctx, rhs, null);
             }
             const width = if (std.mem.eql(u8, call.name, "left") and call.args.len == 2)
                 integerLiteral(call.args[1]) orelse return .{}
@@ -1286,7 +1299,7 @@ pub const Context = struct {
             // original key. At full width, > and <= must skip or include
             // all extensions of the prefix, using its exclusive successor.
             if (characters < width or op == .gte or op == .lt) return comparison(ctx, op, rhs);
-            const span = try prefixInterval(ctx, .{ .string = key }, false);
+            const span = try prefixInterval(ctx, .{ .string = key }, null);
             if (op == .eq) return span;
             const end = span.bounds.upper orelse return .{};
             return comparison(ctx, if (op == .gt) .gte else .lt, .{ .string = end.key });
@@ -1335,7 +1348,7 @@ pub const Context = struct {
                     const literal = if (reversed) pair.left else pair.right;
                     if (literal.* != .literal) return .{};
                     const direct = column.* == .column and std.mem.eql(u8, column.column, "_id");
-                    if (direct and pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
+                    if (direct and pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, "\\");
                     // Managed primary keys cannot be NULL. A null-safe
                     // equality with NULL therefore cannot select any key.
                     // Do not assume the same for a function of the key.
@@ -7794,6 +7807,9 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE left(_id, 1) >= $1 AND left(_id, 1) <= $1 LIMIT 1",
         "SELECT _id FROM things WHERE '1' < substr(_id, 1, 1) AND $1 >= substr(_id, 1, 1) LIMIT 1",
         "SELECT _id FROM things WHERE NOT (left(_id, 1) < $1 OR left(_id, 1) >= '3') LIMIT 1",
+        "SELECT _id FROM things WHERE _id LIKE '22%' ESCAPE $1 LIMIT 1",
+        "SELECT _id FROM things WHERE _id LIKE '雪2%' ESCAPE '雪' AND _id >= $1 LIMIT 1",
+        "SELECT _id FROM things WHERE _id LIKE '2%' ESCAPE '' AND _id >= $1 LIMIT 1",
         "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1",
         "SELECT _id FROM things WHERE starts_with(_id, $1) IS TRUE LIMIT 1",
         "SELECT _id FROM things WHERE NOT (starts_with(_id, $1) IS NOT TRUE) LIMIT 1",
@@ -7841,6 +7857,30 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
 
         backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
         try std.testing.expectError(error.SqlInvalidEscapeSequence, execute(a, backend, &prepared, &.{.{ .string = "9%\\" }}, .{}));
+    }
+    {
+        var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE _id LIKE $1 ESCAPE $2 LIMIT 1", .{});
+        defer prepared.deinit();
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.escapedPrefix, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var prefix = try execute(a, backend, &prepared, &.{ .{ .string = "雪!_!%\\%" }, .{ .string = "!" } }, .{});
+        defer prefix.deinit();
+        try std.testing.expectEqual(@as(usize, 0), prefix.output.rows.len);
+
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = TestBackend.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        const reads = fixture.point_reads;
+        var exact = try execute(a, backend, &prepared, &.{ .{ .string = "%2" }, .{ .string = "%" } }, .{});
+        defer exact.deinit();
+        try std.testing.expectEqual(reads + 1, fixture.point_reads);
+        try std.testing.expectEqualStrings("2", exact.output.rows[0][0].string);
+
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        try std.testing.expectError(error.SqlInvalidEscapeSequence, execute(a, backend, &prepared, &.{ .{ .string = "9%!" }, .{ .string = "!" } }, .{}));
+        try std.testing.expectError(error.SqlInvalidEscapeString, execute(a, backend, &prepared, &.{ .{ .string = "9%" }, .{ .string = "!!" } }, .{}));
+        var insensitive = try compiler.compile(a, "SELECT _id FROM things WHERE _id ILIKE '2%' ESCAPE '!'", .{});
+        defer insensitive.deinit();
+        var full = try execute(a, backend, &insensitive, &.{}, .{});
+        defer full.deinit();
+        try std.testing.expectEqual(@as(usize, 1), full.output.rows.len);
     }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
