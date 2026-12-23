@@ -743,6 +743,64 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Matched release trials on macOS arm64, December 23
+
+The [20 short trials](results/hosted-paired-failover-2026-12-23-macos-arm64.jsonl)
+used the driver at `8174f55880` and a single stripped ReleaseFast executable
+built at `2ea7c2abc7` (SHA-256 `685c965fff39fc3761cde1c00c4dbf95ddd01b93982b39132472bc8c29a3786a`).
+Both roles used the same engine, three voters each, the default full-text
+index and a write admission limit of 32. All trials passed cold recovery.
+Values below are medians of per-trial measurements in **Raft / QuePaxa**
+order. Each short profile has two rounds. Data rates count indexed writes
+plus strong reads except during data voter loss, where they count only
+acknowledged writes. Latencies are milliseconds.
+
+| Profile | Data ops/s | Write p99 | Read p99 | Creates/s | Create p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Independent keys | 663 / 943 | 67 / 45 | 57 / 34 | 73 / 87 | 27 / 20 |
+| Shared key | 662 / 872 | 66 / 53 | 53 / 45 | 65 / 84 | 26 / 39 |
+| Four catalog clients | 618 / 771 | 131 / 101 | 54 / 39 | 221 / 179 | 47 / 40 |
+| Metadata voter loss | 144 / 889 | 1820 / 49 | 4453 / 43 | 3.5 / 65 | 4383 / 26 |
+| Data voter loss | 77 / 443 | 358 / 45 | 3545 / 29 | — | — |
+
+With four catalog clients, all 64 creates committed during the data
+workload in every trial. QuePaxa completed about 19% fewer creates per
+second. Both engines preserved the 65 object identities through restart,
+returned the 64 timed receipts and reported the expired setup token as
+unknown. The first Debug checks exposed two verifier assumptions about
+the 64-target lookup limit and the 64-outcome retention window. The
+corrected driver checks those limits separately.
+
+After metadata voter loss the first newly dispatched update took
+4433 / 27 ms to acknowledge and the first new sequence took 4388 / 22 ms
+to commit. After data voter loss the first new write took 3552 / 16 ms.
+Cold survivors agreed on every key and recovered all 784 / 793 acknowledged
+writes across the two fault rounds. Of the remaining 16 / 7 writes,
+0 / 4 were present. The driver never replays ambiguous attempts.
+
+| Profile | Voter CPU seconds | Peak RSS MiB | Written MiB | Retained MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Independent keys | 7.95 / 5.00 | 1533 / 1935 | 83 / 38 | 5.19 / 2.69 |
+| Shared key | 8.27 / 5.52 | 1520 / 2591 | 90 / 39 | 5.25 / 2.74 |
+| Four catalog clients | 8.46 / 6.04 | 1566 / 2519 | 87 / 49 | 4.87 / 3.24 |
+| Metadata voter loss | 7.67 / 5.28 | 1449 / 2034 | 81 / 40 | 4.64 / 2.79 |
+| Data voter loss | 11.19 / 4.25 | 1447 / 1659 | 67 / 27 | 5.00 / 2.56 |
+
+CPU, RSS and disk writes are sampled across voter processes. Retained
+bytes include all six voter directories after shutdown. The short trials
+saw 36.7–85.1% host CPU utilization including clients and unrelated work.
+Small sample sizes, especially 16 serial creates, make p99 sensitive
+to single requests. Use these figures for local comparisons only.
+
+The [eight extended shared-key trials](results/hosted-paired-contended-2026-12-23-macos-arm64.jsonl)
+used four rounds with 2,400 indexed increments and 2,400 strong reads
+per trial. All histories and cold counts passed. QuePaxa led in throughput
+in each pair, with medians of 602 / 751 mixed operations per second.
+Median write p99 was 78 / 79 ms and read p99 was 76 / 80 ms. Voter CPU
+was 51.88 / 30.05 seconds, sampled peak RSS was 1741 / 3087 MiB, sampled
+writes were 656 / 240 MiB and retained files totaled 27.18 / 10.64 MiB.
+Host utilization ranged from 69.0% to 89.6%.
+
 #### Ordered counter batching on macOS arm64, December 21
 
 The [four QuePaxa trials](results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
