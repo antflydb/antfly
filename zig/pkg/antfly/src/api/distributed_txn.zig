@@ -7676,6 +7676,12 @@ fn implementationTests() type {
                             .participants = undefined,
                         },
                     };
+                    // No decision or recovery callbacks are installed here.
+                    // An expired discovery must return before dispatch.
+                    const expired = @import("antfly_local_sources").api_operation.RequestContext{ .deadline_ns = 1 };
+                    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, coordinator.commit(std.testing.allocator, @splat(1), 1, 2, &inputs, .write, false, expired));
+                    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, coordinator.commit(std.testing.allocator, @splat(1), 1, 2, &inputs, .write, true, expired));
+                    try std.testing.expectEqualSlices(bool, &.{ false, false }, &fixture.done);
                     const result = coordinator.prepare(std.testing.allocator, @splat(1), 1, &inputs, .{});
                     if (fail) try std.testing.expectError(error.TopologyChanged, result) else try std.testing.expect(try result == null);
                     try std.testing.expectEqualSlices(bool, &.{ true, parallel or !fail }, &fixture.done);

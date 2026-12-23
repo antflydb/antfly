@@ -14,10 +14,10 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1455 passed 2,193 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1455 had no public failures but five apply and 15 read-index timeouts. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| No avoidable search failures | 1458 had eight read admission expirations and an HTTP 500 on write preflight. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
 | Bounded readers with writer progress | 1455 retired all 1,224 decisions but exceeded 3 GiB peak RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Run 1455 failed resource and admission gates. Run 1451 was contaminated by competing builds. Require an isolated
+- [ ] **Main rollout.** Runs 1455 and 1458 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
   intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
@@ -672,6 +672,22 @@ never replay an unconfirmed mutation to collect more samples.
   and recorded three recovery deferrals. The longest decision (5,218 ms)
   included a 532 ms native commit followed by a 4,623 ms gate hold.
   This does not attribute run 1455's failures or qualify resource use.
+
+- [ ] Run 1458 repeated the 120,000-row fixture with phase logging.
+  Eight hosted reads expired while acquiring fences. The slowest fence
+  spent 2.960 s acquiring the owner. A write failed after batch 900
+  with HTTP 500 on DeadlineExceeded. Its completion preflight lasted
+  5,002,590 microseconds. Host load reached 14.57 on 14 CPUs. At
+  batch 900 combined RSS was 3,423,808 KiB. Separate descriptor lookup
+  from owner admission in the next trace. Establish why these reads
+  and the preflight stalled before attributing them to host pressure.
+- [x] Run 1459 passed all 12 tests with
+  `zig build antfly-statement-admission-test -Dstatement-timeline=migrate -Dstrip=true -j1`.
+  Only a read-only completion discovery timeout for an ephemeral
+  transaction carries the pre-dispatch unavailable marker. Retained
+  identities can have earlier attempts. A deadline after entering
+  commitPrepared must preserve the decision path's outcome handling.
+  Repeat full qualification including HTTP after the change.
 
 #### Native reader boundary
 

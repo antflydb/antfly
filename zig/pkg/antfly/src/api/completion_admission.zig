@@ -244,7 +244,16 @@ pub const Coordinator = struct {
 
     pub fn commit(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, commit_version: u64, inputs: []const Input, sync_level: types.SyncLevel, retain_terminal: bool, original: Context) !?Result {
         if (commit_version <= begin_timestamp) return error.InvalidTxnRecord;
-        var prepared = (try self.prepare(a, transaction_id, begin_timestamp, inputs, original)) orelse return null;
+        // Only owner discovery is read-only. Once commitPrepared starts, a
+        // deadline may hide a durable decision. A retained identity could
+        // also have been submitted by an earlier attempt.
+        var prepared = (self.prepare(a, transaction_id, begin_timestamp, inputs, original) catch |err| switch (err) {
+            error.DeadlineExceeded, error.Timeout, error.CatalogRoutingSnapshotTimeout => {
+                if (retain_terminal) return error.StorageReadTemporarilyUnavailable;
+                return error.PreDispatchDecisionAdmissionUnavailable;
+            },
+            else => return err,
+        }) orelse return null;
         defer prepared.deinit();
         prepared.plan.retain_terminal = retain_terminal;
         var result = try self.commitPrepared(a, &prepared, commit_version, sync_level, original);
