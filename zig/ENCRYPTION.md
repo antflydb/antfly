@@ -16215,7 +16215,13 @@ the replacement. The [offline catalog procedure](../docs/design/tenant-placement
 copied a pinned projection in bounded transactions and recovered interrupted
 publication without exporting a plaintext snapshot.
 
-In both [tenant replacement drills](e2e/antfly/test_tenant_failover.py),
+After the local query ABI and graph authorization changes, the stripped
+Debug CLI `4f817abe02fd` passed seven [tenant cases](e2e/antfly/test_tenant_failover.py).
+These covered plaintext and protected QuePaxa data and catalog replacement,
+ranked reads on Raft and QuePaxa, and Raft document grant withdrawal on
+encrypted APFS.
+
+In each replacement drill,
 the retiring voter went offline after an authorized read. The survivors
 committed a grant withdrawal before admitting the replacement. All three
 endpoints denied SQL, vector search, document lookup and continuation with
@@ -16227,7 +16233,7 @@ Graph and page aggregation results are staged together until the final
 grant check. The [aggregation tests](pkg/antfly/src/api/query_post_processing.zig)
 exercise denial after the second owner read and before publication.
 Both failures preserve the earlier response metadata and discard every
-new aggregate. This logic was verified separately from the packaged drills.
+new aggregate. The focused tests inject the late denials directly.
 
 The deterministic cluster tests revoke foreign-table access during graph
 traversal and between results of a global query. Both require HTTP 403
