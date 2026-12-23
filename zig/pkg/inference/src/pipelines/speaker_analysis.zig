@@ -42,6 +42,9 @@ pub const Backend = struct {
     embed: *const fn (context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32,
     step: diarization.Step,
     silence: []const f32,
+    /// Called before the host computes the features of an analysis's first
+    /// advance, so a device that sleeps between requests wakes meanwhile.
+    wake: ?*const fn (context: *anyopaque) void = null,
 };
 
 pub const Options = struct {
@@ -166,6 +169,10 @@ pub const Analyzer = struct {
         const closing = remaining != null and frames == remaining.?;
         if (!closing and frames % factor != 0) return error.InvalidInputShape;
         const windowed = self.config.encoder == .sortformer;
+        // Only the first advance of an analysis: later ones follow a step
+        // frame closely enough that the device is still awake, and an extra
+        // command buffer between frames then costs more than it saves.
+        if (frames != 0 and self.pushed_frames == 0) if (backend.wake) |wake| wake(backend.context);
         if (windowed and (frames != 0 or closing)) {
             const rows = if (frames == 0) &.{} else try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
             defer if (frames != 0) self.allocator.free(rows);
@@ -721,6 +728,47 @@ test "incremental analysis matches one pass and covers the whole recording" {
     var heard: u8 = 0;
     for (whole.items) |region| heard |= region.speakers;
     try std.testing.expectEqual(@as(u8, 0b11), heard);
+}
+
+test "analysis wakes its backend once, before the first features" {
+    const a = std.testing.allocator;
+    const pcm = try testAudio(a, 2 * sample_rate);
+    defer a.free(pcm);
+    const Waking = struct {
+        stub: Stub,
+        wakes: usize = 0,
+        embeds_at_wake: usize = 0,
+        embeds: usize = 0,
+
+        fn embed(raw: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.embeds += 1;
+            return Stub.embed(&self.stub, allocator, features, frames);
+        }
+
+        fn wake(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.wakes += 1;
+            self.embeds_at_wake = self.embeds;
+        }
+
+        fn backend(self: *@This()) Backend {
+            return .{ .context = self, .embed = embed, .step = .{ .context = &self.stub, .run = Stub.step }, .silence = &self.stub.silence, .wake = wake };
+        }
+    };
+    var waking = Waking{ .stub = try Stub.calibrated(a, pcm) };
+    var analyzer = try Analyzer.init(a, testConfig(), .{}, waking.backend());
+    defer analyzer.deinit();
+    var regions: std.ArrayListUnmanaged(Region) = .empty;
+    defer regions.deinit(a);
+    for ([_]u64{ 16, 60, 1000 }) |count| {
+        const range = analyzer.need(count, pcm.len);
+        try analyzer.advance(waking.backend(), pcm[range.first..range.end], range.first, pcm.len, count, &regions);
+    }
+    try std.testing.expect(analyzer.finished);
+    try std.testing.expect(waking.embeds >= 3);
+    try std.testing.expectEqual(@as(usize, 1), waking.wakes);
+    try std.testing.expectEqual(@as(usize, 0), waking.embeds_at_wake);
 }
 
 test "analysis checkpoints resume exactly" {

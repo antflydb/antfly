@@ -137,7 +137,19 @@ pub const Runner = struct {
             .embed = embed,
             .step = .{ .context = self, .run = step },
             .silence = silence(self.session) orelse return error.UnsupportedSpeakerModel,
+            .wake = wake,
         };
+    }
+
+    /// The model's device starts waking while the caller computes features.
+    /// Skipped while another request runs the model: the device is awake.
+    fn wake(context: *anyopaque) void {
+        const self: *Runner = @ptrCast(@alignCast(context));
+        if (self.session.vtable != &vtable) return;
+        const model_owner = owner(self.session.ptr);
+        if (!model_owner.gate.tryLock()) return;
+        defer model_owner.gate.unlock();
+        model_owner.model.wakeDevice();
     }
 };
 

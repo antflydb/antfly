@@ -3307,6 +3307,7 @@ pub const ComputeBackend = struct {
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
+        wake: ?*const fn (ctx: *anyopaque) void = null,
         stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
         /// Copy the first value of `tensor` into mapped token slot `slot`
         /// inside the open frame. False when the frame cannot carry it.
@@ -8126,6 +8127,13 @@ pub const ComputeBackend = struct {
     /// submits or cancels as one; a backend that cannot do this ignores it.
     pub fn decoderRuntimeStreamFrame(self: *const ComputeBackend) void {
         if (self.vtable.regions.decoder.streamFrame) |op| op(self.ptr);
+    }
+
+    /// The caller is about to do host work and then open a frame: start the
+    /// device waking now, so the frame does not wait for it. A hint; a
+    /// backend whose device does not sleep ignores it.
+    pub fn decoderRuntimeWake(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.wake) |op| op(self.ptr);
     }
 
     /// The open frame is about to submit and `tensor` is read to the host

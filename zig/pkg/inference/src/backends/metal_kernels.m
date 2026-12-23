@@ -84204,6 +84204,34 @@ void *antfly_metal_buffer_contents(void *handle) {
     return buffer.contents;
 }
 
+#define ANTFLY_METAL_UNWAITED_UPLOAD_MAX_BYTES ((size_t)4 * 1024 * 1024)
+
+// The device sleeps within a few milliseconds of its last command buffer and
+// then starts the next one about half a millisecond after its commit. A
+// caller that is about to spend that long on the host before its first frame
+// (reading and transforming a request's input) calls this first, so the
+// device wakes while the host works. One 16-byte fill, committed without a
+// wait; nothing when a frame is open or in flight, since the device is then
+// awake. ANTFLY_METAL_DISABLE_DEVICE_WAKE=1 makes it a no-op.
+int antfly_metal_decode_runtime_wake(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -1;
+    if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return 0;
+    if (runtime->embedding_workspace_owned) return 0;
+    if (antfly_metal_env_bool_default("ANTFLY_METAL_DISABLE_DEVICE_WAKE", NO)) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> target = [runtime->device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+        if (target == nil) return -2;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_new_command_buffer(runtime->queue, __func__);
+        if (command_buffer == nil) return -3;
+        id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
+        if (blit == nil) return -4;
+        [blit fillBuffer:target range:NSMakeRange(0, 16) value:0];
+        [blit endEncoding];
+        antfly_metal_commit(command_buffer);
+        return 0;
+    }
+}
+
 int antfly_metal_buffer_upload(
     antfly_metal_decode_runtime *runtime,
     void *handle,
@@ -84241,6 +84269,22 @@ int antfly_metal_buffer_upload(
         }
         [blit copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:offset size:length];
         [blit endEncoding];
+        // A small copy outside a frame is committed without a wait. Nothing
+        // on the host reads a private buffer, every later command buffer of
+        // the queue runs after this one, and the command buffer keeps the
+        // fresh staging buffer and the destination alive. A wait here idles
+        // the host for the device's wake-up (about half a millisecond after
+        // a few milliseconds of idle) before the frame that reads the copy
+        // can be encoded. Bounded in size so that copies in flight hold little
+        // host memory, and off for workspace-budgeted paths, whose staging
+        // buffer retires on return.
+        // ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD=1 restores the wait.
+        if (frame_owned && !runtime->embedding_workspace_owned && length <= ANTFLY_METAL_UNWAITED_UPLOAD_MAX_BYTES &&
+            !antfly_metal_env_bool_default("ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD", NO)) {
+            antfly_metal_commit(command_buffer);
+            antfly_metal_telemetry_copy(ANTFLY_METAL_UPLOAD_BYTES, ANTFLY_METAL_UPLOAD_CALLS, length);
+            return 0;
+        }
         const int status = antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -7);
         if (status == 0) antfly_metal_telemetry_copy(ANTFLY_METAL_UPLOAD_BYTES, ANTFLY_METAL_UPLOAD_CALLS, length);
         return status;

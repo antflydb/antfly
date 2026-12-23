@@ -41518,6 +41518,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         _ = metal_runtime.antfly_metal_decode_runtime_stream_active_frame(runtime);
     }
 
+    pub fn decoderRuntimeWakeOp(ctx: *anyopaque) void {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        _ = metal_runtime.antfly_metal_decode_runtime_wake(runtime);
+    }
+
     const StagedReadback = struct {
         buf: *const Buf,
         handle: *anyopaque,
@@ -42422,6 +42428,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.beginPlannedComputeScope = decoderRuntimeBeginPlannedComputeScopeOp;
         vt.regions.decoder.setParallelRowKernels = decoderRuntimeSetParallelRowKernelsOp;
         vt.regions.decoder.streamFrame = decoderRuntimeStreamFrameOp;
+        vt.regions.decoder.wake = decoderRuntimeWakeOp;
         vt.regions.decoder.stageReadback = decoderRuntimeStageReadbackOp;
         vt.regions.decoder.stageToken = decoderRuntimeStageTokenOp;
         vt.regions.decoder.stagedToken = decoderRuntimeStagedTokenOp;

@@ -447,9 +447,20 @@ pub const Model = struct {
         return self.embed(allocator, features, frames);
     }
 
+    /// Start the device waking ahead of host feature work (see
+    /// `ComputeBackend.decoderRuntimeWake`).
+    pub fn wakeDevice(self: *Model) void {
+        self.compute.decoderRuntimeWake();
+    }
+
+    fn wakeHook(context: *anyopaque) void {
+        const self: *Model = @ptrCast(@alignCast(context));
+        self.wakeDevice();
+    }
+
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
     pub fn analysisBackend(self: *Model) analysis.Backend {
-        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence };
+        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook };
     }
 
     /// Diarize mono PCM at the model's sampling rate with `profile`'s
