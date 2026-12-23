@@ -404,3 +404,313 @@ def test_completed_retirement_requires_exact_bound_plan(tmp_path):
         lifecycle.completed_retirement(
             plan, path, operator_secret=secrets.token_bytes(32), store=store
         )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
+    import antfly_embedded as af
+    import managed_fleet
+    import managed_lifecycle
+    from recovery import lifecycle
+
+    def private(name, data):
+        path = tmp_path / name
+        with path.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+        return path
+
+    control = private("control", secrets.token_bytes(32))
+    for role in ("file", "field", "directory"):
+        private(
+            role,
+            json.dumps(
+                dict(
+                    active="old",
+                    keys=[
+                        dict(id=key, key=secrets.token_hex(32))
+                        for key in ("old", "new")
+                    ],
+                )
+            ).encode(),
+        )
+    options = dict(
+        database="main",
+        issuer="hospital",
+        auth_revision=7,
+        catalog_epoch=4,
+        file_keyring="file",
+        field_keyring="field",
+    )
+    private("options", json.dumps(options).encode())
+    schema = dict(
+        storage_mode="protected_document",
+        managed_encryption=dict(
+            field="notes", read_role="r", write_role="w", decrypt_role="d"
+        ),
+    )
+    rows = []
+    for i in range(2):
+        directory = tmp_path / f"db{i}"
+        operator = private(f"secret{i}", secrets.token_bytes(32))
+        with af.open(
+            directory,
+            storage=af.Storage.DIRECTORY,
+            directory_owner=f"node{i}",
+            directory_keyring=tmp_path / "directory",
+        ) as db:
+            db.create_table("ordinary", {})
+        source = tmp_path / f"source{i}.aflite"
+        with af.create(source, storage=af.Storage.LITE) as writer:
+            writer.batch_json(
+                {"inserts": {str(n): {"notes": "private", "n": n} for n in range(5)}}
+            )
+        plan = dict(
+            operation="migrate",
+            table="docs",
+            schema=schema,
+            source=str(source),
+            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        )
+        private(f"migrate{i}", json.dumps(plan).encode())
+        rows.append(
+            dict(
+                directory=directory.name,
+                operator_secret=operator.name,
+                directory_owner=f"node{i}",
+                directory_keyring="directory",
+                options="options",
+            )
+        )
+
+    def campaign(name):
+        state = tmp_path / (name + "-state")
+        state.mkdir(mode=0o700)
+        manifest = private(
+            name + ".json",
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(row, plan=f"{name}{i}") for i, row in enumerate(rows)
+                    ],
+                )
+            ).encode(),
+        )
+
+        def step(*flags):
+            return managed_fleet.run(
+                [
+                    "--plan",
+                    str(manifest),
+                    "--state-dir",
+                    str(state),
+                    "--operator-secret-file",
+                    str(control),
+                    *flags,
+                ]
+            )
+
+        return step, state
+
+    migrate, state = campaign("migrate")
+    assert migrate("--dry-run")["count"] == 2 and not list(state.iterdir())
+    assert migrate()["step"]["phase"] == "staged"
+    assert migrate()["cursor"] == 1
+    first = state / "members" / "0.json"
+    saved = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        migrate()
+    assert not (state / "members" / "1.json").exists()
+    private(first, saved)
+    assert migrate()["step"]["phase"] == "staged"
+    assert migrate()["phase"] == "verifying"
+    assert migrate()["phase"] == "complete"
+    for i in range(2):
+        published = json.loads((state / "members" / f"{i}.json").read_bytes())
+        for name in ("cancel", "rotate"):
+            plan = dict(
+                rotation(),
+                operation_id=secrets.token_hex(16),
+                expected_file_id=published["file_id"],
+            )
+            private(f"{name}{i}", json.dumps(plan).encode())
+
+    cancel, _ = campaign("cancel")
+    assert cancel()["step"]["phase"] == "copying"
+    assert cancel("--cancel")["phase"] == "cancelled"
+    assert cancel()["phase"] == "cancelled"
+    rotate, state = campaign("rotate")
+    assert rotate()["step"]["rows"] == 2
+    first = state / "members" / "0.json"
+    saved = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="missing in-progress"):
+        rotate("--cancel")
+    private(first, saved)
+    saved = (tmp_path / "rotate1").read_bytes()
+    (tmp_path / "rotate1").write_bytes(saved + b" ")
+    with pytest.raises(ValueError, match="plan changed"):
+        rotate()
+    (tmp_path / "rotate1").write_bytes(saved)
+    for _ in range(10):
+        progress = rotate()
+        if progress["phase"] == "complete":
+            break
+    assert progress["phase"] == "complete"
+    assert rotate()["phase"] == "complete"
+    for i, row in enumerate(rows):
+        current = json.loads((state / "members" / f"{i}.json").read_bytes())
+        assert current["rows"] == 5
+        with af.open(
+            tmp_path / row["directory"],
+            storage=af.Storage.DIRECTORY,
+            directory_owner=row["directory_owner"],
+            directory_keyring=tmp_path / "directory",
+        ) as db:
+            db.configure_protected_tables(
+                dict(
+                    options,
+                    file_keyring=str(tmp_path / "file"),
+                    field_keyring=str(tmp_path / "field"),
+                ),
+                signing_secret=(tmp_path / row["operator_secret"]).read_bytes(),
+            )
+            history = db.protected_table("docs").policy()["retired_generations"][
+                "files"
+            ]
+            retired = next(item for item in history if item["version"] is None)
+            digest = retired["keys"]["file_envelope_sha256"]
+            digest = (
+                digest.encode() if isinstance(digest, str) else bytes(digest)
+            ).hex()
+        for kind in ("recover", "retire"):
+            plan = dict(
+                operation=kind,
+                table="docs",
+                expected_file_id=current["file_id"],
+                version=None,
+                envelope_sha256=digest,
+            )
+            private(f"{kind}{i}", json.dumps(plan).encode())
+    recover, _ = campaign("recover")
+    assert recover()["cursor"] == 1
+    assert recover()["phase"] == "verifying"
+    assert recover()["phase"] == "complete"
+    retire, state = campaign("retire")
+    assert retire()["cursor"] == 1
+    with pytest.raises(ValueError, match="verify all"):
+        retire("--reclaim")
+    assert retire()["phase"] == "verifying"
+    assert retire()["phase"] == "verified"
+    # No earlier store can be reclaimed if another member loses its receipt.
+    peer = state / "members" / "1.json"
+    saved = peer.read_bytes()
+    peer.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        retire("--reclaim")
+    private(peer, saved)
+    assert recover()["phase"] == "complete"
+    save = lifecycle._save
+
+    def lost_reply(path, directory, progress, secret):
+        if progress["operation"] == "fleet" and progress["cursor"] == 1:
+            raise OSError("lost fleet reply")
+        return save(path, directory, progress, secret)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_reply)
+        with pytest.raises(OSError, match="lost fleet reply"):
+            retire("--reclaim")
+    with pytest.raises(ValueError, match="explicit fleet reclaim"):
+        retire()
+    assert retire("--reclaim")["cursor"] == 1
+    assert retire("--reclaim")["phase"] == "confirming"
+    assert retire("--reclaim")["phase"] == "complete"
+    assert retire()["phase"] == "complete"
+    with pytest.raises(ValueError, match="missing predecessor"):
+        recover()
+    for i, row in enumerate(rows):
+        managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / row["directory"]),
+                "--operator-secret-file",
+                str(tmp_path / row["operator_secret"]),
+                "--directory-owner",
+                row["directory_owner"],
+                "--directory-keyring",
+                str(tmp_path / "directory"),
+                "--options",
+                str(tmp_path / "options"),
+                "inspect",
+                "--ordinary-table",
+                "ordinary",
+                "--reclaimed",
+                str(tmp_path / f"retire{i}"),
+                str(state / "members" / f"{i}.json"),
+            ]
+        )
+
+
+def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
+    import managed_fleet
+
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    for name in ("left", "right"):
+        (tmp_path / name / "embedded").mkdir(parents=True)
+    (tmp_path / "ring").write_text("{}")
+    (tmp_path / "options").write_text(
+        json.dumps(dict(file_keyring="ring", field_keyring="ring"))
+    )
+    (tmp_path / "rotate").write_text(json.dumps(rotation()))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    plan = tmp_path / "fleet"
+    rows = [
+        dict(directory=name, plan="rotate", operator_secret="secret", options="options")
+        for name in ("left", "right")
+    ]
+
+    def call(*flags):
+        plan.write_text(json.dumps(dict(version=1, members=rows)))
+        return managed_fleet.run(
+            [
+                "--plan",
+                str(plan),
+                "--operator-secret-file",
+                str(secret),
+                "--state-dir",
+                str(state),
+                *flags,
+            ]
+        )
+
+    step = Mock(return_value=dict(phase="copying", rows=2))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    rows[1]["directory"] = "left"
+    with pytest.raises(ValueError, match="duplicate"):
+        call()
+    rows[1]["directory"] = "right"
+    rows[1]["directory_owner"] = "missing-keyring"
+    with pytest.raises(ValueError, match="invalid managed fleet member"):
+        call()
+    del rows[1]["directory_owner"]
+    preview = call("--dry-run")
+    assert preview["targets"][0]["store"] != preview["targets"][1]["store"]
+    assert not list(state.iterdir())
+    step.assert_not_called()
+    assert call()["plan_sha256"] == preview["plan_sha256"]
+    rows.reverse()
+    with pytest.raises(ValueError, match="plan changed"):
+        call()
+    rows.reverse()
+    (tmp_path / "ring").write_text("changed")
+    with pytest.raises(ValueError, match="plan changed"):
+        call()
+    step.assert_called_once()

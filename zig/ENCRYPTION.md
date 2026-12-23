@@ -12913,6 +12913,59 @@ field and file keyrings before acquisition. A replacement during download
 blocks restore. A change during restore or the final provider check withholds
 the evidence.
 
+### Operating on a fleet of offline managed stores
+
+Use [managed_fleet.py](../scripts/managed_fleet.py) when the maintenance
+host can mount every directory in the approved roster. Keep writers stopped
+for the entire operation. Each member uses the single-store plan described
+above, with its own physical file IDs, keyrings and operator secret. Choose
+one table and one operation for the roster. For example, save the following
+as `fleet.json` next to the referenced paths.
+
+```json
+{
+  "version": 1,
+  "members": [
+    {"directory":"a/data", "options":"a/options.json", "operator_secret":"a/operator", "plan":"a/rotate.json", "directory_owner":"a", "directory_keyring":"a/root.json"},
+    {"directory":"b/data", "options":"b/options.json", "operator_secret":"b/operator", "plan":"b/rotate.json", "directory_owner":"b", "directory_keyring":"b/root.json"}
+  ]
+}
+```
+
+Omit both directory mount fields for a root without directory encryption.
+Use absolute source paths in plaintext migration plans. Create an empty,
+private state directory outside the stores for each new operation. Use a
+separate private 32-byte secret to authenticate the fleet checkpoint.
+
+```sh
+mkdir -m 700 rotation-state
+python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
+  --operator-secret-file keys/fleet-operator --dry-run
+```
+
+Dry run reads the roster, member plans and authority files and returns
+their binding and checkpoint locations without opening a database.
+Remove `--dry-run` and repeat the command. Preserve the exact files and
+roster order across retries. Each call advances at most one member's
+migration, rotation or recovery. The coordinator reopens the previous
+member before advancing to the next and rechecks all stores during
+`verifying`. Rotation uses each plan's row limit. Use `--cancel` to
+abandon the current unpublished candidate and stop further work. Previously
+published members keep their successors.
+
+For retirement, wait for `verified`, then repeat with `--reclaim` through
+`complete`. Each removal requires another check of the full roster.
+A lost reply resumes from the authenticated per-store receipts. Supply
+`members/0.json` from the state directory with the first member's original
+retirement plan to `inspect --reclaimed`, and likewise for each subsequent
+zero-based member. Preserve these receipts with the maintenance records.
+
+Completion covers only the listed offline stores and the selected table.
+It does not verify live voter health, authorize provider key deletion or
+replace retained-copy reconciliation. The two-store native test exercises
+plaintext migration, interrupted retirement, bounded field rotation,
+cancellation and recovery on encrypted roots with ordinary sibling tables.
+
 ### Managed directory primaries
 
 An embedded directory database can enroll a fresh primary under a wrapping
@@ -16761,6 +16814,9 @@ payloads and envelopes. A missing, reused or overlapping restore scope
 blocks clearance for all keys. On a single host with quiescent mounts,
 pin `snapshot_recovery.verify_mounted_files` to true to compare physical
 file identities, account for hard links and recheck filesystem generations.
+Within each restored tree, a change of filesystem device between a parent
+and a child blocks clearance. Independent restored roots may use different
+devices. Provider receipts still establish which snapshot was restored.
 The scan rehashes directory envelopes for live voters, retained stores
 and restored copies on every invocation. Local tests resumed a three-voter
 rollout against mounted fixtures for Compute Engine and AWS. Changing a

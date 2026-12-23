@@ -417,6 +417,7 @@ jobs:
             scripts/test_kind_volumes.py \
             scripts/revoke_cluster_access.py \
             scripts/test_revoke_cluster_access.py \
+            scripts/managed_fleet.py \
             scripts/managed_lifecycle.py \
             scripts/test_managed_lifecycle.py \
             scripts/test_recovery_authority.py \

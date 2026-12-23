@@ -575,9 +575,20 @@ def verify_mounted_files(
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
         info = path.lstat()
-        if path.parent in inventory.namespaces:
+        parent = path.parent
+        generation = file_generation(info)
+        # A mounted restore cannot prove recovery of a subtree or file
+        # supplied by another filesystem. Compare each parent edge, allowing
+        # separate top-level mounts and ordinary live multi-volume scopes.
+        if (
+            scope in restored
+            and parent in observed
+            and observed[parent][0] != generation[0]
+        ):
+            raise ValueError("restored snapshot crosses filesystem boundary")
+        if parent in inventory.namespaces:
             digest = repository_member_digest(path, info)
-            if digest and digest not in inventory.namespaces[path.parent]:
+            if digest and digest not in inventory.namespaces[parent]:
                 raise ValueError("unlisted mounted repository member")
         directory = stat.S_ISDIR(info.st_mode)
         if path in inventory.namespaces and not directory:
@@ -602,7 +613,7 @@ def verify_mounted_files(
             directory or any(key not in envelopes for key in dependencies)
         ):
             raise ValueError("incomplete mounted enrollment")
-        generation = observed[path] = file_generation(info)
+        observed[path] = generation
         identity = generation[:2]
         previous = identities.get(identity)
         if not info.st_ino or not info.st_nlink:

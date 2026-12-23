@@ -1,0 +1,325 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run one bounded managed-table step across a fenced roster of offline stores."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from managed_lifecycle import read_json, read_secret
+from recovery import lifecycle, managed
+from recovery.evidence import canonical_json_sha256
+from verify_retained_backup_keys import (
+    current_generations,
+    managed_inputs,
+    recovery_generation,
+)
+
+
+@dataclass
+class Member:
+    directory: Path
+    identity: list
+    plan: dict
+    options: dict
+    operator: Path
+    mount: dict
+    checkpoint: Path
+
+    def check(self):
+        if (
+            managed.store_identity(self.directory, self.mount.get("directory_owner"))
+            != self.identity
+        ):
+            raise ValueError("managed store changed during rollout")
+
+    def progress(self):
+        initial = lifecycle._initial(self.plan, self.plan["operation"], self.identity)
+        return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
+
+    def verify(self, expected):
+        if self.progress()["phase"] != expected:
+            raise ValueError("unexpected fleet member checkpoint")
+        if self.step()["phase"] != expected:
+            raise ValueError("managed fleet verification failed")
+
+    def step(self, *, reclaim=False, cancel=False):
+        import antfly_embedded as af
+
+        self.check()
+        secret = read_secret(self.operator)
+        with af.open(self.directory, storage=af.Storage.DIRECTORY, **self.mount) as db:
+            db.configure_protected_tables(self.options, signing_secret=secret)
+            return lifecycle.advance(
+                db,
+                self.plan,
+                self.checkpoint,
+                operator_secret=secret,
+                store=self.identity,
+                reclaim=reclaim,
+                cancel=cancel,
+            )
+
+
+def roster(path, state, observed):
+    observed.append(recovery_generation(path))
+    spec = read_json(path)
+    if (
+        not isinstance(spec, dict)
+        or set(spec) != {"version", "members"}
+        or type(spec["version"]) is not int
+        or spec["version"] != 1
+        or not isinstance(spec["members"], list)
+        or not spec["members"]
+    ):
+        raise ValueError("invalid managed fleet plan")
+    members = []
+    identities = set()
+    roots = set()
+    ancestors = set()
+    for index, row in enumerate(spec["members"]):
+        fields = {"directory", "options", "operator_secret", "plan"}
+        if (
+            not isinstance(row, dict)
+            or set(row)
+            not in (fields, fields | {"directory_owner", "directory_keyring"})
+            or any(not isinstance(v, str) or not v.strip() for v in row.values())
+        ):
+            raise ValueError("invalid managed fleet member")
+        base = path.parent
+        directory = (base / row["directory"]).resolve(strict=True)
+        if not (directory / "embedded").is_dir():
+            raise ValueError("expected existing embedded directory")
+        owner = row.get("directory_owner")
+        identity = managed.store_identity(directory, owner)
+        physical = tuple(identity[1:3])
+        if (
+            physical in identities
+            or directory in ancestors
+            or roots.intersection(directory.parents)
+        ):
+            raise ValueError("duplicate or nested managed store")
+        identities.add(physical)
+        roots.add(directory)
+        ancestors.update(directory.parents)
+        if state.is_relative_to(directory) or directory.is_relative_to(state):
+            raise ValueError("keep fleet state separate from stores")
+        plan_path = base / row["plan"]
+        observed.append(recovery_generation(plan_path))
+        plan = read_json(plan_path)
+        kind = lifecycle._validate(plan)
+        if kind == "migrate" and not Path(plan["source"]).is_absolute():
+            raise ValueError("fleet migration requires absolute source paths")
+        if members and (plan["table"], kind) != (
+            members[0].plan["table"],
+            members[0].plan["operation"],
+        ):
+            raise ValueError("mixed managed fleet operations")
+        options, operator, inputs = managed_inputs(
+            dict(
+                options=base / row["options"],
+                operator_secret=base / row["operator_secret"],
+            )
+        )
+        read_secret(operator)
+        observed.extend(inputs)
+        mount = {}
+        if owner:
+            keyring = base / row["directory_keyring"]
+            observed.append(recovery_generation(keyring))
+            mount = dict(directory_owner=owner, directory_keyring=keyring)
+        members.append(
+            Member(
+                directory,
+                identity,
+                plan,
+                options,
+                operator,
+                mount,
+                state / "members" / f"{index}.json",
+            )
+        )
+    return members
+
+
+def run(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--operator-secret-file", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--reclaim", action="store_true")
+    actions.add_argument("--cancel", action="store_true")
+    args = parser.parse_args(argv)
+    state = args.state_dir.resolve(strict=True)
+    control = state / "fleet.json"
+    observed = [recovery_generation(args.operator_secret_file)]
+    secret = read_secret(args.operator_secret_file)
+    members = roster(args.plan.resolve(strict=True), state, observed)
+    kind = members[0].plan["operation"]
+    if (args.reclaim and kind != "retire") or (args.cancel and kind != "rotate"):
+        raise ValueError("invalid fleet action")
+    # Pin both the independent store identities and every authority file.
+    # The authenticated control record stays constant size as the roster grows.
+    inputs = {}
+    for path, _ in observed:
+        name = str(path.absolute())
+        if name not in inputs:
+            with path.open("rb") as source:
+                inputs[name] = hashlib.file_digest(source, "sha256").hexdigest()
+    binding = canonical_json_sha256(
+        {"stores": [member.identity for member in members], "inputs": inputs}
+    )
+
+    def check():
+        if not current_generations(observed):
+            raise ValueError("fleet authority changed during rollout")
+        for member in members:
+            member.check()
+
+    fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("expected private fleet state directory")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check()
+        initial = dict(
+            version=1, operation="fleet", plan_sha256=binding, phase="planned", cursor=0
+        )
+        progress = lifecycle._load(control, secret, initial)
+        if progress is initial and any(state.iterdir()):
+            raise ValueError("expected empty fleet state directory")
+        if args.reclaim and progress["phase"] not in {
+            "verified",
+            "reclaiming",
+            "confirming",
+            "complete",
+        }:
+            raise ValueError("verify all fleet members before reclaim")
+        child = state / "members"
+        if args.dry_run:
+            return dict(
+                progress,
+                kind=kind,
+                count=len(members),
+                table=members[0].plan["table"],
+                targets=[
+                    dict(
+                        store=canonical_json_sha256(m.identity),
+                        plan_sha256=canonical_json_sha256(m.plan),
+                        checkpoint=str(m.checkpoint.relative_to(state)),
+                    )
+                    for m in members
+                ],
+            )
+        if progress is initial:
+            lifecycle._save(control, fd, progress, secret)
+        if not child.exists() and progress["phase"] == "planned":
+            child.mkdir(mode=0o700)
+            os.fsync(fd)
+        info = child.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("invalid fleet checkpoint directory")
+
+        def publish(phase, cursor, step=None):
+            check()
+            pending = bool(step and step["phase"] in {"copying", "staged"})
+            saved = lifecycle._save(
+                control,
+                fd,
+                dict(progress, phase=phase, cursor=cursor, pending=pending),
+                secret,
+            )
+            return dict(saved, count=len(members), kind=kind, step=step)
+
+        cursor = progress["cursor"]
+        phase = progress["phase"]
+        if phase == "cancelled":
+            return dict(progress, count=len(members), kind=kind)
+        if progress.get("pending") and not members[cursor].checkpoint.exists():
+            raise ValueError("missing in-progress member checkpoint")
+        if args.cancel:
+            if cursor == len(members):
+                raise ValueError("cannot cancel published fleet")
+            target = members[cursor]
+            if not target.checkpoint.exists():
+                return publish("cancelled", cursor)
+            receipt = target.step(cancel=True)
+            if receipt["phase"] != "cancelled":
+                raise ValueError("cannot cancel published member")
+            return publish("cancelled", cursor, receipt)
+        if phase == "reclaiming" and not args.reclaim:
+            raise ValueError("explicit fleet reclaim required to resume")
+        if phase in {"planned", "running"}:
+            terminal = "verified" if kind == "retire" else "complete"
+            # Reopen the previous member before admitting its successor,
+            # without rechecking it for every page of a long copy.
+            if cursor and not progress.get("pending"):
+                members[cursor - 1].verify(terminal)
+                check()
+            receipt = members[cursor].step()
+            if receipt["phase"] == "cancelled":
+                return publish("cancelled", cursor, receipt)
+            if receipt["phase"] == terminal:
+                cursor += 1
+            return publish(
+                "verifying" if cursor == len(members) else "running", cursor, receipt
+            )
+
+        # Cold reopen every store before clearance and before each removal.
+        # A lost reply can leave just the current member in reclaiming or complete.
+        for index, member in enumerate(members):
+            expected = "complete"
+            if kind == "retire" and (phase == "verifying" or index >= cursor):
+                expected = "verified"
+            if (
+                phase == "reclaiming"
+                and index == cursor
+                and member.progress()["phase"] in {"reclaiming", "complete"}
+            ):
+                continue
+            member.verify(expected)
+        if kind != "retire" or phase == "complete" or phase == "confirming":
+            return publish("complete", len(members))
+        if not args.reclaim:
+            return publish("verified", 0)
+        check()
+        if phase == "verified":
+            lifecycle._save(control, fd, dict(progress, phase="reclaiming"), secret)
+        receipt = members[cursor].step(reclaim=True)
+        if receipt["phase"] != "complete":
+            raise ValueError("fleet reclaim did not complete")
+        cursor += 1
+        return publish(
+            "confirming" if cursor == len(members) else "reclaiming", cursor, receipt
+        )
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(), sort_keys=True))

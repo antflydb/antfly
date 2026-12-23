@@ -7616,6 +7616,43 @@ def test_local_only_rolling_mount_rechecks_pinned_copies(
 
 
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
+@pytest.mark.parametrize("member", ["directory.key", "nested", "nested/payload"])
+def test_snapshot_mount_rejects_grafted_filesystems(
+    mounted_plan, mixed_snapshots, tmp_path, monkeypatch, provider, member
+):
+    from recovery import snapshots
+
+    _, _, receipts, reconcile = mixed_snapshots
+    row = next(r for r in receipts if r["scope_id"] == provider)
+    root = tmp_path / row["local_scope_id"]
+    (root / "nested").mkdir()
+    (root / "nested/payload").write_bytes(b"data")
+    assert reconcile()["status"] == evidence.CLEAR
+
+    # Simulate a different mounted device without privileged mount calls.
+    # Keep path and open-descriptor observations consistent, with the exact
+    # expected contents and unchanged metadata throughout the verification.
+    graft = root / member
+    members = [graft, *graft.rglob("*")] if graft.is_dir() else [graft]
+    generation = snapshots.file_generation
+    identities = {generation(path.stat())[:2] for path in members}
+
+    def on_other_device(info):
+        token = generation(info)
+        if token[:2] in identities:
+            return (token[0] + 1, *token[1:])
+        return token
+
+    monkeypatch.setattr(snapshots, "file_generation", on_other_device)
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+    assert "crosses filesystem" in outcome["reason"]
+    assert "dependency_manifest" not in result
+    assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
 @pytest.mark.parametrize("fault", [None, "changed", "directory", "replaced_after_hash"])
 def test_snapshot_mount_rechecks_retained_payload(
     mounted_plan, mixed_snapshots, tmp_path, monkeypatch, provider, fault
