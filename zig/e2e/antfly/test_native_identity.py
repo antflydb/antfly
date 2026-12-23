@@ -20,6 +20,8 @@ import json
 import os
 import secrets
 import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -32,6 +34,8 @@ from test_backup_restore import ThreeByThreeBackupCluster
 
 REALM = "saml:https://test.example/metadata"
 ISSUER = "https://id.example"
+SCOPE = "scope:" + "0" * 64
+BINDING = "/credentials?key=" + SCOPE
 
 
 def _config():
@@ -108,8 +112,12 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
             ANTFLY_TEST_DIRECTORY=directory,
         )
         server.restart()
-        credentials = requests.get(api + "/credentials", headers=headers, timeout=5)
-        assert credentials.ok and "persistent-123" not in credentials.text
+        credentials = requests.get(api + BINDING, headers=headers, timeout=5)
+        assert (
+            credentials.ok
+            and credentials.json()["version"]
+            and "persistent-123" not in credentials.text
+        )
         response = requests.get(
             api + "/resources/users",
             headers=headers,
@@ -305,13 +313,22 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             assert requests.put(
                 endpoint(leader) + "/credentials",
                 headers=headers,
-                json={"expected_revision": "0", "sealed": secrets.token_urlsafe(96)},
+                json={
+                    "entries": [
+                        {
+                            "key": SCOPE,
+                            "expected_version": "",
+                            "version": secrets.token_hex(16),
+                            "sealed": secrets.token_urlsafe(96),
+                        }
+                    ]
+                },
                 timeout=15,
             ).ok
         ledger = requests.get(
-            endpoint(leader) + "/credentials", headers=headers, timeout=15
+            endpoint(leader) + BINDING, headers=headers, timeout=15
         ).json()
-        assert int(ledger["revision"]) > 0
+        assert ledger["version"]
         cluster.metadata_procs[leader - 1].kill()
         cluster.metadata_procs[leader - 1].wait(timeout=15)
         current = cluster.metadata_leader_id(timeout_s=45)
@@ -329,15 +346,12 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             ).json()["user"]["id"]
             == receipt.json()["id"]
         )
-        assert (
-            requests.get(new + "/credentials", headers=headers, timeout=15).json()
-            == ledger
-        )
+        assert requests.get(new + BINDING, headers=headers, timeout=15).json() == ledger
         assert (
             requests.put(
                 new + "/credentials",
                 headers=headers,
-                json={"expected_revision": "0", "sealed": ledger["sealed"]},
+                json={"entries": [{"key": SCOPE, "expected_version": "", **ledger}]},
                 timeout=15,
             ).status_code
             == 409
@@ -352,7 +366,7 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
                 timeout=15,
             ).json()
             deactivate = {
-                "expected_revision": active["authorization_revision"],
+                "expected_revision": active["directory_revision"],
                 "operation_id": secrets.token_hex(16),
                 "change": {"op": "deactivate_user", "id": active["user"]["id"]},
             }
@@ -492,7 +506,7 @@ def test_directory_contributions_and_generation(tmp_path):
                 api + "/resolve", headers=headers(scim), timeout=10, json=who
             )
             response.raise_for_status()
-            assert response.json()["authorization_revision"] == rev
+            assert response.json()["directory_revision"] == rev
             return response.json()
 
         user = apply(scim, "put_user", user_name="member", identity=who, active=True)
@@ -572,6 +586,25 @@ def test_directory_contributions_and_generation(tmp_path):
         )
         state = resolve()
         assert state["roles"] == [role]
+        other = apply(
+            scim,
+            "put_user",
+            user_name="other",
+            identity={**who, "subject": "other"},
+            active=True,
+        )
+        apply(manual, "put_group", id=group, members=[user, other], **group_data)
+        assert resolve()["authorization_revision"] == state["authorization_revision"]
+        apply(
+            manual,
+            "replace_roles",
+            id=group,
+            subject_kind="group",
+            source="manual",
+            roles=[],
+        )
+        assert resolve()["authorization_revision"] == rev
+        assert resolve()["roles"] == []
         apply(scim, "deactivate_user", id=user)
         assert (
             requests.post(
@@ -587,11 +620,356 @@ def test_directory_contributions_and_generation(tmp_path):
             == int(state["credential_generation"]) + 1
         )
         assert after["roles"] == after["groups"] == []
+        apply(
+            scim,
+            "put_user",
+            id=user,
+            user_name="renamed",
+            display_name="Shared",
+            identity=who,
+            active=True,
+        )
+        apply(
+            scim,
+            "put_user",
+            id=other,
+            user_name="other",
+            display_name="Shared",
+            identity={**who, "subject": "other"},
+            active=True,
+        )
+        for field, value, total in [
+            ("username", "member", 0),
+            ("username", "renamed", 1),
+            ("displayname", "Shared", 2),
+            ("externalid", "other", 1),
+        ]:
+            result = requests.get(
+                api + "/resources/users",
+                headers=headers(scim),
+                params={"field": field, "value": value, "limit": 1},
+                timeout=5,
+            ).json()
+            assert result["total"] == total and len(result["items"]) == min(total, 1)
         assert (
             requests.get(
                 api + "/credentials", headers=headers(manual), timeout=10
             ).status_code
             == 403
         )
+    finally:
+        server.stop()
+
+
+def _verifier(directory, issuer, path):
+    return {
+        "issuer": issuer,
+        "audience": "antfly",
+        "jwks_file": str(path / "oauth.jwks"),
+        "managed_directory": directory,
+        "mappings": [{"group": "engineering", "role": "role:engineering"}],
+        "table_grants": [
+            {"role": "role:engineering", "table": "shared_rows", "operation": op}
+            for op in ("read", "write")
+        ],
+    }
+
+
+def _provision(api, headers, revision, change, status=200, operation_id=None):
+    response = requests.post(
+        api + "/provision",
+        headers=headers,
+        timeout=45,
+        json={
+            "operation_id": operation_id or secrets.token_hex(16),
+            "expected_revision": revision,
+            "change": change,
+        },
+    )
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+def _profile(i):
+    return {
+        "identity": {"issuer": REALM, "subject": f"subject-{i}"},
+        "user_name": f"user-{i}",
+        "active": True,
+    }
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_independent_directories_and_live_sessions(tmp_path):
+    import psycopg
+
+    if not shutil.which("go"):
+        pytest.skip("requires portable Go issuer")
+    port = find_free_port()
+    configs, services = zip(_config(), _config(), strict=True)
+    role_id = secrets.token_hex(16)
+    configs[1]["services"][0]["allowed_roles"] = [role_id]
+    configs[1]["services"][0]["actions"].append("identity.assign")
+    paths = [tmp_path / "one", tmp_path / "two"]
+    issuers = [ISSUER, "https://other.example"]
+    for path in paths:
+        path.mkdir()
+    server = StandaloneAuthServer(
+        _binary(),
+        "127.0.0.1",
+        find_free_port(),
+        pgwire_port=port,
+        identity=list(configs),
+        oauth=[
+            _verifier(c["directory"], i, p)
+            for c, i, p in zip(configs, issuers, paths, strict=True)
+        ],
+    )
+    try:
+        urls = [
+            server.url + "/identity/v1/directories/" + c["directory"] for c in configs
+        ]
+        headers = [{"Authorization": "Bearer " + t} for t in services]
+        for i in range(2):
+            for endpoint in (BINDING, "/resources/users"):
+                assert (
+                    requests.get(
+                        urls[i] + endpoint, headers=headers[1 - i], timeout=5
+                    ).status_code
+                    == 401
+                )
+
+        def issue(i):
+            return _oauth_fixture(
+                paths[i],
+                issuers[i],
+                ANTFLY_TEST_NATIVE_ORIGIN=server.url,
+                ANTFLY_TEST_SERVICE=services[i],
+                ANTFLY_TEST_DIRECTORY=configs[i]["directory"],
+            )
+
+        def resolve(i):
+            resp = requests.post(
+                urls[i] + "/resolve",
+                headers=headers[i],
+                json={"issuer": REALM, "subject": "persistent-123"},
+                timeout=5,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        def connect(i):
+            return psycopg.connect(
+                host="127.0.0.1",
+                port=port,
+                dbname="default",
+                user="__antfly_oauth__",
+                password=tokens[i],
+                sslmode="disable",
+                connect_timeout=10,
+            )
+
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        admin.post(
+            "/sql", {"statement": "CREATE TABLE shared_rows (id BIGINT PRIMARY KEY)"}
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tokens = list(pool.map(issue, range(2)))
+            states = [resolve(i) for i in range(2)]
+            common_id = secrets.token_hex(16)
+
+            def add(i):
+                return _provision(
+                    urls[i],
+                    headers[i],
+                    states[i]["directory_revision"],
+                    {"op": "put_user", **_profile(1)},
+                    operation_id=common_id,
+                )
+
+            def revoke(i):
+                # The first directory revokes the connected user. The other only
+                # revokes an unrelated user's credentials.
+                target = states[i]["user"]["id"] if i == 0 else created[i]["id"]
+                return _provision(
+                    urls[i],
+                    headers[i],
+                    created[i]["revision"],
+                    {"op": "revoke_credentials", "id": target},
+                )
+
+            with closing(connect(0)) as first, closing(connect(1)) as second:
+                first.execute("INSERT INTO shared_rows (id) VALUES (11)")
+                second.execute("SELECT id FROM shared_rows", prepare=True).fetchall()
+                created = list(pool.map(add, range(2)))
+                for i in range(2):
+                    assert (
+                        states[i]["authorization_revision"]
+                        == resolve(i)["authorization_revision"]
+                    )
+                list(pool.map(revoke, range(2)))
+                assert (
+                    resolve(1)["authorization_revision"]
+                    == states[1]["authorization_revision"]
+                )
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    first.commit()
+                assert (
+                    second.execute(
+                        "SELECT id FROM shared_rows", prepare=True
+                    ).fetchall()
+                    == []
+                )
+                second.execute("INSERT INTO shared_rows (id) VALUES (22)")
+                second.commit()
+                assert second.execute(
+                    "SELECT id FROM shared_rows", prepare=True
+                ).fetchall() == [(22,)]
+            for i, status in enumerate((401, 200)):
+                assert (
+                    requests.get(
+                        server.url + "/auth/v1/me",
+                        headers={"Authorization": "Bearer " + tokens[i]},
+                        timeout=5,
+                    ).status_code
+                    == status
+                )
+
+        # Exercise a change to an inherited grant on an already open transaction.
+        with closing(connect(1)) as member:
+            member.execute("INSERT INTO shared_rows (id) VALUES (33)")
+            current = resolve(1)
+            _provision(
+                urls[1],
+                headers[1],
+                current["directory_revision"],
+                {
+                    "op": "replace_roles",
+                    "id": current["groups"][0],
+                    "source": "scim",
+                    "roles": [role_id],
+                    "subject_kind": "group",
+                },
+            )
+            assert resolve(1)["roles"] == [role_id]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                member.commit()
+        with pytest.raises(psycopg.OperationalError):
+            connect(1)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_expiry_and_atomic_credential_changes(tmp_path):
+    config, token = _config()
+    directory = config["directory"]
+    server = StandaloneAuthServer(
+        _binary(),
+        "127.0.0.1",
+        find_free_port(),
+        identity=config,
+        oauth=_verifier(directory, ISSUER, tmp_path),
+    )
+    try:
+        api = server.url + "/identity/v1/directories/" + directory + "/credentials"
+        headers = {"Authorization": "Bearer " + token}
+
+        def read(key):
+            response = requests.get(
+                api, params={"key": key}, headers=headers, timeout=5
+            )
+            response.raise_for_status()
+            return response.json()
+
+        def entry(key, expires=0):
+            return {
+                "key": key,
+                "version": secrets.token_hex(16),
+                "expected_version": "",
+                "expires_unix": expires,
+                "sealed": secrets.token_urlsafe(96),
+            }
+
+        def update(*entries, status=200):
+            r = requests.put(api, headers=headers, json={"entries": entries}, timeout=5)
+            assert r.status_code == status, r.text
+
+        update(entry(SCOPE))
+        first = entry("assertion:" + secrets.token_hex(32), int(time.time()) + 2)
+        second = entry("device:" + secrets.token_hex(32), first["expires_unix"])
+        update(first, second)
+        extra = entry("family:" + secrets.token_hex(32), first["expires_unix"] + 60)
+        update(extra, first, status=409)
+        assert not read(extra["key"])["version"]
+        replacement = entry(second["key"], first["expires_unix"] + 60)
+        replacement["expected_version"] = second["version"]
+        update(replacement)
+        time.sleep(max(0, first["expires_unix"] + 0.1 - time.time()))
+        assert not read(first["key"])["version"]
+        for expected in (1, 0):
+            r = requests.put(api, headers=headers, json={"collect": True}, timeout=5)
+            assert r.json() == {"removed": expected}
+        assert read(second["key"])["version"] == replacement["version"]
+        assert read(SCOPE)["version"]
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_large_native_directory(tmp_path):
+    config, token = _config()
+    directory = config["directory"]
+    server = StandaloneAuthServer(
+        _binary(),
+        "127.0.0.1",
+        find_free_port(),
+        identity=config,
+        oauth=_verifier(directory, ISSUER, tmp_path),
+    )
+    try:
+        api = server.url + "/identity/v1/directories/" + directory
+        headers = {"Authorization": "Bearer " + token}
+        rev = "0"
+        count = 100_000
+        with requests.Session() as client:
+            client.headers.update(headers)
+
+            def page(**params):
+                r = client.get(api + "/resources/users", params=params, timeout=30)
+                r.raise_for_status()
+                return r.json()
+
+            # A duplicate inside the same transaction must roll back all indexes.
+            _provision(
+                api,
+                headers,
+                rev,
+                {"op": "create_users", "users": [_profile(0), _profile(0)]},
+                status=409,
+            )
+            assert page(limit=0)["total"] == 0
+            for start in range(0, count, 256):
+                profiles = [_profile(i) for i in range(start, min(count, start + 256))]
+                receipt = _provision(
+                    api, headers, rev, {"op": "create_users", "users": profiles}
+                )
+                assert len(receipt["ids"]) == len(profiles)
+                rev = receipt["revision"]
+            assert page(limit=0) == {"total": count, "revision": rev, "items": []}
+            for i in (0, count // 2, count - 1):
+                item = page(field="username", value=f"user-{i}")["items"][0]
+                assert item["identity"] == _profile(i)["identity"]
+                state = client.post(
+                    api + "/resolve", json=item["identity"], timeout=15
+                ).json()
+                assert state["user"] == item
+                assert state["directory_revision"] == rev
+            assert len(page(limit=10, offset=count - 5)["items"]) == 5
+            server.restart()
+            assert page(limit=1)["total"] == count
+            assert page(field="externalid", value=f"subject-{count - 1}")["items"] == [
+                item
+            ]
     finally:
         server.stop()

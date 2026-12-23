@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"math/big"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -101,7 +102,7 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		Code     string `json:"device_code"`
 		UserCode string `json:"user_code"`
 	}
-	post("/device", url.Values{"client_id": {client}}, &device)
+	post("/device", url.Values{"client_id": {client}, "scope": {"offline_access"}}, &device)
 	var d *Device
 	if files, ok := s.credentials.(*FileStorage); ok {
 		d = files.sessions.(*memorySessions).items[digest(device.Code)]
@@ -169,11 +170,34 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		t.Fatal("subject mismatch")
 	}
 	var result struct {
-		Token string `json:"access_token"`
+		Token   string `json:"access_token"`
+		Refresh string `json:"refresh_token"`
 	}
 	post("/token", url.Values{"client_id": {client}, "device_code": {device.Code}, "grant_type": {deviceGrant}}, &result)
-	if result.Token == "" {
-		t.Fatal("missing device token")
+	if result.Token == "" || result.Refresh == "" {
+		t.Fatal("missing device or refresh token")
+	}
+	// Two independent handles race to use the same refresh token. Replay
+	// detection must retire the winning successor in the same commit.
+	next := [2]string{digest(RandomID()), digest(RandomID())}
+	outcomes := make(chan error, 2)
+	for i, service := range []*Service{s, peer} {
+		go func() {
+			_, err := service.credentials.RotateRefresh(t.Context(), digest(result.Refresh), next[i], time.Now())
+			outcomes <- err
+		}()
+	}
+	first, second := <-outcomes, <-outcomes
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrReplay) {
+		t.Fatalf("rotation outcomes %v, %v", first, second)
+	}
+	for _, key := range next {
+		if _, err := peer.credentials.RotateRefresh(t.Context(), key, digest(RandomID()), time.Now()); !errors.Is(err, ErrInvalidGrant) {
+			t.Fatal("refresh family survived replay", err)
+		}
 	}
 	if path := os.Getenv("ANTFLY_TEST_FIXTURE_DIR"); path != "" {
 		jwks := httptest.NewRecorder()

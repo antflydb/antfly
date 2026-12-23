@@ -255,8 +255,8 @@ class StandaloneAuthServer:
         port: int,
         *,
         storage_engine: str | None = None,
-        oauth: dict | None = None,
-        identity: dict | None = None,
+        oauth: dict | list[dict] | None = None,
+        identity: dict | list[dict] | None = None,
         pgwire_port: int | None = None,
     ):
         with ExitStack() as setup:

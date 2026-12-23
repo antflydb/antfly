@@ -293,6 +293,30 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
       const check = () =>
         fetch(`${native}/auth/v1/me`, { headers: { Authorization: `Bearer ${token}` } });
       expect((await check()).status).toBe(200);
+      // Another SCIM account advances the provisioning precondition alone.
+      const before = await grant();
+      const api = `${native}/identity/v1/directories/${directory}`;
+      const headers = { Authorization: `Bearer ${session}` };
+      const page = await fetch(`${api}/resources/users?limit=0`, { headers });
+      expect(page.status).toBe(200);
+      const current = (await page.json()) as { revision: string };
+      const created = await fetch(`${api}/provision`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${service}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          operation_id: secret().slice(0, 32),
+          expected_revision: current.revision,
+          change: {
+            op: "put_user",
+            identity: { issuer, subject: "another-member" },
+            user_name: "another-member",
+            active: true,
+          },
+        }),
+      });
+      expect(created.status).toBe(200);
+      expect((await grant()).antfly_revision).toBe(before.antfly_revision);
+      expect((await check()).status).toBe(200);
       await enterprise.revoke(account);
       expect((await check()).status).toBe(401);
     } else await enterprise.revoke(account);
