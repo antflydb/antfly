@@ -114624,6 +114624,45 @@ fn seededDenseArtifactBytesForTest(alloc: Allocator, db: *DB, doc_key: []const u
     return try alloc.dupe(u8, artifacts[0].value);
 }
 
+test "db artifact seed preparation cannot commit when the last mapping disappears" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+
+    // The mapping signal is advisory. The catalog can change between
+    // probing it on the leader and preparing the proposal.
+    try db.addEnrichment(.{
+        .name = "labels",
+        .kind = .asset,
+        .content_type = "text/plain",
+        .seed_json = "{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":\"generate\"}",
+    });
+    try std.testing.expect(db.core.index_manager.hasSeedMappings());
+    try std.testing.expect(try db.deleteEnrichment(.asset, "labels"));
+    try std.testing.expect(!db.core.index_manager.hasSeedMappings());
+
+    const request: types.BatchRequest = .{
+        .writes = &.{.{ .key = "doc:a", .value = "{\"legacy\":\"blue\"}" }},
+        .sync_level = .write,
+    };
+    const prepared = db.prepareSeedEnrichments(alloc, request);
+    defer if (prepared) |bytes| alloc.free(bytes) else |_| {};
+    const before = try db.get(alloc, "doc:a");
+    defer if (before) |bytes| alloc.free(bytes);
+    if (before != null) return error.DocumentCommittedDuringSeedPreparation;
+
+    var apply = request;
+    apply.prepared_enrichments_json = try prepared;
+    try db.batch(apply);
+    const after = (try db.get(alloc, "doc:a")) orelse return error.MissingAppliedDocument;
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(request.writes[0].value, after);
+}
+
 test "db artifact seed preparation on the leader replicates without the replica's embedder" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");

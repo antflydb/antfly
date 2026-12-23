@@ -2801,7 +2801,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const carries_artifact_seeds = S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row| {
                 if (row.artifact_seeds_json != null) break true;
             } else false;
-            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds or opts.seed_plan != null;
+            // Capture must return before staging even if the leader observed
+            // a seed mapping that is no longer in this catalog generation.
+            const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
+                !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
 
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
