@@ -239,7 +239,7 @@ const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bo
 // read until a policy changes. Older links fall back to full resolution.
 const Link = struct { group: S, writer: S, external_id: S = "", enrolled: u64 = 0 };
 const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
-const Record = struct { user: User, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
+const Record = struct { user: User, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
 const View = struct { id: S, external_id: S, display_name: S, members: Strings };
 const Kind = enum { user, group };
@@ -404,16 +404,53 @@ pub fn Catalog(comptime Tx: type) type {
             if (!id(gid)) return error.Invalid;
             return try self.get(Group, "group", gid) orelse error.Missing;
         }
+        // Only groups that have had a role change have a group-policy key.
+        // Retain the key even after the last grant is removed. Intersect the
+        // ordered index with older inline links in this same read snapshot.
+        // Seek across unrelated policies and skip entire gaps between keys.
+        const PolicySet = std.StringHashMapUnmanaged(void);
+        fn groupLess(_: void, left: S, right: S) bool {
+            return std.mem.lessThan(u8, left, right);
+        }
+        fn changedPolicies(self: Self, links: []const Link) !PolicySet {
+            var matches: PolicySet = .empty;
+            var candidates: std.ArrayList(S) = .empty;
+            for (links) |link| {
+                if (link.external_id.len != 0 and link.enrolled < self.meta.last_group_policy)
+                    try candidates.append(self.a, link.group);
+            }
+            if (candidates.items.len == 0) return matches;
+            std.mem.sort(S, candidates.items, {}, groupLess);
+            const prefix = try self.key("group-policy", "");
+            var cursor = try self.tx.openCursor();
+            defer cursor.close();
+            cursor.setKeysOnly();
+            var i: usize = 0;
+            while (i < candidates.items.len) {
+                const row = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i])) orelse break;
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                const gid = row.key[prefix.len..];
+                if (!id(gid)) return error.Corrupt;
+                while (i < candidates.items.len and groupLess({}, candidates.items[i], gid)) i += 1;
+                if (i < candidates.items.len and eq(candidates.items[i], gid)) {
+                    try matches.put(self.a, candidates.items[i], {});
+                    while (i < candidates.items.len and eq(candidates.items[i], gid)) i += 1;
+                }
+            }
+            return matches;
+        }
+
         // Every stamp is drawn from the same monotonic directory sequence.
         // Removing a membership stamps its user, so the former maximum cannot
         // return after removal. Group policy writes never fan out to members.
         pub fn effectiveRevision(self: Self, uid: S) !u64 {
             const rec = try self.loadUser(uid);
             if (!rec.user.active) return error.Missing;
+            const policies = try self.changedPolicies(rec.links);
             var rev = rec.revision;
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (rec.links) |link| {
-                if (link.external_id.len != 0 and link.enrolled >= self.meta.last_group_policy) continue;
+                if (link.external_id.len != 0 and !policies.contains(link.group)) continue;
                 if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
                 const stamp = try self.get(u64, "group-policy", link.group) orelse (try self.loadGroup(link.group)).policy;
                 rev = @max(rev, stamp);
@@ -431,11 +468,12 @@ pub fn Catalog(comptime Tx: type) type {
             try effective.add(self.a, rec.grants, now);
             var groups: std.ArrayList(S) = .empty;
             var names: std.ArrayList(S) = .empty;
+            const policies = try self.changedPolicies(rec.links);
             var rev = rec.revision;
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (rec.links) |link| {
                 if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
-                if (link.external_id.len != 0 and link.enrolled >= self.meta.last_group_policy) {
+                if (link.external_id.len != 0 and !policies.contains(link.group)) {
                     try groups.append(self.a, link.group);
                     try names.append(self.a, link.external_id);
                     continue;
@@ -523,7 +561,7 @@ pub fn Catalog(comptime Tx: type) type {
         fn storeGroup(self: Self, g: Group) !void {
             try self.put("group", g.id, g);
         }
-        fn replaceRoster(self: Self, g: *Group, writer: S, members: Strings) !void {
+        fn replaceRoster(self: Self, g: *Group, writer: S, members: Strings, observed: ?u64) !void {
             const old = try self.roster(g.id, writer);
             var next: std.StringHashMapUnmanaged(bool) = .empty;
             for (members) |uid| {
@@ -548,6 +586,8 @@ pub fn Catalog(comptime Tx: type) type {
             for (members) |uid| {
                 if (next.get(uid).?) continue;
                 var rec = self.loadUser(uid) catch |err| return if (err == error.Missing) error.Invalid else err;
+                // A stale roster cannot restore an edge retired by offboarding.
+                if (observed) |at| if (rec.active_since > at or !rec.user.active) return error.Conflict;
                 if (!rec.user.active) return error.Invalid;
                 try append(self.a, &rec.links, .{
                     .writer = writer,
@@ -626,6 +666,7 @@ pub fn Catalog(comptime Tx: type) type {
             _ = try std.fmt.hexToBytes(&account.id, rec.user.id);
             const updated = try account.changed(rec.revision, event);
             if (updated.active == rec.user.active and updated.credential_generation == rec.generation) return;
+            if (updated.active and !rec.user.active) rec.active_since = self.meta.revision;
             rec.user.active = updated.active;
             rec.generation = updated.credential_generation;
             rec.revision = self.meta.revision;
@@ -671,7 +712,7 @@ pub fn Catalog(comptime Tx: type) type {
         pub const Result = struct { body: S, changed: bool };
         pub fn apply(self: *Self, w: Writer, raw_body: S, now: i64, parseDate: *const fn (S) ?i64) !Result {
             const a = self.a;
-            const req = try decode(struct { operation_id: S, expected_revision: S, change: std.json.Value }, a, raw_body);
+            const req = try decode(struct { operation_id: S, expected_revision: ?S = null, resource_revision: ?S = null, change: std.json.Value }, a, raw_body);
             if (!id(req.operation_id) or req.change != .object) return error.Invalid;
             const name = req.change.object.get("op") orelse return error.Invalid;
             if (name != .string) return error.Invalid;
@@ -687,7 +728,24 @@ pub fn Catalog(comptime Tx: type) type {
                 if (!eq(prior.digest, hash)) return error.Conflict;
                 return .{ .body = try prior.result(a), .changed = false };
             }
-            if (!eq(req.expected_revision, try decimal(a, self.meta.revision))) return error.Conflict;
+            // Directory CAS remains exact. A scoped operation instead names
+            // the snapshot that supplied this resource. Fence even no-op
+            // deliveries, without changing the authorization revision.
+            if ((req.expected_revision == null) == (req.resource_revision == null)) return error.Invalid;
+            var observed: ?u64 = null;
+            if (req.expected_revision) |expected| {
+                if (!eq(expected, try decimal(a, self.meta.revision))) return error.Conflict;
+            } else {
+                const observed_text = req.resource_revision.?;
+                const at = std.fmt.parseInt(u64, observed_text, 10) catch return error.Invalid;
+                if (!eq(observed_text, try decimal(a, at)) or op == .create_users) return error.Invalid;
+                if (at > self.meta.revision) return error.Conflict;
+                if (req.change.object.get("id")) |target| {
+                    if (target != .string or !id(target.string) or at == 0) return error.Invalid;
+                    if ((try self.get(u64, "resource-rev", target.string) orelse 0) > at) return error.Conflict;
+                    observed = at;
+                } else if (at != 0 or (op != .put_user and op != .put_group)) return error.Invalid;
+            }
             self.meta.revision = try std.math.add(u64, self.meta.revision, 1);
             const v = req.change;
             var receipt = Receipt{ .writer = w.authority, .operation_id = req.operation_id, .digest = hash, .op = op, .id = hash[0..32], .revision = try decimal(a, self.meta.revision), .at = now };
@@ -704,6 +762,7 @@ pub fn Catalog(comptime Tx: type) type {
                     for (batch.users, 0..) |p, i| {
                         ids[i] = (try digest(a, try std.fmt.allocPrint(a, "{s}/{d}", .{ hash, i })))[0..32];
                         try self.putUser(p, null, ids[i]);
+                        try self.put("resource-rev", ids[i], self.meta.revision);
                     }
                     receipt.ids = ids;
                 },
@@ -722,11 +781,15 @@ pub fn Catalog(comptime Tx: type) type {
                             entry.display_name = g.display_name;
                         }
                     } else {
-                        if (try self.raw(try self.key("group", entry.id)) != null) return error.Conflict;
+                        // A scoped create has no directory precondition. Its
+                        // deterministic ID must remain retired after deletion,
+                        // even when the original replay receipt has expired.
+                        if (try self.raw(try self.key("resource-rev", entry.id)) != null or
+                            try self.raw(try self.key("group", entry.id)) != null) return error.Conflict;
                         try self.unique("external", entry.external_id, entry.id);
                         self.meta.groups += 1;
                     }
-                    try self.replaceRoster(&entry, w.authority, g.members);
+                    try self.replaceRoster(&entry, w.authority, g.members, observed);
                     try self.put("group-display", try self.displayKey(entry.display_name, entry.id), true);
                     try self.storeGroup(entry);
                 },
@@ -779,7 +842,7 @@ pub fn Catalog(comptime Tx: type) type {
                         for (g.writers) |other| {
                             if (!eq(other, w.authority) and (try self.roster(g.id, other)).len != 0) return error.Conflict;
                         }
-                        try self.replaceRoster(&g, w.authority, &.{});
+                        try self.replaceRoster(&g, w.authority, &.{}, null);
                         try self.del("external", try digest(a, g.external_id));
                         try self.del("group-display", try self.displayKey(g.display_name, g.id));
                         try self.del("group-policy", g.id);
@@ -796,6 +859,9 @@ pub fn Catalog(comptime Tx: type) type {
                         try self.put("user", cmd.id, rec);
                     }
                 },
+            }
+            if (op != .create_users) {
+                try self.put("resource-rev", receipt.id, self.meta.revision);
             }
             const slot = try decimal(a, self.meta.revision % 1024);
             if (try self.get(S, "audit", slot)) |old| try self.del("receipt", old);

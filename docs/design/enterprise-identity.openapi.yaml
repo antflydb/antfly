@@ -184,10 +184,14 @@ paths:
       operationId: applyIdentityChange
       description: >-
         Commit one command, revisions, credential invalidations, deduplication
-        result and audit entry together. The caller supplies the observed
-        directory revision and a unique operation ID. Exact retries by the
-        same writer return the original result within the last 1024 mutations.
-        Older retries fail the revision check.
+        result and audit entry together. Supply a unique operation ID and
+        exactly one precondition. expected_revision compares the whole directory
+        and is required for create_users. resource_revision compares one target
+        against the directory revision of its read snapshot. Use "0" for a new
+        user or group with no ID. Unrelated commits may advance the returned
+        revision by more than one. Exact retries by the same writer return the
+        original result within the last 1024 mutations. Reconcile older requests
+        against the current state before submitting new work.
         A conflicting reuse or stale revision returns 409. Require identity.provision
         for users and groups, identity.assign for roles and identity.revoke for
         credential revocation. Source authority comes from the verified writer.
@@ -198,10 +202,14 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [operation_id, expected_revision, change]
+              required: [operation_id, change]
+              oneOf:
+                - required: [expected_revision]
+                - required: [resource_revision]
               properties:
                 operation_id: { $ref: '#/components/schemas/Id' }
                 expected_revision: { $ref: '#/components/schemas/Revision' }
+                resource_revision: { $ref: '#/components/schemas/Revision' }
                 change:
                   oneOf:
                     - $ref: '#/components/schemas/PutUser'
@@ -224,7 +232,18 @@ paths:
                   ids: { $ref: '#/components/schemas/IdSet' }
                   id: { $ref: '#/components/schemas/Id' }
                   revision: { $ref: '#/components/schemas/Revision' }
-        '409': { description: "Stale revision, replay conflict or immutable binding conflict" }
+        '409':
+          description: |
+            Retry catalog_contention with bounded backoff and an identical body.
+            A conflict requires reconciliation of the stale revision, reused
+            operation ID or immutable binding.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code: { type: string, enum: [conflict, catalog_contention] }
         default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:

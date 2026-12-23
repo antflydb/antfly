@@ -193,6 +193,12 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     var grant_writer = w;
     grant_writer.actions = &.{"identity.assign"};
     grant_writer.allowed_roles = &.{ first, second };
+    const unrelated = try run(&state, w, .{ .op = "put_group", .external_id = "unrelated", .display_name = "other", .members = [_]S{} });
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = unrelated, .source = "scim", .roles = .{first} });
+    tx.group_reads = 0;
+    try std.testing.expectEqual(before, try state.effectiveRevision(uid));
+    try std.testing.expectEqual(@as(usize, 0), (try state.resolve(null, uid, 1)).roles.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
     var runtime = model.DirectoryRuntime{};
     try std.testing.expect(try runtime.current(std.testing.io, state, uid[0..32].*, before));
     _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = .{ first, second } });
@@ -203,6 +209,7 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     try std.testing.expect(try runtime.current(std.testing.io, state, uid[0..32].*, assigned));
     try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
     try std.testing.expectEqual(@as(usize, 2), (try state.resolve(null, uid, 1)).roles.len);
+    try std.testing.expectEqual(@as(usize, 1), tx.group_reads);
     const cache = try model.ResolutionCache.init(a);
     const snapshot = try cache.resolve(true, std.testing.io, state, null, uid, 1);
     tx.group_reads = 0;
@@ -227,6 +234,12 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     try std.testing.expectEqual(@as(usize, 0), expired.roles.len);
     const earlier = try cache.resolve(false, std.testing.io, state, null, uid, 12);
     try std.testing.expectEqual(@as(usize, 1), earlier.roles.len);
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = [_]S{} });
+    const removed = try state.effectiveRevision(uid);
+    try std.testing.expect(removed > assigned);
+    const cleared = try state.resolve(null, uid, 12);
+    try std.testing.expectEqualStrings(try model.decimal(a, removed), cleared.authorization_revision);
+    try std.testing.expectEqual(@as(usize, 0), cleared.roles.len);
     tx.roster_reads = 0;
     _ = try state.list(w, .{ .kind = .groups, .limit = 200, .omit_members = true });
     try std.testing.expectEqual(@as(usize, 0), tx.roster_reads);
@@ -286,4 +299,42 @@ test "byte-bounded native group pages resume after the last complete roster" {
         }
     }
     try std.testing.expectEqual(@as(usize, count), offset);
+}
+
+test "resource revisions isolate unrelated provisioning and fence stale writes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.provision"} };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    const State = Catalog(TestTx);
+    const run = struct {
+        fn date(_: S) ?i64 {
+            return null;
+        }
+        fn apply(st: *State, writer: Writer, at: u64, change: anytype) !S {
+            const op = (try model.digest(st.a, try model.encode(st.a, .{ at, change })))[0..32];
+            const req = try model.encode(st.a, .{ .operation_id = op, .resource_revision = try model.decimal(st.a, at), .change = change });
+            const res = try st.apply(writer, req, 1, date);
+            return (try model.decode(struct { id: S, revision: S }, st.a, res.body)).id;
+        }
+    }.apply;
+    var state = try State.init(a, &tx, dir);
+    const create = .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .active = true };
+    const uid = try run(&state, w, 0, create);
+    const create_group = .{ .op = "put_group", .external_id = "g", .display_name = "group", .members = .{uid} };
+    const group = try run(&state, w, 0, create_group);
+    try std.testing.expectEqualStrings(uid, try run(&state, w, 0, create));
+    _ = try run(&state, w, 1, .{ .op = "deactivate_user", .id = uid });
+    try std.testing.expectError(error.Conflict, run(&state, w, 1, .{ .op = "activate_user", .id = uid }));
+    _ = try run(&state, w, 3, .{ .op = "activate_user", .id = uid });
+    try std.testing.expectError(error.Conflict, run(&state, w, 2, .{ .op = "put_group", .id = group, .external_id = "g", .display_name = "group", .members = .{uid} }));
+    // Discard the failed write snapshot, then evict the original creation receipt.
+    state = try State.init(a, &tx, dir);
+    _ = try run(&state, w, 4, .{ .op = "remove_group", .id = group });
+    const op = (try model.digest(a, try model.encode(a, .{ @as(u64, 0), create_group })))[0..32];
+    const receipt = try std.mem.concat(a, u8, &.{ try model.namespace(a, dir.directory), "receipt:", w.authority, op });
+    try std.testing.expect(tx.items.remove(receipt));
+    try std.testing.expectError(error.Conflict, run(&state, w, 0, create_group));
 }

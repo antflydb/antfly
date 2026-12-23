@@ -146,10 +146,12 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     // Credential and catalog keys are disjoint.
     const runtime = config.runtimeFor(cfg.directory);
     const mutex = if (credentials) &runtime.credential_writer else &runtime.catalog_writer;
-    const local = server.cfg.deployment_mode == .standalone;
+    // Every catalog mutation advances a shared sequence. Also queue writers
+    // at the metadata leader to avoid proposing mutually conflicting batches.
+    const serialize = !credentials or server.cfg.deployment_mode == .standalone;
     const io = server.embedding_provider_runtime.io;
-    if (local) mutex.lockUncancelable(io);
-    defer if (local) mutex.unlock(io);
+    if (serialize) mutex.lockUncancelable(io);
+    defer if (serialize) mutex.unlock(io);
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
@@ -162,7 +164,7 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     };
     if (!result.changed) return result.body;
     txn.commit() catch |err| return switch (err) {
-        error.SessionLeaseLost => error.Conflict,
+        error.SessionLeaseLost => if (action == .provision) error.CatalogContention else error.Conflict,
         error.TransactionTooLarge => error.TooLarge,
         else => err,
     };

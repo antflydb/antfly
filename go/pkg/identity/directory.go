@@ -483,11 +483,25 @@ func apply(res *Resource, group bool, o operation) bool {
 		if op == "replace" || (op == "remove" && len(o.Value) == 0) {
 			res.Members = nil
 		}
-		for _, v := range members {
-			if op == "remove" {
-				res.Members = slices.DeleteFunc(res.Members, func(m Member) bool { return m == v })
-			} else if !slices.Contains(res.Members, v) {
-				res.Members = append(res.Members, v)
+		if len(members) == 0 {
+			return true
+		}
+		if op == "remove" {
+			removed := make(map[Member]bool, len(members))
+			for _, m := range members {
+				removed[m] = true
+			}
+			res.Members = slices.DeleteFunc(res.Members, func(m Member) bool { return removed[m] })
+			return true
+		}
+		seen := make(map[Member]bool, len(res.Members)+len(members))
+		for _, m := range res.Members {
+			seen[m] = true
+		}
+		for _, m := range members {
+			if !seen[m] {
+				seen[m] = true
+				res.Members = append(res.Members, m)
 			}
 		}
 		return true

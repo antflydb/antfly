@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -144,6 +145,37 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 			t.Fatalf("SCIM %s returned %d", path, w.Code)
 		}
 		return res
+	}
+	// Exercise both issuers against the same native directory.
+	var burst sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 12 {
+		burst.Go(func() {
+			subject := RandomID()
+			if i < 2 {
+				subject = "dept" + strings.Repeat(" ", i+1) + "A"
+			}
+			body, _ := json.Marshal(Resource{Name: RandomID(), External: subject})
+			r := httptest.NewRequest("POST", "/scim/v2/Users", strings.NewReader(string(body)))
+			r.Header.Set("Authorization", "Bearer "+secret)
+			w := httptest.NewRecorder()
+			<-start
+			[]*Service{s, peer}[i%2].ServeHTTP(w, r)
+			if w.Code != 201 {
+				t.Errorf("concurrent SCIM create returned %d", w.Code)
+			}
+		})
+	}
+	close(start)
+	burst.Wait()
+	filter := url.QueryEscape(`externalId eq "dept  A"`)
+	list := httptest.NewRequest("GET", "/scim/v2/Users?filter="+filter, nil)
+	list.Header.Set("Authorization", "Bearer "+secret)
+	matches := httptest.NewRecorder()
+	s.ServeHTTP(matches, list)
+	var page struct{ Resources []Resource }
+	if matches.Code != 200 || json.Unmarshal(matches.Body.Bytes(), &page) != nil || len(page.Resources) != 1 || page.Resources[0].External != "dept  A" {
+		t.Fatal("quoted external ID did not select the exact SCIM user")
 	}
 	user := provision("Users", `{"externalId":"persistent-123","userName":"alice","region":"west"}`)
 	provision("Groups", `{"externalId":"engineering","displayName":"Engineering","members":[{"value":"`+user.ID+`"}]}`)

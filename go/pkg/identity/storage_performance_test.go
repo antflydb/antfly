@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -104,5 +105,56 @@ func TestNativeGroupPageByteLimitAndMemberProjection(t *testing.T) {
 				t.Fatal("continuation", len(items), total, err)
 			}
 		}
+	}
+}
+
+func TestExactSCIMFilter(t *testing.T) {
+	for filter, want := range map[string]string{
+		`externalId eq "dept  A"`:       "dept  A",
+		`externalId eq "a\t\u0020b\/c"`: "a\t b/c",
+		" externalId\tEQ   bare  ":      "bare",
+	} {
+		attr, got, ok, err := EqualityFilter(filter)
+		if err != nil || !ok || attr != "externalId" || got != want {
+			t.Errorf("filter %q = %q, %v", filter, got, err)
+		}
+	}
+	for _, bad := range []string{`externalId eq "abc" or other`, `externalId eq "\x41"`, "externalId eq"} {
+		if _, _, _, err := EqualityFilter(bad); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestOrderedMemberPatch(t *testing.T) {
+	r := Resource{Members: []Member{{"a"}, {"b"}}}
+	for _, step := range []struct {
+		op   string
+		want []Member
+	}{
+		{"add", []Member{{"a"}, {"b"}, {"c"}}},
+		{"remove", []Member{{"a"}}},
+		{"replace", []Member{{"c"}, {"b"}}},
+	} {
+		if !apply(&r, true, operation{step.op, "members", json.RawMessage(`[{"value":"c"},{"value":"b"},{"value":"c"}]`)}) || !slices.Equal(r.Members, step.want) {
+			t.Errorf("%s: %v", step.op, r.Members)
+		}
+	}
+}
+func BenchmarkMemberReplacement(b *testing.B) {
+	for _, n := range []int{2000, 4000, 8000} {
+		members := make([]Member, n)
+		for i := range members {
+			members[i].Value = fmt.Sprintf("%032x", i)
+		}
+		data, _ := json.Marshal(members)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			var r Resource
+			for b.Loop() {
+				if !apply(&r, true, operation{"replace", "members", data}) || len(r.Members) != n {
+					b.Fatal("bad replacement")
+				}
+			}
+		})
 	}
 }

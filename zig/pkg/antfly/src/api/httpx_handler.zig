@@ -2682,6 +2682,7 @@ pub const AntflyApiHandler = struct {
             error.Unauthorized => jsonResponse(ctx, 401, "{\"code\":\"unauthorized\"}"),
             error.Forbidden => jsonResponse(ctx, 403, "{\"code\":\"forbidden\"}"),
             error.Missing => jsonResponse(ctx, 404, "{\"code\":\"not_found\"}"),
+            error.CatalogContention => jsonResponse(ctx, 409, "{\"code\":\"catalog_contention\"}"),
             error.Conflict => jsonResponse(ctx, 409, "{\"code\":\"conflict\"}"),
             error.TooLarge, error.TransactionTooLarge => jsonResponse(ctx, 413, "{\"code\":\"capacity\"}"),
             else => jsonResponse(ctx, 503, "{\"code\":\"unavailable\"}"),

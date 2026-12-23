@@ -171,9 +171,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     const result = await call<{ revision: string; id: string }>(token, "provision", {
       change,
       operation_id: nonce(),
-      expected_revision: expected,
+      resource_revision: change.id ? expected : "0",
     });
-    if (!id.test(result.id) || BigInt(result.revision) !== BigInt(expected) + 1n) throw denied();
+    if (
+      !id.test(result.id) ||
+      (change.id && change.id !== result.id) ||
+      !revision.test(result.revision) ||
+      BigInt(result.revision) <= BigInt(expected)
+    )
+      throw denied();
     return result;
   }
 
@@ -354,19 +360,40 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
   // A batch boundary must never strand one principal's SCIM operation
   // behind their SSO projection. Fetch all sources for the selected users.
-  async function flush(userId?: string) {
+  let draining: Promise<number> | undefined;
+  function flush(userId?: string) {
+    // Overlapping scheduler ticks share the same bounded worker pool.
+    // Targeted login and revocation requests still bypass the backlog.
+    if (userId !== undefined) {
+      if (!userId) return Promise.reject(denied());
+      return flushPending(userId);
+    }
+    draining ??= flushPending().finally(() => {
+      draining = undefined;
+    });
+    return draining;
+  }
+  async function flushPending(userId?: string) {
     const where = [field("directory", o.directory), field("pending", true)];
     const now = new Date().toISOString();
     if (userId) where.push(field("userId", userId));
     else {
-      const due = await database().findMany<Projection>({
-        model,
-        where: [...where, { field: "nextAttempt", operator: "lte", value: now }],
-        sortBy: { field: "nextAttempt", direction: "asc" },
-        limit: 100,
-      });
-      if (!due.length) return 0;
-      const users = [...new Set(due.map((row) => row.userId))];
+      // Reserve capacity for the oldest due work even during mass
+      // offboarding. Revocations and coalesced disables carry mustDisable.
+      const due = (urgent: boolean) =>
+        database().findMany<Projection>({
+          model,
+          where: [
+            ...where,
+            ...(urgent ? [field("mustDisable", true)] : []),
+            { field: "nextAttempt", operator: "lte", value: now },
+          ],
+          sortBy: { field: "nextAttempt", direction: "asc" },
+          limit: urgent ? 80 : 100,
+        });
+      const [urgent, oldest] = await Promise.all([due(true), due(false)]);
+      const users = [...new Set([...urgent, ...oldest].map((row) => row.userId))].slice(0, 100);
+      if (!users.length) return 0;
       return flushRows(
         await database().findMany<Projection>({
           model,
@@ -393,7 +420,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       byUser.set(row.userId, list);
     }
     const failures: unknown[] = [];
-    for (const list of byUser.values()) {
+    async function deliverUser(list: Projection[]) {
       list.sort((a, b) => order[a.source] - order[b.source]);
       for (const [index, row] of list.entries()) {
         let nextAttempt = row.nextAttempt;
@@ -427,6 +454,23 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         break;
       }
     }
+    // Never split one user's dependencies across workers. A slow or
+    // failed delivery leaves the other workers free to take the next user.
+    const priority = (list: Projection[]) =>
+      list.some((row) => row.mustDisable && row.nextAttempt <= now);
+    const queue = [...byUser.values()]
+      .sort((a, b) => Number(priority(b)) - Number(priority(a)))
+      .values();
+    async function worker() {
+      for (const list of queue) {
+        try {
+          await deliverUser(list);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, byUser.size) }, worker));
     if (failures.length) throw new AggregateError(failures, "Antfly identity delivery pending");
     return rows.length;
   }

@@ -2,10 +2,12 @@ package identity
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
-	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 )
@@ -36,20 +38,35 @@ func ValidateLogin(id *oidc.IDToken, nonce, clientID, access string) error {
 // EqualityFilter decodes a single SCIM equality expression. Each resource
 // handler decides which attributes are searchable.
 func EqualityFilter(expression string) (string, string, bool, error) {
-	parts := strings.Fields(expression)
-	if len(parts) == 0 {
+	expression = strings.TrimSpace(expression)
+	if expression == "" {
 		return "", "", false, nil
 	}
-	if len(parts) >= 3 && strings.EqualFold(parts[1], "eq") {
-		value := strings.Join(parts[2:], " ")
-		if strings.HasPrefix(value, "\"") {
-			decoded, err := strconv.Unquote(value)
-			if err == nil {
-				return parts[0], decoded, true, nil
-			}
-		} else if len(parts) == 3 {
-			return parts[0], value, true, nil
+	invalid := errors.New("expected a SCIM equality filter")
+	token := func() string {
+		end := strings.IndexFunc(expression, unicode.IsSpace)
+		if end < 0 {
+			return ""
 		}
+		part := expression[:end]
+		expression = strings.TrimLeftFunc(expression[end:], unicode.IsSpace)
+		return part
 	}
-	return "", "", false, errors.New("expected a SCIM equality filter")
+	attribute := token()
+	if attribute == "" || !strings.EqualFold(token(), "eq") || expression == "" || !utf8.ValidString(expression) {
+		return "", "", false, invalid
+	}
+	// Tokenize only the attribute and operator. Whitespace inside a JSON
+	// string belongs to the opaque identifier, including repeated spaces.
+	if expression[0] == '"' {
+		var value string
+		if json.Unmarshal([]byte(expression), &value) != nil {
+			return "", "", false, invalid
+		}
+		return attribute, value, true, nil
+	}
+	if strings.IndexFunc(expression, unicode.IsSpace) >= 0 || strings.Contains(expression, "\"") {
+		return "", "", false, invalid
+	}
+	return attribute, expression, true, nil
 }

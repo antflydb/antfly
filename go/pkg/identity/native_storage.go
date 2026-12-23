@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
@@ -80,6 +81,7 @@ func (s *nativeStore) Close() error {
 	return nil
 }
 
+var errCatalogContention = fmt.Errorf("%w: native transaction precondition changed", ErrUnavailable)
 var errNativePageSize = fmt.Errorf("%w: oversized native page", ErrUnavailable)
 
 func (s *nativeStore) call(ctx context.Context, method, path string, input, output any) error {
@@ -109,6 +111,13 @@ func (s *nativeStore) call(ctx context.Context, method, path string, input, outp
 	case 404:
 		return ErrNotFound
 	case 409:
+		if path == "provision" {
+			var failure struct{ Code string }
+			data, err := io.ReadAll(io.LimitReader(res.Body, 1024))
+			if err == nil && len(data) < 1024 && json.Unmarshal(data, &failure) == nil && failure.Code == "catalog_contention" {
+				return errCatalogContention
+			}
+		}
 		return ErrConflict
 	case 400:
 		return ErrInvalid
@@ -258,11 +267,6 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		if rev != 0 || c.Remove {
 			return Resource{}, ErrInvalid
 		}
-		_, _, current, err := s.page(ctx, DirectoryQuery{Kind: c.Kind}, "")
-		if err != nil {
-			return Resource{}, err
-		}
-		rev = current
 	} else {
 		if !nativeID(c.ID) {
 			return Resource{}, ErrNotFound
@@ -273,7 +277,7 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 			if err != nil {
 				return Resource{}, err
 			}
-			if rev != at {
+			if rev == 0 || rev > at {
 				return Resource{}, ErrConflict
 			}
 			if c.Remove {
@@ -317,15 +321,29 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		return Resource{}, ErrInvalid
 	}
 	var result struct{ ID, Revision string }
-	err := s.call(ctx, "POST", "provision", map[string]any{
+	request := map[string]any{
 		"operation_id":      digest(RandomID())[:32],
-		"expected_revision": strconv.FormatUint(rev, 10),
+		"resource_revision": strconv.FormatUint(rev, 10),
 		"change":            change,
-	}, &result)
-	if err != nil {
-		return Resource{}, err
 	}
-	if !nativeID(result.ID) || (r.ID != "" && r.ID != result.ID) || result.Revision != strconv.FormatUint(rev+1, 10) {
+	// Only the replicated store's definite CAS rejection is retryable.
+	// Keep the original resource precondition and operation ID throughout.
+	for attempt := 0; ; attempt++ {
+		err := s.call(ctx, "POST", "provision", request, &result)
+		if err == nil {
+			break
+		}
+		if err != errCatalogContention || attempt >= 5 {
+			return Resource{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return Resource{}, ErrUnavailable
+		case <-time.After(time.Millisecond + rand.N(time.Millisecond<<(attempt+1))):
+		}
+	}
+	committed, err := strconv.ParseUint(result.Revision, 10, 64)
+	if !nativeID(result.ID) || (r.ID != "" && r.ID != result.ID) || err != nil || committed <= rev {
 		return Resource{}, ErrUnavailable
 	}
 	r.ID = result.ID

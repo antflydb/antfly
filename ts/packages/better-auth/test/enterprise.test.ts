@@ -79,7 +79,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     const body =
       req.method === "POST"
         ? ((await req.clone().json()) as {
-            expected_revision: string;
+            resource_revision: string;
             change: { op: string; source?: string; roles: string[]; identity: { subject: string } };
           })
         : null;
@@ -112,7 +112,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
       });
     }
     if (!body) throw Error("missing command");
-    expect(body.expected_revision).toBe(String(revision));
+    expect(body.resource_revision).toBe(body.change.op === "put_user" ? "0" : String(revision));
     if (body.change.op === "put_user") subject = body.change.identity.subject;
     if (body.change.op === "activate_user") active = true;
     if (body.change.op === "deactivate_user") active = false;
@@ -514,6 +514,61 @@ it("backfills pending projections when upgrading an existing database", async ()
       attempts: 0,
       nextAttempt: new Date(0).toISOString(),
     });
+  } finally {
+    database.close();
+  }
+});
+
+it("prioritizes deactivation past the batch boundary with bounded independent deliveries", async () => {
+  const database = new DatabaseSync(":memory:");
+  const starts: string[] = [];
+  let active = 0;
+  let peak = 0;
+  const bridge = antflyEnterprise({
+    origin: "https://native.example",
+    directory,
+    issuer,
+    audience,
+    organizationId: "org",
+    scope: "database",
+    isMember: async () => false,
+    sessionToken: secret(),
+    scim: { token: secret(), connectionId: "directory", groups: {} },
+    fetch: async (input) => {
+      starts.push(new URL(String(input)).searchParams.get("value") ?? "");
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active--;
+      return Response.json({}, { status: 503 });
+    },
+  });
+  try {
+    const options = { database, secret: secret(), baseURL: issuer, plugins: [bridge.plugin] };
+    await (await getMigrations(options)).runMigrations();
+    await betterAuth(options).$context;
+    const insert = database.prepare(`INSERT INTO antflyIdentityProjection
+        (id,key,directory,userId,source,version,pending,mustDisable,expectedGeneration,attempts,nextAttempt,active,roleIds,expiresAt)
+        VALUES (?,?,?,?,'scim','v',1,?,'',0,?,?,'[]','')`);
+    for (let i = 0; i <= 100; i++) {
+      const user = String(i);
+      insert.run(
+        user,
+        JSON.stringify([directory, user, "scim"]),
+        directory,
+        user,
+        Number(i === 100),
+        new Date(i).toISOString(),
+        Number(i !== 100)
+      );
+    }
+    const run = bridge.flush();
+    expect(bridge.flush()).toBe(run);
+    await expect(run).rejects.toThrow("delivery pending");
+    expect(starts[0]).toBe("100");
+    expect(new Set(starts).size).toBe(100);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(8);
+    expect(active).toBe(0);
   } finally {
     database.close();
   }

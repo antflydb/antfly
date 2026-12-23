@@ -218,3 +218,40 @@ func TestNativeRosterCollectionAfterDeactivation(t *testing.T) {
 		t.Fatal("collector did not drain the deactivation queue")
 	}
 }
+
+func TestNativeRetryRequiresDefiniteContention(t *testing.T) {
+	for _, code := range []string{"conflict", "catalog_contention", "unavailable"} {
+		t.Run(code, func(t *testing.T) {
+			var requests []string
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ID       string `json:"operation_id"`
+					Revision string `json:"resource_revision"`
+				}
+				if r.URL.Path != "/provision" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Revision != "0" || !nativeID(req.ID) {
+					t.Error("expected scoped create")
+				}
+				requests = append(requests, req.ID)
+				if len(requests) == 1 {
+					status := 409
+					if code == "unavailable" {
+						status = 503
+					}
+					send(w, status, map[string]string{"code": code})
+					return
+				}
+				send(w, 200, map[string]string{"id": req.ID, "revision": "17"})
+			}))
+			defer api.Close()
+			s := &nativeStore{base: api.URL + "/", client: api.Client()}
+			_, err := s.Apply(t.Context(), DirectoryChange{Kind: Users, Resource: Resource{Name: "a", External: "b"}})
+			if code == "catalog_contention" {
+				if err != nil || len(requests) != 2 || requests[0] != requests[1] {
+					t.Fatal("bad retry", err, requests)
+				}
+			} else if err == nil || len(requests) != 1 {
+				t.Fatal("unexpected retry", err, requests)
+			}
+		})
+	}
+}

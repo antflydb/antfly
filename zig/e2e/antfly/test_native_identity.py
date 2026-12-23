@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from statistics import median
 from threading import Barrier
 
 import pytest
@@ -1062,5 +1063,91 @@ def test_large_native_directory(tmp_path):
             assert page(field="externalid", value=f"subject-{count - 1}")["items"] == [
                 item
             ]
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_sparse_group_policy_resolution(tmp_path):
+    config, service = _config()
+    directory = config["directory"]
+    role = secrets.token_hex(16)
+    config["services"][0]["actions"].append("identity.assign")
+    config["services"][0]["allowed_roles"] = [role]
+    server = StandaloneAuthServer(
+        _binary(),
+        "127.0.0.1",
+        find_free_port(),
+        identity=config,
+        oauth=_verifier(directory, ISSUER, tmp_path),
+    )
+    try:
+        api = f"{server.url}/identity/v1/directories/{directory}"
+        headers = {"Authorization": "Bearer " + service}
+        revision = "0"
+
+        def apply(op, **fields):
+            nonlocal revision
+            result = _provision(api, headers, revision, {"op": op, **fields})
+            revision = result["revision"]
+            return result
+
+        # Rotate more users than fit in the resolution cache.
+        users = [_profile(i) for i in range(32)]
+        ids = apply("create_users", users=users)["ids"]
+        other = apply(
+            "put_group", external_id="other", display_name="other", members=[]
+        )["id"]
+        with requests.Session() as client:
+            client.headers.update(headers)
+
+            def measure():
+                stamps, durations = [], []
+                for profile in users * 2:
+                    start = time.monotonic()
+                    reply = client.post(
+                        api + "/resolve", json=profile["identity"], timeout=10
+                    )
+                    durations.append(time.monotonic() - start)
+                    reply.raise_for_status()
+                    resolved = reply.json()
+                    assert resolved["roles"] == []
+                    assert len(resolved["groups"]) == 128
+                    stamps.append(resolved["authorization_revision"])
+                return stamps, median(durations) * 1000
+
+            for i in range(128):
+                group = apply(
+                    "put_group", external_id=str(i), display_name=str(i), members=ids
+                )["id"]
+            before, baseline = measure()
+
+            def assign(target, roles):
+                apply(
+                    "replace_roles",
+                    subject_kind="group",
+                    id=target,
+                    source="scim",
+                    roles=roles,
+                )
+
+            assign(other, [role])
+            after, updated = measure()
+            assert before == after
+            print(
+                f"Median resolve before and after unrelated policy edit {baseline:.2f} ms / {updated:.2f} ms"
+            )
+            assign(group, [role])
+            current = client.post(
+                api + "/resolve", json=users[0]["identity"], timeout=10
+            ).json()
+            assert current["roles"] == [role]
+            assign(group, [])
+            cleared, _ = measure()
+            assert (
+                int(cleared[0])
+                > int(current["authorization_revision"])
+                > int(before[0])
+            )
     finally:
         server.stop()
