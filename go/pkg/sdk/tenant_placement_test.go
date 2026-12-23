@@ -37,7 +37,7 @@ func TestCheckTenantPlacement(t *testing.T) {
 			d.Ranges = append(d.Ranges, r)
 			d.Groups = append(d.Groups, oapi.ClusterDataGroupStatus{GroupId: r.GroupId, LeaderKnown: true, LeaderDataId: 10, VoterCount: 2, VoterCountKnown: true, HealthyVoterReports: 2})
 			for _, id := range []uint64{1, 2} {
-				d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: r.GroupId, NodeId: id, DataId: id * 10, PeerNodeIds: []uint64{1, 2}})
+				d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: r.GroupId, NodeId: id, DataId: id * 10, ReplicaId: id, PeerNodeIds: []uint64{1, 2}})
 			}
 		}
 		return d
@@ -54,7 +54,7 @@ func TestCheckTenantPlacement(t *testing.T) {
 		d.Ranges = append(d.Ranges, oapi.ClusterDataRangeStatus{TableId: 8, GroupId: 3, State: "healthy", VoterCount: 3, LeaderDataId: 10})
 		d.Groups = append(d.Groups, oapi.ClusterDataGroupStatus{GroupId: 3, LeaderKnown: true, LeaderDataId: 10, VoterCount: 3, VoterCountKnown: true, HealthyVoterReports: 3})
 		for _, id := range pool {
-			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 3, NodeId: id, DataId: id * 10, PeerNodeIds: pool})
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 3, NodeId: id, DataId: id * 10, ReplicaId: id, PeerNodeIds: pool})
 		}
 		probe := func() error {
 			return CheckTenantFamily(d, "a", map[uint64]uint32{7: 2}, map[uint64]uint32{8: 3}, pool, false)
@@ -87,7 +87,7 @@ func TestCheckTenantPlacement(t *testing.T) {
 			d.Ranges[i].VoterCount = 3
 			d.Groups[i].VoterCount = 3
 			d.Groups[i].HealthyVoterReports = 3
-			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: d.Ranges[i].GroupId, NodeId: 3, DataId: 30})
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: d.Ranges[i].GroupId, NodeId: 3, DataId: 30, ReplicaId: 1000})
 		}
 		for i := range d.Replicas {
 			d.Replicas[i].PeerNodeIds = pool
@@ -135,21 +135,23 @@ func TestCheckTenantPlacement(t *testing.T) {
 		}
 	})
 	for name, edit := range map[string]func(*oapi.ClusterDataStatus){
-		"gap":             func(d *oapi.ClusterDataStatus) { d.Ranges[0].StartKey += "z" },
-		"overlap":         func(d *oapi.ClusterDataStatus) { d.Ranges[1].EndKey += "z" },
-		"unbounded":       func(d *oapi.ClusterDataStatus) { d.Ranges[0].EndKey = "" },
-		"missing proof":   func(d *oapi.ClusterDataStatus) { d.Groups = d.Groups[:1] },
-		"repair":          func(d *oapi.ClusterDataStatus) { d.Groups[0].JointConsensus = true },
-		"move":            func(d *oapi.ClusterDataStatus) { d.Groups[0].TransitionPending = true },
-		"stale roster":    func(d *oapi.ClusterDataStatus) { d.Replicas[0].PeerNodeIds[1] = 3 },
-		"duplicate store": func(d *oapi.ClusterDataStatus) { d.Replicas[1].DataId = 10 },
-		"missing voter":   func(d *oapi.ClusterDataStatus) { d.Replicas = d.Replicas[1:] },
-		"foreign pool":    func(d *oapi.ClusterDataStatus) { d.Replicas[0].NodeId = 4 },
-		"unknown store":   func(d *oapi.ClusterDataStatus) { d.Nodes = d.Nodes[1:] },
-		"draining":        func(d *oapi.ClusterDataStatus) { d.Nodes[1].DrainRequested = true },
-		"dead":            func(d *oapi.ClusterDataStatus) { d.Nodes[0].Live = false },
-		"unhealthy":       func(d *oapi.ClusterDataStatus) { d.Nodes[1].HealthClass = "unhealthy" },
-		"mismatched node": func(d *oapi.ClusterDataStatus) { d.Nodes[1].NodeId = 6 },
+		"gap":                  func(d *oapi.ClusterDataStatus) { d.Ranges[0].StartKey += "z" },
+		"overlap":              func(d *oapi.ClusterDataStatus) { d.Ranges[1].EndKey += "z" },
+		"unbounded":            func(d *oapi.ClusterDataStatus) { d.Ranges[0].EndKey = "" },
+		"missing proof":        func(d *oapi.ClusterDataStatus) { d.Groups = d.Groups[:1] },
+		"repair":               func(d *oapi.ClusterDataStatus) { d.Groups[0].JointConsensus = true },
+		"move":                 func(d *oapi.ClusterDataStatus) { d.Groups[0].TransitionPending = true },
+		"stale roster":         func(d *oapi.ClusterDataStatus) { d.Replicas[0].PeerNodeIds[1] = 3 },
+		"missing replica ID":   func(d *oapi.ClusterDataStatus) { d.Replicas[0].ReplicaId = 0 },
+		"duplicate replica ID": func(d *oapi.ClusterDataStatus) { d.Replicas[1].ReplicaId = d.Replicas[0].ReplicaId },
+		"duplicate store":      func(d *oapi.ClusterDataStatus) { d.Replicas[1].DataId = 10 },
+		"missing voter":        func(d *oapi.ClusterDataStatus) { d.Replicas = d.Replicas[1:] },
+		"foreign pool":         func(d *oapi.ClusterDataStatus) { d.Replicas[0].NodeId = 4 },
+		"unknown store":        func(d *oapi.ClusterDataStatus) { d.Nodes = d.Nodes[1:] },
+		"draining":             func(d *oapi.ClusterDataStatus) { d.Nodes[1].DrainRequested = true },
+		"dead":                 func(d *oapi.ClusterDataStatus) { d.Nodes[0].Live = false },
+		"unhealthy":            func(d *oapi.ClusterDataStatus) { d.Nodes[1].HealthClass = "unhealthy" },
+		"mismatched node":      func(d *oapi.ClusterDataStatus) { d.Nodes[1].NodeId = 6 },
 		"foreign peer": func(d *oapi.ClusterDataStatus) {
 			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 99, NodeId: 4, PeerNodeIds: []uint64{4, 3}})
 		},

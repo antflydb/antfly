@@ -208,7 +208,8 @@ deployment controls.
    topology's `Data`, the raw tenant ID, a map of physical table IDs to
    expected voter counts and the reserved node IDs. It checks exact span
    coverage across one or more groups, healthy leader and voter reports,
-   matching replica lists and both directions of pool membership. Missing
+   matching peer lists, distinct nonzero replica IDs within each group and
+   both directions of pool membership. Missing
    evidence prevents confirmation. Each result describes one observation.
    Check freshness and observe again before retiring capacity.
 4. To move back, release node reservations with enough shared spare
@@ -336,8 +337,9 @@ physical tables belonging to the tenant. Ordinary ranges, including
 the tenant's original prefix, stay outside the pool. Before promotion
 check complete range coverage, desired voter counts of at least three,
 peer agreement, replay status and absence of other work on the reserved
-nodes. Bind each serving replica to its live, healthy, non-draining store
-in the same snapshot. A foreign placement still naming a reserved peer
+nodes. Require a distinct nonzero ID for each replica within its group.
+Bind each serving replica to its live, healthy, non-draining store in the
+same snapshot. A foreign placement still naming a reserved peer
 or learner prevents cutover. Raft requires a known leader in the verified roster. QuePaxa
 requires three healthy serving voters with a matching voter fingerprint.
 Antfly checks a linearizable administrative snapshot at cutover.

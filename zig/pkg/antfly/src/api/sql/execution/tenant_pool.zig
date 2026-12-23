@@ -108,6 +108,10 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
         if (g.voter_set_known) state.fingerprint = g.voter_set_fingerprint;
         state.leader = g.leader_store_id;
     }
+    // Replacements can reuse the source replica ID on a different node.
+    // Node and store uniqueness alone do not prove distinct replicas.
+    var replicas: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer replicas.deinit(a);
     for (snapshot.placement_intents) |intent| {
         const group = intent.record.group_id;
         const index = slots.get(intent.record.local_node_id);
@@ -121,6 +125,8 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
         const slot = index orelse return error.ReadUnavailable;
         const store = bound orelse return error.ReadUnavailable;
         if (!store.eligible or store.node != intent.record.local_node_id) return error.ReadUnavailable;
+        if (intent.record.replica_id == 0 or (try replicas.getOrPut(a, .{ group, intent.record.replica_id })).found_existing)
+            return error.ReadUnavailable;
         const quepaxa = intent.record.bootstrap_mode == .quepaxa_genesis;
         if (state.quepaxa != null and state.quepaxa.? != quepaxa) return error.ReadUnavailable;
         state.quepaxa = quepaxa;
@@ -168,7 +174,7 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
         reads_ready_after_cutover: bool = false,
     };
     const Intent = struct {
-        record: struct { group_id: u64 = 2, local_node_id: u64, bootstrap_mode: enum { raft, quepaxa_genesis } = .raft, metadata_version: u64 = 1 },
+        record: struct { group_id: u64 = 2, local_node_id: u64, replica_id: u64, bootstrap_mode: enum { raft, quepaxa_genesis } = .raft, metadata_version: u64 = 1 },
         store_id: u64,
         peer_node_ids: []const u64 = &.{ 1, 2, 3 },
         learner_node_ids: []const u64 = &.{},
@@ -188,7 +194,7 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
     };
     const pool = &[_]u64{ 1, 2, 3 };
     var intents: [4]Intent = undefined;
-    for (&intents, 1..) |*intent, n| intent.* = .{ .record = .{ .local_node_id = n }, .store_id = n };
+    for (&intents, 1..) |*intent, n| intent.* = .{ .record = .{ .local_node_id = n, .replica_id = n }, .store_id = n };
     intents[3].record.group_id = 9;
     intents[3].peer_node_ids = &.{4};
     var stores: [4]Store = undefined;
@@ -197,6 +203,14 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
     var statuses = [_]Status{.{}};
     const snapshot = .{ .stores = &stores, .tables = [_]Table{.{}}, .ranges = &ranges, .merged_group_statuses = &statuses, .placement_intents = &intents };
     const a = std.testing.allocator;
+    try check(a, snapshot, &.{7}, pool, Test.digest);
+    // During a relocation two live stores can name the same replica.
+    // Replacement IDs need not be contiguous after a membership change.
+    intents[1].record.replica_id = 1;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[1].record.replica_id = 0;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[1].record.replica_id = 1000;
     try check(a, snapshot, &.{7}, pool, Test.digest);
     // Even a unanimous merged status cannot qualify a draining voter or
     // a replica bound to another node's physical store.

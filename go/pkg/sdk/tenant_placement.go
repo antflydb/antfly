@@ -201,7 +201,7 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		nodes[n.DataId] = n
 	}
 	rosters := map[uint64]map[uint64]bool{}
-	stores := map[uint64]map[uint64]bool{}
+	replicaIDs := map[uint64]map[uint64]bool{}
 	leaders := map[uint64]bool{}
 	for _, replica := range data.Replicas {
 		r, owned := groups[replica.GroupId]
@@ -229,13 +229,16 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		if roster == nil {
 			roster = map[uint64]bool{}
 			rosters[r.GroupId] = roster
-			stores[r.GroupId] = map[uint64]bool{}
+			replicaIDs[r.GroupId] = map[uint64]bool{}
 		}
-		if replica.NodeId == 0 || replica.DataId == 0 || roster[replica.NodeId] || stores[r.GroupId][replica.DataId] {
+		// Each store maps to a single node above. A unique node therefore
+		// also proves a unique store, but two nodes in a relocation can
+		// still represent a single logical replica.
+		if replica.NodeId == 0 || replica.DataId == 0 || replica.ReplicaId == 0 || roster[replica.NodeId] || replicaIDs[r.GroupId][replica.ReplicaId] {
 			return fmt.Errorf("group %d has an invalid replica", r.GroupId)
 		}
 		roster[replica.NodeId] = true
-		stores[r.GroupId][replica.DataId] = true
+		replicaIDs[r.GroupId][replica.ReplicaId] = true
 		if replica.DataId == r.LeaderDataId {
 			leaders[r.GroupId] = true
 		}
