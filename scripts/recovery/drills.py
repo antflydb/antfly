@@ -25,7 +25,13 @@ import time
 from copy import copy
 from pathlib import Path
 
-from recovery.authority import managed_inputs, pin_file, read_bytes, read_managed_proof
+from recovery.authority import (
+    managed_inputs,
+    pin_executable,
+    pin_file,
+    read_bytes,
+    read_managed_proof,
+)
 from recovery.generations import (
     current_generations,
     recovery_generation,
@@ -58,11 +64,25 @@ def recovery_deadline(args):
     return deadline if deadline is not None else time.monotonic() + args.timeout_seconds
 
 
+def pin_recovery_cli(args):
+    """Bind an operation-local profile to its executable mount and target."""
+    args.cli_pins = pin_executable(args.antfly)
+    return args.cli_pins
+
+
 def recovery_cli(args, work):
     deadline = recovery_deadline(args)
-    cli = Path(args.antfly).resolve()
+    # Direct callers start their own command sequence. A prepared provider
+    # drill must instead retain the generation selected before acquisition.
+    pins = getattr(args, "cli_pins", None) or pin_executable(args.antfly)
+    cli = pins[-1][0]
+
+    def confirm():
+        if not current_generations(pins):
+            raise VerificationError("Antfly recovery executable changed")
 
     def antfly(*command):
+        confirm()
         result = subprocess.run(
             [str(cli), *map(str, command)],
             stdin=subprocess.DEVNULL,
@@ -73,6 +93,7 @@ def recovery_cli(args, work):
             check=False,
         )
         remaining_seconds(deadline)
+        confirm()
         return result
 
     return antfly
@@ -525,6 +546,7 @@ class ArchiveRecovery:
                 profile,
             )
         )
+        self.observed.extend(pin_recovery_cli(self.args))
         self.checks = (
             load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
             if managed
@@ -573,7 +595,7 @@ class ArchiveRecovery:
         confirm_provider()
         if not current_generations(self.observed):
             raise VerificationError(
-                "archive or keyrings changed, recovery checks changed, or destination replaced during verification"
+                "archive or keyrings changed, recovery checks changed, executable changed, or destination replaced during verification"
             )
         remaining_seconds(self.args.deadline)
         return evidence

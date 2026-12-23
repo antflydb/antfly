@@ -75,7 +75,7 @@ def files(tmp_path):
             [
                 str(plan),
                 "--antfly",
-                str(tmp_path / "unavailable"),
+                __file__,
                 "--scratch-dir",
                 str(tmp_path),
             ]
@@ -494,7 +494,9 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
 
 
 @pytest.mark.parametrize("fmt", ["afe", "aflite"])
-@pytest.mark.parametrize("fault", ["missing", "source", "file_keyring", "stable"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "source", "file_keyring", "antfly", "stable"]
+)
 def test_all_scopes_pinned_before_first_restore(
     files, tmp_path, monkeypatch, fmt, fault
 ):
@@ -524,8 +526,8 @@ def test_all_scopes_pinned_before_first_restore(
 
     def restore(self, archive, confirm_provider, *, work):
         calls.append(archive.name)
-        if len(calls) == 1 and fault in ("source", "file_keyring"):
-            target = source if fault == "source" else ring
+        if len(calls) == 1 and fault in ("source", "file_keyring", "antfly"):
+            target = {"source": source, "file_keyring": ring, "antfly": binary}[fault]
             replacement = tmp_path / "replacement"
             replacement.write_bytes(target.read_bytes())
             replacement.replace(target)
@@ -540,8 +542,10 @@ def test_all_scopes_pinned_before_first_restore(
     monkeypatch.setattr(local, "restore_snapshot", snapshot)
     from types import SimpleNamespace
 
+    binary = tmp_path / "antfly"
+    binary.touch()
     options = SimpleNamespace(
-        plan=plan, scratch_dir=tmp_path, antfly="unused", timeout_seconds=10
+        plan=plan, scratch_dir=tmp_path, antfly=binary, timeout_seconds=10
     )
     if fault == "stable":
         result = local.verify(options)
@@ -552,7 +556,11 @@ def test_all_scopes_pinned_before_first_restore(
             local.verify(options)
         assert not calls
     else:
-        with pytest.raises(local.VerificationError, match="changed before restore"):
+        # The executable is shared, so the first copy must fail its own recheck.
+        stage = (
+            "changed during recovery" if fault == "antfly" else "changed before restore"
+        )
+        with pytest.raises(local.VerificationError, match=stage):
             local.verify(options)
         assert calls == ["copy.afe"]
     assert not list(tmp_path.glob("antfly-local-*"))

@@ -41,6 +41,7 @@ from recovery.drills import (
     archive_authority,
     check_lite_document,
     inspect_destination,
+    pin_recovery_cli,
     private_download,
     recovery_cli,
     remaining_seconds,
@@ -147,6 +148,7 @@ def prepare_copy(options, copy, source, probe):
     args.archive_size = source_generation[1][2]
     if fmt == "aflite":
         args.file_keyring, pins = archive_authority(args.file_keyring)
+        pins.extend(pin_recovery_cli(args))
         archive = None
     else:
         archive = ArchiveRecovery(args, managed=fmt == "managed_afe")

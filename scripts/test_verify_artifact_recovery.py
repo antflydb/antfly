@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import hashlib
+import os
 import json
 import shutil
 import subprocess
@@ -22,6 +23,16 @@ import pytest
 
 import verify_artifact_recovery as recovery
 from recovery import artifact_roots as retention, generations
+
+
+@pytest.fixture(autouse=True)
+def verification_cli(tmp_path, monkeypatch):
+    binary = tmp_path / "test-bin" / "antfly"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binary.parent), prepend=os.pathsep)
+    return binary
 
 
 @pytest.fixture
@@ -101,7 +112,7 @@ def test_reopen_every_scope_with_its_own_ring(drill, capsys, tmp_path):
         assert row["inventory_sha256"] == scopes[name]["inventory_sha256"]
         assert row["ref"] == "today"
         assert command == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             retention.ARTIFACT_ROOTS[proofs[name]["format"]][0],
             tmp_path / name,
@@ -263,3 +274,23 @@ def test_restore_rechecks_links_without_dropping_retained_dependencies(
     assert not restored.matches(root)
     retained = retention.root_generation(root, 4)
     assert retained.files == 1 and retained.matches(root)
+
+
+def test_artifact_scan_rejects_changed_executable(
+    drill, verification_cli, monkeypatch, capsys
+):
+    _, _, calls, run = drill
+    original = retention.native_report
+
+    def replace(*args, **kwargs):
+        proof = original(*args, **kwargs)
+        verification_cli.write_bytes(b"replacement")
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", replace)
+    assert run() == 2
+    assert len(calls) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "unverified",
+        "reason": "artifact_recovery_failed",
+    }

@@ -46,6 +46,7 @@ from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
     archive_authority,
+    pin_recovery_cli,
     private_download,
     recovery_cli,
     recovery_deadline,
@@ -931,6 +932,8 @@ def verify_s3_retirement(audit, recover, args):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
     source = PinnedInventory.load(args.inventory, s3_retirement_inventory, args)
     observed = list(source.pins)
+    cli_pins = pin_recovery_cli(args)
+    observed.extend(cli_pins)
     copies = source.document
     profiles = {}
     if args.managed_recovery_profiles is not None:
@@ -956,8 +959,9 @@ def verify_s3_retirement(audit, recover, args):
         if profile:
             pins.append(profile_generation)
         pins.extend(source.pins)
-        authorities[name] = resolved, pins
         observed.extend(pins)
+        pins.extend(cli_pins)
+        authorities[name] = resolved, pins
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
     targets = RetirementTargets(args.retiring_key)
 

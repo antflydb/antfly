@@ -19,15 +19,16 @@ import pytest
 from recovery import drills
 
 
-@pytest.mark.parametrize("changed", ["authority", "options", "file", "field"])
+@pytest.mark.parametrize("changed", ["authority", "options", "file", "field", "antfly"])
 def test_provider_acquisition_cannot_switch_managed_authority(
     tmp_path, monkeypatch, changed
 ):
-    for name in ("archive", "directory", "authority", "file", "field"):
+    for name in ("archive", "directory", "authority", "file", "field", "antfly"):
         (tmp_path / name).write_bytes(b"fixture")
     config = tmp_path / "options"
     config.write_text(json.dumps(dict(file_keyring="file", field_keyring="field")))
     args = SimpleNamespace(
+        antfly=tmp_path / "antfly",
         archive_size=1,
         timeout_seconds=5,
         archive_sha256="01" * 32,
@@ -91,6 +92,7 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
         "authority",
         "options",
         "profiles",
+        "antfly",
         "during_authentication",
         "inventory",
     ],
@@ -98,7 +100,7 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
 def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, changed):
     import verify_aws_storage_encryption as aws
 
-    for name in ("archive", "authority", "file", "field"):
+    for name in ("archive", "authority", "file", "field", "antfly"):
         (tmp_path / name).write_bytes(b"test")
     mount = tmp_path / "mount"
     mount.symlink_to("archive")
@@ -139,7 +141,7 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         managed_recovery_profiles=profiles,
         inventory=inventory,
         bucket_key_arn=key,
-        antfly="unused",
+        antfly=tmp_path / "antfly",
         scratch_dir=tmp_path,
         recovery_role_id="reader",
     )
@@ -187,9 +189,10 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
 def test_direct_recovery_preserves_request_deadline_and_reusable_profile(
     tmp_path, monkeypatch
 ):
-    for name in ("archive", "destination"):
+    for name in ("archive", "destination", "antfly"):
         (tmp_path / name).touch()
     args = SimpleNamespace(
+        antfly=tmp_path / "antfly",
         archive_size=1,
         timeout_seconds=5,
         archive_sha256="01" * 32,
@@ -415,3 +418,40 @@ def test_managed_preflight_and_cold_reader_share_proof_limits(tmp_path, size):
     checks, digest = drills.load_managed_recovery_checks(path, [])
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
     assert worker.checked_proof(checks["probes"][0], "proof_file") == proof
+
+
+@pytest.mark.parametrize("fault", ["before", "during", "stable"])
+def test_cli_mount_is_stable_across_recovery_commands(tmp_path, monkeypatch, fault):
+    from subprocess import CompletedProcess
+
+    binary = tmp_path / "original"
+    binary.touch()
+    replacement = tmp_path / "replacement"
+    replacement.touch()
+    mount = tmp_path / "antfly"
+    mount.symlink_to(binary)
+    calls = []
+
+    def switch():
+        mount.unlink()
+        mount.symlink_to(replacement)
+
+    def invoke(command, **kwargs):
+        calls.append(command)
+        if fault == "during":
+            switch()
+        return CompletedProcess(command, 0, b"{}")
+
+    monkeypatch.setattr(drills.subprocess, "run", invoke)
+    cli = drills.recovery_cli(
+        SimpleNamespace(antfly=mount, timeout_seconds=5), tmp_path
+    )
+    if fault == "stable":
+        assert cli("backup", "verify").returncode == 0
+        assert calls == [[str(binary), "backup", "verify"]]
+        return
+    if fault == "before":
+        switch()
+    with pytest.raises(drills.VerificationError, match="executable changed"):
+        cli("backup", "verify")
+    assert len(calls) == (1 if fault == "during" else 0)

@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -35,6 +36,15 @@ def pin_file(path):
     if original[1] != target[1]:
         raise ValueError("recovery file changed during resolution")
     return tuple(dict.fromkeys((original, target)))
+
+
+def pin_executable(command):
+    """Resolve PATH once and observe both the chosen mount and its target."""
+    if isinstance(command, str) and not os.path.dirname(command):
+        command = shutil.which(command)
+        if command is None:
+            raise FileNotFoundError("recovery executable not found on PATH")
+    return pin_file(command)
 
 
 @contextmanager

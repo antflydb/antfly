@@ -21,8 +21,10 @@ import hashlib
 import json
 import math
 import subprocess
+from copy import copy as copy_options
 from pathlib import Path
 
+from recovery.authority import pin_executable
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import audit_timestamp, unique_fields
 from recovery.retained_inventory import (
@@ -108,11 +110,16 @@ def required_roots(plan, observed):
 
 def verify(args):
     identity = require_text(args.recovery_identity)
-    observed = []
+    args = copy_options(args)
+    cli_pins = pin_executable(args.antfly)
+    observed = list(cli_pins)
+    args.antfly = str(cli_pins[-1][0])
     rows = []
     for scope_id, digest, copy, root, ring in required_roots(
         args.plan.absolute(), observed
     ):
+        if not current_generations(cli_pins):
+            raise ValueError("recovery executable changed")
         proof, inputs = authenticate_artifact_root(
             copy, args, root, ring, independent=True
         )

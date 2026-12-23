@@ -37,7 +37,7 @@ from recovery.archives import (
     managed_dependencies,
     repository_member_digest,
 )
-from recovery.authority import load_recovery_profiles, managed_inputs
+from recovery.authority import load_recovery_profiles, managed_inputs, pin_executable
 from recovery.evidence import (
     audit_timestamp,
     enrollment_envelopes,
@@ -1066,11 +1066,11 @@ def recovery_authorities(copy, args, managed_cache, selected):
         yield os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")
 
 
-def pin_recovery_authorities(copies, args):
+def pin_recovery_authorities(copies, args, cli_pins=()):
     """Share initial generations across copies, keeping failures per reference."""
     pins, generations, managed_cache = {}, {}, {}
     for copy in copies:
-        selected = []
+        selected = list(cli_pins) if copy.get("disposition") != "destroyed" else []
         if "recovery_profile" in copy:
             registry = {
                 "native_repository": "native_profiles_generation",
@@ -1954,7 +1954,15 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid recovery profiles ({exc})", file=sys.stderr)
         return 2
-    args.authority_pins = pin_recovery_authorities(copies, args)
+    cli_pins = ()
+    if any(c.get("disposition") != "destroyed" for c in copies):
+        try:
+            cli_pins = pin_executable(args.antfly)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot pin recovery executable ({exc})", file=sys.stderr)
+            return 2
+        args.antfly = str(cli_pins[-1][0])
+    args.authority_pins = pin_recovery_authorities(copies, args, cli_pins)
     verified_sources = {}
     blob_reports = {}
     results = [
@@ -2039,6 +2047,13 @@ def main(argv=None):
     if not stable_inventory:
         statuses.add("unverified")
         report["reason"] = "inventory_changed"
+    try:
+        stable_cli = current_generations(cli_pins)
+    except OSError:
+        stable_cli = False
+    if not stable_cli:
+        statuses.add("unverified")
+        report["reason"] = "executable_changed"
     has_dependencies = bool(
         statuses.intersection(("requires_key", "uses_retiring_archive_cipher"))
     )

@@ -144,7 +144,7 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
         "archive-sha256": hashlib.sha256(payload).hexdigest(),
         "document-key": "canary",
         "document-sha256": "0" * 64,
-        "antfly": root / "antfly",
+        "antfly": __file__,
         "archive-keyring": archive_keyring,
         "file-keyring": file_keyring,
         "scratch-dir": scratch,
@@ -414,6 +414,7 @@ def test_incomplete_archive_identity_stops_before_restore(
         "noncurrent",
         "version",
         "mounted-keyring",
+        "executable",
         "destination",
         "timeout",
     ],
@@ -424,7 +425,11 @@ def test_no_evidence_if_recovery_changes_after_download(
     mounted = tmp_path / "mounted.json"
     mounted.symlink_to(keyring(tmp_path, "first"))
     replacement = keyring(tmp_path, "second")
-    args = arguments(tmp_path, provider.payload, keyring(tmp_path, "archive"), mounted)
+    binary = tmp_path / "antfly"
+    binary.touch()
+    args = arguments(
+        tmp_path, provider.payload, keyring(tmp_path, "archive"), mounted, antfly=binary
+    )
     monkeypatch.setattr(
         drills,
         "verify_recovery_archive",
@@ -455,6 +460,8 @@ def test_no_evidence_if_recovery_changes_after_download(
         elif fault == "mounted-keyring":
             mounted.unlink()
             mounted.symlink_to(replacement)
+        elif fault == "executable":
+            binary.write_bytes(b"replacement")
         elif fault == "destination":
             destination.write_bytes(b"replacement")
         else:

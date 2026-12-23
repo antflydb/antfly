@@ -38,6 +38,16 @@ from recovery.index_controls import SOURCE_CONTROL_NAMES
 from recovery.key_dependency import cohort_identity, snapshot_identity
 
 
+@pytest.fixture(autouse=True)
+def verification_cli(tmp_path, monkeypatch):
+    binary = tmp_path / "test-bin" / "antfly"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binary.parent), prepend=os.pathsep)
+    return binary
+
+
 @pytest.fixture
 def native_inventory(tmp_path, monkeypatch):
     root = tmp_path / "repo"
@@ -2973,7 +2983,7 @@ def test_raft_cohort_snapshot_checks_every_wrapper(
     ]
     assert calls == [
         [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             "verify-raft-cohort-snapshot",
             snapshot,
@@ -3127,7 +3137,7 @@ def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
 
     def native_scan(command, **_):
         assert command == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             f"verify-{fmt.replace('_', '-')}",
             source,
@@ -3223,7 +3233,7 @@ def test_physical_generation_requires_complete_stable_wrapper_inventory(
 
     def scan(command, **kwargs):
         assert command == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             "verify-raft-physical-generation",
             source,
@@ -3440,7 +3450,7 @@ def test_raft_directory_cipher_retirement(
 
     def scan(command, **kwargs):
         assert command[:4] == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             "verify-" + fmt.replace("_", "-"),
             source,
@@ -3597,7 +3607,7 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
 
     def scan(command, **kwargs):
         assert command == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             "verify-raft-managed-primary",
             primary,
@@ -3707,7 +3717,7 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
 
     def scan(command, **kwargs):
         assert command == [
-            "antfly",
+            str(tmp_path / "test-bin" / "antfly"),
             "storage",
             "verify-raft-ordinary-state",
             node,
@@ -6226,3 +6236,29 @@ def test_rotated_authority_discards_native_cache_before_next_copy(
     )
     assert result == dict(status="unverified", reason="source_changed")
     assert not sources and not cache
+
+
+def test_native_audit_rechecks_executable_after_coverage(
+    native_inventory, verification_cli, monkeypatch, capsys
+):
+    inventory, _, _, _ = native_inventory
+    original = retention.reconcile_native_repositories
+
+    def replace(*args):
+        coverage = original(*args)
+        verification_cli.write_bytes(b"replacement")
+        return coverage
+
+    monkeypatch.setattr(retention, "reconcile_native_repositories", replace)
+    assert (
+        retention.main(
+            [
+                *native_audit_args(inventory, "other"),
+                "--require-complete-native-repositories",
+            ]
+        )
+        == 2
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert report["reason"] == "executable_changed"

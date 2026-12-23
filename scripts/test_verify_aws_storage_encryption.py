@@ -117,7 +117,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 )
 
     def test_local_cli_discards_late_results_and_stops_launching_commands(self):
-        args = SimpleNamespace(antfly="antfly", timeout_seconds=5)
+        args = SimpleNamespace(antfly=__file__, timeout_seconds=5)
         with (
             patch("recovery.drills.time.monotonic", side_effect=[10, 11, 15, 16]),
             patch("recovery.drills.subprocess.run") as run,
@@ -158,7 +158,7 @@ class AwsEncryptionTest(unittest.TestCase):
             "document-key",
             "document-sha256",
         ):
-            argv.extend(["--" + flag, "fixture"])
+            argv.extend(["--" + flag, __file__ if flag == "antfly" else "fixture"])
 
         now = 100
         budgets = []
@@ -207,6 +207,7 @@ class AwsEncryptionTest(unittest.TestCase):
             options = root / "options"
             options.write_text('{"file_keyring":"file","field_keyring":"field"}')
             args = SimpleNamespace(
+                antfly=__file__,
                 managed_options=options,
                 managed_operator_secret=root / "operator",
                 version_id="v2",
