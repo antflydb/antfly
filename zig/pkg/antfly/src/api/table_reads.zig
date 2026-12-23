@@ -24141,9 +24141,16 @@ fn consumerTests() type {
             gate.remaining = hits.len + 1;
             try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
             try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            // Revoke while the model is computing. Its output must never
+            // become the input window for a subsequent graph/evaluation stage.
             gate.remaining = hits.len + 2;
-            _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
             try std.testing.expectEqual(@as(usize, 1), state.document_calls);
+            try std.testing.expectEqualStrings("doc:1", result.hits[0].id);
+            try std.testing.expect(result.hits[0].score == null and meta.reranker == null);
+            gate.remaining = hits.len + 3;
+            _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
+            try std.testing.expectEqual(@as(usize, 2), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
             try std.testing.expectEqualStrings("doc:2", result.hits[0].id);
 
@@ -24156,7 +24163,7 @@ fn consumerTests() type {
                 .limit = 1,
             }, &text_result, &meta, .{ .antfly_provider = local });
             try std.testing.expectEqual(@as(usize, 1), state.text_calls);
-            try std.testing.expectEqual(@as(usize, 1), state.document_calls);
+            try std.testing.expectEqual(@as(usize, 2), state.document_calls);
         }
 
         test "reranker paging preserves the underlying retrieval total" {

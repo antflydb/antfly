@@ -57,6 +57,13 @@ const PdfFailure = struct {
 };
 const PdfOutcome = union(enum) { bytes: []u8, failure: PdfFailure };
 
+/// Borrowed for synchronous rendering. A template can issue many downloads
+/// from a single row, each of which may wait on an earlier download.
+pub const FetchGuard = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+};
+
 const RenderContext = struct {
     alloc: Allocator,
     pdf_backend: ?pdf_mod.Backend = null,
@@ -68,8 +75,9 @@ const RenderContext = struct {
     remote_bytes_remaining: u64,
     max_media_parts: ?usize = null,
     retry_hint: ?RetryHintObserver = null,
+    fetch_guard: ?FetchGuard = null,
     emitted_media_parts: usize = 0,
-    fatal_error: ?FatalRenderError = null,
+    fatal_error: ?anyerror = null,
 
     fn pdfBytes(self: *@This(), bytes: []const u8, operation: PdfOperation) PdfOutcome {
         const options = @import("build_options");
@@ -142,6 +150,7 @@ pub const RenderConfig = struct {
     cancellation: ?scraping.CancellationToken = null,
     max_media_parts: ?usize = null,
     retry_hint: ?RetryHintObserver = null,
+    fetch_guard: ?FetchGuard = null,
 };
 
 pub const default_remote_fetch_max_download_size_bytes: u64 = 100 * 1024 * 1024;
@@ -241,6 +250,7 @@ pub fn renderJsonToTextWithConfig(
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),
         .max_media_parts = config.max_media_parts,
         .retry_hint = config.retry_hint,
+        .fetch_guard = config.fetch_guard,
     };
     try ensureRenderActive(&render_ctx);
 
@@ -610,6 +620,14 @@ fn downloadRemoteContentOutcomeAlloc(
     );
     resolved.security.max_download_size_bytes = fetch_budget;
     const download_context = try remoteFetchDownloadContext(render_ctx, &resolved.security);
+    // Check after credential resolution and before releasing any document URL.
+    // Keep the original denial even if a helper turns a fetch error into text.
+    if (render_ctx.fetch_guard) |guard| {
+        guard.check(guard.ptr) catch |err| {
+            render_ctx.fatal_error = err;
+            return err;
+        };
+    }
     const outcome = (if (resolved.gcs_connection) |*connection|
         gcsDownloadOutcome(render_ctx.alloc, download_context, url, &resolved.security, connection)
     else if (download_context) |context|
@@ -833,6 +851,7 @@ pub fn downloadRemoteContentOutcomeAllocWithRenderConfig(
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),
         .max_media_parts = config.max_media_parts,
         .retry_hint = config.retry_hint,
+        .fetch_guard = config.fetch_guard,
     };
     try ensureRenderActive(&render_ctx);
     return try downloadRemoteContentOutcomeAlloc(&render_ctx, url, credential_name);

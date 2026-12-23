@@ -220,9 +220,12 @@ fn applyGraphMetricStage(
     const ids = try alloc.alloc([]const u8, result.hits.len);
     defer alloc.free(ids);
     for (result.hits, ids) |hit, *id| id.* = hit.id;
+    // Either side of a blocking owner read can observe a new grant revision.
+    if (req.derived_release) |release| try release.revalidate();
     var read = try reader.read(reader.ctx, result.alloc, runtime_cfg.source_table, req, result, ids);
     defer result.alloc.free(read.scores);
     errdefer if (read.status) |*status| status.deinit(result.alloc);
+    if (req.derived_release) |release| try release.revalidate();
     const blend = db_mod.graph_metric_rerank;
     const selected = try blend.selectPageAlloc(alloc, result.hits, read.scores, .{
         .base_weight = rerank.base_weight,
@@ -308,8 +311,10 @@ pub fn applyRelationAggregations(
     for (groups.keys(), groups.values()) |from, aggregations| {
         const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
         const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
+        if (req.derived_release) |release| try release.revalidate();
         const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
         errdefer db_mod.aggregations.deinitResults(alloc, read);
+        if (req.derived_release) |release| try release.revalidate();
         const combined = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, meta.aggregation_results.len + read.len);
         @memcpy(combined[0..meta.aggregation_results.len], meta.aggregation_results);
         @memcpy(combined[meta.aggregation_results.len..], read);
@@ -449,22 +454,8 @@ pub fn applyReranker(
 
     var documents = try RerankerDocuments.init(alloc, rerank_count);
     defer documents.deinit();
-    const render_config = rerankerRenderConfig(runtime_cfg, req, io);
-    const candidates = result.hits[0..rerank_count];
-    const slots = try alloc.alloc(usize, candidates.len);
-    defer alloc.free(slots);
-    for (candidates, 0..) |hit, i| {
-        if ((i & 31) == 0) try inference_context.check();
-        // Custom templates may resolve remote media using protected fields.
-        if (cfg.template.len != 0) {
-            if (req.derived_release) |release| try release.revalidate();
-        }
-        if (try documents.appendHit(req, cfg, doc_template, hit, render_config)) slots[documents.initialized - 1] = i;
-    }
-    const content = documents.content();
-
-    // Preserve the original authorization error across provider adapters
-    // that translate transport failures into operational errors.
+    // Preserve denial even when a template helper or provider adapter
+    // translates transport failures into operational errors.
     const Gate = struct {
         release: ?db_mod.types.SearchRequest.DerivedRelease,
         failure: ?anyerror = null,
@@ -479,6 +470,25 @@ pub fn applyReranker(
         }
     };
     var gate = Gate{ .release = req.derived_release };
+    var render_config = rerankerRenderConfig(runtime_cfg, req, io);
+    if (comptime @hasField(template_remote.RenderConfig, "fetch_guard")) {
+        if (gate.release != null) render_config.fetch_guard = .{ .ptr = &gate, .check = Gate.check };
+    }
+    const candidates = result.hits[0..rerank_count];
+    const slots = try alloc.alloc(usize, candidates.len);
+    defer alloc.free(slots);
+    for (candidates, 0..) |hit, i| {
+        if ((i & 31) == 0) try inference_context.check();
+        // Custom templates may resolve remote media using protected fields.
+        if (cfg.template.len != 0) {
+            if (req.derived_release) |release| try release.revalidate();
+        }
+        const appended = documents.appendHit(req, cfg, doc_template, hit, render_config);
+        if (gate.failure) |err| return err;
+        if (try appended) slots[documents.initialized - 1] = i;
+    }
+    const content = documents.content();
+
     const dependencies: reranking_runtime.Options = .{
         .admission_guard = if (gate.release != null) .{ .ptr = &gate, .check = Gate.check } else null,
         .antfly_provider = if (connection == null) runtime_cfg.antfly_provider else null,
@@ -546,6 +556,9 @@ pub fn applyReranker(
     };
     defer alloc.free(owned_scores);
     try checkQueryDeadline(req);
+    if (content.texts.len != 0) {
+        if (req.derived_release) |release| try release.revalidate();
+    }
     if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
 
     const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);
@@ -804,4 +817,83 @@ pub fn pageSearchHitsAfterScoreTransforms(
     }
     alloc.free(old_hits);
     result.hits = kept;
+}
+
+test "artifact graph expansion rechecks score and relation owners before accepting their results" {
+    const Probe = struct {
+        allowed: bool = true,
+        reads: usize = 0,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.allowed) return error.Forbidden;
+        }
+
+        fn revoke(ptr: *anyopaque, ids: []const []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            self.allowed = false;
+            try std.testing.expectEqual(@as(usize, 1), ids.len);
+            try std.testing.expectEqualStrings("doc:1", ids[0]);
+        }
+
+        fn metric(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8) anyerror!GraphMetricScores {
+            try revoke(ptr, ids);
+            return .{ .scores = try alloc.dupe(?f64, &.{0.5}) };
+        }
+
+        fn aggregate(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+            try revoke(ptr, ids);
+            return &.{};
+        }
+    };
+    const alloc = std.testing.allocator;
+    var probe = Probe{};
+    const req: db_mod.types.SearchRequest = .{
+        .graph_metric_rerank = .{ .index_name = "graph", .metric_name = "pagerank" },
+        .relation_aggregations_json =
+        \\{"count":{"from":"$query_results","aggregation":{}}}
+        ,
+        .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+    };
+    const runtime: ManagedReadRuntimeConfig = .{
+        .graph_metric_scores = .{ .ctx = &probe, .read = Probe.metric },
+        .relation_aggregations = .{ .ctx = &probe, .read = Probe.aggregate },
+    };
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc:1") }};
+    var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1 };
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(alloc);
+    try std.testing.expectError(error.Forbidden, applyGraphMetricStage(alloc, req, &result, runtime));
+    try std.testing.expect(result.hits[0].score_details == null);
+    try std.testing.expectError(error.Forbidden, applyRelationAggregations(alloc, req, &result, &meta, runtime));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    probe.allowed = true;
+    try std.testing.expectError(error.Forbidden, applyRelationAggregations(alloc, req, &result, &meta, runtime));
+    try std.testing.expectError(error.Forbidden, applyGraphMetricStage(alloc, req, &result, runtime));
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+}
+
+test "artifact graph expansion checks every remote helper in a single reranker document" {
+    const Probe = struct {
+        checks: usize = 0,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks == 2) return error.Forbidden;
+        }
+    };
+    const alloc = std.testing.allocator;
+    // The first attempt is rejected by file policy. Revocation on the
+    // second attempt must also suppress the third helper and the local text.
+    var probe = Probe{};
+    try std.testing.expectError(error.Forbidden, template_remote.renderJsonToTextWithConfig(
+        alloc,
+        "{{body}}{{remoteText url=url}}{{remoteMedia url=url}}{{remotePDF url=url}}",
+        \\{"body":"private","url":"file:///blocked.txt"}
+    ,
+        .{ .io = std.testing.io, .fetch_guard = .{ .ptr = &probe, .check = Probe.check } },
+    ));
+    try std.testing.expectEqual(@as(usize, 2), probe.checks);
 }
