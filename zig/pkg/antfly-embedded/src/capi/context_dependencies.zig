@@ -175,6 +175,14 @@ pub const Directory = struct {
         }
     }
 
+    /// A null slot still represents a live, possibly unopened dependent.
+    pub fn containsDependent(self: *Directory, identity: []const u8) bool {
+        const id = parseIdentity(identity) orelse return true;
+        self.mutex.lockUncancelable(h.handleLockIo());
+        defer self.mutex.unlock(h.handleLockIo());
+        return self.by_id.contains(id);
+    }
+
     /// Temporarily unavailable tables keep their slot and own their DB.
     /// Readers that already hold a pin can finish even if they invoked
     /// recovery themselves. Only destruction needs to wait for them.
@@ -486,7 +494,32 @@ fn syncTables(root: *h.Handle, refresh: bool) !void {
 /// has not opened yet. Never write during open.
 pub fn attach(root: *h.Handle, table: ?*tables.Table) !void {
     const registry = if (table) |t| t.context_host.get(root, t) else root.context_host.get(root, null);
-    _ = try registry.own.restoreContextDependencyHost(registry.reader(), .{ .ptr = root, .deliver = deliver });
+    if (try registry.own.restoreContextDependencyHost(registry.reader(), .{ .ptr = root, .deliver = deliver })) {
+        _ = registry.own.pruneLocalContextDependents(&root.context_directory, .restore);
+    }
+}
+
+/// The catalog change gate excludes opens through SQL/Cypher. Only touch
+/// live DBs with a route to this immutable identity. Unopened sources check
+/// the committed catalog on attach, including after a crash during DROP.
+pub fn retireDependent(root: *h.Handle, id: u64) void {
+    const Drop = struct {
+        identity: []const u8,
+
+        pub fn containsDependent(self: @This(), identity: []const u8) bool {
+            return !std.mem.eql(u8, self.identity, identity);
+        }
+
+        fn prune(self: @This(), db: *db_mod.DB) void {
+            if (db.pruneLocalContextDependents(self, .drop))
+                _ = db.drainContextNoticeOutbox(256) catch {};
+        }
+    };
+    var buf: ["lite:".len + 20]u8 = undefined;
+    const drop = Drop{ .identity = std.fmt.bufPrint(&buf, "lite:{d}", .{id}) catch unreachable };
+    drop.prune(&root.db);
+    var it = root.embedded_tables.valueIterator();
+    while (it.next()) |entry| drop.prune(&entry.*.db);
 }
 
 pub fn restoreRoot(root: *h.Handle) !void {
@@ -1274,7 +1307,22 @@ test "capi Lite cross-table context sources restore the default table before its
     const readers = &root.embedded_tables.get("teams").?.context_host.readers;
     try std.testing.expect(readers.tryLock(h.handleLockIo()));
     readers.unlock(h.handleLockIo());
-    try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_drop_table(id, .fromSlice("teams")));
+    {
+        // Once the namespace is gone, retiring its routes must not need
+        // another host allocation or report a failed DROP.
+        const manager = root.db.core.index_manager;
+        const original = manager.alloc;
+        var denied = std.testing.FailingAllocator.init(original, .{ .fail_index = 0 });
+        manager.alloc = denied.allocator();
+        defer manager.alloc = original;
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_drop_table(id, .fromSlice("teams")));
+        try std.testing.expect(!denied.has_induced_failure);
+    }
+    try std.testing.expect(!root.embedded_table_records.contains("teams"));
+    try std.testing.expect(!root.db.core.index_manager.hasContextDependents());
+    const saved = (try root.db.contextPersistedInboundAlloc(a)) orelse return error.MissingContextTopology;
+    defer saved.deinit();
+    try std.testing.expectEqual(0, saved.value.inbound.len);
     try std.testing.expectEqual(0, root.db.core.index_manager.context_inbound.len);
     try std.testing.expectEqual(0, root.context_directory.by_id.count());
     const after = try dependency_db.readOutbox(a, root.db.core.store, 2);
@@ -1284,6 +1332,67 @@ test "capi Lite cross-table context sources restore the default table before its
     try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, a, dependent, "missing"));
     dir.shutdown();
     try std.testing.expectError(error.ContextSourceTableUnavailable, reader.request_fn.?(reader.ptr, a, root_identity, "{\"cypher\":{}}", 1));
+}
+
+test "capi Lite cross-table context sources ignore retired routes after interrupted DROP cleanup" {
+    const a = std.testing.allocator;
+    var tmp = try api.TestDirectory.init("lite-context-drop");
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, "{s}.aflite", .{tmp.path()});
+    defer a.free(path);
+    var old_id: u64 = undefined;
+    {
+        const root = try api.openLiteHandleAllocWithRuntime(std.heap.c_allocator, path, .{ .profile = .native, .externally_locked = true }, true, null, null);
+        const id = try api.publishHandle(root);
+        defer api.antfly_db_close(id);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("orgs"), .fromSlice("{}")));
+        for ([_][]const u8{ "teams", "keep" }) |name| {
+            try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice(name), .fromSlice("{}")));
+            var child: ?*anyopaque = null;
+            try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_open_table(id, .fromSlice(name), &child));
+            defer api.antfly_db_close(child);
+            const summary =
+                \\{"name":"summary","kind":"asset","field":"body","content_type":"text/plain",
+                \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
+                \\ "context_sources":{"org":{"document":{"table":"orgs","key_from":"/org"},"fields":["voice"]}}}
+            ;
+            try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_enrichment_json(child, .fromSlice(summary)));
+        }
+        old_id = root.embedded_table_records.get("teams").?;
+        const orgs = try tables.get(root, "orgs");
+        try std.testing.expectEqual(2, orgs.core.index_manager.context_inbound.len);
+        {
+            // Simulate losing the cleanup write to a different namespace.
+            const original = orgs.alloc;
+            var denied = std.testing.FailingAllocator.init(original, .{ .fail_index = 0 });
+            orgs.alloc = denied.allocator();
+            defer orgs.alloc = original;
+            try tables.finishDrop(root, "teams");
+            try std.testing.expect(denied.has_induced_failure);
+        }
+        try std.testing.expectEqual(1, orgs.core.index_manager.context_inbound.len);
+        const saved = (try orgs.contextPersistedInboundAlloc(a)) orelse return error.MissingContextTopology;
+        defer saved.deinit();
+        try std.testing.expectEqual(2, saved.value.inbound.len);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("teams"), .fromSlice("{}")));
+    }
+    const root = try api.openLiteHandleAllocWithRuntime(std.heap.c_allocator, path, .{ .profile = .native, .externally_locked = true }, false, null, null);
+    const id = try api.publishHandle(root);
+    defer api.antfly_db_close(id);
+    const orgs = try tables.get(root, "orgs");
+    try std.testing.expect(old_id != root.embedded_table_records.get("teams").?);
+    try std.testing.expect(!root.embedded_tables.contains("keep"));
+    const keep = try identityAlloc(a, root.embedded_table_records.get("keep").?);
+    defer a.free(keep);
+    const inbound = orgs.core.index_manager.context_inbound;
+    try std.testing.expectEqual(1, inbound.len);
+    try std.testing.expectEqualStrings(keep, inbound[0].dependent_table_id);
+    try std.testing.expect(orgs.core.index_manager.hasContextDependents());
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, antfly_db_refresh_context_dependencies(id));
+    const saved = (try orgs.contextPersistedInboundAlloc(a)) orelse return error.MissingContextTopology;
+    defer saved.deinit();
+    try std.testing.expectEqual(1, saved.value.inbound.len);
+    try std.testing.expectEqualStrings(keep, saved.value.inbound[0].dependent_table_id);
 }
 
 test "capi Lite cross-table context sources keep direct changes retryable on failed publication" {

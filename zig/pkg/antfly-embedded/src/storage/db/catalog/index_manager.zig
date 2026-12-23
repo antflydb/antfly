@@ -1744,7 +1744,7 @@ pub const IndexManager = struct {
     /// the primary store (the enrichment runtime), installed by the DB.
     context_committer: ?@import("../context_dependency_db.zig").Committer = null,
     context_table_id: []const u8 = "",
-    context_inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
+    context_inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
@@ -17025,7 +17025,7 @@ pub const IndexManager = struct {
     pub const ContextHost = struct {
         arena: *std.heap.ArenaAllocator,
         table_id: []const u8,
-        inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig,
+        inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig,
 
         pub fn deinit(self: ContextHost) void {
             const alloc = self.arena.child_allocator;
@@ -17063,8 +17063,27 @@ pub const IndexManager = struct {
         self.context_host_arena = host.arena;
         self.context_table_id = host.table_id;
         self.context_inbound = host.inbound;
+        self.refreshInboundContext();
+    }
+
+    /// The installed host owns these records in one arena. Compact under
+    /// exclusive apply so retiring a dependent never needs a new host.
+    pub fn pruneContextInbound(self: *IndexManager, live: anytype) bool {
+        var kept: usize = 0;
+        for (self.context_inbound, 0..) |entry, i| {
+            if (!live.containsDependent(entry.dependent_table_id)) continue;
+            if (kept != i) self.context_inbound[kept] = entry;
+            kept += 1;
+        }
+        if (kept == self.context_inbound.len) return false;
+        self.context_inbound = self.context_inbound[0..kept];
+        self.refreshInboundContext();
+        return true;
+    }
+
+    fn refreshInboundContext(self: *IndexManager) void {
         var context: ContextInputs = .none;
-        for (host.inbound) |entry| {
+        for (self.context_inbound) |entry| {
             context = ContextInputs.fromDeclaration(entry.stored_json);
             if (context == .generated) break;
         }
@@ -17097,7 +17116,11 @@ pub const IndexManager = struct {
     /// Whether writes to this table can affect any context dependency (own
     /// enrichments or registered foreign dependents). Cheap: no allocation.
     pub fn hasContextDependents(self: *const IndexManager) bool {
-        return self.cached_inbound_context.load(.acquire) != .none or self.hasAssetContextSources();
+        return self.hasInboundContext() or self.hasAssetContextSources();
+    }
+
+    pub fn hasInboundContext(self: *const IndexManager) bool {
+        return self.cached_inbound_context.load(.acquire) != .none;
     }
 
     /// Own and inbound declarations, for building source-side specs.

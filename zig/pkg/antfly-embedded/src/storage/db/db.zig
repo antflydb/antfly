@@ -14954,6 +14954,23 @@ pub const DB = struct {
         try self.core.store.put(context_dependency_host_key, encoded);
     }
 
+    /// The embedded catalog owns dependent lifetimes. Its durable removal
+    /// is decisive even if the per-source copy cannot be rewritten. Open
+    /// checks that same catalog before starting producers, without writing.
+    pub fn pruneLocalContextDependents(self: *DB, live: anytype, mode: enum { restore, drop }) bool {
+        const manager = self.core.index_manager;
+        if (!manager.hasInboundContext()) return false;
+        self.core.lockApply();
+        defer self.core.unlockApply();
+        if (!manager.pruneContextInbound(live)) return false;
+        if (mode == .drop) {
+            self.persistContextDependencyHost(manager.context_table_id, manager.context_inbound) catch |err| {
+                std.log.warn("context route cleanup deferred after DROP: {s}", .{@errorName(err)});
+            };
+        }
+        return true;
+    }
+
     /// Keep the old route live until its replacement owns all its inputs
     /// and the durable update has succeeded. Restores never write.
     fn installLocalContextHostLocked(self: *DB, config: ContextHostConfig, reader: ?@import("enrichment/context_resolution.zig").Reader, persist: bool) !void {

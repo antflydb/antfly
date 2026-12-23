@@ -464,7 +464,7 @@ pub fn finishDrop(handle: *h.Handle, name: []const u8) !void {
     // Durable FK jobs can finish a drop during recovery on another connection.
     // Recheck borrowed resources before retiring the shared table runtime.
     try ensureTableUnused(handle, name, table.id);
-    const had_context = table.db.core.index_manager.hasAssetContextSources();
+    const dropped_id = table.id;
     {
         _ = handle.embedded_tables.remove(name);
         errdefer handle.embedded_tables.putAssumeCapacity(table.name, table);
@@ -476,7 +476,7 @@ pub fn finishDrop(handle: *h.Handle, name: []const u8) !void {
         handle.alloc.free(record.key);
     }
     destroy(handle, table);
-    if (had_context) try @import("context_dependencies.zig").sync(handle);
+    @import("context_dependencies.zig").retireDependent(handle, dropped_id);
 }
 
 fn checkDependency(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8) !void {
