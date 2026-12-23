@@ -135,6 +135,10 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
 }
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // The Linux to Darwin release with symbols peaked at 32,173,969,408 bytes.
+    if (!strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
+        target.os.tag == .macos and target.cpu.arch == .aarch64)
+        return @max(fallback, 33 * 1024 * 1024 * 1024);
     if (nativeLinuxX86Symbols(host, target, optimize, strip))
         return @max(fallback, 19 * 1024 * 1024 * 1024);
     // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.

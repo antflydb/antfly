@@ -67,6 +67,15 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    // Linux cross-compilation with symbols is much larger than the stripped
+    // SDK 26.1 build. RC.2 API and CLI peaks were 34.06 GB and 4.36 GB.
+    if (profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and
+        profile.target.os.tag == .macos and profile.target.cpu.arch == .aarch64 and
+        profile.optimize == .fast and !profile.strip)
+    {
+        if (unit == .api_kernel) return 35 * 1024 * 1024 * 1024;
+        if (unit == .cli) return 5 * 1024 * 1024 * 1024;
+    }
     // RC.2's server link includes symbols. The native Linux x86_64 API
     // compiler reached 19,511,058,432 bytes. Reserve 10% above that peak.
     if (unit == .api_kernel and profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and
@@ -735,7 +744,11 @@ test "Linux cross Darwin release claims cover peaks and preserve useful overlap"
         }
         var other = profile;
         other.strip = false;
-        try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
+        try std.testing.expectEqual(switch (unit) {
+            .api_kernel => 35 * gib,
+            .cli => 5 * gib,
+            else => conservative,
+        }, runtimeCompileMaxRss(unit, other));
         other = profile;
         other.sanitize_thread = true;
         try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
