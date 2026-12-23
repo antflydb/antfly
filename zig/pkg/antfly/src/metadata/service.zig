@@ -25856,15 +25856,28 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectEqual(@as(usize, 1), planning_view.tables.len);
     try std.testing.expectEqual(@as(usize, 0), planning_view.tables[0].schema_json.len);
     try std.testing.expectEqual(@as(u64, 77701), planning_view.ranges[0].group_id);
-    const full_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, full_view, .{});
+    const transfer = @import("snapshot_transfer.zig");
+    const full_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &full_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(full_bytes);
-    const peers_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, peers_view, .{});
+    const peers_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &peers_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(peers_bytes);
-    const planning_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, planning_view, .{});
+    const planning_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &planning_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(planning_bytes);
     try std.testing.expect(peers_bytes.len * 10 < full_bytes.len);
     try std.testing.expect(planning_bytes.len * 10 < full_bytes.len);
     std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
+    for ([_]*const metadata_api.AdminSnapshot{ &peers_view, &planning_view }, [_][]u8{ peers_bytes, planning_bytes }) |original, bytes| {
+        var decoded = try std.json.parseFromSlice(metadata_api.AdminSnapshot, std.testing.allocator, bytes, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(original.status, decoded.value.status);
+        try std.testing.expectEqual(original.peer_view, decoded.value.peer_view);
+        try std.testing.expectEqual(original.planning_view, decoded.value.planning_view);
+        try std.testing.expectEqual(original.peer_view_revision, decoded.value.peer_view_revision);
+        try std.testing.expectEqual(original.tables.len, decoded.value.tables.len);
+        try std.testing.expectEqual(original.ranges.len, decoded.value.ranges.len);
+        try std.testing.expectEqual(original.stores.len, decoded.value.stores.len);
+        try std.testing.expectError(error.ResourceRequestTooLarge, transfer.encodeAdminBounded(std.testing.allocator, original, bytes.len - 1));
+    }
 
     // Teardown closes callback admission permanently. A concurrent catalog
     // reader must observe cancellation instead of silently proceeding after
