@@ -302,6 +302,13 @@ pub const Owner = struct {
             var deletes: std.ArrayList([]const u8) = .empty;
             var predicates: std.ArrayList(types.TransactionVersionPredicate) = .empty;
             try predicates.appendSlice(a, table.predicates);
+            // First predicate position per key, so each row checks its guard
+            // in constant time rather than rescanning every prior predicate.
+            var predicate_positions: std.StringHashMapUnmanaged(usize) = .empty;
+            for (predicates.items, 0..) |predicate, index| {
+                const slot = try predicate_positions.getOrPut(a, predicate.key);
+                if (!slot.found_existing) slot.value_ptr.* = index;
+            }
             var insert_event = false;
             // A relationship-only mutation updates the table's graph index. It
             // participates in statement preparation without inventing row writes.
@@ -337,9 +344,9 @@ pub const Owner = struct {
             if (update_event) try self.broker.?.begin(record, .update, statement_columns);
             if (delete_event) try self.broker.?.begin(record, .delete, &.{});
             for (effective.writes) |write| {
-                try self.row(record, schema, write.key, candidates.getPtr(write.key).?, write.json_null_fields, false, provenance.get(write.key).?, observed.get(write.key).?, observed_values.get(write.key), &writes, &deletes, &predicates);
+                try self.row(record, schema, write.key, candidates.getPtr(write.key).?, write.json_null_fields, false, provenance.get(write.key).?, observed.get(write.key).?, observed_values.get(write.key), &writes, &deletes, &predicates, &predicate_positions);
             }
-            for (effective.deletes) |key| try self.row(record, schema, key, null, &.{}, true, null, observed.get(key).?, observed_values.get(key), &writes, &deletes, &predicates);
+            for (effective.deletes) |key| try self.row(record, schema, key, null, &.{}, true, null, observed.get(key).?, observed_values.get(key), &writes, &deletes, &predicates, &predicate_positions);
             const provider = self.broker.?.attach(self.context).table_triggers.?;
             if (insert_event) try provider.end_statement.?(provider.ptr, record, .insert, &.{});
             if (update_event) try provider.end_statement.?(provider.ptr, record, .update, statement_columns);
@@ -400,19 +407,19 @@ pub const Owner = struct {
         return old;
     }
 
-    fn row(self: *Owner, record: Table, schema: local.sql_catalog.Table, key: []const u8, candidate: ?*std.json.Value, flags: []const []const u8, deleting: bool, transform: ?types.DocumentTransform, old: ?local.api_table_read_source.LookupResponse, old_value: ?std.json.Value, writes: *std.ArrayList(types.TransactionWrite), deletes: *std.ArrayList([]const u8), predicates: *std.ArrayList(types.TransactionVersionPredicate)) !void {
+    fn row(self: *Owner, record: Table, schema: local.sql_catalog.Table, key: []const u8, candidate: ?*std.json.Value, flags: []const []const u8, deleting: bool, transform: ?types.DocumentTransform, old: ?local.api_table_read_source.LookupResponse, old_value: ?std.json.Value, writes: *std.ArrayList(types.TransactionWrite), deletes: *std.ArrayList([]const u8), predicates: *std.ArrayList(types.TransactionVersionPredicate), predicate_positions: *std.StringHashMapUnmanaged(usize)) !void {
         const a = self.arena.allocator();
         try self.context.ensureActive();
         const before_version: u64 = if (old) |value| value.version else 0;
         const before_digest: ?[32]u8 = if (old) |value| value.expected_content_digest else null;
-        var found = false;
-        for (predicates.items) |*previous| if (std.mem.eql(u8, previous.key, key)) {
+        if (predicate_positions.get(key)) |index| {
+            const previous = &predicates.items[index];
             if (previous.expected_version != before_version or (previous.expected_content_digest != null and !std.meta.eql(previous.expected_content_digest, before_digest))) return error.VersionConflict;
             previous.expected_content_digest = before_digest;
-            found = true;
-            break;
-        };
-        if (!found) try predicates.append(a, .{ .key = key, .expected_version = before_version, .expected_content_digest = before_digest });
+        } else {
+            try predicate_positions.put(a, key, predicates.items.len);
+            try predicates.append(a, .{ .key = key, .expected_version = before_version, .expected_content_digest = before_digest });
+        }
         if (deleting and old == null) return;
         if (!deleting and candidate == null) return;
         const event: @FieldType(local.sql_catalog.trigger_provider.Input, "event") = if (deleting) .delete else if (old == null) .insert else .update;

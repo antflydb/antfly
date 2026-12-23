@@ -8405,6 +8405,17 @@ fn consumerTests() type {
                 /// Set during PREPARE to move the docs split point, so the
                 /// post-PREPARE epoch check observes a changed topology.
                 var moved: bool = false;
+                const RangeRecord = @import("../metadata/table_manager.zig").RangeRecord;
+                const stable_ranges = [_]RangeRecord{
+                    .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:m" },
+                    .{ .group_id = 7002, .table_id = 7, .start_key = "doc:m", .end_key = null },
+                    .{ .group_id = 8001, .table_id = 8, .start_key = "", .end_key = null },
+                };
+                const moved_ranges = [_]RangeRecord{
+                    .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:n" },
+                    .{ .group_id = 7002, .table_id = 7, .start_key = "doc:n", .end_key = null },
+                    .{ .group_id = 8001, .table_id = 8, .start_key = "", .end_key = null },
+                };
                 fn iface() table_catalog.CatalogSource {
                     return .{
                         .ptr = undefined,
@@ -8423,11 +8434,9 @@ fn consumerTests() type {
                     return .{
                         .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .metrics = .{} },
                         .tables = @constCast((&[_]metadata_table_manager.TableRecord{ .{ .table_id = 7, .name = "docs", .placement_role = "data" }, .{ .table_id = 8, .name = "audit", .placement_role = "data" } })[0..]),
-                        .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{
-                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = if (moved) "doc:n" else "doc:m" },
-                            .{ .group_id = 7002, .table_id = 7, .start_key = if (moved) "doc:n" else "doc:m", .end_key = null },
-                            .{ .group_id = 8001, .table_id = 8, .start_key = "", .end_key = null },
-                        })[0..]),
+                        // Both layouts are comptime constants; selecting a
+                        // runtime-built array would return a dangling slice.
+                        .ranges = @constCast(if (moved) moved_ranges[0..] else stable_ranges[0..]),
                         .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
                         .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                         .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
