@@ -15211,7 +15211,7 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     // Revoke as soon as one operation has fetched edges. The next
     // traversal must never reach the worker, regardless of sort order.
     var guarded = request;
-    guarded.derived_release = .{ .ptr = &probe, .check = Probe.check };
+    guarded.derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check);
     try std.testing.expectError(error.Forbidden, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", guarded, base, .read_index));
     try std.testing.expect(probe.seen[0] != probe.seen[1]);
     probe = .{};

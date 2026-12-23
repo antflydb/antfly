@@ -1314,6 +1314,19 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_derived_release_translates_errors_across_compiled_libraries(self):
+        # The API and execution libraries can assign different numeric IDs
+        # to error.Forbidden even when a single-module unit test passes.
+        source = (ROOT / "antfly-embedded/src/storage/db/types.zig").read_text()
+        start = source.index("pub const DerivedRelease = struct")
+        bridge = source[start : source.index("\n    };", start)]
+        fields = "".join(token.value for token in tokens(bridge))
+        self.assertIn("check:*constfn(*anyopaque)callconv(.c)errors.Status", fields)
+        self.assertIn("errors.statusFromError(err)", function_flow(bridge, "run"))
+        self.assertIn(
+            "errors.errorFromStatus(status)", function_flow(bridge, "revalidate")
+        )
+
     def test_managed_document_grants_use_scoped_roles_and_erasing_scratch(self):
         manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
         sign = function_flow(manager, "signRowPolicyRolesImpl")

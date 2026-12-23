@@ -543,7 +543,7 @@ pub fn Release(comptime Grant: type) type {
 
         pub fn checkpoint(self: *Self) ?Request.DerivedRelease {
             if (self.grant == null) return null;
-            return .{ .ptr = self, .check = beforeHandoff };
+            return Request.DerivedRelease.init(self, beforeHandoff);
         }
 
         fn beforeHandoff(ptr: *anyopaque) !void {
@@ -675,7 +675,10 @@ test "artifact graph expansion checks release before every owned or synchronous 
     const child = derive(.{ .derived_release = model.checkpoint() }, .retrieval, .{});
     try child.derived_release.?.revalidate();
     allowed = false;
-    try std.testing.expectError(error.Forbidden, child.derived_release.?.revalidate());
+    const callback = child.derived_release.?;
+    const denied_status = callback.check(callback.ptr);
+    try std.testing.expectEqual(@import("antfly_runtime_abi").error_abi.statusFromError(error.Forbidden), denied_status);
+    try std.testing.expectError(error.Forbidden, callback.revalidate());
     allowed = true;
     // A reranker fallback cannot revive the denied admission.
     try std.testing.expectError(error.Forbidden, model.finish(a, .{ .json = &.{} }));

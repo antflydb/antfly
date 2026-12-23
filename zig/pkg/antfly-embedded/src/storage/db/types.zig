@@ -2925,11 +2925,27 @@ pub const SearchRequest = struct {
     }
 
     pub const DerivedRelease = struct {
+        const errors = @import("antfly_runtime_abi").error_abi;
+
         ptr: *anyopaque,
-        check: *const fn (*anyopaque) anyerror!void,
+        check: *const fn (*anyopaque) callconv(.c) errors.Status,
+
+        // A query can invoke its HTTP owner's grant from a separately
+        // compiled execution library. Zig error numbers are local to each
+        // compilation, so translate at both ends of the callback.
+        pub fn init(context: *anyopaque, comptime validate: *const fn (*anyopaque) anyerror!void) DerivedRelease {
+            const Bridge = struct {
+                fn run(raw: *anyopaque) callconv(.c) errors.Status {
+                    validate(raw) catch |err| return errors.statusFromError(err);
+                    return .ok;
+                }
+            };
+            return .{ .ptr = context, .check = Bridge.run };
+        }
 
         pub fn revalidate(self: DerivedRelease) !void {
-            try self.check(self.ptr);
+            const status = self.check(self.ptr);
+            if (!status.isOk()) return errors.errorFromStatus(status);
         }
     };
 };

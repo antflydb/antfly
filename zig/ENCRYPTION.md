@@ -9078,6 +9078,16 @@ request returned HTTP 403 without hits or graph results. A new request
 could obtain the reranked response, including traversal from public hits
 to protected edges. These checks use local models and one coordinator.
 
+The grant callback uses the runtime error ABI across the API and query
+libraries. Raw Zig error numbers can differ between compilations. The
+[revocation test](e2e/antfly/test_context_sources_auth.py) with stripped
+Debug CLI `827ee2c0fa6d` checked both directions of this dependency. A
+protected graph can depend on public hits, and public edges can accompany
+a protected highlighted snippet. Revocation during reranking returned
+HTTP 403 without either result. Both directory and encrypted Raft passed
+with one and three shards. The three-shard directory case required a
+retry after a setup read timed out.
+
 From metadata protocol 352, relational routes add the current SQL
 catalog revision to the table's persisted grant counter. Both point and
 range coordinators and the data voter use the same rule. A role change

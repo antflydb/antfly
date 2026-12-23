@@ -101,6 +101,8 @@ fn fatalItemFailure(err: anyerror) bool {
 const inference_config = @import("../common/config.zig");
 const connection_runtime = @import("../generating/connection_runtime.zig");
 
+const DerivedRelease = @import("../storage/db/types.zig").SearchRequest.DerivedRelease;
+
 pub const Runtime = struct {
     registry: *const registry_mod.Registry,
     resolution_allocator: std.mem.Allocator = std.heap.smp_allocator,
@@ -114,7 +116,7 @@ pub const Runtime = struct {
     http: *httpx.Client,
     io: std.Io,
     context: ?execution.RequestContext = null,
-    derived_release: ?@import("../storage/db/types.zig").SearchRequest.DerivedRelease = null,
+    derived_release: ?DerivedRelease = null,
     release_failure: ?anyerror = null,
     secret_store: ?*secrets.FileStore = null,
     antfly_provider: ?managed.AntflyProvider = null,
@@ -1649,7 +1651,7 @@ test "decision functions partial batches preserve siblings order and failed usag
     var guarded_provider = runtime.antfly_provider.?;
     guarded_provider.ptr = &guard;
     guarded_provider.decide_json = Guard.decide;
-    var guarded = Runtime{ .registry = &registry, .http = &client, .io = io, .antfly_provider = guarded_provider, .derived_release = .{ .ptr = &guard, .check = Guard.check } };
+    var guarded = Runtime{ .registry = &registry, .http = &client, .io = io, .antfly_provider = guarded_provider, .derived_release = DerivedRelease.init(&guard, Guard.check) };
     defer guarded.deinit();
     try std.testing.expectError(error.Forbidden, guarded.evaluatePartial(alloc, &requests));
     try std.testing.expectEqual(@as(usize, 2), guard.checks);
@@ -2090,7 +2092,7 @@ test "decision functions native generated batches pack media limits and preserve
         .http = &client,
         .io = std.testing.io,
         .antfly_provider = guarded_provider,
-        .derived_release = .{ .ptr = &guarded_fake, .check = Fake.allowFirstWindow },
+        .derived_release = DerivedRelease.init(&guarded_fake, Fake.allowFirstWindow),
     };
     defer guarded.deinit();
     const windows = [2]decisions.Request{
@@ -2696,7 +2698,7 @@ test "decision provider embedding similarity batches and deduplicates named embe
         }
     };
     var gate = Gate{};
-    runtime.derived_release = .{ .ptr = &gate, .check = Gate.check };
+    runtime.derived_release = DerivedRelease.init(&gate, Gate.check);
     try std.testing.expectError(error.Forbidden, runtime.evaluatePartial(a, &.{ request, request }));
     try std.testing.expectEqual(@as(usize, 2), gate.checks);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);

@@ -451,7 +451,7 @@ const RevokedGrant = struct {
 
     fn attach(self: *@This(), request: types.SearchRequest) types.SearchRequest {
         var guarded = request;
-        guarded.derived_release = .{ .ptr = self, .check = check };
+        guarded.derived_release = types.SearchRequest.DerivedRelease.init(self, check);
         return guarded;
     }
 };

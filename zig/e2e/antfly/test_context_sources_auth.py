@@ -1935,7 +1935,13 @@ def _check_rerank_revision(api, server, path, query, reader, filter_path, marker
         server.before_reply = None
     assert updated.is_set(), blocked.text
     assert blocked.status_code == 403, blocked.text
-    for marker in ('"hits"', '"graph_results"', '"highlight"', *markers):
+    for marker in (
+        '"hits"',
+        '"graph_results"',
+        '"highlight"',
+        '"_highlights"',
+        *markers,
+    ):
         assert marker not in blocked.text
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
@@ -3438,8 +3444,10 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     visible()
     # Supply query text for the reranker but no lexical hits in the
     # vector cases. Only the generated edge depends on edge_inputs.
+    # Reverse the dependency for the last case. The generated text
+    # supplies a highlighted snippet and the graph reads public edges.
     # A grant change during reranking must invalidate both result sets.
-    for seeded_walk in (primary_walk, *vector_walks):
+    for seeded_walk in (primary_walk, *vector_walks, ranked_manual):
         fresh = _check_rerank_revision(
             api,
             inference_reranker_server,
@@ -3452,14 +3460,19 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                     "provider": "antfly",
                     "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                     "url": inference_reranker_server.url,
-                    "field": "body",
+                    "field": "statement" if seeded_walk is ranked_manual else "body",
                 },
             },
             reader,
             f"/auth/v1/users/{reader}/row-filters/edge_inputs",
             ("classified", '"fact"', '"origin"'),
         )
-        assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
+        if seeded_walk is ranked_manual:
+            _assert_artifact_highlight(
+                {"responses": [fresh]}, "origin", "brief", "classified"
+            )
+        else:
+            assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"

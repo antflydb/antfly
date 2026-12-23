@@ -24132,7 +24132,7 @@ fn consumerTests() type {
                 .reranker = .{ .provider = .antfly, .model = "colqwen", .template = "{{body}}{{#if page}}{{media url=page}}{{/if}}" },
                 .reranker_query_text = "invoice total",
                 .limit = 2,
-                .derived_release = .{ .ptr = &gate, .check = Gate.check },
+                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check),
             };
             // Both templates were authorized. Revoke before the model call.
             try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
