@@ -771,6 +771,14 @@ verified copy and its recovery files before reporting. A change to the
 copy or its keyring during the audit makes the result unverified even if
 the native scan succeeded. This applies to keyrings supplied on the
 command line or through a recovery profile.
+
+Before scanning the first copy, the audit records the file generations of
+the selected keyrings, native policies, signature sets and managed recovery
+inputs across the inventory. It checks each selection again before dispatch
+and after reconciliation. Replacing a later copy’s keyring with identical
+bytes during an earlier scan also invalidates that copy. Keep the inputs
+stable for the entire audit and rerun it after a rotation.
+
 The per-copy results preserve known dependencies even when another copy
 fails. Repeat `--retiring-key` to check multiple key IDs or known aliases
 in a single inventory scan. A single-ID report contains `retiring_key`.

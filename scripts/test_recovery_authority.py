@@ -153,3 +153,31 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
     monkeypatch.setattr(aws, "verify_recovery_archive", unexpected)
     with pytest.raises(drills.VerificationError, match="authority changed"):
         aws.verify_s3_retirement(lambda *args: {"Status": "Enabled"}, None, args)
+
+
+def test_direct_recovery_preserves_request_deadline_and_reusable_profile(
+    tmp_path, monkeypatch
+):
+    for name in ("archive", "destination"):
+        (tmp_path / name).touch()
+    args = SimpleNamespace(
+        archive_size=1,
+        timeout_seconds=5,
+        archive_sha256="01" * 32,
+        document_sha256="02" * 32,
+        archive_keyring=tmp_path / "archive",
+        file_keyring=tmp_path / "destination",
+    )
+    now = 100
+    monkeypatch.setattr(drills.time, "monotonic", lambda: now)
+    first = drills.ArchiveRecovery(args, managed=False)
+    assert first.args.deadline == 105
+    assert not hasattr(args, "deadline")
+    now = 106
+    second = drills.ArchiveRecovery(args, managed=False)
+    assert second.args.deadline == 111
+    args.deadline = 107
+    third = drills.ArchiveRecovery(args, managed=False)
+    assert third.args.deadline == 107
+    with pytest.raises(drills.VerificationError, match="deadline exceeded"):
+        first.restore_download("fixture", None, None)

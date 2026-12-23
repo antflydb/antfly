@@ -22,6 +22,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from copy import copy
 from pathlib import Path
 
 from recovery.generations import (
@@ -473,7 +474,10 @@ class ArchiveRecovery:
     """
 
     def __init__(self, args, *, managed):
-        self.args = args
+        # A direct invocation owns its timeout. Preserve a tighter CLI
+        # deadline without mutating a caller's reusable recovery profile.
+        self.args = copy(args)
+        self.args.deadline = recovery_deadline(args)
         if args.archive_size <= 0 or args.timeout_seconds <= 0:
             raise VerificationError("archive size and timeout must be positive")
         digests = [args.archive_sha256]

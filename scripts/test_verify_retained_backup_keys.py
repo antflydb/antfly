@@ -877,7 +877,7 @@ def test_per_copy_deadline_includes_cleanup_and_cache_publication(monkeypatch, e
     monkeypatch.setattr(retention, "verify", scan)
     result = retention.verify_with_deadline(
         {"ref": "scan", "format": "native_repository"},
-        SimpleNamespace(timeout=1),
+        SimpleNamespace(timeout=1, authority_pins={"scan": ()}),
         sources,
         cache,
     )
@@ -2196,8 +2196,11 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
         assert "tables" not in result and "wrapping_key_id" not in result
 
 
+@pytest.mark.parametrize(
+    "changed", [None, "archive", "operator", "options", "field", "file"]
+)
 def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, changed
 ):
     source = tmp_path / "table.afe"
     source.write_bytes(b"retained ciphertext")
@@ -2253,6 +2256,11 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
         else:
             name = Path(command[command.index("--keyring") + 1]).parent.name
             calls.append(name)
+            if changed and name == "historical":
+                path = trusted / "active" / changed
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
             report = dict(
                 format="afe",
                 sha256=digest,
@@ -2283,7 +2291,7 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
         == 2
     )
     report = json.loads(capsys.readouterr().out)["copies"]
-    assert calls == ["historical", "active"]
+    assert calls == (["historical"] if changed else ["historical", "active"])
     assert [copy["recovery_profile"] for copy in report] == [
         "historical",
         "active",
@@ -2291,9 +2299,11 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
     ]
     assert [copy["status"] for copy in report] == [
         "requires_key",
-        "verified_other_key",
+        "unverified" if changed else "verified_other_key",
         "unverified",
     ]
+    if changed:
+        assert report[1]["reason"] == "source_changed"
     assert report[-1]["reason"] == "missing_recovery_configuration"
 
 

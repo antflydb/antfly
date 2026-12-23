@@ -41,6 +41,8 @@ def valid_scan():
 
 @pytest.fixture
 def files(tmp_path):
+    (tmp_path / "archive").touch()
+    (tmp_path / "destination").touch()
     source = tmp_path / "copy.afe"
     source.write_bytes(b"retained")
     inventory = tmp_path / "inventory.json"
@@ -176,8 +178,8 @@ def test_native_recovery_requires_pinned_cold_observations(
     pin = write(inventory, {"version": 1, "copies": [portable, row]})
     recovered = []
 
-    def recover_portable(options, copy, source, probe, observed):
-        recovered.append(copy["ref"])
+    def recover_portable(options, prepared, observed):
+        recovered.append(prepared.source.name)
         return valid_scan()
 
     monkeypatch.setattr(local, "recover_copy", recover_portable)
@@ -248,7 +250,7 @@ def test_native_recovery_requires_pinned_cold_observations(
         copies = json.loads(capsys.readouterr().out)["copies"]
         assert [item["source"]["ref"] for item in copies] == ["portable", "one"]
         assert copies[1]["recovered_at"] == report["recovered_at"]
-    assert recovered == ["portable"]
+    assert recovered == ([] if section else ["copy.afe"])
 
 
 @pytest.mark.parametrize(
@@ -482,10 +484,75 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(local, "recovery_cli", lambda *_: None)
     monkeypatch.setattr(local, "check_lite_document", lambda *_: None)
     monkeypatch.setattr(local, "inspect_destination", inspect)
-    observed = []
+    args.file_keyring, observed = local.archive_authority(mount)
     if fault == "stable":
         local.restore_snapshot(args, source, tmp_path, observed)
         assert {path for path, _ in observed} == {mount, ring}
     else:
         with pytest.raises(local.VerificationError, match="snapshot"):
             local.restore_snapshot(args, source, tmp_path, observed)
+
+
+@pytest.mark.parametrize("fmt", ["afe", "aflite"])
+@pytest.mark.parametrize("fault", ["missing", "source", "file_keyring", "stable"])
+def test_all_scopes_pinned_before_first_restore(
+    files, tmp_path, monkeypatch, fmt, fault
+):
+    scope, _, row, _ = files
+    source = tmp_path / "later"
+    source.write_bytes(b"retained")
+    ring = tmp_path / "later-keyring"
+    ring.touch()
+    second = dict(row, ref="two", path=source.name, format=fmt)
+    probe = dict(scope["probes"]["one"], file_keyring=ring.name)
+    if fmt == "aflite":
+        del probe["archive_keyring"]
+    other = dict(
+        inventory="other.json",
+        inventory_sha256=write(
+            tmp_path / "other.json", dict(version=1, copies=[second])
+        ),
+        probes={"two": probe},
+    )
+    plan = tmp_path / "plan"
+    write(
+        plan, dict(version=1, recovery_identity="test", scopes={"a": scope, "b": other})
+    )
+    if fault == "missing":
+        ring.unlink()
+    calls = []
+
+    def restore(self, archive, confirm_provider, *, work):
+        calls.append(archive.name)
+        if len(calls) == 1 and fault in ("source", "file_keyring"):
+            target = source if fault == "source" else ring
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        confirm_provider()
+        return {"lite_restore": {"file_protection": valid_scan()}}
+
+    def snapshot(args, path, work, authority):
+        calls.append(path.name)
+        return valid_scan()
+
+    monkeypatch.setattr(local.ArchiveRecovery, "restore", restore)
+    monkeypatch.setattr(local, "restore_snapshot", snapshot)
+    from types import SimpleNamespace
+
+    options = SimpleNamespace(
+        plan=plan, scratch_dir=tmp_path, antfly="unused", timeout_seconds=10
+    )
+    if fault == "stable":
+        result = local.verify(options)
+        assert [r["scope_id"] for r in result["copies"]] == ["a", "b"]
+        assert calls == ["copy.afe", "later"]
+    elif fault == "missing":
+        with pytest.raises(FileNotFoundError):
+            local.verify(options)
+        assert not calls
+    else:
+        with pytest.raises(local.VerificationError, match="changed before restore"):
+            local.verify(options)
+        assert calls == ["copy.afe"]
+    assert not list(tmp_path.glob("antfly-local-*"))

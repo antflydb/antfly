@@ -639,7 +639,7 @@ def _drill_pinned_managed_rows(
         Arn=f"arn:aws:sts::{args.bucket_owner}:assumed-role/recovery/drill",
         UserId=f"{role}:drill",
     )
-    identity_reads = []
+    recovery_events = []
 
     def recover(*operation):
         if operation[:2] == ("s3api", "get-bucket-encryption"):
@@ -658,6 +658,7 @@ def _drill_pinned_managed_rows(
             )
             if operation[1] == "get-object":
                 assert operation[2:-1] == (*selection, "--if-match", '"retained"')
+                recovery_events.append("download")
                 Path(operation[-1]).write_bytes(ciphertext)
             else:
                 assert operation[2:] == selection
@@ -669,7 +670,7 @@ def _drill_pinned_managed_rows(
                 "SSEKMSKeyId": kms_key,
             }
         assert operation == ("sts", "get-caller-identity")
-        identity_reads.append(operation)
+        recovery_events.append("identity")
         return identity
 
     def aws(region, profile, *operation, timeout):
@@ -683,7 +684,14 @@ def _drill_pinned_managed_rows(
         if label != "region"
         for item in ("--" + label.replace("_", "-"), str(value))
     ]
-    with redirect_stdout(io.StringIO()) as output:
+    restore = storage_audit.ArchiveRecovery.restore
+
+    def observed_restore(self, *inputs, **kwargs):
+        recovery_events.append("restore")
+        return restore(self, *inputs, **kwargs)
+
+    with monkeypatch.context() as patch, redirect_stdout(io.StringIO()) as output:
+        patch.setattr(storage_audit.ArchiveRecovery, "restore", observed_restore)
         assert storage_audit.main(["--region", args.region, "s3-managed-restore", *flags]) == 0
     receipt = json.loads(output.getvalue())
     assert receipt["version"] == version
@@ -692,7 +700,7 @@ def _drill_pinned_managed_rows(
     assert receipt["managed_restore"]["verified_probe_count"] == 2
     assert receipt["managed_restore"]["checks_sha256"] == hashlib.sha256(checks_path.read_bytes()).hexdigest()
     assert {table["table"] for table in receipt["managed_restore"]["tables"]} == set(probes)
-    assert len(identity_reads) == 2
+    assert recovery_events == ["identity", "download", "identity", "restore", "identity"]
     assert not list(scratch.iterdir())
 
     import verify_key_retirement_evidence as fleet

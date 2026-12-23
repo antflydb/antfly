@@ -1271,6 +1271,13 @@ backup reference in every listed inventory. Supply the digest of the
 original inventory file from the audit. Resolve inventory and credential
 paths relative to this plan, and retained paths relative to each inventory.
 
+Before starting a local restore, the drill validates every scope, checks
+native recovery reports and records the file generations of the retained
+archives, snapshots and recovery credentials. A missing input in a later
+scope stops the drill before it restores the first copy. The per-copy
+timeout starts at dispatch. A changed input invalidates the entire receipt
+set, so keep all scopes mounted until the drill exits.
+
 ```json
 {
   "version": 1,

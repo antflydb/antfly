@@ -1163,7 +1163,7 @@ def native_objects(manifest):
     return manifest["objects"]
 
 
-def verify_native_repository(copy, args, root, verified_sources, blob_reports):
+def native_profile(copy, args):
     profile_name = copy.get("recovery_profile")
     if profile_name is None:
         profile = dict(
@@ -1173,6 +1173,12 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
         )
     else:
         profile = args.native_profiles.get(profile_name, {})
+    return profile
+
+
+def verify_native_repository(copy, args, root, verified_sources, blob_reports):
+    profile_name = copy.get("recovery_profile")
+    profile = native_profile(copy, args)
     if not (profile and all(profile.values()) and args.manifest_openssl_library):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
     expected = copy["sha256"]
@@ -2273,15 +2279,19 @@ def native_primary_ciphers(primary):
     return ciphers, complete
 
 
-def verify_native_primary_archive(copy, args, source, verified_sources):
-    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-
+def native_primary_rings(copy, args):
     def select_ring(profile_field, default):
         name = copy.get(profile_field)
         return args.keyring_profiles.get(name, {}).get("keyring") if name else default
 
     archive_ring = select_ring("recovery_profile", args.archive_keyring)
     primary_ring = select_ring("primary_recovery_profile", args.directory_keyring)
+    return archive_ring, primary_ring
+
+
+def verify_native_primary_archive(copy, args, source, verified_sources):
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    archive_ring, primary_ring = native_primary_rings(copy, args)
     if archive_ring is None or primary_ring is None or args.staging_dir is None:
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
 
@@ -2581,36 +2591,10 @@ def verify_artifact_root(
     )
 
 
-def verify_with_deadline(copy, args, verified_sources, blob_reports):
-    # Subprocess timeouts alone exclude staging, receipt decoding, generation
-    # checks and cleanup. Apply the per-copy limit to every format at dispatch.
-    deadline = time.monotonic() + args.timeout
-    result = verify(copy, args, verified_sources, blob_reports)
-    if time.monotonic() < deadline:
-        return result
-    verified_sources.pop(copy["ref"], None)
-    # A late native repository scan may have populated the shared blob cache.
-    # Force subsequent repositories to authenticate those bytes again.
-    if copy["format"] == "native_repository":
-        blob_reports.clear()
-    return {"status": "unverified", "reason": "verification_timeout"}
-
-
-def verify(copy, args, verified_sources, blob_reports=None):
+def recovery_keys(copy, args):
     fmt = copy["format"]
-    source_path = args.inventory.parent / copy["path"]
-    if copy.get("disposition") == "destroyed":
-        return verify_destruction(copy, args, source_path, verified_sources)
-    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
-        return verify_native_primary_archive(copy, args, source_path, verified_sources)
-    if fmt == "native_repository":
-        if blob_reports is None:
-            blob_reports = {}
-        return verify_native_repository(
-            copy, args, source_path, verified_sources, blob_reports
-        )
     managed = fmt == "managed_afe"
-    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    profile = None
     profile_name = copy.get("recovery_profile")
     profile_generation = None
     if managed:
@@ -2655,6 +2639,123 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "raft_rotation_capture": getattr(args, "snapshot_transfer_keyring", None),
             "afe": args.archive_keyring,
         }[fmt]
+    return keyring, profile_generation, profile
+
+
+def recovery_authorities(copy, args, managed_cache):
+    """Select the same keys as the format verifier before the first scan."""
+    fmt = copy["format"]
+    if copy.get("disposition") == "destroyed":
+        return
+    if fmt == "native_repository":
+        yield from native_profile(copy, args).values()
+        yield args.inventory.parent / copy["signature_set"]
+        return
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        yield from native_primary_rings(copy, args)
+        return
+    keyring, _, profile = recovery_keys(copy, args)
+    yield keyring
+    if profile:
+        yield from profile.values()
+        if keyring:
+            name = copy.get("recovery_profile")
+            if name not in managed_cache:
+                managed_cache[name] = managed_inputs(profile)[2]
+                if not current_generations(managed_cache[name]):
+                    raise ValueError("managed authority changed during preflight")
+            for path, _ in managed_cache[name]:
+                yield path
+    if fmt in (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT):
+        yield managed_field_keyring(copy, args)
+    if (
+        fmt in (PHYSICAL_FORMAT, "raft_cohort_snapshot")
+        or (fmt == ORDINARY_STATE_FORMAT and copy["descriptor"]["snapshots"])
+        or (fmt == "raft_snapshot" and "transfer_scope" in copy)
+    ):
+        yield snapshot_transfer_keyring(args, copy.get("transfer_recovery_profile"))
+    if "snapshot_index" in copy.get("quepaxa_history", {}):
+        yield os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")
+
+
+def pin_recovery_authorities(copies, args):
+    """Share initial generations across copies, keeping failures per reference."""
+    pins, generations, managed_cache = {}, {}, {}
+    for copy in copies:
+        selected = []
+        if "recovery_profile" in copy:
+            registry = {
+                "native_repository": "native_profiles_generation",
+                "managed_afe": "managed_profiles_generation",
+            }.get(copy["format"], "keyring_profiles_generation")
+            if hasattr(args, registry):
+                selected.append(getattr(args, registry))
+        if any(
+            field in copy
+            for field in (
+                "field_recovery_profile",
+                "transfer_recovery_profile",
+                "primary_recovery_profile",
+            )
+        ) and hasattr(args, "keyring_profiles_generation"):
+            selected.append(args.keyring_profiles_generation)
+        try:
+            for value in recovery_authorities(copy, args, managed_cache):
+                if value is None:
+                    continue
+                path = Path(value).absolute()
+                if path not in generations:
+                    try:
+                        generations[path] = recovery_generation(path)
+                    except FileNotFoundError:
+                        generations[path] = (path, None)
+                selected.append(generations[path])
+        except (OSError, ValueError, KeyError, TypeError):
+            pins[copy["ref"]] = None
+        else:
+            pins[copy["ref"]] = tuple(dict.fromkeys(selected))
+    return pins
+
+
+def verify_with_deadline(copy, args, verified_sources, blob_reports):
+    # Subprocess timeouts alone exclude staging, receipt decoding, generation
+    # checks and cleanup. Apply the per-copy limit to every format at dispatch.
+    deadline = time.monotonic() + args.timeout
+    pins = args.authority_pins[copy["ref"]]
+    if pins is None:
+        return {"status": "unverified", "reason": "invalid_recovery_configuration"}
+    try:
+        if not current_generations(pins):
+            return {"status": "unverified", "reason": "source_changed"}
+    except OSError:
+        return {"status": "unverified", "reason": "source_changed"}
+    result = verify(copy, args, verified_sources, blob_reports)
+    if time.monotonic() < deadline:
+        return result
+    verified_sources.pop(copy["ref"], None)
+    # A late native repository scan may have populated the shared blob cache.
+    # Force subsequent repositories to authenticate those bytes again.
+    if copy["format"] == "native_repository":
+        blob_reports.clear()
+    return {"status": "unverified", "reason": "verification_timeout"}
+
+
+def verify(copy, args, verified_sources, blob_reports=None):
+    fmt = copy["format"]
+    source_path = args.inventory.parent / copy["path"]
+    if copy.get("disposition") == "destroyed":
+        return verify_destruction(copy, args, source_path, verified_sources)
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        return verify_native_primary_archive(copy, args, source_path, verified_sources)
+    if fmt == "native_repository":
+        if blob_reports is None:
+            blob_reports = {}
+        return verify_native_repository(
+            copy, args, source_path, verified_sources, blob_reports
+        )
+    managed = fmt == "managed_afe"
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    keyring, profile_generation, profile = recovery_keys(copy, args)
     if keyring is None or (
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
@@ -3253,6 +3354,7 @@ def mark_unverified(result, reason):
             "expected_sha256",
             "recovery_profile",
             "transfer_recovery_profile",
+            "field_recovery_profile",
             "primary_recovery_profile",
         )
         if field in result
@@ -3928,6 +4030,7 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid recovery profiles ({exc})", file=sys.stderr)
         return 2
+    args.authority_pins = pin_recovery_authorities(copies, args)
     verified_sources = {}
     blob_reports = {}
     results = [
@@ -3975,7 +4078,9 @@ def main(argv=None):
         if source is None:
             continue
         try:
-            if current_generations(source):
+            if current_generations(source) and current_generations(
+                args.authority_pins[result["ref"]]
+            ):
                 continue
         except OSError:
             pass

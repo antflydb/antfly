@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,10 +66,17 @@ def read_pinned(path, observed):
     return path.read_bytes()
 
 
-def restore_snapshot(args, source, work, observed):
+@dataclass(frozen=True)
+class PreparedCopy:
+    args: SimpleNamespace
+    source: Path
+    pins: tuple
+    archive: ArchiveRecovery | None
+
+
+def restore_snapshot(args, source, work, authority):
     # Inspect a private copy. A lookup alone need not read all encrypted pages.
-    keyring, authority = archive_authority(args.file_keyring)
-    observed.extend(authority)
+    keyring = args.file_keyring
     target = work / "recovered.aflite"
     digest = hashlib.sha256()
     with source.open("rb") as retained, target.open("xb") as restored:
@@ -96,7 +104,7 @@ def restore_snapshot(args, source, work, observed):
     return proof
 
 
-def recover_copy(options, copy, source, probe, observed):
+def prepare_copy(options, copy, source, probe):
     fmt = copy["format"]
     if fmt not in {"afe", "aflite", "managed_afe"}:
         raise VerificationError("a native backup requires a separate recovery drill")
@@ -124,7 +132,6 @@ def recover_copy(options, copy, source, probe, observed):
     args = SimpleNamespace(
         antfly=options.antfly,
         timeout_seconds=options.timeout_seconds,
-        deadline=time.monotonic() + options.timeout_seconds,
         archive_sha256=copy["sha256"],
         **{
             k: v
@@ -134,37 +141,53 @@ def recover_copy(options, copy, source, probe, observed):
         },
     )
     source_generation = recovery_generation(source)
-    observed.append(source_generation)
     args.archive_size = source_generation[1][2]
+    if fmt == "aflite":
+        args.file_keyring, pins = archive_authority(args.file_keyring)
+        archive = None
+    else:
+        archive = ArchiveRecovery(args, managed=fmt == "managed_afe")
+        if archive.checks is not None and managed_table_inventory(
+            archive.checks[0]
+        ) != managed_table_inventory(copy):
+            raise VerificationError("managed tables differ from inventory")
+        pins = archive.observed
+        args = archive.args
+    return PreparedCopy(args, source, (source_generation, *pins), archive)
+
+
+def recover_copy(options, prepared, observed):
+    args, source = prepared.args, prepared.source
+    # The timeout belongs to this restore, not the preceding roster checks.
+    args.deadline = time.monotonic() + options.timeout_seconds
+    if not current_generations(prepared.pins):
+        raise VerificationError("local recovery inputs changed before restore")
     with tempfile.TemporaryDirectory(
         dir=options.scratch_dir, prefix="antfly-local-"
     ) as tmp:
         work = Path(tmp).absolute()
-        if fmt == "aflite":
-            scan = restore_snapshot(args, source, work, observed)
+        recovery = prepared.archive
+        if recovery is None:
+            scan = restore_snapshot(args, source, work, prepared.pins)
         else:
-            recovery = ArchiveRecovery(args, managed=fmt == "managed_afe")
-            if recovery.checks is not None and managed_table_inventory(
-                recovery.checks[0]
-            ) != managed_table_inventory(copy):
-                raise VerificationError("managed tables differ from inventory")
 
             def confirm_source():
-                if not current_generations([source_generation]):
+                if not current_generations(prepared.pins):
                     raise VerificationError("local archive changed during recovery")
 
+            prior_count = len(recovery.observed)
             evidence = recovery.restore(source, confirm_source, work=work)
             scan = (
                 evidence["lite_restore"]["file_protection"]
-                if fmt == "afe"
+                if recovery.checks is None
                 else evidence["managed_restore"]
             )
             # The disposable destination was checked before cleanup. Preserve
             # the external input generations until the last copy completes.
             observed.extend(
                 item
-                for item in recovery.observed
-                if item[0] != work / "recovered.aflite"
+                for item in recovery.observed[prior_count:]
+                if item[0] != work / "recovered.aflite" and item not in prepared.pins
             )
     remaining_seconds(args.deadline)
     return scan
@@ -217,6 +240,7 @@ def verify(options):
     ):
         raise ValueError("invalid recovery plan")
     rows = []
+    pending = []
     reserved_envelopes = set()
     for scope_id, scope in plan["scopes"].items():
         require_fields(scope, {"inventory", "inventory_sha256", "probes"})
@@ -233,9 +257,15 @@ def verify(options):
         require_fields(scope["probes"], copies)
         for ref, copy in copies.items():
             probe = scope["probes"][ref]
-            proof = {}
+            row = {
+                "scope_id": scope_id,
+                "inventory_sha256": digest,
+                "source": {"ref": ref},
+                "sha256": copy["sha256"],
+            }
+            rows.append(row)
             if copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
-                recovered_at, proof = verify_primary_observation(
+                row["recovered_at"], proof = verify_primary_observation(
                     read_observations(options.plan.absolute().parent, probe, observed),
                     probe,
                     identity=identity,
@@ -244,8 +274,9 @@ def verify(options):
                     copy=copy,
                     reserved_envelopes=reserved_envelopes,
                 )
+                row.update(proof)
             elif copy["format"] == "native_repository":
-                recovered_at = verify_native(
+                row["recovered_at"] = verify_native(
                     read_observations(options.plan.absolute().parent, probe, observed),
                     probe,
                     identity=identity,
@@ -253,38 +284,32 @@ def verify(options):
                     inventory_sha256=digest,
                     copy=copy,
                 )
+                row["native_report_sha256"] = probe["report_sha256"]
             else:
-                scan = recover_copy(
-                    options, copy, path.parent / copy["path"], probe, observed
+                prepared = prepare_copy(
+                    options, copy, path.parent / copy["path"], probe
                 )
-                if copy["format"] == "managed_afe":
-                    validate_local_managed_restore(scan, copy)
-                    proof = {"managed_restore": scan}
-                else:
-                    if not valid_lite_recovery(scan):
-                        raise VerificationError("missing or invalid Lite recovery scan")
-                    proof = {"lite_scan": scan}
-                recovered_at = audit_timestamp()
-            rows.append(
-                {
-                    "scope_id": scope_id,
-                    "inventory_sha256": digest,
-                    "source": {"ref": ref},
-                    "sha256": copy["sha256"],
-                    "recovered_at": recovered_at,
-                    **(
-                        {"native_report_sha256": probe["report_sha256"]}
-                        if copy["format"] == "native_repository"
-                        else {}
-                    ),
-                    **proof,
-                    "restored": True,
-                    "cold_reopen": True,
-                    "data_verified": True,
-                }
-            )
+                observed.extend(prepared.pins)
+                pending.append((row, copy, prepared))
+
+    # Validate the entire roster before opening any backup. Recheck each
+    # member at dispatch and the complete roster before releasing receipts.
+    if not current_generations(observed):
+        raise VerificationError("local recovery inputs changed during preflight")
+    for row, copy, prepared in pending:
+        scan = recover_copy(options, prepared, observed)
+        if copy["format"] == "managed_afe":
+            validate_local_managed_restore(scan, copy)
+            row["managed_restore"] = scan
+        else:
+            if not valid_lite_recovery(scan):
+                raise VerificationError("missing or invalid Lite recovery scan")
+            row["lite_scan"] = scan
+        row["recovered_at"] = audit_timestamp()
     if not rows or not current_generations(observed):
         raise VerificationError("empty recovery or inputs changed during verification")
+    for row in rows:
+        row.update(restored=True, cold_reopen=True, data_verified=True)
     return {"version": 2, "recovery_identity": identity, "copies": rows}
 
 
