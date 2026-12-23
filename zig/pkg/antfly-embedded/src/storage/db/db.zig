@@ -143876,6 +143876,100 @@ test "db dense artifact counter bootstrap fences stale concurrent attempt" {
     );
 }
 
+test "db dense artifact counter writes transfer keys and values together on allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator, bootstrap: bool) !void {
+            var keys = std.ArrayListUnmanaged([]u8).empty;
+            defer keys.deinit(a);
+            var values = std.ArrayListUnmanaged([]u8).empty;
+            defer values.deinit(a);
+            var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+            defer writes.deinit(a);
+            const marker: DB.DenseArtifactCounterBootstrap = .{ .repair_id = 1, .attempt_id = 2, .delta = -3 };
+            const result = if (bootstrap)
+                DB.appendDenseArtifactCounterBootstrapWrite(a, &writes, &keys, &values, "v", marker)
+            else
+                DB.appendDenseArtifactTargetCounterWrite(a, &writes, &keys, &values, "v", 123);
+            result catch |err| {
+                // The caller releases every entry in both owner lists on failure.
+                try std.testing.expectEqual(0, keys.items.len);
+                try std.testing.expectEqual(0, values.items.len);
+                try std.testing.expectEqual(0, writes.items.len);
+                return err;
+            };
+            defer a.free(keys.items[0]);
+            defer a.free(values.items[0]);
+            try std.testing.expectEqual(1, writes.items.len);
+            try std.testing.expect(writes.items[0].key.ptr == keys.items[0].ptr);
+            try std.testing.expect(writes.items[0].value.ptr == values.items[0].ptr);
+            if (bootstrap) {
+                try std.testing.expectEqual(marker, try DB.decodeDenseArtifactCounterBootstrap(writes.items[0].value));
+            } else {
+                try std.testing.expectEqual(123, std.mem.readInt(u64, writes.items[0].value[0..8], .little));
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |bootstrap| {
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{bootstrap});
+    }
+}
+
+test "db dense artifact counter updates borrow long document keys across vector replacement" {
+    const a = std.testing.allocator;
+    var backend = mem_backend_mod.Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var manager = try index_manager_mod.IndexManager.init(a, ".");
+    defer manager.deinit();
+    var configs = [_]types.IndexConfig{
+        .{ .name = "old", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":2,\"embedding_name\":\"v\\u0000s\"}" },
+        .{ .name = "new", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"embedding_name\":\"v\\u0000s\"}" },
+    };
+    manager.status_only_index_configs = &configs;
+    defer manager.status_only_index_configs = &.{};
+    for (configs, [_]u64{ 1, 0 }) |cfg, count| {
+        const key = try DB.denseArtifactTargetCounterKeyAlloc(a, cfg.name);
+        defer a.free(key);
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, count, .little);
+        try store.put(key, &bytes);
+    }
+    const doc = try a.alloc(u8, 64 * 1024);
+    defer a.free(doc);
+    @memset(doc, 'k');
+    doc[1] = 0;
+    const chunk = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, doc, "chunks", "u", 1);
+    defer a.free(chunk);
+    const window = try internal_keys.mediaWindowKeyAlloc(a, chunk, 42);
+    defer a.free(window);
+    const key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, window, "v\x00s");
+    defer a.free(key);
+    const old = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 0, 1 });
+    defer a.free(old);
+    try store.put(key, old);
+    const new = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 1, 0, 0 });
+    defer a.free(new);
+
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+    var keys = std.ArrayListUnmanaged([]u8).empty;
+    var values = std.ArrayListUnmanaged([]u8).empty;
+    try writes.append(fixed.allocator(), .{ .key = key, .value = new });
+    try appendSourceRevisionWritesForEffects(fixed.allocator(), 17, &writes, &.{key}, &.{}, &.{}, &keys, &values);
+    try DB.appendDenseArtifactCounterMutations(fixed.allocator(), &store, &manager, &writes, &.{key}, &keys, &values);
+    try std.testing.expectEqual(4, writes.items.len);
+    try store.putBatch(writes.items, &.{});
+    const revision_key = try internal_keys.artifactSourceRevisionKeyAlloc(a, "v\x00s");
+    defer a.free(revision_key);
+    const revision = try store.get(a, revision_key);
+    defer a.free(revision);
+    try std.testing.expectEqual(17, std.mem.readInt(u64, revision[0..8], .big));
+    try std.testing.expectEqual(@as(?u64, 0), try DB.loadDenseArtifactTargetCounter(a, &store, "old"));
+    try std.testing.expectEqual(@as(?u64, 1), try DB.loadDenseArtifactTargetCounter(a, &store, "new"));
+}
+
 test "dense artifact counters isolate malformed configs and release partial fields" {
     const Check = struct {
         fn run(a: Allocator) !void {
@@ -183794,6 +183888,10 @@ test "db context sources stage many chunk changes with scratch proportional to d
     try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
     const keys = try a.alloc([]const u8, 16384);
     for (keys, 0..) |*key, i| key.* = try internal_keys.chunkArtifactKeyAlloc(a, doc, if (i % 2 == 0) "unused" else "chunks", @intCast(i));
+    // An unrelated binary stream must not copy its oversized parent key.
+    const other = try a.alloc(u8, 256 * 1024);
+    @memset(other, 'd');
+    keys[0] = try internal_keys.chunkArtifactKeyAlloc(a, other, "unused\x00stream", 0);
     var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 128 * 1024);
     defer std.debug.assert(bounded.deinit() == 0);
     const batch = derived_types.DerivedBatch{ .deleted_keys = keys };

@@ -34,7 +34,6 @@ const ctx = @import("enrichment/context_sources.zig");
 const store = @import("enrichment/context_dependency_store.zig");
 const notices = @import("enrichment/context_notices.zig");
 const internal_keys = @import("../internal_keys.zig");
-const artifact_ids = @import("artifact_ids.zig");
 const document_revision = @import("../document_mutation_revision.zig");
 const artifact_codec = @import("enrichment/artifact_codec.zig");
 const command_mod = @import("enrichment/context_dependency_command.zig");
@@ -554,8 +553,8 @@ const GeneratedInputs = struct {
         if (specs.isEmpty() or (specs.artifact_names.len == 0 and !specs.generated_edges)) return .{};
         var docs = std.StringArrayHashMapUnmanaged(void).empty;
         var edges = std.ArrayListUnmanaged([]const u8).empty;
-        var fallback = std.heap.ArenaAllocator.init(scratch);
-        defer fallback.deinit();
+        var name_scratch = std.ArrayListUnmanaged(u8).empty;
+        defer name_scratch.deinit(scratch);
         inline for (.{ batch.changed_artifact_keys, batch.deleted_keys }) |keys| for (keys) |key| {
             if (internal_keys.isGraphEdgeArtifactKey(key)) {
                 if (specs.generated_edges) try edges.append(a, key);
@@ -565,15 +564,7 @@ const GeneratedInputs = struct {
             const term = internal_keys.findComponentTerminator(key, 1) orelse continue;
             const prefix = key[0 .. term + 2];
             if (docs.contains(prefix)) continue;
-            const stream = (internal_keys.artifactNameView(key) catch null) orelse blk: {
-                // Binary stream names and media-window keys need the full decoder.
-                _ = fallback.reset(.{ .retain_with_limit = 4096 });
-                const ref = (artifact_ids.decodeArtifactRefAlloc(fallback.allocator(), key) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => null,
-                }) orelse continue;
-                break :blk ref.name;
-            };
+            const stream = (try internal_keys.decodeArtifactNameScratch(&name_scratch, scratch, key)) orelse continue;
             for (specs.artifact_names) |name| if (std.mem.eql(u8, name, stream)) {
                 try docs.put(a, prefix, {});
                 break;

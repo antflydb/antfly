@@ -264,9 +264,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, dense_artifact_counter_bootstrap_encoded_len);
             errdefer alloc.free(value);
             encodeDenseArtifactCounterBootstrap(bootstrap, value[0..dense_artifact_counter_bootstrap_encoded_len]);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{ .key = key, .value = value });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
+        }
+
+        // Transfer ownership only once all three lists can grow. On failure
+        // the caller still owns the key and value and can free both.
+        fn appendOwnedDenseCounterWrite(
+            alloc: Allocator,
+            store_writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            owned_keys: *std.ArrayListUnmanaged([]u8),
+            owned_values: *std.ArrayListUnmanaged([]u8),
+            key: []u8,
+            value: []u8,
+        ) !void {
+            try owned_keys.ensureUnusedCapacity(alloc, 1);
+            try owned_values.ensureUnusedCapacity(alloc, 1);
+            try store_writes.ensureUnusedCapacity(alloc, 1);
+            owned_keys.appendAssumeCapacity(key);
+            owned_values.appendAssumeCapacity(value);
+            store_writes.appendAssumeCapacity(.{ .key = key, .value = value });
         }
 
         pub fn appendDenseArtifactCounterMutations(
@@ -300,35 +316,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
         ) !void {
-            var may_mutate_embedding_artifact = false;
-            for (delete_keys) |key| {
-                if (internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key)) {
-                    may_mutate_embedding_artifact = true;
-                    break;
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (store_writes.items) |write| {
-                    if (internal_keys.isEmbeddingArtifactKey(write.key) or internal_keys.isDerivedEmbeddingArtifactKey(write.key)) {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (promotions) |promotion| {
-                    if (internal_keys.isEmbeddingArtifactKey(promotion.final_key) or
-                        internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key))
-                    {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            // Ordinary document-only writes stay allocation-free in counter
-            // routing. Build the catalog lookup only for commits that can actually
-            // change embedding-artifact coverage.
-            if (!may_mutate_embedding_artifact) return;
+            // Ordinary document-only writes stay allocation-free. Classify
+            // each candidate with a single scan of the document prefix.
+            const isEmbedding = internal_keys.isDirectOrDerivedEmbeddingKey;
+            const has_embedding = found: {
+                for (delete_keys) |key| if (isEmbedding(key)) break :found true;
+                for (store_writes.items) |write| if (isEmbedding(write.key)) break :found true;
+                for (promotions) |promotion| if (isEmbedding(promotion.final_key)) break :found true;
+                break :found false;
+            };
+            if (!has_embedding) return;
 
             var catalog = try DenseArtifactCounterCatalog.init(alloc, index_manager);
             defer catalog.deinit(alloc);
@@ -339,17 +336,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer final_artifact_mutations.deinit(alloc);
 
             for (delete_keys) |key| {
-                if (!internal_keys.isEmbeddingArtifactKey(key) and !internal_keys.isDerivedEmbeddingArtifactKey(key)) continue;
+                if (!isEmbedding(key)) continue;
                 const gop = try final_artifact_mutations.getOrPut(alloc, key);
                 if (!gop.found_existing) gop.value_ptr.* = .deleted;
             }
             for (store_writes.items, 0..) |write, write_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(write.key) and !internal_keys.isDerivedEmbeddingArtifactKey(write.key)) continue;
+                if (!isEmbedding(write.key)) continue;
                 try final_artifact_mutations.put(alloc, write.key, .{ .write = write_idx });
             }
             for (promotions, 0..) |promotion, promotion_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(promotion.final_key) and
-                    !internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key)) continue;
+                if (!isEmbedding(promotion.final_key)) continue;
                 try final_artifact_mutations.put(alloc, promotion.final_key, .{ .promotion = promotion_idx });
             }
 
@@ -375,16 +371,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer artifact_probe.abort();
             try artifact_probe.getManySorted(artifact_keys, old_values);
 
+            // Both sides of a replacement share the same terminal stream.
+            // Borrow it once and route the old and new dimensions separately.
+            var name_scratch = std.ArrayListUnmanaged(u8).empty;
+            defer name_scratch.deinit(alloc);
             for (artifact_keys, old_values) |artifact_key, old_value| {
+                const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&name_scratch, alloc, artifact_key)) orelse unreachable;
                 const final_mutation = final_artifact_mutations.get(artifact_key).?;
                 if (old_value) |value| {
-                    try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, artifact_key, value, -1);
+                    try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, value, -1);
                 }
                 switch (final_mutation) {
                     .deleted => {},
                     .write => |write_idx| {
                         const write = store_writes.items[write_idx];
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, write.key, write.value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, write.value, 1);
                     },
                     .promotion => |promotion_idx| {
                         const promotion = promotions[promotion_idx];
@@ -393,7 +394,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             else => return err,
                         };
                         defer alloc.free(staged_value);
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, promotion.final_key, staged_value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, staged_value, 1);
                     },
                 }
             }
@@ -436,12 +437,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, 8);
             errdefer alloc.free(value);
             std.mem.writeInt(u64, value[0..8], count, .little);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{
-                .key = key,
-                .value = value,
-            });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
         }
 
         pub const appendGraphTransformDelete = @import("mutation_plan.zig").appendGraphTransformDelete;
@@ -458,16 +454,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64,
         ) !void {
             if (delta == 0) return;
-            var identity = (artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, artifact_key) catch |err| switch (err) {
-                error.InvalidInternalUserKey => return,
-                else => return err,
-            }) orelse return;
-            defer identity.deinit(alloc);
             const value = artifact_value orelse return;
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&scratch, alloc, artifact_key)) orelse return;
+            try applyDenseStreamDelta(alloc, store, catalog, mutations, name, value, delta);
+        }
+
+        fn applyDenseStreamDelta(
+            alloc: Allocator,
+            store: *docstore_mod.DocStore,
+            catalog: *const DenseArtifactCounterCatalog,
+            mutations: *std.AutoHashMapUnmanaged(usize, PendingDenseArtifactCounterMutation),
+            name: []const u8,
+            value: []const u8,
+            delta: i64,
+        ) !void {
             const dims = enrichment_artifact_codec.decodeDenseEmbeddingDims(value) catch return;
             if (dims == 0) return;
 
-            for (catalog.targetsFor(identity.embedding_name, dims)) |target_idx| {
+            for (catalog.targetsFor(name, dims)) |target_idx| {
                 const target = &catalog.targets.items[target_idx];
                 const gop = try mutations.getOrPut(alloc, target_idx);
                 if (!gop.found_existing) {
@@ -941,10 +947,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Only actual source effects may move a consumer's source frontier.
             // Legacy producers supply explicit keys written before this append;
             // promotions name their final (rather than scratch) identities.
-            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, write.key);
-            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
-            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, promotion.destination_key);
-            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, &scratch, write.key);
+            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
+            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, &scratch, promotion.destination_key);
+            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
             std.mem.sortUnstable([]u8, artifact_names.items, {}, struct {
                 fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
                     return std.mem.order(u8, lhs, rhs) == .lt;
@@ -973,11 +981,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn appendArtifactSourceName(alloc: Allocator, names: *std.ArrayListUnmanaged([]u8), key: []const u8) !void {
-            if (try internal_keys.artifactNameView(key)) |name| return appendUniqueOwnedKey(alloc, names, name);
-            var artifact = (try decodeArtifactRefIfKnownAlloc(alloc, key)) orelse return;
-            defer artifact.deinit(alloc);
-            try appendUniqueOwnedKey(alloc, names, artifact.name);
+        fn appendArtifactSourceName(
+            alloc: Allocator,
+            names: *std.ArrayListUnmanaged([]u8),
+            scratch: *std.ArrayListUnmanaged(u8),
+            key: []const u8,
+        ) !void {
+            const name = (try internal_keys.decodeArtifactNameScratch(scratch, alloc, key)) orelse return;
+            try appendUniqueOwnedKey(alloc, names, name);
         }
 
         fn appendSourceRevisionWrite(
