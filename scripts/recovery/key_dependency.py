@@ -33,6 +33,9 @@ BACKUP_FORMATS = frozenset(
 )
 BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
 
+# An offline scan of a repair shadow proves the envelope and frames only.
+# It must never satisfy retained inventory or committed WAL membership.
+DIRECTORY_PHYSICAL_ONLY = frozenset({"directory_index_wal_frames"})
 DIRECTORY_REPORTS = frozenset(
     {
         "directory_key",
@@ -458,6 +461,18 @@ class EnvelopeDependency:
         return new
 
     @classmethod
+    def index_probe(cls, row, *, owner, expected_format):
+        """Verify a physical index probe without upgrading it to recovery evidence."""
+        if row.get("format") != expected_format:
+            raise ValueError("unexpected index probe format")
+        if expected_format in DIRECTORY_PHYSICAL_ONLY:
+            if "committed_bytes" in row:
+                raise ValueError("physical WAL scan cannot claim committed bytes")
+        elif expected_format not in DIRECTORY_REPORTS:
+            raise ValueError("unknown directory index probe")
+        return cls.read(row, expected_format, owner=owner, required=True)
+
+    @classmethod
     def read(
         cls,
         row,
@@ -521,7 +536,7 @@ class EnvelopeDependency:
         elif fmt == "raft_snapshot":
             scope, member = snapshot_identity(row)
             role = "raft_snapshot"
-        elif fmt in DIRECTORY_REPORTS:
+        elif fmt in DIRECTORY_REPORTS or fmt in DIRECTORY_PHYSICAL_ONLY:
             scope, role = "antfly/directory-primary-key/v1", "directory"
             # The owner comes from the separate inventory at collection
             # and again at v3+ fleet reconciliation.
@@ -643,6 +658,77 @@ class KeyDependency:
             if self.scope == TENANT_SNAPSHOT or self.scope in BACKUP_FORMATS
             else frozenset()
         )
+
+
+PARTIAL_CIPHER_FORMATS = (
+    NATIVE_PRIMARY_AFE_FORMAT,
+    *RAFT_DIRECTORY_FORMATS,
+    "raft_snapshot",
+    "directory_key",
+)
+
+
+@dataclass(frozen=True)
+class RetainedDependencies:
+    components: tuple[KeyDependency, ...]
+    # None means the audit selected keys only. Partial evidence can establish
+    # presence of a retiring cipher but cannot clear an unobserved one.
+    cipher_scope_complete: bool | None
+    # Aggregate directory counts span three owners and cannot be attributed
+    # to any single wrapping key.
+    directory_ciphers: frozenset[str] = frozenset()
+
+    @property
+    def keys(self):
+        return {component.key_reference for component in self.components}
+
+    @property
+    def ciphers(self):
+        return {
+            cipher for component in self.components for cipher in component.ciphers
+        } | self.directory_ciphers
+
+    def local_verdict(self, fmt, targets, retiring_ciphers):
+        """Recompute the scope verdict independently of wider fleet targets."""
+        matches = sorted(self.ciphers.intersection(retiring_ciphers))
+        required, unresolved = targets.match_all(self.components)
+        if unresolved:
+            status = "unverified"
+        elif required:
+            status = "requires_key"
+        elif matches:
+            status = "uses_retiring_archive_cipher"
+        elif retiring_ciphers and self.cipher_scope_complete is not True:
+            status = "unverified"
+        else:
+            status = "verified_other_key" if targets.keys else "verified"
+        result = {"status": status}
+        if retiring_ciphers:
+            result["matched_archive_ciphers"] = matches
+            if fmt in PARTIAL_CIPHER_FORMATS:
+                result["cipher_scope_complete"] = self.cipher_scope_complete
+        if status == "unverified":
+            result["reason"] = (
+                "unresolved_key_reference"
+                if unresolved
+                else "archive_cipher_unverified"
+            )
+        return result
+
+
+def archive_ciphers(protection, *, require_envelope=True, require_payload=True):
+    """Project only authenticated suites. Older key-only reports can omit them."""
+    suites = {}
+    for field, required in (
+        ("cipher", require_payload),
+        ("envelope_cipher", require_envelope),
+    ):
+        if field in protection or required:
+            value = protection.get(field)
+            if value not in ARCHIVE_CIPHERS:
+                return None
+            suites[field] = value
+    return suites
 
 
 def cohort_descriptors(copy, *, required=False):

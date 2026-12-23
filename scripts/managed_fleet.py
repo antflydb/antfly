@@ -27,11 +27,8 @@ from pathlib import Path
 from managed_lifecycle import read_json, read_secret
 from recovery import lifecycle, managed
 from recovery.evidence import canonical_json_sha256
-from verify_retained_backup_keys import (
-    current_generations,
-    managed_inputs,
-    recovery_generation,
-)
+from recovery.generations import current_generations, recovery_generation
+from verify_retained_backup_keys import managed_inputs
 
 
 @dataclass

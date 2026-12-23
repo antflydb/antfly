@@ -19,7 +19,11 @@ import hashlib
 import json
 import subprocess
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
+from pathlib import Path
+
+from .generations import current_generations, recovery_generation, root_generation
+from .key_dependency import EnvelopeDependency
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,10 @@ def _verify_index_file(binary, primary, owner, ring, name, command, path, *args)
             timeout=10,
         )
     )
+    expected = "directory_" + command.replace("-", "_")
+    if command == "index-wal" and "--frames-only" in args:
+        expected += "_frames"
+    EnvelopeDependency.index_probe(report, owner=owner, expected_format=expected)
     assert report["size_bytes"] == path.stat().st_size
     assert report["index_name"] == name
     assert report["sha256"] == file_sha256(path).hex()
@@ -103,7 +111,30 @@ def _verify_index_file(binary, primary, owner, ring, name, command, path, *args)
     return report
 
 
+def _stable_index_scan(scan):
+    """Bind the whole stopped replica, CLI and keyring to one offline audit."""
+
+    @wraps(scan)
+    def checked(binary, primary, owner, ring, *args, **kwargs):
+        sources = [
+            recovery_generation(Path(binary)),
+            recovery_generation(Path(ring)),
+            (primary, root_generation(primary, (1 << 63) - 1)),
+        ]
+        result = scan(binary, primary, owner, ring, *args, **kwargs)
+        if not current_generations(sources):
+            raise ValueError("index recovery inputs changed during verification")
+        return result
+
+    return checked
+
+
+@_stable_index_scan
 def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
+    _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir)
+
+
+def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     stores = [
         path / subdir
@@ -152,6 +183,7 @@ def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
     assert verified, stores
 
 
+@_stable_index_scan
 def verify_dense_postings(binary, primary, owner, ring, name):
     # Publication can move the active generation outside indexes/<name>.
     # This fixture has exactly one dense index. Audit retained generations too.
@@ -185,6 +217,7 @@ def verify_dense_postings(binary, primary, owner, ring, name):
                 name,
             )
             assert report["format"] == "directory_index_wal"
+            assert report["generation"] == extent["generation"]
             assert report["committed_bytes"] == extent["committed_bytes"]
             assert report["aes256_gcm_records"] > 0
             authenticated_wals.add(path)
@@ -235,9 +268,10 @@ def verify_dense_postings(binary, primary, owner, ring, name):
         assert report["aes256_gcm_records"] > 0, path
 
 
+@_stable_index_scan
 def verify_graph_files(binary, primary, owner, ring, name="links"):
     for direction in ("forward", "reverse"):
-        verify_index_lsm(
+        _verify_index_lsm(
             binary, primary, owner, ring, name, f"graph_{direction}", direction
         )
 
@@ -247,6 +281,7 @@ def text_segments(primary, name="full_text_index_v0"):
     return sorted(primary.rglob(f"indexes/{name}/segments/*.seg"))
 
 
+@_stable_index_scan
 def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"):
     segments = text_segments(primary, name)
     assert segments, primary

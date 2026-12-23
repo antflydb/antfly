@@ -33,12 +33,8 @@ from recovery.retirement_targets import (
     provider_dependencies,
 )
 from verify_gcs_retirement import gcs_access_token
-from verify_retained_backup_keys import (
-    audit_timestamp,
-    current_generations,
-    recovery_generation,
-    unique_fields,
-)
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 
 NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 RESOURCE = re.compile(

@@ -25,14 +25,13 @@ import sys
 from pathlib import Path
 
 from recovery.native import generation_digest
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import unique_fields
 from verify_retained_backup_keys import (
     MAX_REPOSITORY_MANIFEST_BYTES,
-    current_generations,
     inventory,
     load_recovery_profiles,
     native_objects,
-    recovery_generation,
-    unique_fields,
     verify_native_repository,
 )
 

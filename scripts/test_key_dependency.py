@@ -29,14 +29,34 @@ import verify_retained_backup_keys as local
 from recovery import drills
 from recovery.evidence import RecoveryReceiptIndex
 from recovery.key_dependency import (
+    DIRECTORY_PHYSICAL_ONLY,
     DIRECTORY_REPORTS,
     RETAINED_FORMATS,
     EnvelopeDependency,
     KeyDependency,
+    RetainedDependencies,
     require_descriptors,
 )
 
 STREAM = "ab" * 16
+
+
+def test_key_only_audit_cannot_clear_cipher_retirement():
+    from recovery.retirement_targets import RetirementTargets
+
+    keys = RetirementTargets(["old"])
+    dependencies = RetainedDependencies((KeyDependency("afe", None, "new"),), None)
+    assert dependencies.local_verdict("afe", keys, [])["status"] == "verified_other_key"
+    verdict = dependencies.local_verdict("afe", keys, ["aes256-gcm"])
+    assert verdict["status"] == "unverified"
+    assert verdict["reason"] == "archive_cipher_unverified"
+    # Positive dependency evidence always blocks retirement.
+    assert (
+        dependencies.local_verdict("afe", RetirementTargets(["new"]), ["aes256-gcm"])[
+            "status"
+        ]
+        == "requires_key"
+    )
 
 
 @pytest.mark.parametrize("scope", sorted(RETAINED_FORMATS))
@@ -356,6 +376,76 @@ def test_descriptor_owner_and_scope_are_bound_even_without_cipher_retirement():
     assert EnvelopeDependency.read(row, "lake_cache_key").recovery == "disposable"
 
 
+@pytest.mark.parametrize(
+    "change", ["binary", "keyring", "segment", "late_wal", "control"]
+)
+def test_index_probe_rechecks_full_generation(tmp_path, monkeypatch, change):
+    from recovery import encrypted_indexes as indexes
+
+    primary = tmp_path / "primary"
+    posting = primary / "posting-segments"
+    posting.mkdir(parents=True)
+    files = {
+        "binary": tmp_path / "antfly",
+        "keyring": tmp_path / "ring",
+        "control": posting / "CURRENT",
+        "segment": posting / "segment-1.afps",
+    }
+    for path in files.values():
+        path.write_bytes(b"original")
+
+    def probe(*args):
+        if args[5] == "index-control":
+            return dict(
+                control_cipher="aes256-gcm",
+                segments=[dict(generation=1, admission_checksum=17)],
+                sealed_extents=[],
+                active_extent=dict(generation=2, committed_bytes=0),
+            )
+        if change == "late_wal":
+            (posting / "wal-2.afpw").touch()
+        else:
+            target = files[change]
+            other = tmp_path / "replacement"
+            other.write_bytes(target.read_bytes())
+            other.replace(target)
+        return dict(index_cipher="aes256-gcm", artifact_id=1, admission_checksum=17)
+
+    monkeypatch.setattr(indexes, "_verify_index_file", probe)
+    with pytest.raises(ValueError, match="index recovery inputs changed"):
+        indexes.verify_dense_postings(
+            files["binary"], primary, "owner", files["keyring"], "dense"
+        )
+
+
+def test_index_frame_probe_verifies_owner_without_proving_recovery():
+    fmt = "directory_index_wal_frames"
+    row = dict(
+        format=fmt,
+        wrapping_key_id="historical-9",
+        envelope_cipher="aes256-gcm",
+        key_dependency=envelope(
+            scope="antfly/directory-primary-key/v1",
+            member="node",
+            role="directory",
+            recovery="cold_reopen_and_read",
+        ),
+    )
+    probe = EnvelopeDependency.index_probe
+    assert probe(row, owner="node", expected_format=fmt).member == "node"
+    with pytest.raises(ValueError, match="unregistered"):
+        require_descriptors(row)
+    with pytest.raises(ValueError):
+        probe(row, owner="peer", expected_format=fmt)
+    with pytest.raises(ValueError, match="unexpected"):
+        probe(row, owner="node", expected_format="directory_index_wal")
+    with pytest.raises(ValueError, match="committed"):
+        probe(dict(row, committed_bytes=128), owner="node", expected_format=fmt)
+    del row["key_dependency"]
+    with pytest.raises(ValueError, match="missing"):
+        probe(row, owner="node", expected_format=fmt)
+
+
 def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
     root = Path(__file__).resolve().parents[1] / "zig/pkg"
     embedded = root / "antfly-embedded/src"
@@ -385,7 +475,8 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
     for name, body in projections:
         assert f".writeReport(writer, .{roles[name]}," in body
         assert "wrapping_key_id:" not in body
-    assert formats == DIRECTORY_REPORTS
+    assert formats == DIRECTORY_REPORTS | DIRECTORY_PHYSICAL_ONLY
+    assert DIRECTORY_PHYSICAL_ONLY.isdisjoint(RETAINED_FORMATS)
     assert "result.reportJson(" in (root / "antfly/src/cmd/cli/backup.zig").read_text()
     assert (
         ".root_envelope,"

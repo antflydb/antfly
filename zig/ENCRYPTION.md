@@ -13384,7 +13384,12 @@ For these files the [physical frame check](../docs/reference/backup-preflight.md
 authenticates the generation, offsets and contents through EOF. It does
 not establish which frames committed. The CLI returns
 `directory_index_wal_frames` without a committed length for this check.
-Retirement still requires the authenticated commit boundary.
+The audit checks the wrapping key descriptor against the physical owner
+even for a frame scan. Retirement still requires the authenticated commit
+boundary. The [shared generation checks](../scripts/recovery/generations.py)
+cover the stopped primary tree, verifier binary and keyring through each
+scan. Changes to the tree, including a new repair WAL or a replacement
+control with identical bytes, invalidate the scan.
 
 These are offline wrapping-key rotations for one replicated data group.
 The transfer key stays in place. The Raft drill checks any snapshot

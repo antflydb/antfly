@@ -21,7 +21,7 @@ import re
 from bisect import bisect_right
 
 from verify_gcs_native_copies import copy_summary, layout
-from verify_retained_backup_keys import recovery_generation
+from recovery.generations import recovery_generation
 
 from .evidence import timestamp, unique_fields
 from .key_dependency import BACKUP_FORMATS, require_descriptors

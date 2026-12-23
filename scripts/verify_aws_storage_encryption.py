@@ -42,7 +42,11 @@ from recovery.ebs import (
     ebs_retirement_inventory,
     retirement_report as ebs_retirement_report,
 )
-from recovery.key_dependency import descriptor_fields
+from recovery.key_dependency import (
+    ARCHIVE_CIPHERS,
+    archive_ciphers as authenticated_suites,
+    descriptor_fields,
+)
 from recovery.retirement_targets import (
     KMS_KEY_ARN,
     RetirementTargets,
@@ -50,17 +54,13 @@ from recovery.retirement_targets import (
     provider_dependencies,
 )
 from recovery.snapshots import VAULTS
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 from verify_retained_backup_keys import (
-    ARCHIVE_CIPHERS,
-    audit_timestamp,
-    current_generations,
     load_recovery_profiles,
     managed_dependencies,
-    recovery_generation,
     s3_dependencies,
-    unique_fields,
 )
-from verify_retained_backup_keys import archive_ciphers as authenticated_suites
 
 HYBRID_GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},

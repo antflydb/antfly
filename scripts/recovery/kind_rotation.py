@@ -24,7 +24,7 @@ from typing import Callable
 
 from recovery.kind import delete_resource, rotation_inventory
 from recovery.rolling import digest
-from verify_retained_backup_keys import unique_fields
+from recovery.evidence import unique_fields
 
 # Do not put raw CLI output or keyring data into Kubernetes evidence.
 _FIELDS = (

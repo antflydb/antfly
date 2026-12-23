@@ -23,15 +23,13 @@ import math
 import subprocess
 from pathlib import Path
 
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 from verify_retained_backup_keys import (
     ARTIFACT_ROOTS,
-    audit_timestamp,
     authenticate_artifact_root,
-    current_generations,
     file_generation,
     inventory,
-    recovery_generation,
-    unique_fields,
 )
 
 

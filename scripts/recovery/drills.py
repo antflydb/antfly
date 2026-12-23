@@ -23,12 +23,10 @@ import subprocess
 import time
 from pathlib import Path
 
+from recovery.generations import current_generations, recovery_generation
 from verify_retained_backup_keys import (
-    archive_ciphers,
-    current_generations,
     managed_dependencies,
     managed_inputs,
-    recovery_generation,
 )
 
 from recovery.evidence import canonical_json_sha256 as document_digest
@@ -39,6 +37,7 @@ from recovery.archives import (
     valid_lite_recovery,
 )
 from recovery.key_dependency import (
+    archive_ciphers,
     EnvelopeDependency,
     descriptor_fields,
 )

@@ -24,7 +24,17 @@ from pathlib import Path
 from recovery import lifecycle
 from recovery.archives import managed_table_inventory
 from recovery.evidence import unique_fields
-from recovery.key_dependency import KeyDependency, managed_descriptors, MANAGED_CIPHERS
+from recovery.generations import (
+    current_generations,
+    recovery_generation,
+    root_generation,
+)
+from recovery.key_dependency import (
+    KeyDependency,
+    RetainedDependencies,
+    managed_descriptors,
+    MANAGED_CIPHERS,
+)
 from recovery.tenant_backups import identifier
 
 FORMAT = "managed_directory"
@@ -70,8 +80,6 @@ def validate_pins(pins, base, seen):
 
 
 def _generation(directory, visit_file=None):
-    from verify_retained_backup_keys import root_generation
-
     return root_generation(
         directory, (1 << 63) - 1, independent=True, visit_file=visit_file
     )
@@ -198,6 +206,8 @@ def inspect(
         raise ValueError("mixed table inventory requires encrypted directory mount")
     _generation(directory)
     store = store_identity(directory, (mount or {}).get("directory_owner"))
+    reclaimed = tuple(reclaimed)
+    sources = [recovery_generation(path) for pair in reclaimed for path in pair]
     approved = _completed_reclaims(reclaimed, secret, store)
     with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -233,6 +243,8 @@ def inspect(
         ordinary_tables=ordinary,
     )
     list(_components(directory, receipt))
+    if not current_generations(sources):
+        raise ValueError("managed reclaim evidence changed during inspection")
     return receipt
 
 
@@ -322,11 +334,6 @@ def _verified_generation(directory, envelopes):
 
 
 def reconcile(pins, sources, fleet, inventory_dir, report):
-    from verify_retained_backup_keys import (
-        recovery_generation,
-        RetainedDependencies,
-    )
-
     envelopes = {}
     for row in report["copies"]:
         if row["ref"] not in fleet.directory_paths:

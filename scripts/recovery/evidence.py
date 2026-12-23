@@ -29,6 +29,10 @@ class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
 
 
+def audit_timestamp():
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def canonical_json_sha256(value):
     """Hash the existing sorted ASCII JSON representation incrementally.
 

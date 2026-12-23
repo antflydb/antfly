@@ -33,12 +33,8 @@ from recovery.retirement_targets import (
     RetirementTargets,
     kms_dependency as kms_dependency,
 )
-from verify_retained_backup_keys import (
-    audit_timestamp,
-    current_generations,
-    recovery_generation,
-    unique_fields,
-)
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 
 SCOPE = ("project_number", "bucket", "prefix")
 COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"

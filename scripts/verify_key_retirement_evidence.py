@@ -77,6 +77,7 @@ from recovery.evidence import (
     key_reference_index,
     string_set,
     timestamp,
+    unique_fields,
     voter_key_index,
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
@@ -106,6 +107,16 @@ from recovery.rolling import (
     voter_rows,
 )
 from recovery.key_dependency import (
+    ARCHIVE_CIPHERS,
+    BACKUP_FORMATS,
+    BACKUP_RECOVERY_CHECKS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_DIRECTORY_FORMATS,
+    evidence_rows,
+    physical_wrapper_locations as physical_wrapper_locations,
+    valid_transfer_scope,
+    RetainedDependencies,
     EnvelopeDependency,
     descriptor_fields,
     require_descriptors,
@@ -138,28 +149,24 @@ from verify_gcs_retirement import (
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
 )
+from recovery.generations import (
+    current_generations,
+    root_generation,
+    recovery_generation,
+)
 from verify_retained_backup_keys import (
-    RetainedDependencies,
-    ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     ROOT_EVIDENCE,
-    BACKUP_FORMATS,
-    BACKUP_RECOVERY_CHECKS,
-    NATIVE_PRIMARY_AFE_FORMAT,
-    ORDINARY_STATE_FORMAT,
     RAFT_ARTIFACT_FIELDS,
-    RAFT_DIRECTORY_FORMATS,
     RAFT_WRAPPER_ROLES as RAFT_WRAPPER_ROLES,
     RETIREMENT_CIPHERS,
-    current_generations,
     destruction_receipt_digest,
     directory_artifact_identity,
     directory_bindings,
     local_copy_bindings,
     EMPTY_SHA256,
     history_bindings,
-    evidence_rows,
     index_control_members,
     inventory as local_inventory,
     load_destruction_records,
@@ -168,15 +175,10 @@ from verify_retained_backup_keys import (
     match_history_pin,
     match_raft_snapshot,
     native_primary_owner_groups,
-    physical_wrapper_locations as physical_wrapper_locations,
     raft_snapshot_members,
     reconcile_index_control_members,
-    root_generation,
-    recovery_generation,
     s3_dependencies,
-    unique_fields,
     validate_root_evidence,
-    valid_transfer_scope,
 )
 
 LOCAL = "retained-backup-keys"

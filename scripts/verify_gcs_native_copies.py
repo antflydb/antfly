@@ -36,12 +36,8 @@ from verify_gcs_retirement import (
     gcs_response,
     pages,
 )
-from verify_retained_backup_keys import (
-    audit_timestamp,
-    current_generations,
-    recovery_generation,
-    unique_fields,
-)
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 
 OBJECT_FIELDS = (
     "bucket,name,generation,metageneration,size,kmsKeyName,customerEncryption"

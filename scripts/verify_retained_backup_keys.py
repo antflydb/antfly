@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,9 +39,25 @@ from recovery.archives import (
     validate_archive_metadata,
 )
 from recovery.evidence import canonical_json_sha256 as recovery_json_sha256
-from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
+from recovery.evidence import (
+    audit_timestamp,
+    enrollment_envelopes,
+    file_generation,
+    unique_fields,
+)
+from recovery.generations import (
+    MAX_ROOT_FILES as MAX_ROOT_FILES,
+    RootGeneration as RootGeneration,
+    current_generations,
+    path_absent,
+    recovery_generation,
+    root_generation,
+)
 from recovery.retirement_targets import RetirementTargets
 from recovery.key_dependency import (
+    PARTIAL_CIPHER_FORMATS,
+    RetainedDependencies,
+    archive_ciphers,
     MANAGED_CIPHERS,
     PRIMARY_CIPHERS,
     managed_suites,
@@ -155,12 +170,6 @@ ROOT_EVIDENCE = (
     "file_count",
     "logical_bytes",
     "physical_bytes",
-)
-PARTIAL_CIPHER_FORMATS = (
-    NATIVE_PRIMARY_AFE_FORMAT,
-    *RAFT_DIRECTORY_FORMATS,
-    "raft_snapshot",
-    "directory_key",
 )
 
 
@@ -608,175 +617,13 @@ def append_limits(command, args):
         command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
 
 
-def path_absent(path):
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return True
-    return False
-
-
-MAX_ROOT_FILES = 2 * 1024 * 1024
 DEFAULT_ROOT_BYTES = 64 * 1024**3
-
-
-@dataclass(frozen=True)
-class RootGeneration:
-    files: int
-    size: int
-    digest: bytes
-    independent: bool
-
-    def matches(self, path):
-        try:
-            current = root_generation(
-                path, self.size, self.files, independent=self.independent
-            )
-            return current == self
-        except (OSError, ValueError):
-            return False
-
-
-def root_generation(
-    root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=False, visit_file=None
-):
-    """Local change detector only. The native reader authenticates the bytes."""
-    path = os.fsencode(root)
-    info = os.lstat(path)
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("expected artifact directory")
-
-    # Directory iteration order is filesystem-dependent. Sort fixed-size
-    # child hashes per directory, releasing each subtree before its sibling.
-    # Use a stack so deeply nested object names need no Python recursion.
-    files = size = 0
-    stack = []
-    try:
-        stack.append((path, info, os.scandir(path), []))
-        while stack:
-            path, before, entries, children = stack[-1]
-            entry = next(entries, None)
-            if entry is None:
-                entries.close()
-                after = os.lstat(path)
-                if not stat.S_ISDIR(after.st_mode) or file_generation(
-                    before
-                ) != file_generation(after):
-                    raise ValueError("artifact directory changed")
-                digest = hashlib.sha256(b"dir\0" + os.path.basename(path) + b"\0")
-                digest.update(repr(file_generation(before)).encode("ascii"))
-                children.sort()
-                for child in children:
-                    digest.update(child)
-                stack.pop()
-                if not stack:
-                    return RootGeneration(files, size, digest.digest(), independent)
-                stack[-1][3].append(digest.digest())
-                continue
-            info = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                stack.append((entry.path, info, os.scandir(entry.path), []))
-            elif stat.S_ISREG(info.st_mode):
-                # A restore must own its files. Retention audits still need
-                # to count shared files as dependencies of each source.
-                if independent and info.st_nlink != 1:
-                    raise ValueError("shared file in restored root")
-                files += 1
-                size += info.st_size
-                if files > file_limit or size > byte_limit:
-                    raise ValueError("artifact root exceeds scan limits")
-                if visit_file is not None:
-                    visit_file(entry.path, info)
-                leaf = hashlib.sha256(b"file\0" + entry.name + b"\0")
-                leaf.update(repr(file_generation(info)).encode("ascii"))
-                children.append(leaf.digest())
-            else:
-                raise ValueError("unexpected artifact root member")
-    finally:
-        for _, _, entries, _ in stack:
-            entries.close()
-
-
-def current_generations(sources):
-    for path, observed in sources:
-        if isinstance(observed, RootGeneration):
-            if not observed.matches(path):
-                return False
-        elif observed is None:
-            if not path_absent(path):
-                return False
-        elif file_generation(path.stat()) != observed:
-            return False
-    return True
 
 
 RAFT_WRAPPER_ROLES = {
     MANAGED_PRIMARY_FORMAT: ("primary_file", "primary_field"),
     **RAFT_COHORT_COMPONENTS,
 }
-
-
-@dataclass(frozen=True)
-class RetainedDependencies:
-    components: tuple[KeyDependency, ...]
-    # None means the audit selected keys only. Partial evidence can establish
-    # presence of a retiring cipher but cannot clear an unobserved one.
-    cipher_scope_complete: bool | None
-    # Aggregate directory counts span three owners and cannot be attributed
-    # to any single wrapping key.
-    directory_ciphers: frozenset[str] = frozenset()
-
-    @property
-    def keys(self):
-        return {component.key_reference for component in self.components}
-
-    @property
-    def ciphers(self):
-        return {
-            cipher for component in self.components for cipher in component.ciphers
-        } | self.directory_ciphers
-
-    def local_verdict(self, fmt, targets, retiring_ciphers):
-        """Recompute the scope verdict independently of wider fleet targets."""
-        matches = sorted(self.ciphers.intersection(retiring_ciphers))
-        required, unresolved = targets.match_all(self.components)
-        if unresolved:
-            status = "unverified"
-        elif required:
-            status = "requires_key"
-        elif matches:
-            status = "uses_retiring_archive_cipher"
-        elif retiring_ciphers and self.cipher_scope_complete is False:
-            status = "unverified"
-        else:
-            status = "verified_other_key" if targets.keys else "verified"
-        result = {"status": status}
-        if retiring_ciphers:
-            result["matched_archive_ciphers"] = matches
-            if fmt in PARTIAL_CIPHER_FORMATS:
-                result["cipher_scope_complete"] = self.cipher_scope_complete
-        if status == "unverified":
-            result["reason"] = (
-                "unresolved_key_reference"
-                if unresolved
-                else "archive_cipher_unverified"
-            )
-        return result
-
-
-def archive_ciphers(protection, *, require_envelope=True, require_payload=True):
-    """Project only authenticated suites. Older key-only reports can omit them."""
-    suites = {}
-    for field, required in (
-        ("cipher", require_payload),
-        ("envelope_cipher", require_envelope),
-    ):
-        if field in protection or required:
-            value = protection.get(field)
-            if value not in ARCHIVE_CIPHERS:
-                return None
-            suites[field] = value
-    return suites
 
 
 def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
@@ -1507,17 +1354,6 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
             check_managed_recovery_rows(db, probes)
             return {"tables": dependencies, "verified_probe_count": len(probes)}
         return dependencies
-
-
-def audit_timestamp():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def recovery_generation(path):
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("expected a regular recovery configuration file")
-    return path, file_generation(info)
 
 
 def load_destruction_records(path):

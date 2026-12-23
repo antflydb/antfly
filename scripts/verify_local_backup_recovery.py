@@ -45,13 +45,11 @@ from recovery.evidence import timestamp
 from recovery.key_dependency import BACKUP_FORMATS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.native import read_observations, verify_native
 from recovery.native_primary import verify_primary_restore
+from recovery.generations import current_generations, recovery_generation
+from recovery.evidence import audit_timestamp, unique_fields
 from verify_retained_backup_keys import (
-    audit_timestamp,
-    current_generations,
     inventory,
     native_primary_owner_groups,
-    recovery_generation,
-    unique_fields,
 )
 
 

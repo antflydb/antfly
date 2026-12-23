@@ -21,10 +21,9 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-from verify_retained_backup_keys import recovery_generation, unique_fields
-
 from .drills import document_digest
-from .evidence import string_set, timestamp
+from .evidence import string_set, timestamp, unique_fields
+from .generations import recovery_generation
 from .key_dependency import valid_source_pin
 
 

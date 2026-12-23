@@ -26,10 +26,13 @@ import time
 from pathlib import Path
 
 from recovery.archives import PLAIN_AFE_PAYLOADS, valid_lite_recovery
-from recovery.evidence import string_set, timestamp
-from recovery.key_dependency import EnvelopeDependency, valid_source_pin
+from recovery.evidence import audit_timestamp, string_set, timestamp, unique_fields
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    archive_ciphers,
+    valid_source_pin,
+)
 from recovery.kind_receipts import data_groups, verify_receipts
-from verify_retained_backup_keys import archive_ciphers, audit_timestamp, unique_fields
 
 
 # Local synthetic fixtures only. Each sealed copy has a 12-byte nonce and 16-byte tag.

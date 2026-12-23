@@ -23,6 +23,7 @@ import stat
 
 from recovery import lifecycle, managed
 from recovery.evidence import unique_fields
+from recovery.generations import current_generations, recovery_generation
 
 
 def read_json(path):
@@ -93,6 +94,7 @@ def run(argv=None):
             directory_keyring=args.directory_keyring,
         )
     if args.command == "advance":
+        plan_source = recovery_generation(args.plan)
         plan = read_json(args.plan)
         flags = dict(
             cancel=args.cancel,
@@ -103,27 +105,37 @@ def run(argv=None):
             None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
         )
         if args.dry_run:
+            if not current_generations([plan_source]):
+                raise ValueError("managed plan changed during preview")
             return preview
     if not (directory / "embedded").is_dir():
         raise ValueError("expected existing embedded directory")
-    from verify_retained_backup_keys import (
-        managed_inputs,
-        current_generations,
-        recovery_generation,
-    )
+    from verify_retained_backup_keys import managed_inputs
 
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
     )
     if mount:
         observed.append(recovery_generation(args.directory_keyring))
+    if args.command == "advance":
+        observed.append(plan_source)
     secret = read_secret(operator)
 
-    def checked(result):
+    def check():
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
+        if (
+            args.command == "advance"
+            and managed.store_identity(directory, args.directory_owner)
+            != flags["store"]
+        ):
+            raise ValueError("managed store changed during operation")
+
+    def checked(result):
+        check()
         return result
 
+    check()
     if args.command == "inspect":
         return checked(
             managed.inspect(
@@ -141,11 +153,16 @@ def run(argv=None):
         raise ValueError("keep lifecycle checkpoints outside the store")
     with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        return checked(
-            lifecycle.advance(
-                db, plan, args.checkpoint, operator_secret=secret, **flags
-            )
+        check()
+        result = lifecycle.advance(
+            db,
+            plan,
+            args.checkpoint,
+            operator_secret=secret,
+            before_reclaim=check,
+            **flags,
         )
+    return checked(result)
 
 
 if __name__ == "__main__":

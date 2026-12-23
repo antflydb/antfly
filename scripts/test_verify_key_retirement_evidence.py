@@ -11607,7 +11607,7 @@ def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
 @pytest.mark.parametrize("mixed", [False, True])
-def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed):
+def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypatch):
     import secrets
     import managed_lifecycle
 
@@ -11799,6 +11799,21 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed):
     verified = checkpoint.read_bytes()
     with pytest.raises(ValueError, match="missing completed retirement"):
         publish(*proof)
+    lifecycle = managed_lifecycle.lifecycle
+    save = lifecycle._save
+
+    def change_plan(*args):
+        result = save(*args)
+        if result["phase"] == "reclaiming":
+            retire.write_bytes(retire.read_bytes() + b" ")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(lifecycle, "_save", change_plan)
+        with pytest.raises(ValueError, match="managed authority changed"):
+            managed_lifecycle.run([*step, "--reclaim"])
+    # The approved predecessor must still be readable after an interrupted intent.
+    assert publish()["tables"]["reports"]["retired"][0]["envelope_sha256"] == digest
     completed = managed_lifecycle.run([*step, "--reclaim"])
     assert completed["phase"] == "complete"
     assert check()["status"] == evidence.UNVERIFIED
@@ -11811,6 +11826,20 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed):
     checkpoint.write_bytes(saved)
     with pytest.raises(ValueError, match="duplicate reclaim"):
         publish(*proof, *proof)
+    collect = managed_lifecycle.managed._collect
+
+    def replace_receipt(*args):
+        result = collect(*args)
+        replacement = tmp_path / "replaced"
+        replacement.write_bytes(saved)
+        replacement.chmod(0o600)
+        replacement.replace(checkpoint)
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(managed_lifecycle.managed, "_collect", replace_receipt)
+        with pytest.raises(ValueError, match="reclaim evidence changed"):
+            publish(*proof)
     restored = publish(*proof)
     assert (
         restored["tables"]["reports"]["retired"][0]["reclaim_plan_sha256"]
