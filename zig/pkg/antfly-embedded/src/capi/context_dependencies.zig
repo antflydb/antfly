@@ -314,10 +314,10 @@ fn executeCypher(alloc: std.mem.Allocator, root: *h.Handle, db: *db_mod.DB, name
     }
     const body = try std.json.Stringify.valueAlloc(a, .{ .query = statement.string, .parameters = spec.object.get("parameters") orelse std.json.Value{ .object = .empty } }, .{});
     var out: h.capi.Buffer = .{};
+    defer api.antfly_buffer_free(&out);
     var diagnostic: cypher.compiler.Diagnostic = .{};
     var scope: @import("cypher_write.zig").Scope = .{};
     try @import("cypher.zig").execute(root, graph.string, body, &out, &diagnostic, &scope);
-    defer @import("db.zig").antfly_buffer_free(&out);
     const result: []const u8 = if (out.ptr) |ptr| ptr[0..out.len] else "";
     const keys = try ctx.cypherResultKeysAlloc(a, result, name, k);
     var rows = std.ArrayListUnmanaged(resolution.Row).empty;
@@ -361,8 +361,9 @@ fn executeSql(alloc: std.mem.Allocator, root: *h.Handle, db: *db_mod.DB, request
     const parameters = spec.object.get("parameters") orelse std.json.Value{ .array = .init(a) };
     const body = try std.json.Stringify.valueAlloc(a, .{ .statement = statement.string, .parameters = parameters, .limit = max_sql_result_rows }, .{});
     var out: h.capi.Buffer = .{};
-    try @import("db.zig").executeEmbeddedSql(root, "default", body, &out);
-    defer @import("db.zig").antfly_buffer_free(&out);
+    // Execution may return an owned SQL diagnostic on error.
+    defer api.antfly_buffer_free(&out);
+    try api.executeEmbeddedSql(root, "default", body, &out);
     const result: []const u8 = if (out.ptr) |ptr| ptr[0..out.len] else "";
     const keys = try ctx.sqlResultKeysAlloc(a, result, k);
     var rows = std.ArrayListUnmanaged(resolution.Row).empty;
@@ -1264,6 +1265,12 @@ test "capi Lite cross-table context sources restore the default table before its
         }
     }
     try std.testing.expectError(error.InvalidContextSourcesConfig, reader.request_fn.?(reader.ptr, a, dependent, "{\"sql\":{}}", 1));
+    // An embedded SQL execution error can return an owned diagnostic.
+    // The source must release it and both pins before DROP can proceed.
+    const bad_text =
+        \\{"sql":{"statement":"SELECT $1::text AS _id","parameters":["a\u0000b"]}}
+    ;
+    try std.testing.expectError(error.SqlUntranslatableCharacter, reader.request_fn.?(reader.ptr, a, dependent, bad_text, 1));
     const readers = &root.embedded_tables.get("teams").?.context_host.readers;
     try std.testing.expect(readers.tryLock(h.handleLockIo()));
     readers.unlock(h.handleLockIo());
