@@ -7681,13 +7681,15 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
     var fixture: Fixture = .{};
     const server = try a.create(http.ApiHttpServer);
     defer a.destroy(server);
-    server.alloc = a;
-    server.source = .{
+    // Snapshot import consults configured history capabilities before the
+    // replication factory is attached. Start with a real, empty server.
+    server.* = http.ApiHttpServer.init(a, .{}, .{
         .ptr = &fixture,
         .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalogCall },
         .changefeeds = .{ .ptr = &fixture, .read_fn = Fixture.readSlot, .mutate_fn = Fixture.mutateSlot, .authority_fn = Fixture.slotAuthority },
         .pg_publications = .{ .ptr = &fixture, .read = Fixture.read, .mutate = Fixture.mutate },
-    };
+    }, null, null);
+    defer server.deinit();
     const cancelled: std.atomic.Value(bool) = .init(false);
     var authority: Authority = .{ .credential = credential, .identity = &identity, .request = .{
         .statement = "",
@@ -7826,6 +7828,7 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
             .bootstrap = .{ .ptr = &fixture, .identify = Fixture.identify, .create = Fixture.createSlot },
         };
         server.cfg = .{ .pgwire_replication = factory.factory() };
+        defer server.cfg = .{};
         var adapter: Adapter = .{ .server = server };
         const backend = adapter.backend();
         const session = try backend.vtable.open_replication_session.?(backend.context, a, .{ .context = credential, .release = Credential.release }, authority.request);

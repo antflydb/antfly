@@ -28334,19 +28334,38 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     try config.transcribers.registerConfig("same", .{ .provider = .antfly, .model = "whisper-backend", .language_code = "fr", .timestamps = true });
     try config.registry.registerGeneratorConfig("same", .{ .provider = .antfly, .model = "gemma-backend", .url = "" });
     try config.transcribers.registerConfig("hosted", .{ .provider = .openai, .model = "whisper-1", .language_code = "fr", .timestamps = true, .max_total_tokens = 100 });
-    const Case = struct { selector: []const u8, backend: []const u8, connection: []const u8, language: bool = false };
+    // The hosted recognizer supports timestamps, but cannot diarize.
+    // Reject that combination during planning, before the job is queued.
+    {
+        var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
+        defer request.deinit();
+        request.body =
+            \\{"request":{"model":"transcribers/hosted","audio":"AAAA","audio_options":{"diarization":{}}}}
+        ;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.documentReadCreate(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "UnsupportedAudioReadCapability") != null);
+        try std.testing.expectEqual(@as(usize, 1), target.calls.load(.acquire));
+    }
+    const Case = struct { selector: []const u8, backend: []const u8, connection: []const u8, language: bool = false, diarization: bool = true };
     for ([_]Case{
         .{ .selector = "readers/same", .backend = "ocr-backend", .connection = "readers/same" },
         .{ .selector = "transcribers/same", .backend = "whisper-backend", .connection = "transcribers/same", .language = true },
         .{ .selector = "generators/same", .backend = "gemma-backend", .connection = "generators/same" },
-        .{ .selector = "transcribers/hosted", .backend = "transcribers/hosted", .connection = common_config.local_inference_connection_id, .language = true },
+        .{ .selector = "transcribers/hosted", .backend = "transcribers/hosted", .connection = common_config.local_inference_connection_id, .language = true, .diarization = false },
     }, 0..) |case, index| {
         var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
         defer request.deinit();
         const body = try std.json.Stringify.valueAlloc(a, .{ .request = .{
             .model = case.selector,
             .audio = "AAAA",
-            .audio_options = .{ .timestamps = false, .diarization = .{} },
+            .audio_options = @import("inference_api").AudioReadOptions{
+                .timestamps = false,
+                .diarization = if (case.diarization) .{} else null,
+            },
         } }, .{});
         defer a.free(body);
         request.body = body;
@@ -28364,7 +28383,8 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         try std.testing.expectEqualStrings(case.backend, effective.object.get("model").?.string);
         const options = effective.object.get("audio_options").?.object;
         try std.testing.expect(!options.get("timestamps").?.bool);
-        try std.testing.expect(options.get("diarization").? == .object);
+        try std.testing.expectEqual(case.diarization, options.contains("diarization"));
+        if (case.diarization) try std.testing.expect(options.get("diarization").? == .object);
         if (case.language) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
         try server.scheduleDocumentsOnce();
         const expected = index + 2;
