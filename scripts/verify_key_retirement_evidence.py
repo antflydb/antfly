@@ -106,6 +106,7 @@ from recovery.rolling import (
     rotation_digest,
     voter_rows,
 )
+from recovery.index_controls import index_control_members, validated_index_wal_counts
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     BACKUP_FORMATS,
@@ -167,7 +168,6 @@ from verify_retained_backup_keys import (
     local_copy_bindings,
     EMPTY_SHA256,
     history_bindings,
-    index_control_members,
     inventory as local_inventory,
     load_destruction_records,
     local_dependencies,
@@ -1360,6 +1360,19 @@ def match_local_artifact(item, row):
             fields += ("control_ref",)
         if fmt == "directory_index_control":
             index_control_members(item, row)
+        if fmt == "directory_index_wal":
+            validated_index_wal_counts(row)
+        if (
+            fmt
+            in (
+                "directory_index_wal",
+                "directory_index_control",
+                "directory_index_artifact",
+                "directory_source_control",
+            )
+            and item["sha256"] == EMPTY_SHA256
+        ):
+            raise ValueError("empty index artifact cannot prove recovery")
         if fmt == "directory_wal_segment" and "wal_cipher_counts" in row:
             counts = row["wal_cipher_counts"]
             nonempty = item["sha256"] != EMPTY_SHA256

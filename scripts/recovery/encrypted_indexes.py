@@ -23,6 +23,7 @@ from functools import partial, wraps
 from pathlib import Path
 
 from .generations import current_generations, recovery_generation, root_generation
+from .index_controls import checkpoint_members, native_member
 from .key_dependency import EnvelopeDependency
 
 
@@ -70,7 +71,8 @@ class GraphEdge:
 
     def matches(self, body):
         (response,) = body["responses"]
-        assert not response.get("error"), "graph recovery query failed"
+        if response.get("error"):
+            raise ValueError("graph recovery query failed")
         results = response["graph_results"]
         return all(
             [node["key"] for node in results[name]["nodes"]] == expected
@@ -101,13 +103,20 @@ def _verify_index_file(binary, primary, owner, ring, name, command, path, *args)
         )
     )
     expected = "directory_" + command.replace("-", "_")
-    if command == "index-wal" and "--frames-only" in args:
+    if command == "index-wal" and args[2] in ("--frames-only", "--checkpoint-prefix"):
         expected += "_frames"
     EnvelopeDependency.index_probe(report, owner=owner, expected_format=expected)
-    assert report["size_bytes"] == path.stat().st_size
-    assert report["index_name"] == name
-    assert report["sha256"] == file_sha256(path).hex()
-    assert report["envelope_sha256"] == file_sha256(envelope).hex()
+    if (
+        type(report.get("size_bytes")) is not int
+        or report["size_bytes"] != path.stat().st_size
+        or report.get("sha256") != file_sha256(path).hex()
+        or report.get("envelope_sha256") != file_sha256(envelope).hex()
+    ):
+        raise ValueError(
+            f"index receipt differs from physical file or envelope: {path}"
+        )
+    if report.get("index_name") != name:
+        raise ValueError("index name differs from physical owner")
     return report
 
 
@@ -141,11 +150,13 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
         for path in primary.rglob(f"indexes/{name}")
         if (path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir()
     ]
-    assert stores, primary
+    if not stores:
+        raise ValueError(f"missing {scope} index store: {primary}")
     verified = 0
     # A cold follower may have flushed all WAL segments into immutable runs.
     for store in stores:
-        assert (store / "wal.protection").is_file(), store
+        if not (store / "wal.protection").is_file():
+            raise ValueError(f"missing WAL protection: {store}")
         segments = sorted((store / "wal").glob("*.log"))
         runs = sorted((store / "runs").glob("*.tbl"))
         for path in segments:
@@ -159,11 +170,22 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
                 "--index-name",
                 name,
             )
-            assert report["format"] == "directory_wal_segment", path
-            assert report["lsm_scope"] == scope, path
-            assert report["lane"] == "main", path
-            assert report["segment"] == int(path.stem), path
-            verified += report["aes256_gcm_records"]
+            _require_fields(
+                report,
+                path,
+                format="directory_wal_segment",
+                lsm_scope=scope,
+                lane="main",
+                segment=int(path.stem),
+            )
+            records = report.get("aes256_gcm_records")
+            if (
+                type(records) is not int
+                or records < 0
+                or (path.stat().st_size and not records)
+            ):
+                raise ValueError(f"invalid WAL record count: {path}")
+            verified += records
         for path in runs:
             report = verify(
                 "index-artifact",
@@ -174,98 +196,133 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
                 "--lsm-scope",
                 scope,
             )
-            assert report["format"] == "directory_index_artifact", path
-            assert report["kind"] == "lsm_run", path
-            assert report["artifact_id"] == int(path.stem), path
-            assert report["lsm_scope"] == scope, path
-            assert report["index_cipher"] == "aes256-gcm", path
+            _require_fields(
+                report,
+                path,
+                format="directory_index_artifact",
+                kind="lsm_run",
+                artifact_id=int(path.stem),
+                lsm_scope=scope,
+                index_cipher="aes256-gcm",
+            )
             verified += 1
-    assert verified, stores
+    if not verified:
+        raise ValueError(f"no authenticated {scope} index data: {primary}")
+
+
+def _require_fields(report, path, **expected):
+    for field, value in expected.items():
+        if type(report.get(field)) is not type(value) or report[field] != value:
+            raise ValueError(f"index member differs from native {field}: {path}")
 
 
 @_stable_index_scan
 def verify_dense_postings(binary, primary, owner, ring, name):
-    # Publication can move the active generation outside indexes/<name>.
-    # This fixture has exactly one dense index. Audit retained generations too.
-    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
-    controls = sorted(primary.rglob("posting-segments/CURRENT"))
-    assert controls, primary
-    verified = 0
-    descriptors = {}
-    authenticated_wals = set()
-    for current in controls:
-        store = current.parent
-        control = verify("index-control", current, "hbc_posting", "--index-name", name)
-        assert control["control_cipher"] == "aes256-gcm"
-        for item in control["segments"]:
-            path = store / f"segment-{item['generation']}.afps"
-            assert path.is_file() and path not in descriptors, path
-            descriptors[path] = item
-        verified += len(control["segments"])
-        for extent in [*control["sealed_extents"], control["active_extent"]]:
-            if not extent["committed_bytes"]:
-                continue
-            generation = str(extent["generation"])
-            path = store / f"wal-{generation}.afpw"
-            report = verify(
-                "index-wal",
-                path,
-                "hbc_posting",
-                generation,
-                str(extent["committed_bytes"]),
-                "--index-name",
-                name,
-            )
-            assert report["format"] == "directory_index_wal"
-            assert report["generation"] == extent["generation"]
-            assert report["committed_bytes"] == extent["committed_bytes"]
-            assert report["aes256_gcm_records"] > 0
-            authenticated_wals.add(path)
-            verified += 1
-    assert verified, controls
+    # Publication can move a generation outside indexes/<name>. Inventory
+    # the whole stopped primary, including repair shadows with no CURRENT.
+    files = {}
+    for path in primary.rglob("*"):
+        identity = native_member(path)
+        if identity is not None:
+            if not path.is_file():
+                raise ValueError("expected a regular index member")
+            files[path] = identity
+        elif path.suffix in {".afps", ".afpw", ".afvb", ".afvw"}:
+            raise ValueError(f"unknown vector file location: {path}")
 
-    # A retired or staged generation need not have a CURRENT. Enumerate
-    # payloads independently so removing a control cannot hide its files.
-    for path in sorted(primary.rglob("*.afps")):
-        generation = int(path.stem.removeprefix("segment-"))
-        assert path.name == f"segment-{generation}.afps", path
-        report = verify(
-            "index-artifact",
-            path,
-            "hbc_posting_segment",
-            str(generation),
-            name,
+    def probe(path, command, *args):
+        identity = files[path]
+        index = name if identity["kind"].startswith("hbc_posting") else None
+        report = _verify_index_file(
+            binary, primary, owner, ring, index, command, path, identity["kind"], *args
         )
-        assert report["index_cipher"] == "aes256-gcm"
-        assert report["artifact_id"] == generation, path
-        if descriptor := descriptors.pop(path, None):
-            # Both envelopes can authenticate individually even when the
-            # control and segment come from different publication cuts.
-            fields = {"admission_checksum", "segment_checksum"} & descriptor.keys()
-            assert len(fields) == 1, path
-            (field,) = fields
-            assert report[field] == descriptor[field], path
-    assert not descriptors, descriptors
-    # A repair shadow can retain extents after CURRENT advances. Check
-    # every frame without making any claim about logical membership.
-    for path in sorted(primary.rglob("*.afpw")):
-        if path in authenticated_wals or path.stat().st_size == 0:
+        _require_fields(
+            report, path, **{k: v for k, v in identity.items() if k != "format"}
+        )
+        return report
+
+    committed = {}
+    active = set()
+    descriptors = {}
+    postings = 0
+    for path, identity in files.items():
+        if identity["format"] != "directory_index_control":
             continue
-        generation = int(path.stem.removeprefix("wal-"))
-        assert path.name == f"wal-{generation}.afpw", path
-        report = verify(
-            "index-wal",
-            path,
-            "hbc_posting",
-            str(generation),
-            "--frames-only",
-            "--index-name",
-            name,
+        posting = identity["kind"] == "hbc_posting"
+        control = probe(
+            path, "index-control", *(("--index-name", name) if posting else ())
         )
-        assert report["format"] == "directory_index_wal_frames", path
-        assert "committed_bytes" not in report, path
-        assert report["generation"] == generation, path
-        assert report["aes256_gcm_records"] > 0, path
+        if control["control_cipher"] != "aes256-gcm":
+            raise ValueError("invalid index control cipher")
+        for member, descriptor in checkpoint_members(path, identity, control):
+            if "committed_bytes" in descriptor:
+                committed[member] = descriptor["committed_bytes"]
+                if descriptor["generation"] == control["active_extent"]["generation"]:
+                    active.add(member)
+            else:
+                descriptors[member] = descriptor
+        postings += int(posting)
+    if (
+        not postings
+        or not descriptors.keys() <= files.keys()
+        or not committed.keys() <= files.keys()
+    ):
+        raise ValueError("incomplete vector checkpoint membership")
+
+    for path, identity in files.items():
+        if identity["format"] == "directory_source_control":
+            report = _verify_index_file(
+                binary, primary, owner, ring, None, "source-control", path, path.name
+            )
+            _require_fields(
+                report, path, control_name=path.name, control_cipher="aes256-gcm"
+            )
+            continue
+        posting = identity["kind"].startswith("hbc_posting")
+        if identity["format"] == "directory_index_artifact":
+            selector = name if posting else str(identity["shard"])
+            report = probe(
+                path, "index-artifact", str(identity["artifact_id"]), selector
+            )
+            if report["index_cipher"] != "aes256-gcm":
+                raise ValueError("invalid vector segment cipher")
+            descriptor = descriptors.get(path, {})
+            for field in ("logical_bytes", "admission_checksum", "segment_checksum"):
+                if field in descriptor and (
+                    type(report.get(field)) is not int
+                    or report[field] != descriptor[field]
+                ):
+                    raise ValueError(f"index segment differs from CURRENT: {path}")
+        elif identity["format"] == "directory_index_wal":
+            length = committed.get(path)
+            if length is None and path.stat().st_size == 0:
+                continue
+            # An active file may have later complete appends. Authenticate
+            # them through EOF without treating them as committed.
+            prefix = length if path in active else None
+            if prefix is not None:
+                boundary = ("--checkpoint-prefix", str(prefix))
+                length = None
+            elif length is not None:
+                boundary = (str(length),)
+            else:
+                boundary = ("--frames-only",)
+            report = probe(
+                path,
+                "index-wal",
+                str(identity["generation"]),
+                *boundary,
+                *(("--index-name", name) if posting else ()),
+            )
+            if (
+                type(report.get("checkpoint_prefix")) is not type(prefix)
+                or report.get("checkpoint_prefix") != prefix
+                or type(report.get("committed_bytes")) is not type(length)
+                or report.get("committed_bytes") != length
+                or type(report["aes256_gcm_records"]) is not int
+                or report["aes256_gcm_records"] <= 0
+            ):
+                raise ValueError(f"invalid authenticated WAL coverage: {path}")
 
 
 @_stable_index_scan
@@ -284,7 +341,8 @@ def text_segments(primary, name="full_text_index_v0"):
 @_stable_index_scan
 def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"):
     segments = text_segments(primary, name)
-    assert segments, primary
+    if not segments:
+        raise ValueError(f"missing text segments: {primary}")
     for path in segments:
         segment_id = int(path.stem)
         report = _verify_index_file(
@@ -299,7 +357,10 @@ def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"
             str(segment_id),
             name,
         )
-        assert (
-            report["artifact_id"] == segment_id
-            and report["index_cipher"] == "aes256-gcm"
-        ), path
+        _require_fields(
+            report,
+            path,
+            kind="text_segment",
+            artifact_id=segment_id,
+            index_cipher="aes256-gcm",
+        )

@@ -53,6 +53,13 @@ from recovery.generations import (
     recovery_generation,
     root_generation,
 )
+from recovery.index_controls import (
+    CONTROL_SEGMENT_KINDS,
+    SOURCE_CONTROL_NAMES,
+    index_control_members,
+    valid_checksum,
+    validated_index_wal_counts,
+)
 from recovery.retirement_targets import RetirementTargets
 from recovery.key_dependency import (
     PARTIAL_CIPHER_FORMATS,
@@ -132,12 +139,6 @@ INDEX_LSM_SCOPES = (
     "graph_reverse",
     "change_journal",
 )
-CONTROL_SEGMENT_KINDS = {
-    "exact_vector": "exact_vector_block",
-    "source_vector": "source_vector_block",
-    "hbc_posting": "hbc_posting_segment",
-}
-SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
 RAFT_DIRECTORY_SCANS = {
     "wal_ciphers": "--audit-wal-ciphers",
@@ -940,7 +941,9 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             suites = suite(copy.get("manifest_cipher")) | counts(
                 "run_cipher_counts", RUN_CIPHERS
             )
-        elif fmt in ("directory_wal_segment", "directory_index_wal"):
+        elif fmt == "directory_index_wal":
+            suites = validated_index_wal_counts(copy)
+        elif fmt == "directory_wal_segment":
             suites = counts("wal_cipher_counts", WAL_CIPHERS)
         elif fmt == "directory_manifest_artifact":
             suites = counts("manifest_cipher_counts", MANIFEST_CIPHERS)
@@ -1673,74 +1676,6 @@ def verify_directory_checkpoint(
     )
 
 
-def valid_wal_extent(extent, minimum_bytes):
-    return (
-        isinstance(extent, dict)
-        and type(extent.get("generation")) is int
-        and 0 < extent["generation"] < 2**64
-        and type(extent.get("committed_bytes")) is int
-        and minimum_bytes <= extent["committed_bytes"] < 2**64
-    )
-
-
-def valid_control_segment(segment, sharded):
-    if not isinstance(segment, dict) or type(segment.get("generation")) is not int:
-        return False
-    if sharded:
-        return (
-            0 < segment["generation"] < 2**64
-            and type(segment.get("shard")) is int
-            and 0 <= segment["shard"] < 2**32
-            and type(segment.get("logical_bytes")) is int
-            and 0 < segment["logical_bytes"] < 2**64
-            and valid_checksum(segment.get("admission_checksum"))
-            and "segment_checksum" not in segment
-        )
-    return (
-        0 <= segment["generation"] < 2**64
-        and "shard" not in segment
-        and "logical_bytes" not in segment
-        and ("admission_checksum" in segment) != ("segment_checksum" in segment)
-        and valid_checksum(
-            segment.get("admission_checksum", segment.get("segment_checksum"))
-        )
-    )
-
-
-def valid_checksum(value):
-    return type(value) is int and 0 <= value < 2**32
-
-
-def index_control_members(copy, report):
-    active = report["active_extent"]
-    sealed = report["sealed_extents"]
-    if (
-        not valid_wal_extent(active, 0)
-        or not isinstance(sealed, list)
-        or not all(valid_wal_extent(extent, 1) for extent in sealed)
-    ):
-        raise ValueError("invalid index control identity")
-    generations = [extent["generation"] for extent in sealed]
-    if list(sorted(set(generations))) != generations or (
-        generations and generations[-1] >= active["generation"]
-    ):
-        raise ValueError("invalid index control identity")
-    segments = report["segments"]
-    sharded = copy["kind"] != "hbc_posting"
-    if (
-        not isinstance(segments, list)
-        or (not sharded and not segments)
-        or not all(valid_control_segment(segment, sharded) for segment in segments)
-    ):
-        raise ValueError("invalid index control identity")
-    segment_ids = [
-        (segment["generation"], segment.get("shard")) for segment in segments
-    ]
-    if len(set(segment_ids)) != len(segment_ids):
-        raise ValueError("invalid index control identity")
-    return dict(active_extent=active, sealed_extents=sealed, segments=segments)
-
-
 def directory_artifact_identity(copy):
     """Use the same positional and optional identifiers for CLI and fleet audits."""
     is_index_wal = copy["format"] == "directory_index_wal"
@@ -1920,7 +1855,7 @@ def verify_directory_artifact(
             type(report["size_bytes"]) is not int
             or report["size_bytes"] != initial.st_size
             or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
-            or (is_index_wal and not initial.st_size)
+            or (is_index_wal and (not initial.st_size or "checkpoint_prefix" in report))
             or ((is_index_control or is_source_control) and not initial.st_size)
             or (is_index and not initial.st_size)
             or (

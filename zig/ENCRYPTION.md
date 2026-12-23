@@ -13377,8 +13377,14 @@ returned no hits while the adjacent term still resolved. Each backend
 also passed the resident and immediate index tests without rotation.
 
 The [stopped-replica audit](../scripts/recovery/encrypted_indexes.py) enumerates
-dense posting segments independently of `CURRENT` and compares each
-referenced segment with the checksum in its authenticated descriptor.
+exact-vector blocks, source-vector blocks and dense posting segments
+independently of `CURRENT`. It checks native identities and compares
+referenced segments with their authenticated checksums and, for blocks,
+logical lengths and shards. The [shared control reader](../scripts/recovery/index_controls.py)
+also binds mounted inventory paths to each checkpoint's physical directory.
+Sealed WALs must end at the exact committed length. For a nonempty active
+prefix, `--checkpoint-prefix N` checks the boundary and authenticates all
+later appends without assigning them committed status.
 Repair directories can retain nonempty WALs after a control advances.
 For these files the [physical frame check](../docs/reference/backup-preflight.md)
 authenticates the generation, offsets and contents through EOF. It does
@@ -13390,6 +13396,17 @@ boundary. The [shared generation checks](../scripts/recovery/generations.py)
 cover the stopped primary tree, verifier binary and keyring through each
 scan. Changes to the tree, including a new repair WAL or a replacement
 control with identical bytes, invalidate the scan.
+
+Six local encrypted APFS cases with a stripped Debug CLI exercised
+immediate vector admission, chunked embeddings and graph cold restart
+on both Raft and QuePaxa. Across repeated scans the CLI authenticated
+3,072 exact-vector blocks, 12 active exact-vector WAL prefixes, 56 HBC
+segments and 12 WAL segments each for forward graph, reverse graph and
+sparse indexes. These are probe counts, including repeated files. The
+clusters produced no source-vector files. The native WAL test covers
+all three layouts, including invalid prefix boundaries and torn tails.
+Mounted inventory tests cover the source maintenance controls and
+reject unfinished vector publications and build spools.
 
 These are offline wrapping-key rotations for one replicated data group.
 The transfer key stays in place. The Raft drill checks any snapshot

@@ -25,6 +25,7 @@ from itertools import chain
 from pathlib import Path
 
 from recovery.archives import repository_member_digest
+from recovery.index_controls import checkpoint_members, native_member
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     MANAGED_PRIMARY_FORMAT,
@@ -383,12 +384,17 @@ class SnapshotPaths:
         self.payloads = {}
         self.namespaces = {}
         self.raft_snapshots = {}
+        self.vector_members = set()
+        self.vector_links = {}
+        self.vector_required = {}
         self.checkpoints = {}
         self.trees = {}
 
     def include(self, inventory):
         # Non-restored scopes may overlap. A later scope must never
         # silently replace a commitment from an earlier audit.
+        inventory.check_vector_members()
+        self.vector_members.update(inventory.vector_members)
         for target, pins in (
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
@@ -444,9 +450,33 @@ class SnapshotPaths:
         ):
             raise ValueError("unlisted mounted Raft snapshot")
 
+    def check_vector_members(self):
+        # Check within each scope before combining overlapping live mounts.
+        # A different scope cannot supply a control's missing member.
+        for path, control in self.vector_required.items():
+            if self.vector_links.get(path) != control:
+                raise ValueError("missing mounted vector checkpoint member")
+
+    def register_vector(self, path, identity, item, audit):
+        if any(
+            type(item.get(k)) is not type(v) or item[k] != v
+            for k, v in identity.items()
+        ):
+            raise ValueError("mounted vector identity differs from filename")
+        control = item.get("control_ref")
+        self.vector_members.add(path)
+        if self.vector_links.setdefault(path, control) != control:
+            raise ValueError("conflicting mounted vector membership")
+        if identity["format"] == "directory_index_control":
+            for member, _ in checkpoint_members(path, identity, audit):
+                if self.vector_required.setdefault(member, item["ref"]) != item["ref"]:
+                    raise ValueError("conflicting mounted vector controls")
+
     def register(self, base, item, audit):
         path = base / item["path"]
         self.paths.add(path)
+        if identity := native_member(path):
+            self.register_vector(path, identity, item, audit)
         if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
             self.paths.add(base / item["envelope"])
         if item["format"] in {
@@ -557,6 +587,7 @@ def verify_mounted_files(
     identities = {}
     links = Counter()
     inventory = inventory or SnapshotPaths()
+    inventory.check_vector_members()
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
     aggregates = []
@@ -604,6 +635,12 @@ def verify_mounted_files(
             if aggregate is not None or not directory:
                 raise ValueError("invalid mounted inventory root")
             aggregate = trees[path]
+        if aggregate is None and (member := native_member(path)):
+            # An empty append target has no frames or key dependency. CURRENT
+            # still requires a named, verified file for every committed extent.
+            empty_wal = member["format"] == "directory_index_wal" and info.st_size == 0
+            if directory or (not empty_wal and path not in inventory.vector_members):
+                raise ValueError("unlisted mounted vector member")
         if inventory.raft_snapshots:
             inventory.check_raft_snapshot(path, directory)
         if checkpoints.cuts:

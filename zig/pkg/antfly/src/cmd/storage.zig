@@ -389,7 +389,12 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             if (verify_index_wal) {
                 const wal_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
                 const boundary = iterator.next() orelse return error.InvalidArguments;
-                const committed: ?usize = if (std.mem.eql(u8, boundary, "--frames-only")) null else std.fmt.parseInt(usize, boundary, 10) catch return error.InvalidArguments;
+                const prefix: ?usize = if (std.mem.eql(u8, boundary, "--checkpoint-prefix"))
+                    std.fmt.parseInt(usize, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments
+                else
+                    null;
+                if (prefix == 0) return error.InvalidArguments;
+                const committed: ?usize = if (prefix != null or std.mem.eql(u8, boundary, "--frames-only")) null else std.fmt.parseInt(usize, boundary, 10) catch return error.InvalidArguments;
                 const options = try parseArtifactOptions(iterator);
                 if (options.lsm_scope != null) return error.InvalidArguments;
                 break :artifact try local.common_backup_files.verifyDirectoryIndexWal(init.gpa, init.io, .{
@@ -400,6 +405,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                     .kind = wal_kind,
                     .generation = identity,
                     .committed_bytes = committed,
+                    .checkpoint_prefix = prefix,
                     .index_name = options.index_name,
                 }, options.limit);
             }
@@ -924,7 +930,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
     std.debug.print("For an inherited change journal use --lsm-scope change_journal and the fixed name change_journal with the primary envelope.\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes|--frames-only> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes|--frames-only|--checkpoint-prefix N> [--index-name N] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> [--index-name N] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-source-artifact <source.afb2> <parent-directory.key> <owner-id> <keyring> <source-pin-lowercase-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-source-control <control-file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE> [--max-input-bytes N]\n", .{});

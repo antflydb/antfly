@@ -874,6 +874,25 @@ The verifier authenticates every frame at its
 logical offset and requires the entire file to end at the supplied
 commit length. A torn or extra tail fails verification.
 
+For a stopped replica, the active file can contain complete appends after
+the checkpoint. Replace `<committed-bytes>` with `--checkpoint-prefix N`
+using the positive active length from the authenticated `CURRENT`. The
+verifier checks that N ends on an authenticated frame boundary and
+authenticates all subsequent frames through EOF. A torn tail fails.
+The resulting `directory_index_wal_frames` receipt includes
+`checkpoint_prefix` and conveys no commitment for later appends. It cannot
+satisfy the retirement inventory. Sealed extents require exact lengths.
+
+For mounted inventories under `source-vectors`, `vector-blocks` and
+`posting-segments`, keep every referenced extent and segment beside its
+control under the native filename. Each scope must independently list
+the control, blocks, posting segments and nonempty WALs, including any
+retained generations. An empty append target can be omitted only when
+no committed extent depends on it. Include the source store's maintenance
+controls when present. Unfinished vector publications and build spools
+block the audit. Let the storage owner reconcile these files before
+taking another recovery point.
+
 For a stopped repair directory where the original control is unavailable,
 replace `<committed-bytes>` with `--frames-only` to inspect a nonempty
 extent. The verifier authenticates each frame with its generation,

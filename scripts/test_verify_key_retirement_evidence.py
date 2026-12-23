@@ -1777,7 +1777,22 @@ def test_identical_directory_artifacts_across_rewraps(
 
 @pytest.mark.parametrize(
     "change",
-    ["extent", "control", "shard", "length", "store", "missing", "duplicate", "type"],
+    [
+        "extent",
+        "control",
+        "shard",
+        "length",
+        "store",
+        "missing",
+        "duplicate",
+        "type",
+        "empty",
+        "zero_records",
+        "missing_records",
+        "unknown_records",
+        "boolean_records",
+        "physical_prefix",
+    ],
 )
 def test_replay_control_against_retained_members(change):
     copies, rows = [], []
@@ -1822,6 +1837,7 @@ def test_replay_control_against_retained_members(change):
         committed_bytes=64,
         control_ref="ctrl",
     )
+    wal["wal_cipher_counts"] = {"aes256-gcm": 1}
     block = add(
         "block",
         "directory_index_artifact",
@@ -1853,6 +1869,18 @@ def test_replay_control_against_retained_members(change):
         copies.pop()
     elif change == "duplicate":
         control["segments"] *= 2
+    elif change == "empty":
+        copies[1]["sha256"] = wal["expected_sha256"] = hashlib.sha256(b"").hexdigest()
+    elif change == "zero_records":
+        wal["wal_cipher_counts"] = {"aes256-gcm": 0}
+    elif change == "missing_records":
+        del wal["wal_cipher_counts"]
+    elif change == "unknown_records":
+        wal["wal_cipher_counts"] = {"unknown": 1}
+    elif change == "physical_prefix":
+        wal["checkpoint_prefix"] = 64
+    elif change == "boolean_records":
+        wal["wal_cipher_counts"] = {"aes256-gcm": True}
     else:
         wal["generation"] = True
     with pytest.raises(ValueError):
@@ -9544,6 +9572,170 @@ def test_shared_local_mount_rejects_conflicting_commitments(tmp_path, fmt):
                 merged.include(pins)
         else:
             merged.include(pins)
+
+
+@pytest.mark.parametrize(
+    "store", ["vector-blocks", "source-vectors", "posting-segments"]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "late_control",
+        "late_block",
+        "late_wal",
+        "missing_pin",
+        "other_control",
+        "other_directory",
+        "wrong_name",
+        "wrong_kind",
+        "empty_append",
+    ],
+)
+def test_mounted_vector_membership_is_bound_to_the_directory(tmp_path, store, fault):
+    from recovery.index_controls import native_member
+
+    root = tmp_path.resolve()
+    directory = root / store
+    directory.mkdir()
+    current = directory / "CURRENT"
+    posting = store == "posting-segments"
+    wal = directory / ("wal-8.afpw" if posting else "wal-8.afvw")
+    block = directory / ("segment-3.afps" if posting else "block-3-1.afvb")
+    audit = dict(
+        sealed_extents=[],
+        active_extent=dict(generation=8, committed_bytes=42),
+        segments=[
+            dict(
+                generation=3,
+                admission_checksum=9,
+                **({} if posting else dict(shard=1, logical_bytes=56)),
+            )
+        ],
+    )
+    pins = evidence.SnapshotPaths()
+    for path in (wal, block, current):
+        path.write_bytes(b"authenticated")
+    if fault in {"late_wal", "empty_append"}:
+        other = directory / ("wal-9.afpw" if posting else "wal-9.afvw")
+        other.write_bytes(b"" if fault == "empty_append" else b"extra")
+    if fault == "late_block":
+        (directory / ("segment-4.afps" if posting else "block-4-1.afvb")).write_bytes(
+            b"extra"
+        )
+    if fault == "late_control":
+        late = root / "retained" / store
+        late.mkdir(parents=True)
+        (late / "CURRENT").write_bytes(current.read_bytes())
+
+    def verify():
+        for path in (wal, block, current):
+            identity = native_member(path)
+            if path == block:
+                if fault == "missing_pin":
+                    continue
+                if fault == "wrong_name":
+                    identity["artifact_id"] += 1
+                if fault == "wrong_kind":
+                    identity["kind"] = "text_segment"
+                if fault == "other_directory":
+                    elsewhere = root / "staged" / store / path.name
+                    elsewhere.parent.mkdir(parents=True)
+                    path.rename(elsewhere)
+                    path = elsewhere
+            item = dict(
+                ref=path.name,
+                path=str(path.relative_to(root)),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                **identity,
+            )
+            if path != current:
+                item["control_ref"] = (
+                    "other" if fault == "other_control" else current.name
+                )
+            pins.register(root, item, audit if path == current else {})
+        combined = evidence.SnapshotPaths()
+        combined.include(pins)
+        # An overlapping live scope can use its own reference names.
+        other = evidence.SnapshotPaths()
+        for path in (wal, block, current):
+            item = dict(
+                ref="scope2-" + path.name,
+                path=str(path.relative_to(root)),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                **native_member(path),
+            )
+            if path != current:
+                item["control_ref"] = "scope2-CURRENT"
+            other.register(root, item, audit if path == current else {})
+        combined.include(other)
+        return evidence.verify_mounted_files(
+            {root: "restored"}, {"restored"}, {}, inventory=combined
+        )
+
+    if fault in (None, "empty_append"):
+        assert verify()["verified_payloads"] == 3
+    else:
+        with pytest.raises(ValueError, match="vector"):
+            verify()
+
+
+@pytest.mark.parametrize(
+    "name", ["SOURCE_DIRECTORY", "GC_DEADLINE", "SOURCE_CHECKPOINT"]
+)
+def test_source_controls_must_be_pinned_to_native_names(tmp_path, name):
+    root = tmp_path.resolve()
+    store = root / "source-vectors"
+    store.mkdir()
+    path = store / name
+    path.write_bytes(b"receipt")
+    pins = evidence.SnapshotPaths()
+
+    def check():
+        return evidence.verify_mounted_files(
+            {root: "restored"}, {"restored"}, {}, inventory=pins
+        )
+
+    with pytest.raises(ValueError, match="unlisted mounted vector"):
+        check()
+    item = dict(
+        format="directory_source_control",
+        path=str(path.relative_to(root)),
+        control_name="different",
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="identity"):
+        pins.register(root, item, {})
+    item["control_name"] = name
+    pins.register(root, item, {})
+    assert check()["verified_payloads"] == 1
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "vector-blocks/block-2-0.afvb.tmp-7",
+        "source-vectors/SOURCE_CHECKPOINT.tmp-9",
+        "source-vectors/wal-2.afvw.tmp-456",
+        "posting-segments/CURRENT.tmp-7",
+        "posting-segments/segment-3.afps.tmp-7",
+        "vector-blocks/spool-123-0.tmp",
+        "vector-blocks/compact-7-3.tmp",
+    ],
+)
+def test_mounted_unfinished_vector_publication_blocks_retirement(tmp_path, relative):
+    root = tmp_path.resolve()
+    path = root / relative
+    path.parent.mkdir()
+    (path.parent / "notes.tmp-1").touch()
+
+    def check():
+        return evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+    check()
+    path.write_bytes(b"staging")
+    with pytest.raises(ValueError, match="unfinished vector"):
+        check()
 
 
 def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_path):

@@ -12644,6 +12644,25 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(parsed.value.object.get("sha256").?.string, audit.value.object.get("sha256").?.string);
                 try std.testing.expectEqual(@as(i64, 2), audit.value.object.get("aes256_gcm_records").?.integer);
 
+                var prefix_request = physical;
+                prefix_request.checkpoint_prefix = first.len;
+                const active_report = try backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096);
+                defer a.free(active_report);
+                const prefix_audit = try std.json.parseFromSlice(std.json.Value, a, active_report, .{});
+                defer prefix_audit.deinit();
+                try std.testing.expectEqualStrings("directory_index_wal_frames", prefix_audit.value.object.get("format").?.string);
+                try std.testing.expect(!prefix_audit.value.object.contains("committed_bytes"));
+                try std.testing.expectEqual(@as(i64, first.len), prefix_audit.value.object.get("checkpoint_prefix").?.integer);
+                try std.testing.expectEqualStrings(parsed.value.object.get("sha256").?.string, prefix_audit.value.object.get("sha256").?.string);
+                try std.testing.expectEqual(@as(i64, 2), prefix_audit.value.object.get("aes256_gcm_records").?.integer);
+                prefix_request.committed_bytes = first.len;
+                try std.testing.expectError(error.InvalidArgument, backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096));
+                prefix_request.committed_bytes = null;
+                for ([_]usize{ first.len - 1, first.len + 1, first.len + second.len + 1 }) |invalid| {
+                    prefix_request.checkpoint_prefix = invalid;
+                    try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096));
+                }
+
                 const vectorindex = @import("antfly_vectorindex");
                 const control_wire = if (is_posting) block: {
                     var control: vectorindex.posting_wal.Checkpoint = .{ .segment_generation = 1, .segment_checksum = 0, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .sealed_wal_count = 1 };
@@ -12713,6 +12732,8 @@ fn implementationTests() type {
                     request.index_name = "profiles";
                 }
                 try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = wire[0 .. wire.len - 1] });
+                prefix_request.checkpoint_prefix = first.len;
+                try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096));
                 try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, physical, 4096));
                 try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
             }

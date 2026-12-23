@@ -24,12 +24,23 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery import encrypted_indexes
 
 
-def test_dense_audit_accounts_for_payloads_without_current(tmp_path, monkeypatch):
+@pytest.fixture
+def probe_args(tmp_path):
+    binary, ring = tmp_path / "antfly", tmp_path / "ring"
+    binary.touch()
+    ring.touch()
+    return binary, tmp_path, "primary", ring
+
+
+def test_dense_audit_accounts_for_payloads_without_current(
+    tmp_path, monkeypatch, probe_args
+):
     active = tmp_path / "live/posting-segments"
     retired = tmp_path / "old/posting-segments"
     for directory in (active, retired):
         directory.mkdir(parents=True)
     (active / "CURRENT").touch()
+    (active / "segment-0.afps").touch()
     segment = retired / "segment-7.afps"
     segment.write_bytes(b"retained")
     (active / "wal-1.afpw").write_bytes(b"live")
@@ -41,8 +52,9 @@ def test_dense_audit_accounts_for_payloads_without_current(tmp_path, monkeypatch
         seen.append((command, path))
         if command == "index-control":
             return {
+                "kind": "hbc_posting",
                 "control_cipher": "aes256-gcm",
-                "segments": [],
+                "segments": [{"generation": 0, "admission_checksum": 1}],
                 "sealed_extents": [],
                 "active_extent": {"generation": 1, "committed_bytes": 1},
             }
@@ -57,35 +69,44 @@ def test_dense_audit_accounts_for_payloads_without_current(tmp_path, monkeypatch
                 )
                 return {
                     "format": "directory_index_wal_frames",
+                    "kind": "hbc_posting",
                     "aes256_gcm_records": 1,
                     "generation": 1,
                     **extra_fields,
                 }
-            assert args[2] == "1"
+            assert args[2:4] == ("--checkpoint-prefix", "1")
             return {
-                "format": "directory_index_wal",
-                "committed_bytes": 1,
+                "format": "directory_index_wal_frames",
+                "kind": "hbc_posting",
+                "generation": 1,
+                "checkpoint_prefix": 1,
                 "aes256_gcm_records": 1,
             }
-        assert args == ("hbc_posting_segment", "7", "dense")
-        return {"index_cipher": "aes256-gcm", "artifact_id": 7}
+        generation = 7 if path == segment else 0
+        assert args == ("hbc_posting_segment", str(generation), "dense")
+        return {
+            "kind": "hbc_posting_segment",
+            "index_cipher": "aes256-gcm",
+            "artifact_id": generation,
+            "admission_checksum": 1,
+        }
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
-    encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+    encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     assert ("index-artifact", segment) in seen
     assert ("index-wal", extra) not in seen
     extra.write_bytes(b"no control")
     extra_fields = {}
-    encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+    encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     assert ("index-wal", extra) in seen
     extra_fields["committed_bytes"] = 1
-    with pytest.raises(AssertionError, match="wal-1.afpw"):
-        encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+    with pytest.raises(ValueError, match="wal-1.afpw"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
 
 
 @pytest.mark.parametrize("field", ["admission_checksum", "segment_checksum"])
 def test_dense_audit_binds_authenticated_segment_to_control(
-    tmp_path, monkeypatch, field
+    tmp_path, monkeypatch, field, probe_args
 ):
     store = tmp_path / "posting-segments"
     store.mkdir()
@@ -96,22 +117,30 @@ def test_dense_audit_binds_authenticated_segment_to_control(
     def verify(binary, primary, owner, ring, name, command, path, *args):
         if command == "index-control":
             return {
+                "kind": "hbc_posting",
                 "control_cipher": "aes256-gcm",
                 "segments": [descriptor],
                 "sealed_extents": [],
                 "active_extent": {"generation": 10, "committed_bytes": 0},
             }
         assert command == "index-artifact"
-        return {"index_cipher": "aes256-gcm", "artifact_id": 9, field: 7}
+        return {
+            "kind": "hbc_posting_segment",
+            "index_cipher": "aes256-gcm",
+            "artifact_id": 9,
+            field: 7,
+        }
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
-    encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+    encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     descriptor[field] = 8
-    with pytest.raises(AssertionError, match="segment-9.afps"):
-        encrypted_indexes.verify_dense_postings(None, tmp_path, None, None, "dense")
+    with pytest.raises(ValueError, match="segment-9.afps"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
 
 
-def test_text_audit_covers_direct_and_repaired_generations(tmp_path, monkeypatch):
+def test_text_audit_covers_direct_and_repaired_generations(
+    tmp_path, monkeypatch, probe_args
+):
     segments = []
     for root in (tmp_path, tmp_path / ".repair-shadow-123-0"):
         segment = root / "indexes/full_text_index_v0/segments/1.seg"
@@ -124,10 +153,10 @@ def test_text_audit_covers_direct_and_repaired_generations(tmp_path, monkeypatch
         assert command == "index-artifact"
         assert args == ("text_segment", "1", "full_text_index_v0")
         seen.append(path)
-        return {"index_cipher": "aes256-gcm", "artifact_id": 1}
+        return {"kind": "text_segment", "index_cipher": "aes256-gcm", "artifact_id": 1}
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
-    encrypted_indexes.verify_text_segments(None, tmp_path, None, None)
+    encrypted_indexes.verify_text_segments(*probe_args)
     assert sorted(segments) == seen
 
 
@@ -144,6 +173,8 @@ def test_replacement_graph_rejects_stale_reverse_entries():
     }
     body = {"responses": [{"graph_results": results}]}
     assert edge.matches(body)
+    with pytest.raises(ValueError, match="graph recovery"):
+        edge.matches({"responses": [{"error": "partial", "graph_results": results}]})
     for i, key in enumerate(edge.previous):
         name = f"previous{i}"
         assert queries[name]["traverse"]["start"]["keys"] == [key]
@@ -179,6 +210,8 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
 @pytest.mark.parametrize(
     "field,other",
     [
+        ("aes256_gcm_records", True),
+        ("aes256_gcm_records", -1),
         ("lane", "change_journal"),
         ("segment", 3),
         ("kind", "text_segment"),
@@ -188,7 +221,7 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
     ],
 )
 def test_index_lsm_matches_receipt_to_physical_file(
-    tmp_path, monkeypatch, field, other
+    tmp_path, monkeypatch, field, other, probe_args
 ):
     store = tmp_path / "retained/indexes/terms"
     (store / "wal").mkdir(parents=True)
@@ -217,10 +250,125 @@ def test_index_lsm_matches_receipt_to_physical_file(
         return reports[command]
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
-    args = (None, tmp_path, None, None, "terms", "sparse")
+    args = (*probe_args, "terms", "sparse")
     encrypted_indexes.verify_index_lsm(*args)
     for receipt in reports.values():
         if field in receipt:
             receipt[field] = other
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         encrypted_indexes.verify_index_lsm(*args)
+
+
+@pytest.mark.parametrize(
+    "directory,kind",
+    [("source-vectors", "source_vector"), ("vector-blocks", "exact_vector")],
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "shard",
+        "logical_bytes",
+        "admission_checksum",
+        "generation",
+        "committed_bytes",
+        "wrong_prefix",
+        "missing_prefix",
+        "extra_commit",
+        "missing",
+    ],
+)
+def test_vector_audit_verifies_sealed_active_and_retained_files(
+    tmp_path, monkeypatch, probe_args, directory, kind, fault
+):
+    posting = tmp_path / "posting-segments"
+    posting.mkdir()
+    (posting / "CURRENT").touch()
+    (posting / "segment-0.afps").touch()
+    store = tmp_path / directory
+    store.mkdir()
+    (store / "CURRENT").touch()
+    (store / "block-2-3.afvb").touch()
+    if kind == "source_vector":
+        for control in ("SOURCE_DIRECTORY", "SOURCE_CHECKPOINT", "GC_DEADLINE"):
+            (store / control).touch()
+    for generation in (1, 2, 3):
+        if generation != 2 or fault != "missing":
+            (store / f"wal-{generation}.afvw").write_bytes(b"encrypted")
+    seen = set()
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        if path.parent == posting:
+            assert name == "dense"
+            if command == "index-control":
+                return dict(
+                    kind="hbc_posting",
+                    control_cipher="aes256-gcm",
+                    segments=[dict(generation=0, admission_checksum=4)],
+                    sealed_extents=[],
+                    active_extent=dict(generation=1, committed_bytes=0),
+                )
+            return dict(
+                kind="hbc_posting_segment",
+                artifact_id=0,
+                index_cipher="aes256-gcm",
+                admission_checksum=4,
+            )
+        assert name is None
+        seen.add(path.name)
+        if command == "source-control":
+            assert args == (path.name,)
+            return dict(control_name=path.name, control_cipher="aes256-gcm")
+        if command == "index-control":
+            assert args == (kind,)
+            return dict(
+                kind=kind,
+                control_cipher="aes256-gcm",
+                segments=[
+                    dict(generation=2, shard=3, admission_checksum=9, logical_bytes=32)
+                ],
+                sealed_extents=[dict(generation=2, committed_bytes=1)],
+                active_extent=dict(generation=3, committed_bytes=8),
+            )
+        if command == "index-artifact":
+            assert args == (kind + "_block", "2", "3")
+            report = dict(
+                kind=args[0],
+                artifact_id=2,
+                shard=3,
+                admission_checksum=9,
+                logical_bytes=32,
+                index_cipher="aes256-gcm",
+            )
+            if fault in report:
+                report[fault] += 1
+            return report
+        generation = int(path.stem.split("-")[1])
+        selector = {1: "--frames-only", 2: "1", 3: "8"}[generation]
+        if generation == 3:
+            assert args == (kind, "3", "--checkpoint-prefix", "8")
+            report = dict(
+                kind=kind, generation=3, checkpoint_prefix=8, aes256_gcm_records=2
+            )
+            if fault == "wrong_prefix":
+                report["checkpoint_prefix"] = 7
+            if fault == "missing_prefix":
+                del report["checkpoint_prefix"]
+            if fault == "extra_commit":
+                report["committed_bytes"] = 8
+            return report
+        assert args == (kind, str(generation), selector)
+        report = dict(kind=kind, generation=generation, aes256_gcm_records=1)
+        if generation != 1:
+            report["committed_bytes"] = int(selector)
+        if generation == 2 and fault in report:
+            report[fault] = True if fault == "committed_bytes" else 3
+        return report
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    if fault:
+        with pytest.raises(ValueError, match="member|segment|WAL"):
+            encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    else:
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+        assert seen == {path.name for path in store.iterdir()}

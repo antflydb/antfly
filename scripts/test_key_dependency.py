@@ -397,6 +397,7 @@ def test_index_probe_rechecks_full_generation(tmp_path, monkeypatch, change):
     def probe(*args):
         if args[5] == "index-control":
             return dict(
+                kind="hbc_posting",
                 control_cipher="aes256-gcm",
                 segments=[dict(generation=1, admission_checksum=17)],
                 sealed_extents=[],
@@ -409,7 +410,12 @@ def test_index_probe_rechecks_full_generation(tmp_path, monkeypatch, change):
             other = tmp_path / "replacement"
             other.write_bytes(target.read_bytes())
             other.replace(target)
-        return dict(index_cipher="aes256-gcm", artifact_id=1, admission_checksum=17)
+        return dict(
+            kind="hbc_posting_segment",
+            index_cipher="aes256-gcm",
+            artifact_id=1,
+            admission_checksum=17,
+        )
 
     monkeypatch.setattr(indexes, "_verify_index_file", probe)
     with pytest.raises(ValueError, match="index recovery inputs changed"):
@@ -418,7 +424,8 @@ def test_index_probe_rechecks_full_generation(tmp_path, monkeypatch, change):
         )
 
 
-def test_index_frame_probe_verifies_owner_without_proving_recovery():
+@pytest.mark.parametrize("extra", [{}, {"checkpoint_prefix": 32}])
+def test_index_frame_probe_verifies_owner_without_proving_recovery(extra):
     fmt = "directory_index_wal_frames"
     row = dict(
         format=fmt,
@@ -431,6 +438,7 @@ def test_index_frame_probe_verifies_owner_without_proving_recovery():
             recovery="cold_reopen_and_read",
         ),
     )
+    row.update(extra)
     probe = EnvelopeDependency.index_probe
     assert probe(row, owner="node", expected_format=fmt).member == "node"
     with pytest.raises(ValueError, match="unregistered"):

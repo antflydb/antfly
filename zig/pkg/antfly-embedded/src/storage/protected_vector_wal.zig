@@ -53,6 +53,9 @@ pub const CipherCounts = struct {
 
 const Cancellation = @import("antfly_cancellation").CancellationToken;
 const Audit = struct {
+    // Physical scans may need to confirm a CURRENT prefix even when
+    // subsequent appends have advanced the active file beyond that cut.
+    pending_prefix: ?usize = null,
     hash: ?Sha256 = Sha256.init(.{}),
     counts: CipherCounts = .{},
     cancellation: Cancellation = .none,
@@ -101,14 +104,15 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
 
 /// Verify a complete immutable extent without materializing its plaintext.
 /// A missing commit boundary authorizes only a physical frame audit.
-pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: ?usize, comptime magic: *const [4]u8) !Verification {
-    var audit: Audit = .{};
+pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: ?usize, checkpoint_prefix: ?usize, comptime magic: *const [4]u8) !Verification {
+    if (checkpoint_prefix != null and (committed_bytes != null or checkpoint_prefix == 0)) return error.InvalidArgument;
+    var audit: Audit = .{ .pending_prefix = checkpoint_prefix };
     const mode: ReadMode = if (committed_bytes) |limit| .{ .exact = limit } else .{ .recover = std.math.maxInt(usize) };
     const result = try readBacking(a, scope, .{ .file = file }, size, generation, mode, false, magic, &audit);
     defer a.free(result.bytes);
     // The recovery reader can stop before an incomplete append. An audit
     // must authenticate the entire file, including the last frame.
-    if (result.wire_bytes != size or size == 0) return error.InvalidVectorWalExtent;
+    if (audit.pending_prefix != null or result.wire_bytes != size or size == 0) return error.InvalidVectorWalExtent;
     return .{
         .sha256 = audit.hash.?.finalResult(),
         .aes256_gcm_records = audit.counts.aes256_gcm_records,
@@ -173,6 +177,9 @@ fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, f
         };
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;
+        if (audit) |report| {
+            if (report.pending_prefix == logical) report.pending_prefix = null;
+        }
         physical += size;
     }
     if (mode != .recover and logical != limit) return error.InvalidVectorWalExtent;

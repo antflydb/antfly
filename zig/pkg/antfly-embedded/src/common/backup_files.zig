@@ -279,6 +279,7 @@ pub const DirectoryIndexWal = struct {
     generation: u64,
     /// null is a physical audit with no claim of committed membership.
     committed_bytes: ?usize,
+    checkpoint_prefix: ?usize = null,
     index_name: ?[]const u8 = null,
 };
 
@@ -302,7 +303,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
             defer owner.deinit();
             var scope = frames.vectorScope(&owner);
             defer scope.deinit();
-            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.frame_magic);
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, request.checkpoint_prefix, frames.frame_magic);
         },
         .hbc_posting => block: {
             const name = request.index_name orelse return error.InvalidArgument;
@@ -310,7 +311,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
             if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
             var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner();
             defer scope.deinit();
-            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.posting_frame_magic);
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, request.checkpoint_prefix, frames.posting_frame_magic);
         },
     };
     try artifact.recheck(io, request);
@@ -319,6 +320,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .kind = request.kind,
         .generation = request.generation,
         .committed_bytes = request.committed_bytes,
+        .checkpoint_prefix = request.checkpoint_prefix,
         .index_name = request.index_name,
         .size_bytes = artifact.file_stat.size,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
