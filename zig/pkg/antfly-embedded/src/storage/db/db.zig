@@ -2588,6 +2588,64 @@ pub const RestoreState = struct {
     graph_ownership_cursor: []u8,
     last_error: []u8,
 
+    const Mount = @import("protection.zig").Mount;
+    const cursor_frame = @import("../lsm_backend/wal_checkpoint.zig");
+    // Released plaintext scan keys are arbitrary bytes, including frame magic.
+    // Discriminate outside the hex alphabet before decoding them.
+    const sealed_prefix = "sealed:";
+
+    // The restore marker must be readable before the primary opens, but its
+    // resume position can contain a complete user key or graph artifact key.
+    // Borrow the journal owner only after mount, and bind the cursor to the
+    // same immutable restore identity used by the marker. Paths here are the
+    // source identifiers, never the recipient's staging directory.
+    fn cursorScope(self: *const RestoreState, mount: Mount) ?lsm_backend_mod.WalProtection {
+        const parent = mount.journal() orelse return null;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var word: [8]u8 = undefined;
+        for ([_]u64{ self.group_id, self.native_manifest_size_bytes }) |n| {
+            std.mem.writeInt(u64, &word, n, .little);
+            hash.update(&word);
+        }
+        for ([_][]const u8{ self.backup_id, self.location, self.artifact_sha256, self.native_manifest_sha256, self.snapshot_path }) |field| {
+            std.mem.writeInt(u64, &word, field.len, .little);
+            hash.update(&word);
+            hash.update(field);
+        }
+        return parent.deriveIndex(&hash.finalResult(), "antfly/directory/restore-graph-ownership/v1");
+    }
+
+    fn encodeGraphCursor(self: *const RestoreState, alloc: Allocator, mount: Mount, cursor: []const u8) ![]u8 {
+        if (cursor.len == 0) return error.InvalidRestoreState;
+        if (cursor.len > max_restore_marker_bytes / 2) return error.RestoreMarkerTooLarge;
+        var scope = self.cursorScope(mount) orelse return bytesToHexAlloc(alloc, cursor);
+        defer scope.deinit();
+        if (cursor.len > (max_restore_marker_bytes - sealed_prefix.len) / 2 - cursor_frame.overhead)
+            return error.RestoreMarkerTooLarge;
+        const sealed = try cursor_frame.seal(alloc, &scope, cursor);
+        defer alloc.free(sealed);
+        return std.fmt.allocPrint(alloc, sealed_prefix ++ "{x}", .{sealed});
+    }
+
+    fn openGraphCursor(self: *const RestoreState, alloc: Allocator, mount: Mount) !?[]u8 {
+        const cursor = self.graph_ownership_cursor;
+        if (cursor.len == 0) return null;
+        const sealed = std.mem.startsWith(u8, cursor, sealed_prefix);
+        var scope = self.cursorScope(mount) orelse {
+            if (sealed) return error.InvalidRestoreState;
+            return try hexToBytesAlloc(alloc, cursor);
+        };
+        defer scope.deinit();
+        if (!sealed) return error.InvalidRestoreState;
+        const raw = try hexToBytesAlloc(alloc, cursor[sealed_prefix.len..]);
+        defer alloc.free(raw);
+        const plain = cursor_frame.open(alloc, &scope, raw) catch |err| switch (err) {
+            error.InvalidManifest, error.LsmProtectionModeMismatch, error.AuthenticationFailed => return error.InvalidRestoreState,
+            else => return err,
+        };
+        return plain;
+    }
+
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         alloc.free(self.backup_id);
         alloc.free(self.location);
@@ -2709,7 +2767,12 @@ fn validRestoreArtifactSha256(value: []const u8) bool {
     return true;
 }
 
-fn validRestoreCursorHex(value: []const u8) bool {
+fn validRestoreCursor(cursor: []const u8) bool {
+    const value = if (std.mem.startsWith(u8, cursor, RestoreState.sealed_prefix)) blk: {
+        const hex = cursor[RestoreState.sealed_prefix.len..];
+        if (hex.len <= RestoreState.cursor_frame.overhead * 2) return false;
+        break :blk hex;
+    } else cursor;
     if (value.len % 2 != 0) return false;
     for (value) |c| {
         if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
@@ -2789,7 +2852,7 @@ fn readRestoreStateForPathAllocWithIo(alloc: Allocator, io: Io, path: []const u8
         disk.snapshot_path.len == 0 or
         disk.group_id == 0 or
         disk.phase.len == 0 or
-        !validRestoreCursorHex(disk.graph_ownership_cursor))
+        !validRestoreCursor(disk.graph_ownership_cursor))
     {
         return error.InvalidRestoreState;
     }
@@ -32016,7 +32079,7 @@ pub const DB = struct {
         if (!std.mem.eql(u8, state.phase, "rebuild_graph") or state.runtime_repair_complete) {
             return error.InvalidRestoreState;
         }
-        const encoded_cursor = try bytesToHexAlloc(alloc, cursor);
+        const encoded_cursor = try state.encodeGraphCursor(alloc, self.core.primary_store_owner.storageMount(), cursor);
         alloc.free(state.graph_ownership_cursor);
         state.graph_ownership_cursor = encoded_cursor;
         try writeRestoreStateForPathWithIo(alloc, io, self.core.path, state);
@@ -32065,11 +32128,11 @@ pub const DB = struct {
         }
         if (std.mem.eql(u8, phase, "rebuild_graph")) {
             std.log.info("restore runtime repair phase=rebuild_graph_ownership", .{});
-            const cursor = if (state.graph_ownership_cursor.len > 0)
-                try hexToBytesAlloc(alloc, state.graph_ownership_cursor)
-            else
-                null;
-            defer if (cursor) |key| alloc.free(key);
+            const cursor = try state.openGraphCursor(alloc, self.core.primary_store_owner.storageMount());
+            defer if (cursor) |key| {
+                std.crypto.secureZero(u8, key);
+                alloc.free(key);
+            };
             var ownership_page = try self.rebuildGraphArtifactOwnershipForRestorePage(alloc, cursor);
             defer ownership_page.deinit(alloc);
             if (!ownership_page.complete) {
@@ -32251,7 +32314,10 @@ pub const DB = struct {
         complete: bool = false,
 
         pub fn deinit(self: *@This(), alloc: Allocator) void {
-            if (self.next_cursor) |cursor| alloc.free(cursor);
+            if (self.next_cursor) |cursor| {
+                std.crypto.secureZero(u8, cursor);
+                alloc.free(cursor);
+            }
             self.* = undefined;
         }
     };
@@ -168053,6 +168119,66 @@ test "db graph ownership restore materializes large artifacts in published segme
     )).?;
     defer freeOwnedConstKeySlice(alloc, replacement_keys);
     try std.testing.expectEqual(@as(usize, 1), replacement_keys.len);
+}
+
+test "db restore graph ownership cursor inherits primary-only protection and binds restore identity" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = try TestDirectory.init("restore-cursor");
+    defer dir.cleanup();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", alloc);
+    defer alloc.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = key_path };
+    var opts = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
+    opts.primary_backend = .{ .lsm = db_config.primary_lsm_options_default };
+    opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "table", .index_format = .primary };
+    var db = try DB.open(alloc, dir.path(), opts);
+    defer db.close();
+    const mounted = db.core.primary_store_owner.storageMount();
+    try std.testing.expect(mounted.indexes().owner() == null);
+    const unprotected = RestoreState.Mount{ .primary = null };
+    const key = RestoreState.cursor_frame.magic ++ "private-document-key";
+    const legacy = try bytesToHexAlloc(alloc, key);
+    defer alloc.free(legacy);
+    try DB.markRestorePrimaryRestoredForPathWithArtifact(
+        alloc,
+        dir.path(),
+        "snap1",
+        "file:///tmp/backups",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "snapshots/snap1",
+        7001,
+    );
+    try db.updateRestoreRuntimeRepairPhaseWithIo(alloc, io, "rebuild_graph", false);
+    try db.updateRestoreGraphOwnershipCursorWithIo(alloc, io, key);
+    var state = (try DB.readRestoreStateForPath(alloc, dir.path())).?;
+    defer state.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, state.graph_ownership_cursor, legacy) == null);
+    const resumed = (try state.openGraphCursor(alloc, mounted)).?;
+    defer alloc.free(resumed);
+    try std.testing.expectEqualStrings(key, resumed);
+    try std.testing.expectError(error.InvalidRestoreState, state.openGraphCursor(alloc, unprotected));
+    state.group_id += 1;
+    try std.testing.expectError(error.InvalidRestoreState, state.openGraphCursor(alloc, mounted));
+    state.group_id -= 1;
+    const last = &state.graph_ownership_cursor[state.graph_ownership_cursor.len - 1];
+    last.* = if (last.* == '0') '1' else '0';
+    try writeRestoreStateForPath(alloc, dir.path(), state);
+    try std.testing.expectError(error.InvalidRestoreState, db.repairRestoreRuntimeStateStepIfNeeded(alloc));
+
+    const encoded = try state.encodeGraphCursor(alloc, unprotected, key);
+    alloc.free(state.graph_ownership_cursor);
+    state.graph_ownership_cursor = encoded;
+    try std.testing.expectEqualStrings(legacy, state.graph_ownership_cursor);
+    const released = (try state.openGraphCursor(alloc, unprotected)).?;
+    defer alloc.free(released);
+    try std.testing.expectEqualStrings(key, released);
+    try std.testing.expectError(error.InvalidRestoreState, state.openGraphCursor(alloc, mounted));
 }
 
 test "db restore graph ownership replay persists a bounded page cursor" {
