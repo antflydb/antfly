@@ -820,6 +820,60 @@ def test_acquisition_profile_keeps_worst_request_together():
     assert bins["fence"] == {1: 2}
 
 
+def write_phase_bins(lines, *, trace_duration_ms):
+    """Aggregate complete, anonymous samples including seed and recovery work.
+
+    Placement and completion are nested in route. Seal and retirement are
+    nested in delivery. Phase percentiles are independent.
+    """
+    allowed = {
+        "route",
+        "route_verified",
+        "route_acquire",
+        "placement",
+        "participant_ids",
+        "completion_preflight",
+        "begin_coordinator",
+        "begin_followers",
+        "prepare",
+        "revalidate",
+        "decision",
+        "delivery",
+        "seal",
+        "retire_followers",
+        "retire_coordinator",
+    }
+    pattern = re.compile(
+        r"statement_write phase=(\w+) participants=([1-9]\d{0,9}) duration_us=(\d{1,20})"
+    )
+    bins = {}
+    for line in lines:
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if not match or match[1] not in allowed:
+            continue
+        micros = int(match[3])
+        if micros <= trace_duration_ms * 1000:
+            bins.setdefault("write_" + match[1], Counter())[(micros + 999) // 1000] += 1
+    return bins
+
+
+def test_write_phase_bins_reject_spliced_and_unrecognized_events():
+    sample = "statement_write phase=seal participants=4 duration_us=1001"
+    assert write_phase_bins(
+        [
+            sample,
+            sample + "\n",
+            sample + "1",
+            sample + " interrupted",
+            "warning: " + sample,
+            sample.replace("seal", "unknown"),
+            sample.replace("=4", "=0"),
+            sample.replace("1001", "0"),
+        ],
+        trace_duration_ms=10,
+    ) == {"write_seal": {2: 2, 0: 1}}
+
+
 def statement_phase_bins(lines, *, trace_duration_ms):
     # Pair events by statement and ordinal. A scan uses its own start
     # clock per shard. Ignore truncated captures and abandoned attempts.
@@ -1771,6 +1825,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 stream.seek(0)
                 duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
                 phases = statement_phase_bins(stream, trace_duration_ms=duration)
+                stream.seek(0)
+                phases.update(write_phase_bins(stream, trace_duration_ms=duration))
                 stream.seek(0)
                 breakdown, worst = acquisition_profile(
                     stream, trace_duration_ms=duration

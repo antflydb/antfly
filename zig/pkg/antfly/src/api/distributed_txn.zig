@@ -3477,6 +3477,28 @@ pub fn prepareRetainedCommit(
     return result;
 }
 
+// Optional local qualification. Record phase durations without request
+// contents, transaction IDs or participant identifiers. Keep all clock
+// and environment reads out of production builds.
+const StatementWriteTimer = struct {
+    const trace = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    last: ?u64 = null,
+    fn start() @This() {
+        if (comptime trace) {
+            if (std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null) return .{ .last = platform_time.monotonicNs() };
+        }
+        return .{};
+    }
+    fn lap(self: *@This(), phase: []const u8, participants: usize) void {
+        if (comptime trace) {
+            const last = self.last orelse return;
+            const now = platform_time.monotonicNs();
+            std.debug.print("statement_write phase={s} participants={d} duration_us={d}\n", .{ phase, participants, (now -| last) / std.time.ns_per_us });
+            self.last = now;
+        }
+    }
+};
+
 fn executeMultiTableCommitOnce(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -3489,6 +3511,7 @@ fn executeMultiTableCommitOnce(
     trace_writer: ?tracing.AntflyTraceWriter,
     options: ExecuteOptions,
 ) !CommitOutcome {
+    var timing = StatementWriteTimer.start();
     if (options.dag_vote_planner != null and options.completion != null) return error.InvalidTxnRequest;
     for (tables) |table| if (table.document_revision_handoffs.len != 0) return error.ExternalTransactionDecisionRequired;
     var participants: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
@@ -3529,6 +3552,8 @@ fn executeMultiTableCommitOnce(
             return err;
         };
     };
+    var setup = timing;
+    setup.lap("placement", participants.items.len);
     defer if (admitted) |stamp| alloc.free(stamp.enlisted);
 
     // Native-local row stores cannot durably own the first-participant
@@ -3560,7 +3585,9 @@ fn executeMultiTableCommitOnce(
         participant_ids_initialized += 1;
     }
 
+    setup.lap("participant_ids", participants.items.len);
     if (options.completion) |completion_coordinator| {
+        defer setup.lap("completion_preflight", participants.items.len);
         const inputs = try alloc.alloc(@import("completion_admission.zig").Input, participants.items.len);
         defer alloc.free(inputs);
         for (participants.items, inputs) |*participant, *input| input.* = .{
@@ -3613,6 +3640,7 @@ fn executeMultiTableCommitOnce(
         }
     }
 
+    timing.lap("route", participants.items.len);
     if (participants.items.len > 0) coordinator_begin: {
         const participant = participants.items[0];
         worker.beginGroup(alloc, participant.group_id, participant.table_name, .{
@@ -3699,6 +3727,7 @@ fn executeMultiTableCommitOnce(
         begun_count = 1;
     }
 
+    timing.lap("begin_coordinator", participants.items.len);
     if (!resume_committed and participants.items.len > 1) {
         runBeginFanout(
             worker,
@@ -3744,6 +3773,7 @@ fn executeMultiTableCommitOnce(
         begun_count = participants.items.len;
     }
 
+    timing.lap("begin_followers", participants.items.len);
     if (!resume_committed) {
         runPrepareFanout(worker, txn_id, participants.items, fanout_slots, options);
         if (firstFanoutError(fanout_slots)) |participant_index| {
@@ -3809,6 +3839,7 @@ fn executeMultiTableCommitOnce(
         }
     }
 
+    timing.lap("prepare", participants.items.len);
     // Preparing can overlap metadata publication. Recheck both transition
     // admission and the exact range epoch before the coordinator participant
     // records the irreversible commit decision.
@@ -3826,6 +3857,7 @@ fn executeMultiTableCommitOnce(
         };
     }
 
+    timing.lap("revalidate", participants.items.len);
     // Visibility and propagation can both remain pending (for example, when
     // the coordinator's write becomes durable but its visibility barrier
     // fails and a follower was only proposed). Track them independently so a
@@ -3961,6 +3993,7 @@ fn executeMultiTableCommitOnce(
         abort_on_error = false;
     }
 
+    timing.lap("decision", participants.items.len);
     runResolveFollowerFanout(
         worker,
         txn_id,
@@ -3972,6 +4005,7 @@ fn executeMultiTableCommitOnce(
         fanout_slots,
         options,
     );
+    timing.lap("delivery", participants.items.len);
     // All slots were reset before follower delivery. Slot zero may now
     // carry a failed coordinator seal or retirement, even with no followers.
     for (fanout_slots, 0..) |slot, participant_index| {
@@ -4791,6 +4825,38 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     }
 }
 
+// A retained generation only suggests routes. The metadata admission
+// barrier proves the entire enlisted table set is stable on that exact
+// authority and revision. Never use a cached absence or an epoch-only
+// match to infer a timeline, range binding or restore identity.
+fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const []const u8, checks: []AdmissionRequest.TableCheck, bound: ?[16]u8, budget: table_catalog.RoutingBudget) !?*table_catalog.RoutingGeneration {
+    const peek = authority.vtable.cached_routing_generation orelse return null;
+    try budget.checkpoint();
+    const candidate = peek(authority.ptr) orelse return null;
+    var accepted = false;
+    defer if (!accepted) candidate.release();
+    const view = candidate.indexed.snapshot.value;
+    if (view.catalog_revision == 0 or view.metadata_group_id == 0 or view.metadata_incarnation == null or
+        !view.change_token.eql(metadata_api.CatalogRoutingChangeToken.fromSnapshot(view))) return null;
+    const id: RoutingIdentity = .{ .group_id = view.metadata_group_id, .incarnation = view.metadata_incarnation, .verified_revision = view.catalog_revision };
+    id.requireIncarnation(bound) catch return null;
+    for (names, checks) |name, *check| {
+        const table = candidate.indexed.tableRoutingView(name, budget) catch |err| switch (err) {
+            error.TableNotFound => return null,
+            else => return err,
+        };
+        if (candidate.indexed.tableRanges(table.table_id).len == 0) return null;
+        check.* = .{ .table_id = table.table_id, .table_name = name, .topology_epoch = table.topology_epoch };
+    }
+    const revision = validateTableBatch(authority, id, checks, null, budget) catch |err| switch (err) {
+        error.CatalogGenerationChanged, error.TopologyChanged => return null,
+        else => return err,
+    };
+    if (revision != view.catalog_revision) return null;
+    accepted = true;
+    return candidate;
+}
+
 fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, participants: *std.ArrayListUnmanaged(ParticipantTxn), retain_terminal: bool, failure: ?*[]const u8) !?RoutingIdentity {
     if (tables.len == 0) return null;
     const producer = try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables);
@@ -4817,12 +4883,24 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
     const budget = transactionRoutingBudget(authority);
     const identity: RoutingIdentity = selected: {
         if (authority.vtable.decision_admission != null) if (authority.vtable.acquire_routing_generation) |acquire| {
+            var timing = StatementWriteTimer.start();
+            const checks = try a.alloc(AdmissionRequest.TableCheck, by_name.count());
+            generation = try admittedCachedRoutes(authority, by_name.keys(), checks, bound_incarnation, budget);
+            if (generation) |g| {
+                for (by_name.values(), checks) |*routes, check| {
+                    routes.ranges = g.indexed.tableRanges(check.table_id);
+                    routes.epoch = check.topology_epoch;
+                }
+                const view = g.indexed.snapshot.value;
+                timing.lap("route_verified", checks.len);
+                break :selected .{ .group_id = view.metadata_group_id, .incarnation = view.metadata_incarnation, .verified_revision = view.catalog_revision };
+            }
             generation = try acquire(authority.ptr, budget, true);
+            timing.lap("route_acquire", checks.len);
             const indexed = &generation.?.indexed;
             const view = indexed.snapshot.value;
             var id: RoutingIdentity = .{ .group_id = view.metadata_group_id, .incarnation = view.metadata_incarnation, .verified_revision = view.catalog_revision };
             try id.requireIncarnation(bound_incarnation);
-            const checks = try a.alloc(AdmissionRequest.TableCheck, by_name.count());
             for (by_name.keys(), by_name.values(), checks) |name, *routes, *check| {
                 const table = indexed.tableRoutingView(name, budget) catch |err| return tableRoutingFailure(failure, name, err);
                 routes.ranges = indexed.tableRanges(table.table_id);
@@ -6866,7 +6944,9 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     };
     if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id };
+    var timing = StatementWriteTimer.start();
     try delivery.ordered(participants[0], ids[0..1], options);
+    timing.lap("seal", participants.len);
     // The seal certifies the entire roster. A follower can retire without
     // observing another follower's retirement. Join every dispatched RPC
     // before examining errors or letting the coordinator retire.
@@ -6891,7 +6971,9 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
         };
     }
     pending.* = 0;
+    timing.lap("retire_followers", participants.len);
     try delivery.ordered(participants[0], ids, options);
+    timing.lap("retire_coordinator", participants.len);
 }
 
 const StatementDelivery = struct {
@@ -7430,6 +7512,144 @@ fn implementationTests() type {
             defer a.free(legacy);
             try std.testing.expect(std.mem.indexOf(u8, legacy, "statement_abort_group") == null);
             try std.testing.expectEqual(0, (try parseTxnResolveRequest(a, legacy)).statement_abort_group);
+        }
+
+        test "distributed txn acknowledgement windows join owner checks before BEGIN" {
+            const manager = @import("../metadata/table_manager.zig");
+            const owners = @import("history_owner_operations.zig");
+            const admission = @import("completion_admission.zig");
+            const Fixture = struct {
+                generation: *table_catalog.RoutingGeneration,
+                io: std.Io,
+                parallel: bool,
+                fail: bool,
+                arrived: std.atomic.Value(u8) = .init(0),
+                paired: std.Io.Event = .unset,
+                done: [2]bool = @splat(false),
+
+                fn acquire(ptr: *anyopaque, _: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(authoritative);
+                    self.generation.retain();
+                    return self.generation;
+                }
+                fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return error.TestUnexpectedResult;
+                }
+                fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+                fn read(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table: []const u8, _: owners.Request, context: @import("antfly_local_sources").api_operation.RequestContext) !owners.Reply {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const index: usize = @intCast(fence.route.group_id - 71);
+                    const name = try a.dupe(u8, table);
+                    defer a.free(name);
+                    try std.testing.expect(context.deadline_ns != null);
+                    if (self.parallel) {
+                        if (self.arrived.fetchAdd(1, .acq_rel) == 1) self.paired.set(self.io);
+                        try self.paired.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+                    } else if (index == 1) try std.testing.expect(self.done[0]);
+                    try std.testing.expectEqualStrings("docs", name);
+                    self.done[index] = true;
+                    if (self.fail) return if (index == 0) error.TopologyChanged else error.ConnectionRefused;
+                    return error.ChangefeedCapabilityUnsupported;
+                }
+            };
+            var tables = [_]manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+            var ranges = [_]manager.RangeRecord{
+                .{ .table_id = 7, .group_id = 71, .range_id = 1, .start_key = "", .end_key = "m" },
+                .{ .table_id = 7, .group_id = 72, .range_id = 2, .start_key = "m" },
+            };
+            var snapshot: metadata_api.CatalogRoutingSnapshot = .{ .tables = &tables, .ranges = &ranges, .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = 9 };
+            snapshot.change_token = metadata_api.CatalogRoutingChangeToken.fromSnapshot(snapshot);
+            const g = try table_catalog.RoutingGeneration.create(std.testing.allocator, snapshot, .{});
+            defer g.release();
+            const epoch = (try g.indexed.tableRoutingView("docs", .{})).topology_epoch;
+            const inputs = [_]admission.Input{
+                .{ .table_name = "docs", .group_id = 71, .topology_epoch = epoch, .intent = .{} },
+                .{ .table_name = "docs", .group_id = 72, .topology_epoch = epoch, .intent = .{} },
+            };
+            var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(2) });
+            defer threaded.deinit();
+            for ([_]bool{ false, true }) |parallel| {
+                for ([_]bool{ false, true }) |fail| {
+                    var fixture: Fixture = .{ .generation = g, .io = threaded.io(), .parallel = parallel, .fail = fail };
+                    const coordinator: admission.Coordinator = .{
+                        .owners = .{ .ptr = &fixture, .read_fn = Fixture.read },
+                        .owner_io = if (parallel) fixture.io else null,
+                        .recovery = .{
+                            .catalog = .{ .ptr = &fixture, .vtable = &.{ .acquire_routing_generation = Fixture.acquire, .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free } },
+                            .decisions = undefined,
+                            .resolutions = undefined,
+                            .publications = undefined,
+                            .participants = undefined,
+                        },
+                    };
+                    const result = coordinator.prepare(std.testing.allocator, @splat(1), 1, &inputs, .{});
+                    if (fail) try std.testing.expectError(error.TopologyChanged, result) else try std.testing.expect(try result == null);
+                    try std.testing.expectEqualSlices(bool, &.{ true, parallel or !fail }, &fixture.done);
+                    try std.testing.expectEqual(1, g.refs.load(.acquire));
+                }
+            }
+        }
+
+        test "distributed txn acknowledgement windows require exact metadata admission for cached placement" {
+            const Fixture = struct {
+                generation: *table_catalog.RoutingGeneration,
+                calls: usize = 0,
+                timeout: bool = false,
+                answer: metadata_api.DecisionAdmission = .{
+                    .tables_checked = true,
+                    .stable = true,
+                    .metadata_group_id = 1,
+                    .metadata_incarnation = @splat('1'),
+                    .catalog_revision = 9,
+                },
+                fn cached(ptr: *anyopaque) ?*table_catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.generation.retain();
+                    return self.generation;
+                }
+                fn admit(ptr: *anyopaque, req: AdmissionRequest, _: table_catalog.RoutingBudget) !metadata_api.DecisionAdmission {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    if (self.timeout) return error.CatalogRoutingSnapshotTimeout;
+                    const batch = req.table_batch orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(9, batch.verified_revision);
+                    try std.testing.expectEqual(2, batch.tables.len);
+                    try std.testing.expectEqual(7, batch.tables[0].table_id);
+                    try std.testing.expectEqual(8, batch.tables[1].table_id);
+                    return self.answer;
+                }
+                fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return error.TestUnexpectedResult;
+                }
+                fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+            };
+            const manager = @import("../metadata/table_manager.zig");
+            var tables = [_]manager.TableRecord{ .{ .table_id = 7, .name = "docs" }, .{ .table_id = 8, .name = "audit" } };
+            var ranges = [_]manager.RangeRecord{ .{ .table_id = 7, .group_id = 71, .range_id = 1, .start_key = "" }, .{ .table_id = 8, .group_id = 81, .range_id = 2, .start_key = "" } };
+            var snapshot: metadata_api.CatalogRoutingSnapshot = .{ .tables = &tables, .ranges = &ranges, .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = 9 };
+            snapshot.change_token = metadata_api.CatalogRoutingChangeToken.fromSnapshot(snapshot);
+            const g = try table_catalog.RoutingGeneration.create(std.testing.allocator, snapshot, .{});
+            defer g.release();
+            var fixture: Fixture = .{ .generation = g };
+            const source: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{ .cached_routing_generation = Fixture.cached, .decision_admission = Fixture.admit, .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free } };
+            var checks: [2]AdmissionRequest.TableCheck = undefined;
+            const names = &[_][]const u8{ "docs", "audit" };
+            try std.testing.expect(try admittedCachedRoutes(source, &.{ "docs", "missing" }, &checks, null, .{}) == null);
+            try std.testing.expect(try admittedCachedRoutes(source, names, &checks, @splat(0xaa), .{}) == null);
+            try std.testing.expectEqual(0, fixture.calls);
+            const exact = (try admittedCachedRoutes(source, names, &checks, @splat(0x11), .{})) orelse return error.TestUnexpectedResult;
+            exact.release();
+            try std.testing.expectEqual(1, fixture.calls);
+            const good = fixture.answer;
+            inline for (.{ .{ .catalog_revision = @as(u64, 10) }, .{ .metadata_group_id = @as(u64, 2) }, .{ .metadata_incarnation = @as(?metadata_api.MetadataClusterIncarnation, @splat('2')) }, .{ .tables_checked = false }, .{ .stable = false } }) |change| {
+                fixture.answer = good;
+                inline for (@typeInfo(@TypeOf(change)).@"struct".field_names) |field| @field(fixture.answer, field) = @field(change, field);
+                try std.testing.expect(try admittedCachedRoutes(source, names, &checks, null, .{}) == null);
+            }
+            fixture.timeout = true;
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, admittedCachedRoutes(source, names, &checks, null, .{}));
+            try std.testing.expectEqual(1, g.refs.load(.acquire));
         }
 
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {

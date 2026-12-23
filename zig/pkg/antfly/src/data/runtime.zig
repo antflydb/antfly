@@ -10918,7 +10918,11 @@ pub const DataServer = struct {
         self.write_source.setLocalChangeHook(self.localChangeHook());
         self.write_source.setLocalIndexRepairDebtHook(self.localIndexRepairDebtHook());
         _ = self.write_source.withRaftBatcher(if (self.data_raft != null) self.localRaftBatcher() else null);
-        self.write_source.completion_coordinator = if (linked_storage and self.data_raft != null) .{ .owners = self.historyOwnerPort(), .recovery = self.completionRecovery() } else null;
+        self.write_source.completion_coordinator = if (linked_storage and self.data_raft != null) .{
+            .owners = self.historyOwnerPort(),
+            .owner_io = if (self.backend_runtime) |runtime| runtime.controlIo() else null,
+            .recovery = self.completionRecovery(),
+        } else null;
         _ = self.write_source.withStandaloneSqlRangeGuards(self.data_raft == null and api_server_cfg.deployment_mode == .standalone);
         _ = self.write_source.withNativeHistoryOwner(self.data_raft == null and api_server_cfg.deployment_mode == .standalone);
         const physical_authority: ?@import("antfly_local_sources").storage_db_online_source_contract.Authority = if (self.data_raft != null) .raft else if (api_server_cfg.deployment_mode == .standalone) .native else null;

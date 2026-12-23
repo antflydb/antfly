@@ -244,6 +244,42 @@ Keep automatic activation disabled. Pre-run load ranged from 13.88 to
 investigate the control failures. Preserve the failed controls and
 never replay an unconfirmed mutation to collect more samples.
 
+#### Distributed write diagnostics
+
+- [x] Separate submission from confirmation. In 1381 the reverse control
+  had already acknowledged committed_pending. Run 1382 on unmodified
+  `cb0ed1c534` committed two rotations, then acknowledged the third in
+  258 ms as committed_pending. Its confirmation GET and three concurrent
+  queries returned HTTP 503. The data process logged ConcurrencyUnavailable
+  during reads and maintenance. This identifies the failing operation.
+  The specific contested resource remains unproven. Never resubmit the
+  mutation after an ambiguous result.
+- [x] With terminal tracing compiled in, set `ANTFLY_STATEMENT_PHASES=1`
+  for the local comparison fixture. The write phase report includes
+  seeding. Placement and completion timings overlap route. Seal and
+  retirements overlap delivery. Do not sum nested timings or percentiles.
+- [ ] Trace-only run 1384 returned 52 correct reads over 100 rotations.
+  Mean route time excluding seed was 57 ms and delivery averaged 172 ms.
+  In 1387 all 103 transactions verified cached placement against current
+  metadata. Verification averaged 2.8 ms during rotations while the
+  entire route averaged 69 ms. All 76 reads passed. Neither loaded-host
+  run qualifies a performance improvement.
+
+- [x] Run 1389 isolated completion admission at 54.5 ms of 57.2 ms
+  mean pre-BEGIN time. The data service now qualifies at most eight
+  independent owners concurrently. Freeze route fences serially, keep
+  each check's scratch private, join the entire window, and interpret
+  errors in participant order before BEGIN. Policy provisioning and
+  adapters without explicit concurrent I/O remain serial. Run 1392
+  passed eight admission tests. Fifty repeats of the six acknowledgement
+  tests verified overlap, ordered errors, serial early exit and cleanup.
+- [ ] Medium diagnostic 1391 returned 52 correct reads and completed
+  100 rotations. Mean preflight fell to 27.0 ms and total setup to
+  29.3 ms. Write p99 was 525 ms versus 867 ms in 1389 (60 correct
+  reads). Both used 12,000 rows, 16 shards and a 3 s reader period.
+  Delivery still averaged 183.6 ms. Repeat the controlled comparison
+  under equivalent load before attributing the p99 change.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

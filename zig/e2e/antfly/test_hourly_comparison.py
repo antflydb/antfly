@@ -38,6 +38,7 @@ from test_hourly_statement import (
     hourly_query,
     hourly_resources,
     percentile_99_ms,
+    write_phase_bins,
 )
 
 
@@ -47,6 +48,60 @@ def require_disk_headroom(root):
     free = shutil.disk_usage(root).free
     assert free >= 20 << 30, f"Insufficient fixture disk headroom ({free} bytes)"
     return free
+
+
+def measured_write(write, ids, shift, receipts):
+    """Submit once, preserving the first response even if confirmation fails."""
+    before = time.monotonic_ns()
+    receipt = dict(batch=shift, rows=len(ids))
+
+    def acknowledged(status):
+        receipt.update(status=status, ack_ns=time.monotonic_ns() - before)
+        receipts.append(receipt)
+
+    try:
+        write(ids, shift, acknowledged)
+    except (requests.RequestException, AssertionError) as exc:
+        response = getattr(exc, "response", None)
+        # Never record keys, request bodies, exception text or response messages.
+        return dict(
+            batch=shift,
+            phase="confirmation" if "ack_ns" in receipt else "submission",
+            acknowledged=receipt.get("status"),
+            error=type(exc).__name__,
+            method=getattr(getattr(exc, "request", None), "method", None),
+            status=getattr(response, "status_code", None),
+            elapsed_ms=(time.monotonic_ns() - before) // 1000000,
+        )
+    assert "ack_ns" in receipt
+    receipt["confirmed_ns"] = time.monotonic_ns() - before
+    return None
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_comparison_preserves_failure_phase_without_resubmission(pending):
+    calls = []
+    receipts = []
+
+    def write(ids, shift, acknowledge):
+        calls.append(shift)
+        if pending:
+            acknowledge("committed_pending")
+        response = requests.Response()
+        response.request = requests.Request(
+            "GET" if pending else "POST", "https://example.org/private-key"
+        ).prepare()
+        response.status_code = 503
+        response.raise_for_status()
+
+    failure = measured_write(write, range(24), 7, receipts)
+    assert calls == [7] and len(receipts) == int(pending)
+    assert failure["phase"] == ("confirmation" if pending else "submission")
+    assert failure["method"] == ("GET" if pending else "POST")
+    assert failure["status"] == 503 and "private-key" not in json.dumps(failure)
+    if pending:
+        assert receipts[0]["status"] == "committed_pending"
+        assert "confirmed_ns" not in receipts[0]
 
 
 def test_comparison_rejects_disk_pressure(monkeypatch):
@@ -225,8 +280,27 @@ def test_hourly_comparison(stateful_api):
             on_ack=on_ack,
         )
 
+    seed_receipts = []
     for start in range(0, rows, 5000):
-        write(range(start, min(start + 5000, rows)), 0)
+        failure = measured_write(
+            write, range(start, min(start + 5000, rows)), 0, seed_receipts
+        )
+        if failure:
+            Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
+                json.dumps(
+                    dict(
+                        arm=arm,
+                        rows=rows,
+                        shards=shards,
+                        seed_receipts=seed_receipts,
+                        stopped=dict(failure, seed_offset=start),
+                        batches=0,
+                        requested=rounds,
+                    ),
+                    indent=2,
+                )
+            )
+            pytest.fail(f"seed failed {failure}")
 
     period = int(os.getenv("ANTFLY_READER_PERIOD_MS", "0")) * 1000000
     clock = []
@@ -289,16 +363,6 @@ def test_hourly_comparison(stateful_api):
     batches = Counter()
     receipts = []
 
-    def acknowledged(status):
-        receipts.append(
-            dict(
-                batch=i + 1,
-                rows=count,
-                status=status,
-                ack_ns=time.monotonic_ns() - before,
-            )
-        )
-
     stopped = None
     with ThreadPoolExecutor(4) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
@@ -307,23 +371,10 @@ def test_hourly_comparison(stateful_api):
             start = time.monotonic()
             for i in range(rounds):
                 count = 120 if i % 2 else 24
-                before = time.monotonic_ns()
-                try:
-                    write(range(count), i + 1, acknowledged)
-                except (requests.RequestException, AssertionError) as exc:
-                    # A pending write may already be durable. Do not retry it
-                    # or overwrite its keys after an unknown confirmation.
-                    response = getattr(exc, "response", None)
-                    stopped = dict(
-                        batch=i + 1,
-                        error=type(exc).__name__,
-                        status=getattr(response, "status_code", None),
-                        elapsed_ms=(time.monotonic_ns() - before) // 1000000,
-                    )
+                stopped = measured_write(write, range(count), i + 1, receipts)
+                if stopped:
                     break
-                elapsed = time.monotonic_ns() - before
-                receipts[-1]["confirmed_ns"] = elapsed
-                batches[(elapsed + 999999) // 1000000] += 1
+                batches[(receipts[-1]["confirmed_ns"] + 999999) // 1000000] += 1
                 if (i + 1) % 10 == 0:
                     sample(i + 1)
         finally:
@@ -349,6 +400,7 @@ def test_hourly_comparison(stateful_api):
         shards=shards,
         batches=sum(batches.values()),
         receipts=receipts,
+        seed_receipts=seed_receipts,
         requested=rounds,
         startup_failure=startup_failure,
         visibility_ms=ready_ms,
@@ -370,6 +422,19 @@ def test_hourly_comparison(stateful_api):
         peak_disk_kib=max(disk),
         min_free_bytes=min(available),
     )
+    if os.getenv("ANTFLY_STATEMENT_PHASES"):
+        with api._server.data_log_path.open(errors="replace") as stream:
+            bins = write_phase_bins(
+                stream, trace_duration_ms=int((time.monotonic() - started) * 1000) + 1
+            )
+        report["write_phases_including_seed"] = {
+            phase: dict(
+                samples=values.total(),
+                p99_ms=percentile_99_ms(values),
+                max_ms=max(values),
+            )
+            for phase, values in bins.items()
+        }
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )

@@ -57,8 +57,27 @@ pub const Prepared = struct {
         self.* = undefined;
     }
 };
+const owner_ops = @import("history_owner_operations.zig");
+
+// Only the data service opts into concurrent, read-only owner checks.
+// RoutingSession and the caller's allocator remain on the submitting task.
+// Reply is a value (owner identity and publication cut), with no arena loans.
+const OwnerCheck = struct {
+    fence: metadata.CatalogRouteFence,
+    request: owner_ops.Request,
+    reply: anyerror!owner_ops.Reply = error.StorageReadTemporarilyUnavailable,
+
+    fn run(check: *OwnerCheck, port: owner_ops.Port, table: []const u8, context: Context) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        check.reply = port.read(arena.allocator(), check.fence, table, check.request, context);
+    }
+};
+
 pub const Coordinator = struct {
-    owners: @import("history_owner_operations.zig").Port,
+    owners: owner_ops.Port,
+    // Leave null for callbacks with side effects (including policy provisioning).
+    owner_io: ?std.Io = null,
     recovery: @import("completion_recovery.zig").Recovery,
 
     /// Null means every root explicitly lacks retained-history capability.
@@ -79,33 +98,58 @@ pub const Coordinator = struct {
         const scratch = arena.allocator();
         var captured: std.ArrayList(Captured) = .empty;
         var unsupported: usize = 0;
-        for (inputs) |input| {
+        const width = if (self.owner_io == null) 1 else @min(inputs.len, 8);
+        const slots = try scratch.alloc(OwnerCheck, width);
+        var offset: usize = 0;
+        while (offset < inputs.len) : (offset += width) {
+            const window = inputs[offset..][0..@min(width, inputs.len - offset)];
+            const checks = slots[0..window.len];
+            for (window, checks) |input, *check| {
+                try context.ensureActive();
+                const view = try session.tableRoutingView(input.table_name, budget);
+                if (view.topology_epoch != input.topology_epoch) return error.TopologyChanged;
+                const table = session.snapshot.value.tables[session.table_id_indexes.get(view.table_id) orelse return error.TableNotFound];
+                var fence = try session.fenceForGroup(view.table_id, input.group_id, budget);
+                fence.admission_deadline_ns = context.deadline_ns;
+                fence.admission_deadline_io = context.deadline_io;
+                fence.admission_cancellation = context.cancellation;
+                check.* = .{ .fence = fence, .request = .{ .version = 1, .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table) } };
+            }
+            if (window.len == 1) {
+                const check = &checks[0];
+                check.reply = self.owners.read(scratch, check.fence, window[0].table_name, check.request, context);
+            } else {
+                const io = self.owner_io.?;
+                var group: std.Io.Group = .init;
+                for (window, checks) |input, *check| {
+                    group.concurrent(io, OwnerCheck.run, .{ check, self.owners, input.table_name, context }) catch
+                        OwnerCheck.run(check, self.owners, input.table_name, context);
+                }
+                // Join even on a failed read before releasing any borrowed inputs.
+                try group.await(io);
+            }
             try context.ensureActive();
-            const view = try session.tableRoutingView(input.table_name, budget);
-            if (view.topology_epoch != input.topology_epoch) return error.TopologyChanged;
-            const table = session.snapshot.value.tables[session.table_id_indexes.get(view.table_id) orelse return error.TableNotFound];
-            var fence = try session.fenceForGroup(view.table_id, input.group_id, budget);
-            fence.admission_deadline_ns = context.deadline_ns;
-            fence.admission_deadline_io = context.deadline_io;
-            fence.admission_cancellation = context.cancellation;
-            const qualified = self.owners.read(scratch, fence, input.table_name, .{ .version = 1, .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table) }, context) catch |err| switch (err) {
-                error.ChangefeedCapabilityUnsupported => {
-                    unsupported += 1;
-                    continue;
-                },
-                else => return err,
-            };
-            var intent = input.intent;
-            if (intent.completion_owner) |expected| if (!std.meta.eql(expected, qualified.owner)) return error.SourceBindingConflict;
-            intent.completion_owner = qualified.owner;
-            const request = try intent.completionBatch(transaction_id, begin_timestamp, input.topology_epoch);
-            const locator = try local.api_local_transaction_contract.participantIdForGroup(scratch, input.table_name, input.group_id);
-            var roles: u8 = 0;
-            if (request.writes.len != 0 or request.deletes.len != 0 or request.transforms.len != 0 or request.graph_writes.len != 0 or request.graph_deletes.len != 0 or request.integrity.len != 0 or request.integrity_commands.len != 0 or request.relational_activation != null or request.relational_retirement != null or request.relational_index_maintenance != null) roles |= completion.Roles.effects;
-            if (request.predicates.len != 0 or request.range_guards.len != 0) roles |= completion.Roles.guards;
-            if (intent.completion_source_checkpoint != null) roles |= completion.Roles.checkpoint;
-            if (roles == 0) roles = completion.Roles.guards;
-            try captured.append(scratch, .{ .input = .{ .owner = qualified.owner, .locator = locator, .roles = roles, .prepare = request }, .fence = fence, .table_name = try scratch.dupe(u8, input.table_name), .retention_limit_bytes = qualified.observation.retention_limit_bytes });
+            for (window, checks) |input, *check| {
+                const fence = check.fence;
+                const qualified = check.reply catch |err| switch (err) {
+                    error.ChangefeedCapabilityUnsupported => {
+                        unsupported += 1;
+                        continue;
+                    },
+                    else => return err,
+                };
+                var intent = input.intent;
+                if (intent.completion_owner) |expected| if (!std.meta.eql(expected, qualified.owner)) return error.SourceBindingConflict;
+                intent.completion_owner = qualified.owner;
+                const request = try intent.completionBatch(transaction_id, begin_timestamp, input.topology_epoch);
+                const locator = try local.api_local_transaction_contract.participantIdForGroup(scratch, input.table_name, input.group_id);
+                var roles: u8 = 0;
+                if (request.writes.len != 0 or request.deletes.len != 0 or request.transforms.len != 0 or request.graph_writes.len != 0 or request.graph_deletes.len != 0 or request.integrity.len != 0 or request.integrity_commands.len != 0 or request.relational_activation != null or request.relational_retirement != null or request.relational_index_maintenance != null) roles |= completion.Roles.effects;
+                if (request.predicates.len != 0 or request.range_guards.len != 0) roles |= completion.Roles.guards;
+                if (intent.completion_source_checkpoint != null) roles |= completion.Roles.checkpoint;
+                if (roles == 0) roles = completion.Roles.guards;
+                try captured.append(scratch, .{ .input = .{ .owner = qualified.owner, .locator = locator, .roles = roles, .prepare = request }, .fence = fence, .table_name = try scratch.dupe(u8, input.table_name), .retention_limit_bytes = qualified.observation.retention_limit_bytes });
+            }
         }
         if (unsupported == inputs.len) {
             // Ordinary producer identity can travel through the non-history
