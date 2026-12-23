@@ -746,6 +746,13 @@ Use absolute paths or paths relative to the profile file. An unknown profile
 leaves the copy unverified. Entries without a profile use the command-line
 credentials.
 
+Preflight checks the managed options, operator secret and file and field
+keyrings before scanning the first copy. Relative keyring paths start at
+the configured options directory, even when the options file is a symlink.
+If a profile fails to load, every copy using it stays unverified for that
+run. Replacing a key file during a scan invalidates the result even when
+the bytes match. Wait for the mount update to finish and repeat the audit.
+
 ```json
 {"historical": {"archive_keyring": "archive.json", "options": "tables.json", "operator_secret": "operator.bin"}}
 ```

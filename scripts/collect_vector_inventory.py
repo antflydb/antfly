@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 
+from recovery.authority import load_recovery_profiles
 from recovery.encrypted_indexes import (
     _stable_index_scan,
     _verify_index_file,
@@ -39,7 +40,6 @@ from recovery.evidence import inherited_journal_marker, pin_inventory_file
 from recovery.generations import path_absent, current_generations, recovery_generation
 from verify_retained_backup_keys import (
     inventory,
-    load_recovery_profiles,
     native_report,
     directory_envelope_members,
 )

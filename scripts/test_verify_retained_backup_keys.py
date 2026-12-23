@@ -5979,3 +5979,68 @@ def test_directory_scope_members_preserve_overlaps_and_enclosing_cuts(tmp_path):
     assert grouped[inner] == [rows[1], rows[2], rows[0]]
     assert grouped[other] == [rows[5]]
     assert directory_scope_members([inner], tmp_path, rows)[inner] == rows[1:3]
+
+
+@pytest.mark.parametrize("fault", ["transient", "rotation"])
+def test_shared_managed_profile_keeps_first_observation(tmp_path, monkeypatch, fault):
+    for name in ("archive", "operator", "file", "field"):
+        (tmp_path / name).write_bytes(b"fixture")
+    config = tmp_path / "options"
+    config.write_text(json.dumps(dict(file_keyring="file", field_keyring="field")))
+    args = SimpleNamespace(
+        archive_keyring=tmp_path / "archive",
+        managed_options=config,
+        managed_operator_secret=tmp_path / "operator",
+        timeout=5,
+    )
+    copies = [dict(ref=name, format="managed_afe") for name in ("first", "second")]
+    original = retention.managed_inputs
+    attempts = 0
+
+    def load(profile):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and fault == "transient":
+            raise ValueError("temporarily unavailable")
+        inputs = original(profile)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"fixture")
+        replacement.replace(tmp_path / "field")
+        return inputs
+
+    monkeypatch.setattr(retention, "managed_inputs", load)
+    args.authority_pins = retention.pin_recovery_authorities(copies, args)
+    assert attempts == 1
+    monkeypatch.setattr(retention, "verify", lambda *_: pytest.fail("unexpected scan"))
+    for copy in copies:
+        result = retention.verify_with_deadline(copy, args, {}, {})
+        assert result["status"] == "unverified"
+        assert result["reason"] == (
+            "source_changed"
+            if fault == "rotation"
+            else "invalid_recovery_configuration"
+        )
+
+
+def test_rotated_authority_discards_native_cache_before_next_copy(
+    tmp_path, monkeypatch
+):
+    key = tmp_path / "key"
+    key.write_bytes(b"fixture")
+    args = SimpleNamespace(
+        timeout=5, authority_pins={"scan": [retention.recovery_generation(key)]}
+    )
+    sources, cache = {}, {}
+
+    def scan(copy, args, verified_sources, blob_reports):
+        verified_sources["scan"] = []
+        blob_reports["blob"] = "authenticated"
+        key.unlink()
+        return {"status": "verified_clear"}
+
+    monkeypatch.setattr(retention, "verify", scan)
+    result = retention.verify_with_deadline(
+        dict(ref="scan", format="native_repository"), args, sources, cache
+    )
+    assert result == dict(status="unverified", reason="source_changed")
+    assert not sources and not cache

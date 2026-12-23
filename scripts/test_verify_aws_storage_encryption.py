@@ -1658,6 +1658,10 @@ class AwsEncryptionTest(unittest.TestCase):
 
                     def run_command(*command):
                         nonlocal document_read
+                        if after_verify and "restore" in command:
+                            self.fail(
+                                "restore started after an authority or archive change"
+                            )
                         result = antfly(*command)
                         if result.returncode == 0:
                             if command[:2] == ("backup", "verify") and after_verify:
@@ -1861,7 +1865,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 (
                     retained,
                     {"after_verify": lambda path: path.write_bytes(substitute)},
-                    "could not restore the retained archive to Lite",
+                    "recovery inputs changed during archive authentication",
                 ),
                 (
                     retained,
@@ -1870,7 +1874,7 @@ class AwsEncryptionTest(unittest.TestCase):
                             file_keyring.read_bytes() + b"\n"
                         )
                     },
-                    "archive or keyrings changed",
+                    "recovery inputs changed during archive authentication",
                 ),
                 (
                     retained,

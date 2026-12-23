@@ -28,6 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from recovery.authority import load_recovery_profiles
 from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
 from recovery.drills import (
     ArchiveRecovery,
@@ -59,7 +60,6 @@ from recovery.snapshots import VAULTS
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import audit_timestamp, unique_fields
 from verify_retained_backup_keys import (
-    load_recovery_profiles,
     managed_dependencies,
     s3_dependencies,
 )
@@ -1045,6 +1045,8 @@ def verify_s3_retirement(audit, recover, args):
         if keyring is None:
             raise VerificationError("missing S3 archive keyring for ordinary copies")
         resolved, pins = archive_authority(keyring, profile)
+        if profile:
+            pins.append(profile_generation)
         authorities[name] = resolved, pins
         observed.extend(pins)
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
@@ -1134,6 +1136,10 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError("unrecognized authenticated archive protection")
             managed_evidence = {}
             if managed:
+                if not current_generations(pins):
+                    raise VerificationError(
+                        "S3 recovery authority changed before restore"
+                    )
                 try:
                     dependencies, recovery_sources = managed_dependencies(
                         copy,
@@ -1170,6 +1176,10 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError(
                     "invalid S3 archive key or cipher evidence"
                 ) from exc
+            if not current_generations(pins):
+                raise VerificationError(
+                    "S3 recovery authority changed during verification"
+                )
             if not current_generations([archive_generation]):
                 raise VerificationError(
                     "downloaded S3 archive changed during verification"

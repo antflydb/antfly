@@ -21,13 +21,9 @@ import os
 from pathlib import Path
 import stat
 
+from recovery.authority import managed_inputs, pin_file, read_document
 from recovery import lifecycle, managed
-from recovery.evidence import unique_fields
-from recovery.generations import current_generations, recovery_generation
-
-
-def read_json(path):
-    return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+from recovery.generations import current_generations
 
 
 def read_secret(path):
@@ -94,8 +90,8 @@ def run(argv=None):
             directory_keyring=args.directory_keyring,
         )
     if args.command == "advance":
-        plan_source = recovery_generation(args.plan)
-        plan = read_json(args.plan)
+        plan_sources = pin_file(args.plan)
+        plan = read_document(plan_sources)
         flags = dict(
             cancel=args.cancel,
             reclaim=args.reclaim,
@@ -105,20 +101,18 @@ def run(argv=None):
             None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
         )
         if args.dry_run:
-            if not current_generations([plan_source]):
+            if not current_generations(plan_sources):
                 raise ValueError("managed plan changed during preview")
             return preview
     if not (directory / "embedded").is_dir():
         raise ValueError("expected existing embedded directory")
-    from verify_retained_backup_keys import managed_inputs
-
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
     )
     if mount:
-        observed.append(recovery_generation(args.directory_keyring))
+        observed.extend(pin_file(args.directory_keyring))
     if args.command == "advance":
-        observed.append(plan_source)
+        observed.extend(plan_sources)
     secret = read_secret(operator)
 
     def check():

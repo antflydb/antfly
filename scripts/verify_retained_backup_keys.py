@@ -31,6 +31,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.authority import load_recovery_profiles, managed_inputs
 from recovery.archives import (
     repository_member_digest,
     retained_archive_bindings,
@@ -1486,47 +1487,6 @@ def verify_destruction(copy, args, source_path, verified_sources):
     }
 
 
-def load_recovery_profiles(path, field_names):
-    path = path.absolute()
-    observed = recovery_generation(path)
-    document = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
-    if not isinstance(document, dict) or not document:
-        raise ValueError("expected a nonempty object of recovery profiles")
-    profiles = {}
-    for name, profile in document.items():
-        if (
-            not name.strip()
-            or not isinstance(profile, dict)
-            or profile.keys() != field_names
-            or any(
-                not isinstance(value, str) or not value.strip()
-                for value in profile.values()
-            )
-        ):
-            raise ValueError("invalid recovery profile")
-        profiles[name] = {
-            field: path.parent / value for field, value in profile.items()
-        }
-    if not current_generations([observed]):
-        raise ValueError("recovery profiles changed while loading")
-    return profiles, observed
-
-
-def managed_inputs(profile):
-    """Resolve the same authority files for preflight and native restore."""
-    config = Path(profile["options"]).absolute()
-    operator = Path(profile["operator_secret"]).absolute()
-    observed = [recovery_generation(config), recovery_generation(operator)]
-    options = json.loads(config.read_bytes(), object_pairs_hook=unique_fields)
-    if not isinstance(options, dict):
-        raise ValueError("expected protected table options")
-    for field in ("file_keyring", "field_keyring"):
-        path = config.parent / options[field]
-        observed.append(recovery_generation(path))
-        options[field] = str(path)
-    return options, operator, observed
-
-
 def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
     options, operator, observed = managed_inputs(profile)
     tables, ordinary_tables = managed_table_inventory(copy)
@@ -2642,7 +2602,7 @@ def recovery_keys(copy, args):
     return keyring, profile_generation, profile
 
 
-def recovery_authorities(copy, args, managed_cache):
+def recovery_authorities(copy, args, managed_cache, selected):
     """Select the same keys as the format verifier before the first scan."""
     fmt = copy["format"]
     if copy.get("disposition") == "destroyed":
@@ -2661,11 +2621,12 @@ def recovery_authorities(copy, args, managed_cache):
         if keyring:
             name = copy.get("recovery_profile")
             if name not in managed_cache:
+                # Never retry a failed profile midway through this roster.
+                managed_cache[name] = None
                 managed_cache[name] = managed_inputs(profile)[2]
-                if not current_generations(managed_cache[name]):
-                    raise ValueError("managed authority changed during preflight")
-            for path, _ in managed_cache[name]:
-                yield path
+            if managed_cache[name] is None:
+                raise ValueError("invalid managed recovery profile")
+            selected.extend(managed_cache[name])
     if fmt in (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT):
         yield managed_field_keyring(copy, args)
     if (
@@ -2700,7 +2661,7 @@ def pin_recovery_authorities(copies, args):
         ) and hasattr(args, "keyring_profiles_generation"):
             selected.append(args.keyring_profiles_generation)
         try:
-            for value in recovery_authorities(copy, args, managed_cache):
+            for value in recovery_authorities(copy, args, managed_cache, selected):
                 if value is None:
                     continue
                 path = Path(value).absolute()
@@ -2710,6 +2671,11 @@ def pin_recovery_authorities(copies, args):
                     except FileNotFoundError:
                         generations[path] = (path, None)
                 selected.append(generations[path])
+            # Preserve first observations even for aliases shared by different
+            # profiles. A later stat must never rebase the verification.
+            for pin in selected:
+                if generations.setdefault(pin[0], pin) != pin:
+                    raise ValueError("inconsistent recovery authority")
         except (OSError, ValueError, KeyError, TypeError):
             pins[copy["ref"]] = None
         else:
@@ -2730,14 +2696,20 @@ def verify_with_deadline(copy, args, verified_sources, blob_reports):
     except OSError:
         return {"status": "unverified", "reason": "source_changed"}
     result = verify(copy, args, verified_sources, blob_reports)
-    if time.monotonic() < deadline:
+    try:
+        stable = current_generations(pins)
+    except OSError:
+        stable = False
+    timed_out = time.monotonic() >= deadline
+    if stable and not timed_out:
         return result
     verified_sources.pop(copy["ref"], None)
-    # A late native repository scan may have populated the shared blob cache.
+    # A late scan or a changed authority invalidates shared blob evidence.
     # Force subsequent repositories to authenticate those bytes again.
     if copy["format"] == "native_repository":
         blob_reports.clear()
-    return {"status": "unverified", "reason": "verification_timeout"}
+    reason = "verification_timeout" if timed_out else "source_changed"
+    return {"status": "unverified", "reason": reason}
 
 
 def verify(copy, args, verified_sources, blob_reports=None):

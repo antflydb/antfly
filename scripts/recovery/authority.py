@@ -1,0 +1,112 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Pin recovery profiles and their key material across lifecycle operations."""
+
+import json
+import os
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+from .evidence import file_generation, unique_fields
+from .generations import current_generations, recovery_generation
+
+
+def pin_file(path):
+    """Keep the configured mount and the file it selected under observation."""
+    mount = Path(path).absolute()
+    original = recovery_generation(mount)
+    target = recovery_generation(mount.resolve(strict=True))
+    if original[1] != target[1]:
+        raise ValueError("recovery file changed during resolution")
+    return tuple(dict.fromkeys((original, target)))
+
+
+@contextmanager
+def open_pinned(observations):
+    path, generation = observations[-1]
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
+            raise ValueError("recovery file changed before reading")
+        yield stream, info.st_size
+        if file_generation(os.fstat(fd)) != generation:
+            raise ValueError("recovery file changed while reading")
+    if not current_generations(observations):
+        raise ValueError("recovery file changed while loading")
+
+
+def read_bytes(observations):
+    with open_pinned(observations) as (stream, size):
+        raw = stream.read(size)
+        if len(raw) != size:
+            raise ValueError("short recovery file")
+        return raw
+
+
+def read_document(observations):
+    return json.loads(read_bytes(observations), object_pairs_hook=unique_fields)
+
+
+def load_recovery_profiles(path, field_names):
+    path = path.absolute()
+    pins = pin_file(path)
+    document = read_document(pins)
+    if not isinstance(document, dict) or not document:
+        raise ValueError("expected a nonempty object of recovery profiles")
+    profiles = {}
+    for name, profile in document.items():
+        if (
+            not name.strip()
+            or not isinstance(profile, dict)
+            or profile.keys() != field_names
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for value in profile.values()
+            )
+        ):
+            raise ValueError("invalid recovery profile")
+        profiles[name] = {
+            field: path.parent / value for field, value in profile.items()
+        }
+    if not current_generations(pins):
+        raise ValueError("recovery profiles changed while loading")
+    return profiles, pins[0]
+
+
+def managed_inputs(profile, *, resolved_targets=None):
+    """Resolve the same authority files for preflight and native restore."""
+    config = Path(profile["options"]).absolute()
+    operator = Path(profile["operator_secret"]).absolute()
+    config_pins = pin_file(config)
+    files = [config_pins, pin_file(operator)]
+    options = read_document(config_pins)
+    if not isinstance(options, dict):
+        raise ValueError("expected protected table options")
+    for field in ("file_keyring", "field_keyring"):
+        path = config.parent / options[field]
+        files.append(pin_file(path))
+        options[field] = str(path)
+    observed = [pin for pins in files for pin in pins]
+    if not current_generations(observed):
+        raise ValueError("managed authority changed while loading")
+    if resolved_targets is not None:
+        # A durable fleet plan binds configured paths and bytes. Physical
+        # mount targets only have to stay fixed within a single invocation.
+        resolved_targets.extend(pins[1] for pins in files if len(pins) > 1)
+        observed = [pins[0] for pins in files]
+    return options, operator, observed

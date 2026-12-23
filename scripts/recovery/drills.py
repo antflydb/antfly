@@ -25,6 +25,7 @@ import time
 from copy import copy
 from pathlib import Path
 
+from recovery.authority import managed_inputs, pin_file, read_bytes
 from recovery.generations import (
     current_generations,
     recovery_generation,
@@ -32,7 +33,6 @@ from recovery.generations import (
 )
 from verify_retained_backup_keys import (
     managed_dependencies,
-    managed_inputs,
 )
 
 from recovery.evidence import canonical_json_sha256 as document_digest
@@ -188,9 +188,12 @@ def verify_lite_document(raw, document_key, document_sha256):
 def authenticate_download(args, antfly, archive, archive_keyring, observed):
     """Pin the downloaded file before the first CLI read in either restore mode."""
     observed.append(recovery_generation(archive))
-    return verify_recovery_archive(
+    protection = verify_recovery_archive(
         antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
     )
+    if not current_generations(observed):
+        raise VerificationError("recovery inputs changed during archive authentication")
+    return protection
 
 
 def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
@@ -299,13 +302,11 @@ def archive_evidence(protection, suites):
 
 def archive_authority(keyring, profile=None):
     """Observe the configured mount and resolved keyring before provider I/O."""
-    mount = Path(keyring).absolute()
-    original = recovery_generation(mount)
-    resolved = mount.resolve(strict=True)
-    target = recovery_generation(resolved)
-    if original[1] != target[1]:
-        raise VerificationError("archive keyring changed during resolution")
-    observed = [original, target]
+    try:
+        observed = list(pin_file(keyring))
+    except ValueError as exc:
+        raise VerificationError("invalid archive keyring") from exc
+    resolved = observed[-1][0]
     if profile is not None:
         try:
             _, _, authority = managed_inputs(profile)
@@ -335,9 +336,9 @@ def private_download(archive, size):
 
 
 def load_managed_recovery_checks(path, observed):
-    source = recovery_generation(path)
-    observed.append(source)
-    raw = path.read_bytes()
+    sources = pin_file(path)
+    observed.extend(sources)
+    raw = read_bytes(sources)
     config = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(config, dict)
@@ -394,10 +395,10 @@ def load_managed_recovery_checks(path, observed):
         generations = []
         for field in proof_fields:
             proof = path.parent / probe[field]
-            observation = recovery_generation(proof)
-            observed.append(observation)
-            generations.append(observation[1])
-            probe[field] = str(proof)
+            pins = pin_file(proof)
+            observed.extend(pins)
+            generations.append(pins[0][1])
+            probe[field] = str(pins[-1][0])
         if len(set(generations)) != len(generations):
             raise VerificationError("expected independent public and decrypt proofs")
         identity = (probe["table"], probe["key"], tuple(generations))

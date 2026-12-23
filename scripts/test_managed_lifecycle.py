@@ -1206,7 +1206,14 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
     with pytest.raises(ValueError, match="invalid managed fleet member"):
         call()
     del rows[1]["directory_owner"]
+    # A remounted, byte-identical keyring between steps preserves approval.
+    ring = tmp_path / "ring"
+    ring.rename(tmp_path / "ring1")
+    ring.symlink_to("ring1")
     preview = call("--dry-run")
+    (tmp_path / "ring2").write_bytes(ring.read_bytes())
+    ring.unlink()
+    ring.symlink_to("ring2")
     assert preview["targets"][0]["store"] != preview["targets"][1]["store"]
     assert not list(state.iterdir())
     rows.reverse()

@@ -82,7 +82,17 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
 
 
 @pytest.mark.parametrize(
-    "changed", ["mount", "archive", "field", "file", "authority", "options"]
+    "changed",
+    [
+        "mount",
+        "archive",
+        "field",
+        "file",
+        "authority",
+        "options",
+        "profiles",
+        "during_authentication",
+    ],
 )
 def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, changed):
     import verify_aws_storage_encryption as aws
@@ -133,10 +143,23 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         recovery_role_id="reader",
     )
 
-    def listing(*args):
+    def rotate(name):
         replacement = tmp_path / "replacement"
-        replacement.write_bytes((tmp_path / changed).read_bytes())
-        replacement.replace(tmp_path / changed)
+        replacement.write_bytes((tmp_path / name).read_bytes())
+        replacement.replace(tmp_path / name)
+
+    def authenticate(*args):
+        rotate("field")
+        return dict(
+            payload_format="managed_embedded",
+            wrapping_key_id="key",
+            stream_id="01" * 16,
+            cipher="aes256-gcm",
+        )
+
+    def listing(*args):
+        if changed != "during_authentication":
+            rotate(changed)
         return {("vault/copy", "v1"): (True, 1, "etag")}, {}
 
     def download(*args, download, listing_etag):
@@ -150,7 +173,12 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
     monkeypatch.setattr(aws, "list_s3_retirement_versions", listing)
     monkeypatch.setattr(aws, "recovery_identity", lambda *args: {})
     monkeypatch.setattr(aws, "read_s3_version", download)
-    monkeypatch.setattr(aws, "verify_recovery_archive", unexpected)
+    monkeypatch.setattr(aws, "managed_dependencies", unexpected)
+    monkeypatch.setattr(
+        aws,
+        "verify_recovery_archive",
+        authenticate if changed == "during_authentication" else unexpected,
+    )
     with pytest.raises(drills.VerificationError, match="authority changed"):
         aws.verify_s3_retirement(lambda *args: {"Status": "Enabled"}, None, args)
 
@@ -181,3 +209,63 @@ def test_direct_recovery_preserves_request_deadline_and_reusable_profile(
     assert third.args.deadline == 107
     with pytest.raises(drills.VerificationError, match="deadline exceeded"):
         first.restore_download("fixture", None, None)
+
+
+def test_options_use_mount_relative_keyrings_and_pin_both_paths(tmp_path):
+    from recovery.authority import managed_inputs
+    from recovery.generations import current_generations
+
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "options").write_text(
+        json.dumps(dict(file_keyring="file", field_keyring="field"))
+    )
+    mount = tmp_path / "options"
+    mount.symlink_to(secret / "options")
+    for name in ("file", "field", "operator"):
+        (tmp_path / name).write_bytes(b"fixture")
+    options, _, observed = managed_inputs(
+        dict(options=mount, operator_secret=tmp_path / "operator")
+    )
+    assert options["field_keyring"] == str(tmp_path / "field")
+    assert {mount, secret / "options"} <= dict(observed).keys()
+    assert current_generations(observed)
+    mount.unlink()
+    mount.write_bytes((secret / "options").read_bytes())
+    assert not current_generations(observed)
+
+
+def test_profile_reader_rejects_replacement_before_open(tmp_path):
+    from recovery.authority import pin_file, read_document
+
+    path = tmp_path / "options"
+    path.write_text("{}")
+    pins = pin_file(path)
+    replacement = tmp_path / "replacement"
+    replacement.write_text("{}")
+    replacement.replace(path)
+    with pytest.raises(ValueError, match="changed before reading"):
+        read_document(pins)
+
+
+@pytest.mark.parametrize("changed", ["archive", "key"])
+def test_recheck_authority_between_archive_authentication_and_restore(
+    tmp_path, monkeypatch, changed
+):
+    archive = tmp_path / "archive"
+    key = tmp_path / "key"
+    for path in (archive, key):
+        path.write_bytes(b"x")
+
+    def inspect(*args):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"x")
+        replacement.replace(tmp_path / changed)
+        return {}
+
+    monkeypatch.setattr(drills, "verify_recovery_archive", inspect)
+    args = SimpleNamespace(archive_size=1, archive_sha256="01" * 32)
+    with pytest.raises(drills.VerificationError, match="during archive authentication"):
+        drills.authenticate_download(
+            args, None, archive, key, [drills.recovery_generation(key)]
+        )

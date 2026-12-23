@@ -24,13 +24,13 @@ import shutil
 import sys
 from pathlib import Path
 
+from recovery.authority import load_recovery_profiles
 from recovery.native import generation_digest
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import unique_fields
 from verify_retained_backup_keys import (
     MAX_REPOSITORY_MANIFEST_BYTES,
     inventory,
-    load_recovery_profiles,
     native_objects,
     verify_native_repository,
 )

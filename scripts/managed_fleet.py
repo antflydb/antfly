@@ -24,11 +24,11 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from managed_lifecycle import read_json, read_secret
+from managed_lifecycle import read_secret
+from recovery.authority import managed_inputs, open_pinned, pin_file, read_document
 from recovery import lifecycle, managed
 from recovery.evidence import canonical_json_sha256
 from recovery.generations import current_generations, recovery_generation
-from verify_retained_backup_keys import managed_inputs
 
 
 @dataclass
@@ -92,9 +92,14 @@ class Member:
             )
 
 
-def roster(path, state, observed):
-    observed.append(recovery_generation(path))
-    spec = read_json(path)
+def roster(path, state, observed, targets):
+    def plan_document(source):
+        pins = pin_file(source)
+        observed.append(pins[0])
+        targets.extend(pins[1:])
+        return read_document(pins)
+
+    spec = plan_document(path)
     if (
         not isinstance(spec, dict)
         or set(spec) != {"version", "members"}
@@ -136,8 +141,7 @@ def roster(path, state, observed):
         if state.is_relative_to(directory) or directory.is_relative_to(state):
             raise ValueError("keep fleet state separate from stores")
         plan_path = base / row["plan"]
-        observed.append(recovery_generation(plan_path))
-        plan = read_json(plan_path)
+        plan = plan_document(plan_path)
         kind = lifecycle._validate(plan)
         if kind == "migrate" and not Path(plan["source"]).is_absolute():
             raise ValueError("fleet migration requires absolute source paths")
@@ -150,7 +154,8 @@ def roster(path, state, observed):
             dict(
                 options=base / row["options"],
                 operator_secret=base / row["operator_secret"],
-            )
+            ),
+            resolved_targets=targets,
         )
         read_secret(operator)
         observed.extend(inputs)
@@ -190,18 +195,23 @@ def run(argv=None):
     control = state / "fleet.json"
     observed = [recovery_generation(args.operator_secret_file)]
     secret = read_secret(args.operator_secret_file)
-    members = roster(args.plan.resolve(strict=True), state, observed)
+    targets = []
+    members = roster(args.plan.resolve(strict=True), state, observed, targets)
     kind = members[0].plan["operation"]
     if (args.reclaim and kind != "retire") or (args.cancel and kind != "rotate"):
         raise ValueError("invalid fleet action")
     # Pin both the independent store identities and every authority file.
     # The authenticated control record stays constant size as the roster grows.
     inputs = {}
-    for path, _ in observed:
+    for path, generation in observed:
         name = str(path.absolute())
         if name not in inputs:
-            with path.open("rb") as source:
+            pins = pin_file(path)
+            if pins[0][1] != generation:
+                raise ValueError("fleet authority changed during rollout")
+            with open_pinned(pins) as (source, _):
                 inputs[name] = hashlib.file_digest(source, "sha256").hexdigest()
+    observed = list(dict.fromkeys([*observed, *targets]))
     binding = canonical_json_sha256(
         {"stores": [member.identity for member in members], "inputs": inputs}
     )
