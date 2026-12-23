@@ -95,6 +95,16 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 		t.Fatal("unexpected claims", err)
 	}
 	s.sessions.(*memorySessions).items["pending"] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
+	store, err := openGrants(file+".grants", "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	s.grants = store
+	refresh, err := store.issue(*s.sessions.(*memorySessions).items["pending"], time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","path":"active","value":false}]}`, 200)
 	poll("pending", 400)
 	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","value":{"userName":"renamed"}}]}`, 200)
@@ -107,6 +117,16 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	}
 	call("POST", "Groups", `{"externalId":"manual:operator","displayName":"Reserved"}`, 400)
 	s.assignments = Assignments{Manual: map[string][]string{user.ID: {"operator"}}, GroupClaim: "groups", SSO: map[string]string{"approved": "reader"}}
+	// Even an independent manual assignment on the reactivated user must
+	// not restore a login from before deprovisioning.
+	form := url.Values{"client_id": {client}, "grant_type": {"refresh_token"}, "refresh_token": {refresh}}
+	req := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	s.token(response, req)
+	if response.Code != 400 || !strings.Contains(response.Body.String(), "invalid_grant") {
+		t.Fatal("reactivation restored a revoked login")
+	}
 	login := Device{Subject: "alice", SSO: []string{"approved", "ignored", "approved"}}
 	check := func(want ...string) {
 		t.Helper()

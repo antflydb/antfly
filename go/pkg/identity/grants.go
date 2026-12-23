@@ -1,0 +1,227 @@
+package identity
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/gofrs/flock"
+)
+
+const RefreshLifetime = 8 * time.Hour
+const maxRecords = 65536
+
+var errGrant = errors.New("invalid or expired grant")
+var errReplay = errors.New("replayed authorization")
+var errStore = errors.New("authorization state unavailable")
+
+// Only digests are persisted. All rotations share a revocation family and
+// an absolute deadline. The stored subject never carries cached permissions.
+type refreshRecord struct {
+	Family, Subject, UserID string
+	Version                 uint64
+	Until                   time.Time
+	Used                    bool
+}
+
+type ledger struct {
+	Binding string
+	Replays map[string]time.Time
+	Refresh map[string]refreshRecord
+}
+
+type grantStore struct {
+	mu     sync.Mutex
+	path   string
+	lock   *flock.Flock
+	data   ledger
+	broken bool
+}
+
+func digest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// Publish only a complete, owner-readable snapshot and fsync the parent on
+// Unix. Callers must stop issuing credentials on any uncertain commit.
+func writePrivate(path string, value any) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".identity-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = json.NewEncoder(f).Encode(value); err == nil {
+		var info os.FileInfo
+		if info, err = f.Stat(); err == nil {
+			if info.Size() > 64<<20 {
+				err = errStore
+			} else {
+				err = f.Sync()
+			}
+		}
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
+}
+
+func readPrivate(path string, value any) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) || info.Size() > 64<<20 {
+		return errStore
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(value); err != nil {
+		return errStore
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return errStore
+	}
+	return nil
+}
+
+func openGrants(path, binding string) (*grantStore, error) {
+	if path == "" {
+		return nil, errStore
+	}
+	s := &grantStore{path: path, lock: flock.New(path + ".lock"), data: ledger{binding, map[string]time.Time{}, map[string]refreshRecord{}}}
+	if ok, err := s.lock.TryLock(); err != nil || !ok {
+		return nil, errStore
+	}
+	var data ledger
+	err := readPrivate(path, &data)
+	if errors.Is(err, os.ErrNotExist) {
+		err = writePrivate(path, s.data)
+	} else if err == nil {
+		if data.Binding != binding || data.Replays == nil || data.Refresh == nil || len(data.Refresh)+len(data.Replays) > maxRecords {
+			err = errStore
+		}
+		s.data = data
+	}
+	if err != nil {
+		_ = s.lock.Unlock()
+		return nil, errStore
+	}
+	return s, nil
+}
+func (s *grantStore) close() error { return s.lock.Unlock() }
+
+// A replay or revocation can remove a whole family even when the caller's
+// grant is rejected. Persist that transition before returning the outcome.
+func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return errStore
+	}
+	next := ledger{s.data.Binding, maps.Clone(s.data.Replays), maps.Clone(s.data.Refresh)}
+	maps.DeleteFunc(next.Replays, func(_ string, t time.Time) bool { return !now.Before(t) })
+	maps.DeleteFunc(next.Refresh, func(_ string, g refreshRecord) bool { return !now.Before(g.Until) })
+	dirty, err := change(&next)
+	if !dirty {
+		return err
+	}
+	if len(next.Refresh)+len(next.Replays) > maxRecords {
+		return errStore
+	}
+	if writePrivate(s.path, next) != nil {
+		s.broken = true
+		return errStore
+	}
+	s.data = next
+	return err
+}
+func (s *grantStore) consume(kind, id string, until time.Time) error {
+	now := time.Now()
+	if id == "" || !until.After(now) || until.After(now.Add(24*time.Hour)) {
+		return errGrant
+	}
+	key := digest(kind + "\x00" + id)
+	return s.update(now, func(l *ledger) (bool, error) {
+		if _, found := l.Replays[key]; found {
+			return false, errReplay
+		}
+		l.Replays[key] = until
+		return true, nil
+	})
+}
+func (s *grantStore) issue(d Device, now time.Time) (string, error) {
+	raw := RandomID()
+	err := s.update(now, func(l *ledger) (bool, error) {
+		if d.UserID == "" || d.Subject == "" || !d.Expires.After(now) {
+			return false, errGrant
+		}
+		l.Refresh[digest(raw)] = refreshRecord{Family: RandomID(), Subject: d.Subject, UserID: d.UserID, Version: d.Version, Until: now.Add(RefreshLifetime)}
+		return true, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+func (s *grantStore) exchange(raw string, revoke bool, now time.Time) (Device, string, error) {
+	var device Device
+	if len(raw) != 43 {
+		return device, "", errGrant
+	}
+	replacement := RandomID()
+	err := s.update(now, func(l *ledger) (bool, error) {
+		key := digest(raw)
+		g, ok := l.Refresh[key]
+		if !ok {
+			return false, errGrant
+		}
+		if g.Used || revoke {
+			maps.DeleteFunc(l.Refresh, func(_ string, r refreshRecord) bool { return r.Family == g.Family })
+			if revoke {
+				return true, nil
+			}
+			return true, errReplay
+		}
+		device = Device{Subject: g.Subject, UserID: g.UserID, Version: g.Version, Expires: g.Until}
+		l.Refresh[digest(replacement)] = g
+		g.Used = true
+		g.UserID, g.Subject = "", ""
+		l.Refresh[key] = g
+		return true, nil
+	})
+	if err != nil || revoke {
+		return Device{}, "", err
+	}
+	return device, replacement, nil
+}

@@ -1,0 +1,275 @@
+package identity
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+)
+
+func TestRestartAndRefreshReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grants")
+	s, err := openGrants(path, "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := openGrants(path, "issuer"); err == nil {
+		other.close()
+		t.Fatal("two writers")
+	}
+	now := time.Now()
+	id := RandomID()
+	if err := s.consume("saml", id, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	login := Device{UserID: "account", Subject: "upstream", Version: 2, SSO: []string{"old"}, Expires: now.Add(time.Minute)}
+	token, err := s.issue(login, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.issue(login, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(b, []byte(token)) || bytes.Contains(b, []byte(id)) {
+		t.Fatal("unsafe grant state")
+	}
+	if other, err := openGrants(path, "other"); err == nil {
+		other.close()
+		t.Fatal("wrong realm")
+	}
+	s, err = openGrants(path, "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	if !errors.Is(s.consume("saml", id, now.Add(time.Minute)), errReplay) {
+		t.Fatal("assertion replay after restart")
+	}
+	var wg sync.WaitGroup
+	rotated := make(chan string, 2)
+	for range 2 {
+		wg.Go(func() {
+			d, next, err := s.exchange(token, false, now)
+			if err == nil {
+				if len(d.SSO) != 0 || d.Version != 2 || !d.Expires.Equal(now.Add(RefreshLifetime)) {
+					t.Error("stale claims or sliding deadline")
+				}
+				rotated <- next
+			} else if !errors.Is(err, errReplay) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if len(rotated) != 1 {
+		t.Fatal("expected exactly one successful rotation")
+	}
+	if _, _, err := s.exchange(<-rotated, false, now); err == nil {
+		t.Fatal("replay did not revoke login")
+	}
+	_, last, err := s.exchange(second, false, now)
+	if err != nil {
+		t.Fatal("other login affected", err)
+	}
+	if _, _, err := s.exchange(last, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.exchange(last, false, now); err == nil {
+		t.Fatal("revoked token accepted")
+	}
+	expired, err := s.issue(login, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.exchange(expired, false, now.Add(RefreshLifetime)); err == nil {
+		t.Fatal("expired family")
+	}
+}
+
+func TestSessionClient(t *testing.T) {
+	var calls, revocations atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.PostFormValue("client_id") != client {
+			t.Error("wrong client")
+		}
+		switch r.URL.Path {
+		case "/device":
+			if r.PostFormValue("scope") != "offline_access" {
+				t.Error("scope")
+			}
+			send(w, 200, map[string]any{"device_code": "device", "user_code": "challenge", "interval": 1, "verification_uri": server.URL + "/activate", "expires_in": 30})
+		case "/token":
+			switch r.PostFormValue("grant_type") {
+			case deviceGrant:
+				send(w, 200, map[string]any{"access_token": "first", "refresh_token": "original", "expires_in": 300, "token_type": "Bearer"})
+			case "refresh_token":
+				if r.PostFormValue("refresh_token") != "original" {
+					t.Error("wrong refresh token")
+				}
+				calls.Add(1)
+				send(w, 200, map[string]any{"access_token": "new", "refresh_token": "rotated", "expires_in": 300, "token_type": "Bearer"})
+			default:
+				t.Error("unknown grant")
+			}
+		case "/revoke":
+			if r.PostFormValue("token") != "rotated" {
+				t.Error("wrong revocation")
+			}
+			revocations.Add(1)
+		default:
+			t.Error("unknown endpoint")
+		}
+	}))
+	defer server.Close()
+	s := Session{Issuer: server.URL, File: filepath.Join(t.TempDir(), "login"), Transport: server.Client().Transport}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var prompt bytes.Buffer
+	if _, err := s.Authorize(ctx, &prompt, true); err != nil || strings.Contains(prompt.String(), "original") {
+		t.Fatal("authorize", err)
+	}
+	var saved savedLogin
+	if err := readPrivate(s.File, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Token.Expiry = time.Now().Add(time.Second)
+	if err := writePrivate(s.File, saved); err != nil {
+		t.Fatal(err)
+	}
+	other := s
+	other.Issuer = "https://other.example"
+	if _, _, _, err := other.DatabaseCredential(ctx); err == nil {
+		t.Fatal("wrong issuer")
+	}
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			name, password, until, err := s.DatabaseCredential(ctx)
+			if err != nil || name != "__antfly_oauth__" || password != "new" || !until.After(time.Now()) {
+				t.Error("invalid refreshed login", err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := s.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.DatabaseCredential(ctx); !errors.Is(err, ErrNoSession) || calls.Load() != 1 || revocations.Load() != 1 {
+		t.Fatal("login was not rotated and revoked exactly once")
+	}
+}
+
+func TestLimitsAndAudit(t *testing.T) {
+	var log bytes.Buffer
+	s := &Service{sessions: &memorySessions{}, audit: slog.New(slog.NewJSONHandler(&log, nil)), mux: http.NewServeMux()}
+	s.mux.HandleFunc("POST /token", s.token)
+	s.traffic.limit = 2
+	secret := RandomID()
+	s.sessions.(*memorySessions).items = map[string]*Device{secret: {Expires: time.Now().Add(time.Minute)}}
+	for _, expected := range []string{"authorization_pending", "slow_down", "temporarily_unavailable"} {
+		form := url.Values{"client_id": {client}, "grant_type": {deviceGrant}, "device_code": {secret}}
+		req := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if !strings.Contains(w.Body.String(), expected) {
+			t.Fatal(expected)
+		}
+		if expected == "temporarily_unavailable" && (w.Code != 429 || w.Header().Get("Retry-After") == "") {
+			t.Fatal("limit")
+		}
+	}
+	w := httptest.NewRecorder()
+	s.MetricsHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(w.Body.String(), `outcome="limited"} 1`) || strings.Contains(log.String()+w.Body.String(), secret) {
+		t.Fatal("metrics or audit")
+	}
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if w.Code != 404 {
+		t.Fatal("public metrics")
+	}
+}
+
+func TestOverlappingKeys(t *testing.T) {
+	active, _ := rsa.GenerateKey(rand.Reader, 2048)
+	next, _ := rsa.GenerateKey(rand.Reader, 2048)
+	current := Issuer{Key: active}
+	future := Issuer{Key: next}
+	file := filepath.Join(t.TempDir(), "keys")
+	for i, k := range []jose.JSONWebKey{current.PublicKey(), {Key: next, Algorithm: "RS256", Use: "sig", KeyID: "private"}, future.PublicKey()} {
+		a := Adapters{Tokens: current}
+		b, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{k}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		err = withAdditionalKeys(&a, file)
+		if (err == nil) != (i == 2) {
+			t.Fatal("unexpected key validation", err)
+		}
+		if err == nil && len(a.Tokens.Keys().Keys) != 2 {
+			t.Fatal("missing overlap")
+		}
+	}
+}
+
+func TestInvalidServiceSettings(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	cfg := Config{Issuer: "https://login.example", Audience: "antfly", SAMLMetadataFile: filepath.Join(root, "missing.xml"), DirectoryFile: filepath.Join(root, "directory")}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.GrantFile = c.DirectoryFile },
+		func(c *Config) { c.GrantFile = c.DirectoryFile + ".lock" },
+		func(c *Config) { c.SigningKeyFile = c.DirectoryFile + ".grants" },
+		func(c *Config) { c.RequestsPerMinute = -1 },
+		func(c *Config) { c.OIDCIssuer = "https://second.example" },
+		func(c *Config) { c.Issuer = "https://user@login.example" },
+		func(c *Config) { c.Issuer = "https://:443" },
+	} {
+		invalid := cfg
+		change(&invalid)
+		_, err := New(t.Context(), invalid, Issuer{Key: key}, RandomID(), "")
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatal("invalid settings reached provider initialization")
+		}
+	}
+}
+
+func TestLedgerRefusesCorruptState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := openGrants(path, "realm"); err == nil {
+		store.close()
+		t.Fatal("corrupt ledger opened")
+	}
+}

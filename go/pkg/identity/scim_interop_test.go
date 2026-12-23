@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,14 +12,15 @@ import (
 
 // Exercise common SCIM client sequences without relying on a hosted tenant.
 // Provider certification additionally requires a real directory and IdP.
-func TestSCIMDiscoveryAndProvisioning(t *testing.T) {
+func scimFixture(t *testing.T) (*Directory, func(string, string, string, int) map[string]any) {
+	t.Helper()
 	secret := RandomID()
 	d, err := OpenDirectory(filepath.Join(t.TempDir(), "state"), "test", secret)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
-	request := func(method, target, body string, status int) map[string]any {
+	t.Cleanup(func() { d.Close() })
+	return d, func(method, target, body string, status int) map[string]any {
 		t.Helper()
 		r := httptest.NewRequest(method, "/scim/v2/"+target, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/scim+json")
@@ -36,6 +38,9 @@ func TestSCIMDiscoveryAndProvisioning(t *testing.T) {
 		}
 		return payload
 	}
+}
+func TestSCIMDiscoveryAndProvisioning(t *testing.T) {
+	d, request := scimFixture(t)
 	unauth := httptest.NewRecorder()
 	d.ServeHTTP(unauth, httptest.NewRequest("GET", "/scim/v2/Users", nil))
 	if unauth.Code != 401 {
@@ -93,4 +98,54 @@ func TestSCIMDiscoveryAndProvisioning(t *testing.T) {
 	}
 	request("DELETE", path, "", 204)
 	request("GET", path, "", 404)
+}
+
+// These are synthetic request sequences with explicit immutable ID mappings.
+func TestProviderProvisioning(t *testing.T) {
+	for _, provider := range []string{"okta", "entra"} {
+		t.Run(provider, func(t *testing.T) {
+			d, request := scimFixture(t)
+			data, err := os.ReadFile(filepath.Join("testdata", provider+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sequence struct {
+				User, Group, Add, Remove, Deactivate json.RawMessage
+				Method                               string
+			}
+			if err := json.Unmarshal(data, &sequence); err != nil {
+				t.Fatal(err)
+			}
+			u := request("POST", "Users", string(sequence.User), 201)
+			id, subject := u["id"].(string), u["externalId"].(string)
+			query := "Users?filter=" + url.QueryEscape(`userName eq "alice@example.org"`) + "&startIndex=1&count=100"
+			if request("GET", query, "", 200)["totalResults"] != float64(1) {
+				t.Fatal("lookup")
+			}
+			g := request("POST", "Groups", string(sequence.Group), 201)
+			group := "Groups/" + g["id"].(string)
+			apply := func(body json.RawMessage) {
+				request("PATCH", group, strings.ReplaceAll(string(body), "$id", id), 200)
+			}
+			check := func(count int) {
+				identity, _, ok := d.Lookup(t.Context(), subject)
+				if !ok || len(identity.Groups) != count {
+					t.Fatal("unexpected group roster")
+				}
+			}
+			apply(sequence.Add)
+			apply(sequence.Add)
+			check(1)
+			apply(sequence.Remove)
+			check(0)
+			apply(sequence.Add)
+			check(1)
+			request(sequence.Method, "Users/"+id, string(sequence.Deactivate), 200)
+			if _, _, ok := d.Lookup(t.Context(), subject); ok {
+				t.Fatal("deactivated account")
+			}
+			request("PUT", "Users/"+id, string(sequence.User), 200)
+			check(0)
+		})
+	}
 }

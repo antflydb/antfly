@@ -43,6 +43,9 @@ type Adapters struct {
 // Device holds private pending authorization state. Adapters must protect this
 // data as credentials and discard it on expiration or successful redemption.
 type Device struct {
+	Offline                                                    bool
+	NextPoll                                                   time.Time
+	Interval                                                   time.Duration
 	Expires                                                    time.Time
 	UserCode, Browser, Nonce, PKCE, RequestID, Subject, UserID string
 	Version                                                    uint64

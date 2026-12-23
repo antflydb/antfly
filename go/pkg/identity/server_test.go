@@ -61,7 +61,7 @@ func TestBrowserDeviceLogin(t *testing.T) {
 		Code     string `json:"device_code"`
 		UserCode string `json:"user_code"`
 	}
-	start := post("/device", url.Values{"client_id": {client}}, 200)
+	start := post("/device", url.Values{"client_id": {client}, "scope": {"offline_access"}}, 200)
 	if err := json.NewDecoder(start.Body).Decode(&device); err != nil {
 		t.Fatal(err)
 	}
@@ -92,5 +92,25 @@ func TestBrowserDeviceLogin(t *testing.T) {
 			t.Fatalf("callback want %d, got %d: %s", want, w.Code, w.Body)
 		}
 	}
-	post("/token", url.Values{"client_id": {client}, "grant_type": {deviceGrant}, "device_code": {device.Code}}, 200)
+	login := post("/token", url.Values{"client_id": {client}, "grant_type": {deviceGrant}, "device_code": {device.Code}}, 200)
+	readRefresh := func(resp *http.Response) string {
+		var reply map[string]any
+		if json.NewDecoder(resp.Body).Decode(&reply) != nil || reply["refresh_token"] == nil {
+			t.Fatal("missing refresh token")
+		}
+		return reply["refresh_token"].(string)
+	}
+	first := readRefresh(login)
+	refresh := func(value string, status int) *http.Response {
+		return post("/token", url.Values{"client_id": {client}, "grant_type": {"refresh_token"}, "refresh_token": {value}}, status)
+	}
+	second := readRefresh(refresh(first, 200))
+	if first == second {
+		t.Fatal("refresh token did not rotate")
+	}
+	delete(service.dir.(*Directory).data.Groups, "dev")
+	refresh(second, 400)
+	service.dir.(*Directory).data.Groups["dev"] = Resource{External: "dev", Members: []Member{{Value: "alice"}}}
+	refresh(second, 400)
+	post("/revoke", url.Values{"client_id": {client}, "token": {second}}, 200)
 }

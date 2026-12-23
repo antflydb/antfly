@@ -49,7 +49,11 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(t.Context(), Config{Issuer: "https://id.example", Audience: "antfly", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}, Issuer{Key: issuerKey}, secret, "")
+	origin := os.Getenv("ANTFLY_TEST_ISSUER")
+	if origin == "" {
+		origin = "https://id.example"
+	}
+	s, err := New(t.Context(), Config{Issuer: origin, Audience: "antfly", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}, Issuer{Key: issuerKey}, secret, "")
 	if err != nil {
 		t.Fatal(err)
 	}

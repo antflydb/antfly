@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -42,12 +41,13 @@ type records struct {
 	Users, Groups map[string]Resource
 }
 type Directory struct {
-	mu    sync.Mutex
-	file  string
-	lock  *flock.Flock
-	data  records
-	token [32]byte
-	audit *slog.Logger
+	broken bool
+	mu     sync.Mutex
+	file   string
+	lock   *flock.Flock
+	data   records
+	token  [32]byte
+	audit  *slog.Logger
 }
 
 // OpenDirectory binds a directory to exactly one upstream provider. An
@@ -61,11 +61,13 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 	if err != nil || !ok {
 		return nil, fmt.Errorf("directory lock unavailable: %v", err)
 	}
-	raw, err := os.ReadFile(path)
+	var saved records
+	err = readPrivate(path, &saved)
+	if err == nil {
+		d.data = saved
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		err = d.commit(d.data)
-	} else if err == nil {
-		err = json.Unmarshal(raw, &d.data)
 	}
 	if err != nil || d.data.Realm != realm || d.data.Users == nil || d.data.Groups == nil {
 		d.Close()
@@ -75,23 +77,10 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 }
 func (d *Directory) Close() error { return d.lock.Unlock() }
 func (d *Directory) commit(next records) error {
-	f, err := os.CreateTemp(filepath.Dir(d.file), ".identity-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(next)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if err = os.Rename(f.Name(), d.file); err != nil {
+	if err := writePrivate(d.file, next); err != nil {
+		// The rename may be visible even if the following directory sync failed.
+		// Stop authorizing from an uncertain snapshot until it can be reopened.
+		d.broken = true
 		return err
 	}
 	d.data = next
@@ -100,6 +89,9 @@ func (d *Directory) commit(next records) error {
 func (d *Directory) Lookup(_ context.Context, subject string) (Identity, uint64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.broken {
+		return Identity{}, 0, false
+	}
 	for _, u := range d.data.Users {
 		if u.External != subject || u.Active == nil || !*u.Active {
 			continue
@@ -143,6 +135,10 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.broken {
+		scimError(w, 503)
+		return
+	}
 	if kind != "Users" && kind != "Groups" {
 		scimError(w, 404)
 		return

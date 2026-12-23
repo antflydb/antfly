@@ -23,7 +23,7 @@ Supply a random directory-specific bearer credential of at least 32 bytes throug
 * For SAML, install trusted IdP metadata, import `https://login.example.com/metadata` into the IdP, use HTTP Redirect for sign-in and HTTP POST to `/acs`. Require signed assertions with persistent NameID. Login starts at the service. Unsolicited responses have no pending request.
 * For OIDC, replace `SAMLMetadataFile` with `OIDCIssuer` and `ClientID`, set `ANTFLY_OIDC_CLIENT_SECRET` and register `https://login.example.com/callback`. The service uses authorization code with PKCE and verifies nonce and issuer.
 * Treat a provider change as a new directory. An existing file records its upstream identity namespace. Preserve that file and the signing key across restarts. Only one writer can open the file. Pending device authorizations expire in ten minutes and are lost at restart.
-* Fetch the public `/jwks` over authenticated HTTPS and install it at the configured database JWKS path. For rotation, publish the old and new verification keys together before switching issuers to the new signing key, then retire the old key after outstanding tokens expire.
+* Configure [verification key discovery](../../../docs/reference/auth.md#verification-keys) or distribute `/jwks` over authenticated HTTPS to each database. Use `AdditionalJWKSFile` to publish overlapping public keys during rotation.
 
 ## Provision users and groups
 
@@ -31,7 +31,7 @@ Configure SCIM at `https://login.example.com/scim/v2` with the dedicated bearer 
 
 1. POST a user with `{"userName":"alice","externalId":"immutable-idp-subject","active":true,"region":"west"}`. Map the exact persistent SAML NameID or OIDC subject to externalId. Email changes do not relink identities.
 2. POST a group with `{"displayName":"Readers","externalId":"engineering","members":[{"value":"returned-user-id"}]}`. Use the immutable group externalId in Antfly role mappings.
-3. Run `antfly-identity token --issuer https://login.example.com` for a bearer token, or `antfly-identity psql --issuer https://login.example.com --host db.example.com` for a TLS-protected PostgreSQL endpoint. The CLI uses database `default`. Enter the code in the browser and sign in. The client must repeat device authorization after expiry.
+3. Run `antfly-identity token --issuer https://login.example.com` for a bearer token, or `antfly-identity psql --issuer https://login.example.com --host db.example.com` for a TLS-protected PostgreSQL endpoint. The CLI uses database `default`. Enter the code in the browser and sign in. Use `login` first to opt in to a renewable login.
 4. PATCH the user with `{"Operations":[{"op":"replace","path":"active","value":false}]}`. Deactivation clears memberships. Reactivation needs an explicit active update and a new roster assignment. Login cannot create, adopt or reactivate a directory entry.
 
 ## Assignment sources
@@ -55,3 +55,43 @@ Map `manual:support` and `sso:oncall` to database roles separately. The service 
 Applications embedding the module can use `NewWithAdapters` to supply a directory and SCIM handler, an atomic session store, a token issuer and an audit logger. Scope each adapter to one upstream identity namespace. A custom issuer owns key overlap and publication and must issue the configured audience.
 
 Each exchange checks the directory again and emits a five-minute RS256 access token. Previously issued tokens remain usable until expiry at the database. This file store targets small single-process deployments. It rewrites an atomic snapshot on each mutation. Run `go test -race ./...` for local signed SAML, OIDC, device login, SCIM and credential tests.
+
+## Saved logins and clients
+
+```sh
+antfly-identity login --issuer https://login.example.com
+antfly-identity psql --issuer https://login.example.com --host db.example.com
+antfly-identity logout --issuer https://login.example.com
+```
+
+`login` requests `offline_access`. It stores one login per issuer in the OS user configuration directory under `antfly-identity`. Pass `--session-file` consistently for separate accounts. Use a private directory on local disk. The file contains plaintext credentials with owner-only permissions on Unix. Use a restrictive directory ACL on Windows. Commands serialize refreshes across processes. `token` prints only the access token. Without a saved session, `token` and `psql` use a single interactive authorization and leave no credentials on disk.
+
+The access token lasts five minutes. A saved login can rotate refresh tokens for up to eight hours from redemption. Each exchange uses the current SCIM and manual assignments. An SSO-only role requires another interactive login after its access token expires. An exchange that cannot fit a full access token before the deadline requires a new login. Reusing a spent refresh token revokes the entire chain. If a response is lost, log in again. `logout` deletes the file and requests revocation. If the server is unavailable it reports an error and the remote grant may remain valid. Close affected pools and discard other copies of the token.
+
+Use `sdk.WithTokenSource(session.Token)` with the HTTP SDK. For pgx v5 import `github.com/antflydb/antfly/go/pkg/identity/pgxauth` and configure each user and destination separately.
+
+```go
+session := identity.Session{Issuer: "https://login.example.com"}
+cfg, err := pgxpool.ParseConfig("postgres://db.example.com/default?sslmode=verify-full")
+if err != nil {
+    return err
+}
+if err := pgxauth.Configure(cfg, session.DatabaseCredential); err != nil {
+    return err
+}
+pool, err := pgxpool.NewWithConfig(ctx, cfg)
+if err != nil {
+    return err
+}
+defer pool.Close()
+```
+
+The hook obtains a credential on each physical connection, requires one verified TLS endpoint and discards connections within five seconds of expiry on checkout or return. Work already in progress can fail at the server deadline. The driver hook never retries a statement or transaction. Close the pool before changing accounts. Use autocommit with a table-only external role. In the standalone test this role can read authorized rows and cannot start an explicit transaction.
+
+## State and operations
+
+* Keep the directory, the grant file (default `DirectoryFile` plus `.grants`) and their locks on persistent local storage with a single writer. Embedded directories without a directory path must specify `GrantFile`. The grant file binds the issuer, audience, IdP and client. It stores digests of assertion IDs, verified OIDC tokens and refresh credentials, plus account references, versions and deadlines. Its limit is 65,536 unexpired records including spent rotations. Both snapshots have a 64 MiB size ceiling. A write failure requires checking storage and restarting. Preserve the latest files. Restoring an older snapshot can restore revoked authorization.
+* On upgrade, stop the existing writer and protect the directory with mode 0600. Keep the same issuer and subject mapping. Start the new binary and check discovery, authorization and deactivation on a test user. Rolling back to a version without refresh requires stopping the new writer, retaining the latest directory, retiring its refresh grants and asking users to sign in again. Avoid reusing a stale grant file. If replay history is lost, keep sign-in offline until previously accepted assertions and ID tokens expire. This service rejects replay deadlines more than 24 hours ahead.
+* `RequestsPerMinute` defaults to 1,800 per route category per process. The service returns 429 and `Retry-After` above that limit. Keep per-source controls on the HTTPS proxy. The device endpoint advertises a five-second polling interval and increases it after early retries.
+* Add `--metrics-listen 127.0.0.1:9098` to expose `/metrics` on a separate loopback listener. Inspect `antfly_identity_requests_total` by route and outcome. The declined series includes pending device polls. Audit logs record provisioning, approval, issuance, replay, revocation and denials. Keep both listeners' request logs free of credentials and query strings.
+* `testdata/okta.json` and `testdata/entra.json` contain synthetic provisioning sequences. Map immutable external IDs explicitly in each provider. Validate the real tenant's attribute mappings, SAML NameID or OIDC subject, provisioning and offboarding before production use.
