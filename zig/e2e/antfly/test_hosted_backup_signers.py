@@ -137,6 +137,12 @@ class StrictEndpoint:
         return target, key_id
 
 
+def _generate_signer_key(openssl, private_key, algorithm, key_bytes):
+    _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", private_key)
+    der = _openssl(openssl, "pkey", "-in", private_key, "-pubout", "-outform", "DER")
+    return der[-key_bytes:].hex()
+
+
 class ManifestSigner(StrictEndpoint):
     def __init__(self, openssl, root, algorithm, key_bytes, port):
         super().__init__(openssl, root, port)
@@ -146,11 +152,9 @@ class ManifestSigner(StrictEndpoint):
         self.credential.touch(mode=0o600)
         self.credential.write_text(self.token + "\n")
         self.private_key = root / "signer.pem"
-        _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", self.private_key)
-        der = _openssl(
-            openssl, "pkey", "-in", self.private_key, "-pubout", "-outform", "DER"
+        self.public_key = _generate_signer_key(
+            openssl, self.private_key, algorithm, key_bytes
         )
-        self.public_key = der[-key_bytes:].hex()
 
     def endpoint(self):
         return {
@@ -888,32 +892,47 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 write_and_confirm(table, 10)
                 # The new publication floor must not silently replace the
                 # independently pinned verifier for a retained generation.
-                current_policy = tmp_path / "current-verifier.json"
-                current_policy.write_text(
-                    json.dumps(
-                        {
-                            **json.loads(policy.read_text()),
-                            "generation": newer["generation"],
-                        }
-                    )
-                )
-                cluster.configure_manifest_verifier(current_policy, library)
-                cluster.cold_restart_metadata_voters()
                 historical = destination_name + "-historical"
                 historical_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{historical_key}.json")
-                refused = wait_until(
-                    lambda: request_restore("signed", historical, historical_key),
-                    timeout_s=65,
-                )
-                assert refused is not None, (
-                    last_restore_response,
-                    cluster.debug_logs(),
-                )
-                status, body = refused
-                assert status == 400, body
-                assert body["error"] == "backup generation failed verification"
-                assert "job_id" not in body
+                trusted = json.loads(policy.read_text())
+                # Use valid independent keys. Each single-field substitution
+                # must fail even when the generation and other signer match.
+                substitutions = {
+                    "generation": newer["generation"],
+                    "repository_id": secrets.token_hex(32),
+                    "mldsa_public_key": _generate_signer_key(
+                        openssl, tmp_path / "other-ml.pem", "ML-DSA-87", 2592
+                    ),
+                    "slhdsa_public_key": _generate_signer_key(
+                        openssl, tmp_path / "other-slh.pem", "SLH-DSA-SHA2-256s", 64
+                    ),
+                }
+                for field, value in substitutions.items():
+                    assert trusted[field] != value
+                    current_policy = tmp_path / f"wrong-{field}.json"
+                    current_policy.write_text(json.dumps({**trusted, field: value}))
+                    cluster.configure_manifest_verifier(current_policy, library)
+                    cluster.cold_restart_metadata_voters()
+                    leases = set((repository / "leases").glob("restore-*"))
+                    refused = wait_until(
+                        lambda: request_restore("signed", historical, historical_key),
+                        timeout_s=65,
+                    )
+                    assert refused is not None, (
+                        field,
+                        last_restore_response,
+                        cluster.debug_logs(),
+                    )
+                    status, body = refused
+                    assert status == 400, (field, body)
+                    assert body["error"] == "backup generation failed verification", (
+                        field
+                    )
+                    assert "job_id" not in body, field
+                    assert set((repository / "leases").glob("restore-*")) == leases, (
+                        field
+                    )
                 cluster.configure_manifest_verifier(policy, library)
                 cluster.cold_restart_metadata_voters()
                 recover("signed", historical, historical_key)

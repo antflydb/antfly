@@ -3084,6 +3084,12 @@ reject the request before creating a job. Repairing the signature set
 allowed a restore to the same destination with the same idempotency key.
 Both coordinator cases passed in 97.28 seconds on the macOS arm64 package
 with SHA-256 prefix `20d6d198278e`, using OpenSSL 3.5.9.
+Package `b3534d78db02` passed both coordinator cases with OpenSSL 3.5.9.
+The metadata drill restarted the voters with four independent substitutions
+in the historical verifier policy. A different generation, repository ID,
+valid ML-DSA-87 key or valid SLH-DSA-SHA2-256s key prevented admission
+without creating a job or restore lease. Restoring the original policy
+allowed the same request to succeed while the signers remained offline.
 [Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
 
 The metadata coordinator's local KMS outage test uses OpenSSL 3.5
