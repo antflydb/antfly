@@ -6623,6 +6623,12 @@ pub const AntflyApiHandler = struct {
                 .authorization = ctx.header("authorization"),
                 .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
             }) catch |err| switch (err) {
+                error.KeyRefreshUnavailable => return try jsonErrorResponse(ctx, 503, "signing keys temporarily unavailable"),
+                error.StaleAuthorization => {
+                    try ctx.setHeader("X-Antfly-Auth-Error", "stale_authorization");
+                    try ctx.setHeader("WWW-Authenticate", "Bearer error=\"invalid_token\"");
+                    return try jsonResponse(ctx, 401, "{\"code\":\"stale_authorization\"}");
+                },
                 error.Unauthorized, error.InvalidPassword, error.UserNotFound, error.ApiKeyInvalid, error.ApiKeyNotFound, error.ApiKeyExpired => {
                     return try unauthorizedResponse(ctx);
                 },

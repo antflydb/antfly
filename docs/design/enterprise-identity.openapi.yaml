@@ -124,6 +124,9 @@ paths:
         Supplying id selects a single resource. Pair field and value when filtering.
         Each page contains at most 4 MiB of encoded JSON. Resume a short page
         at offset plus the returned item count until reaching total.
+        For cursor pagination, send the last returned ID as after and the
+        original revision with unchanged filters and no offset. A revision
+        mismatch returns 409. Restart the enumeration from the first page.
       parameters:
         - { name: id, in: query, schema: { $ref: '#/components/schemas/Id' } }
         - { name: field, in: query, schema: { type: string, enum: [id, externalid, username, displayname] } }
@@ -132,6 +135,8 @@ paths:
           in: query
           description: For groups, false skips roster reads and returns an empty placeholder array.
           schema: { type: boolean, default: true }
+        - { name: after, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: revision, in: query, schema: { $ref: '#/components/schemas/Revision' } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
         - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 200, default: 100 } }
       responses:
@@ -215,6 +220,7 @@ paths:
                     - $ref: '#/components/schemas/PutUser'
                     - $ref: '#/components/schemas/CreateUsers'
                     - $ref: '#/components/schemas/PutGroup'
+                    - $ref: '#/components/schemas/PatchMembers'
                     - $ref: '#/components/schemas/Lifecycle'
                     - $ref: '#/components/schemas/ReplaceRoles'
       responses:
@@ -395,6 +401,20 @@ components:
         external_id: { type: string, minLength: 1 }
         display_name: { type: string, minLength: 1 }
         members: { $ref: '#/components/schemas/IdSet' }
+    PatchMembers:
+      description: >-
+        Atomically add and remove this writer's edges. The two sets must
+        be disjoint. Additions require active accounts. An existing edge
+        or an absent removal is idempotent. Only the owner may rename the group.
+      type: object
+      additionalProperties: false
+      required: [op, id]
+      properties:
+        op: { const: patch_members }
+        id: { $ref: '#/components/schemas/Id' }
+        add: { $ref: '#/components/schemas/IdSet' }
+        remove: { $ref: '#/components/schemas/IdSet' }
+        display_name: { type: string, minLength: 1 }
     Lifecycle:
       type: object
       additionalProperties: false

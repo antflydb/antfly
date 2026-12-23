@@ -131,12 +131,23 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	scimHandler{d, d.token, d.audit}.ServeHTTP(w, r)
 }
 
+func invalidBody(w http.ResponseWriter, err error) {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		scimError(w, 413)
+	} else {
+		scimError(w, 400)
+	}
+}
+
 func scimFailure(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		scimError(w, 404)
 	case errors.Is(err, ErrConflict):
 		scimError(w, 409)
+	case errors.Is(err, ErrCapacity):
+		scimError(w, http.StatusRequestEntityTooLarge)
 	case errors.Is(err, ErrInvalid):
 		scimError(w, 400)
 	default:
@@ -166,8 +177,20 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	change := DirectoryChange{Kind: ResourceKind(kind), ID: id}
 	schemas := []string{schema + strings.TrimSuffix(kind, "s")}
 	var err error
+	omitMembers := false
+	if change.Kind == Groups {
+		for _, attr := range strings.Split(r.URL.Query().Get("excludedAttributes"), ",") {
+			if strings.EqualFold(strings.TrimSpace(attr), "members") {
+				omitMembers = true
+			}
+		}
+	}
 	if id != "" {
-		change.Resource, change.Revision, err = d.store.Read(ctx, change.Kind, id)
+		if groups, ok := d.store.(MembershipStore); ok && change.Kind == Groups && (omitMembers || r.Method != "GET") {
+			change.Resource, change.Revision, err = groups.ReadGroupMetadata(ctx, id)
+		} else {
+			change.Resource, change.Revision, err = d.store.Read(ctx, change.Kind, id)
+		}
 		if err != nil {
 			scimFailure(w, err)
 			return
@@ -177,15 +200,6 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
 		query := r.URL.Query()
-		omitMembers := false
-		if change.Kind == Groups {
-			for _, attr := range strings.Split(query.Get("excludedAttributes"), ",") {
-				if strings.EqualFold(strings.TrimSpace(attr), "members") {
-					omitMembers = true
-					break
-				}
-			}
-		}
 		if id != "" {
 			change.Resource.Schemas = schemas
 			if omitMembers {
@@ -229,8 +243,8 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "POST", "PUT":
 		var in Resource
-		if (r.Method == "POST") != (id == "") || json.NewDecoder(r.Body).Decode(&in) != nil {
-			scimError(w, 400)
+		if err := json.NewDecoder(r.Body).Decode(&in); (r.Method == "POST") != (id == "") || err != nil {
+			invalidBody(w, err)
 			return
 		}
 		if id == "" {
@@ -245,9 +259,44 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		change.Resource = in
 	case "PATCH":
-		if id == "" || !patch(r, &change.Resource, kind == "Groups") {
-			scimError(w, 400)
+		ops, err := decodePatch(r)
+		if id == "" || err != nil {
+			invalidBody(w, err)
 			return
+		}
+		if groups, ok := d.store.(MembershipStore); ok && change.Kind == Groups {
+			delta, replace, err := membershipDelta(ops)
+			if err != nil {
+				scimFailure(w, err)
+				return
+			}
+			if !replace {
+				if err = groups.PatchMembers(ctx, id, change.Revision, delta); err != nil {
+					scimFailure(w, err)
+					return
+				}
+				d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
+				// SCIM permits a bodyless PATCH response unless the caller
+				// requests attributes. Avoid reading the roster to echo it.
+				if !r.URL.Query().Has("attributes") {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				item, _, err := d.store.Read(ctx, Groups, id)
+				if err != nil {
+					scimFailure(w, err)
+					return
+				}
+				item.Schemas = schemas
+				send(w, 200, item)
+				return
+			}
+		}
+		for _, op := range ops {
+			if !apply(&change.Resource, change.Kind == Groups, op) {
+				scimError(w, 400)
+				return
+			}
 		}
 	case "DELETE":
 		if id == "" {
@@ -440,47 +489,90 @@ type operation struct {
 	Value    json.RawMessage
 }
 
-func patch(r *http.Request, res *Resource, group bool) bool {
+func decodePatch(r *http.Request) ([]operation, error) {
 	var body struct{ Operations []operation }
-	if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Operations) == 0 {
-		return false
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		return nil, err
 	}
+	if len(body.Operations) == 0 {
+		return nil, ErrInvalid
+	}
+	var ops []operation
 	for _, op := range body.Operations {
-		if op.Path == "" {
-			var fields map[string]json.RawMessage
-			if json.Unmarshal(op.Value, &fields) != nil || len(fields) == 0 {
-				return false
-			}
-			for k, v := range fields {
-				if !apply(res, group, operation{op.Op, k, v}) {
-					return false
-				}
-			}
-		} else if !apply(res, group, op) {
-			return false
+		if op.Path != "" {
+			ops = append(ops, op)
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(op.Value, &fields) != nil || len(fields) == 0 {
+			return nil, ErrInvalid
+		}
+		for k, v := range fields {
+			ops = append(ops, operation{op.Op, k, v})
 		}
 	}
-	return true
+	return ops, nil
 }
+
+func memberOp(o operation) (op string, members []Member, clear bool, err error) {
+	op = strings.ToLower(o.Op)
+	if op == "remove" && strings.HasPrefix(o.Path, "members[value eq ") && strings.HasSuffix(o.Path, "]") {
+		id, e := strconv.Unquote(o.Path[len("members[value eq ") : len(o.Path)-1])
+		if e != nil {
+			return "", nil, false, ErrInvalid
+		}
+		return op, []Member{{Value: id}}, false, nil
+	}
+	if !strings.EqualFold(o.Path, "members") || (op != "add" && op != "remove" && op != "replace") ||
+		(len(o.Value) > 0 && json.Unmarshal(o.Value, &members) != nil) {
+		return "", nil, false, ErrInvalid
+	}
+	return op, members, op == "replace" || (op == "remove" && len(o.Value) == 0), nil
+}
+
+// Fold operations in request order. A clear or replace makes the whole
+// subsequent state independent of the old roster, so use ordinary Apply.
+func membershipDelta(ops []operation) (MembershipChange, bool, error) {
+	var delta MembershipChange
+	changes := make(map[string]bool)
+	for _, o := range ops {
+		if strings.EqualFold(o.Path, "displayName") {
+			var profile Resource
+			if !apply(&profile, true, o) || profile.Display == "" {
+				return delta, false, ErrInvalid
+			}
+			delta.DisplayName = &profile.Display
+			continue
+		}
+		op, members, clear, err := memberOp(o)
+		if err != nil || clear {
+			return delta, clear, err
+		}
+		for _, m := range members {
+			changes[m.Value] = op == "add"
+		}
+	}
+	for id, adding := range changes {
+		if adding {
+			delta.Add = append(delta.Add, id)
+		} else {
+			delta.Remove = append(delta.Remove, id)
+		}
+	}
+	return delta, false, nil
+}
+
 func apply(res *Resource, group bool, o operation) bool {
 	op := strings.ToLower(o.Op)
 	if op != "add" && op != "replace" && op != "remove" {
 		return false
 	}
-	if group && op == "remove" && strings.HasPrefix(o.Path, "members[value eq ") && strings.HasSuffix(o.Path, "]") {
-		id, err := strconv.Unquote(o.Path[len("members[value eq ") : len(o.Path)-1])
+	if group && !strings.EqualFold(o.Path, "displayName") {
+		op, members, clear, err := memberOp(o)
 		if err != nil {
 			return false
 		}
-		res.Members = slices.DeleteFunc(res.Members, func(m Member) bool { return m.Value == id })
-		return true
-	}
-	if group && strings.EqualFold(o.Path, "members") {
-		var members []Member
-		if len(o.Value) > 0 && json.Unmarshal(o.Value, &members) != nil {
-			return false
-		}
-		if op == "replace" || (op == "remove" && len(o.Value) == 0) {
+		if clear {
 			res.Members = nil
 		}
 		if len(members) == 0 {

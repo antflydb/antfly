@@ -611,7 +611,11 @@ pub const Session = struct {
         }
         self.identity = self.source.vtable.authenticate(self.source.context, self.alloc, user, password) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
-            try self.sendError("28P01", "authentication failed");
+            switch (err) {
+                error.StaleAuthorization => try self.sendError("28A01", "authorization changed, refresh access token"),
+                error.KeyRefreshUnavailable => try self.sendError("57P03", "signing keys temporarily unavailable"),
+                else => try self.sendError("28P01", "authentication failed"),
+            }
             try self.writer.flush();
             return false;
         };

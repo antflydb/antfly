@@ -63,7 +63,21 @@ type DirectoryStore interface {
 	Apply(context.Context, DirectoryChange) (Resource, error)
 }
 
+// MembershipStore can apply ordered SCIM edits as a single final-state
+// change without fetching a full roster. The two sets must be disjoint.
+// A nil DisplayName leaves the group's profile unchanged.
+type MembershipChange struct {
+	Add, Remove []string
+	DisplayName *string
+}
+
+type MembershipStore interface {
+	ReadGroupMetadata(ctx context.Context, id string) (Resource, uint64, error)
+	PatchMembers(ctx context.Context, id string, revision uint64, delta MembershipChange) error
+}
+
 var (
+	ErrCapacity = errors.New("identity change exceeds storage capacity")
 	ErrNotFound = errors.New("identity record not found")
 	ErrConflict = errors.New("identity conflict or stale revision")
 	ErrInvalid  = errors.New("invalid identity record")

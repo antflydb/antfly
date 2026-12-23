@@ -83,6 +83,8 @@ Deactivation immediately invalidates memberships. The service wakes its cleanup 
 
 Native deactivation and credential revocation invalidate old authority at the next database checkpoint, including commit. Unrelated provisioning leaves sessions valid. Revoking a refresh family stops future refreshes. For database-wide invalidation of one user's credentials, submit `revoke_credentials` through a separate authorized administrator.
 
+The native adapter sends incremental group additions and removals as one conditional `patch_members` change. A successful incremental PATCH returns 204 unless `attributes` requests a response body. Clearing a roster and full replacements use the replacement path. HTTP 413 means the request or atomic change exceeds capacity. Split large changes into smaller add/remove requests. For large groups, prefer metadata reads and incremental changes over requesting the entire roster.
+
 SCIM group lists support `excludedAttributes=members` for clients that only need group metadata. Native pages may stop before the requested count to keep the encoded response within 4 MiB. Advance `startIndex` by `itemsPerPage` until you have consumed `totalResults`. The Go adapter retries an oversized list from older servers with a smaller count at the same offset.
 
 ## Saved logins and clients
@@ -97,7 +99,9 @@ antfly-identity logout --issuer https://login.example.com
 
 The access token lasts five minutes. A saved login can rotate refresh tokens for up to eight hours from redemption. Each exchange uses the current SCIM and manual assignments. An SSO-only role requires another interactive login after its access token expires. An exchange that cannot fit a full access token before the deadline requires a new login. Reusing a spent refresh token revokes the entire chain. If a response is lost, log in again. `logout` deletes the file and requests revocation. If the server is unavailable it reports an error and the remote grant may remain valid. Close affected pools and discard other copies of the token.
 
-Use `sdk.WithTokenSource(session.Token)` with the HTTP SDK. For pgx v5 import `github.com/antflydb/antfly/go/pkg/identity/pgxauth` and configure each user and destination separately.
+Use `sdk.WithTokenSource(session.Token)` for request-only authentication. For automatic recovery, install `session.DatabaseTransport("https://db.example.com", nil)` as the transport of the SDK’s HTTP client and omit the token editor. It authenticates only that HTTPS origin, preserves explicit credentials and retries only a bodyless GET or HEAD once after the server reports a stale revision. A write returns its original response. Custom clients can call `session.Refresh(ctx, rejectedAccessToken)` after that same signal. A newer saved login is never rotated by an old rejection.
+
+For pgx v5 import `github.com/antflydb/antfly/go/pkg/identity/pgxauth` and configure each user and destination separately.
 
 ```go
 session := identity.Session{Issuer: "https://login.example.com"}
@@ -113,9 +117,14 @@ if err != nil {
     return err
 }
 defer pool.Close()
+conn, err := pgxauth.Acquire(ctx, pool)
+if err != nil {
+    return err
+}
+defer conn.Release()
 ```
 
-The hook obtains a credential on each physical connection, requires one verified TLS endpoint and discards connections within five seconds of expiry on checkout or return. Work already in progress can fail at the server deadline. The driver hook never retries a statement or transaction. Close the pool before changing accounts. Use ordinary transactions within the role’s table grants. If the token expires or the server’s local authorization revision changes, reconnect with a current token. Check the outcome of an interrupted commit before retrying a write. Two-phase commit requires a local catalog identity.
+The hook obtains a credential on each physical connection, requires one verified TLS endpoint and discards connections within five seconds of expiry on checkout or return. Work already in progress can fail at the server deadline. During login, SQLSTATE `28A01` marks only the rejected credential for rotation on the next physical connection. `pgxauth.Acquire` retries that failed login once. Direct pool methods can return the first login error. The driver hook never retries a statement or transaction. Close the pool before changing accounts. Use ordinary transactions within the role’s table grants. If the token expires or the server’s local authorization revision changes, reconnect with a current token. Check the outcome of an interrupted commit before retrying a write. Two-phase commit requires a local catalog identity.
 
 ## State and operations
 

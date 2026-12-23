@@ -2433,6 +2433,7 @@ def test_standalone_oauth_transactions(tmp_path):
 def test_standalone_oauth_discovery(tmp_path):
     import shutil
     import ssl
+    from concurrent.futures import ThreadPoolExecutor
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -2470,6 +2471,7 @@ def test_standalone_oauth_discovery(tmp_path):
         capture_output=True,
     )
     offline = threading.Event()
+    downloads = []
 
     class Directory(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -2481,6 +2483,8 @@ def test_standalone_oauth_discovery(tmp_path):
                     {"issuer": issuer, "jwks_uri": issuer + "/jwks"}
                 ).encode()
             elif self.path == "/jwks":
+                downloads.append(self.path)
+                time.sleep(0.3)
                 body = (tmp_path / "oauth.jwks").read_bytes()
             else:
                 self.send_error(404)
@@ -2528,13 +2532,31 @@ def test_standalone_oauth_discovery(tmp_path):
             api.s.headers["Authorization"] = "Bearer " + token
             return api.request_raw("GET", "/auth/v1/me").status_code
 
-        assert status(old) == 200
+        def burst(token):
+            # AuthApi serializes access to its requests.Session, so use
+            # independent sockets to exercise overlapping admissions.
+            barrier = threading.Barrier(12)
+
+            def login(_):
+                barrier.wait(timeout=10)
+                return requests.get(
+                    server.url + "/auth/v1/me",
+                    headers={"Authorization": "Bearer " + token},
+                    timeout=12,
+                ).status_code
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                assert list(pool.map(login, range(12))) == [200] * 12
+
+        burst(old)
+        assert len(downloads) == 1
         new = _oauth_fixture(tmp_path, issuer)
         time.sleep(5.1)
-        assert status(new) == 200
+        burst(new)
+        assert len(downloads) == 2
         assert status(old) == 401
         offline.set()
         time.sleep(5.1)
         assert status(new) == 200
         time.sleep(7.1)
-        assert status(new) == 401
+        assert status(new) == 503

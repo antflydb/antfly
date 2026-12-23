@@ -21,10 +21,13 @@ const Writer = model.Writer;
 const S = []const u8;
 const TestTx = struct {
     a: std.mem.Allocator,
+    advances: usize = 0,
+    segment_reads: usize = 0,
     roster_reads: usize = 0,
     group_reads: usize = 0,
     items: std.StringHashMapUnmanaged(S) = .empty,
     pub fn get(self: *TestTx, k: S) !S {
+        if (std.mem.indexOf(u8, k, ":roster-part:") != null) self.segment_reads += 1;
         if (std.mem.indexOf(u8, k, ":roster:") != null) self.roster_reads += 1;
         if (std.mem.indexOf(u8, k, ":group:") != null or std.mem.indexOf(u8, k, ":group-policy:") != null) self.group_reads += 1;
         return self.items.get(k) orelse error.NotFound;
@@ -41,7 +44,7 @@ const TestTx = struct {
     const Cursor = struct {
         tx: *TestTx,
         last: ?S = null,
-        const Row = struct { key: S };
+        const Row = struct { key: S, value: S };
         pub fn close(_: Cursor) void {}
         pub fn setKeysOnly(_: Cursor) void {}
         pub fn seekAtOrAfter(c: *Cursor, start: S) !?Row {
@@ -52,9 +55,10 @@ const TestTx = struct {
                 if (best == null or std.mem.order(u8, ptr.*, best.?) == .lt) best = ptr.*;
             }
             c.last = best;
-            return .{ .key = best orelse return null };
+            return .{ .key = best orelse return null, .value = c.tx.items.get(best.?).? };
         }
         pub fn next(c: *Cursor) !?Row {
+            c.tx.advances += 1;
             return c.seekAtOrAfter(c.last orelse return null);
         }
     };
@@ -235,11 +239,13 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     const earlier = try cache.resolve(false, std.testing.io, state, null, uid, 12);
     try std.testing.expectEqual(@as(usize, 1), earlier.roles.len);
     _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = [_]S{} });
+    tx.group_reads = 0;
     const removed = try state.effectiveRevision(uid);
     try std.testing.expect(removed > assigned);
     const cleared = try state.resolve(null, uid, 12);
     try std.testing.expectEqualStrings(try model.decimal(a, removed), cleared.authorization_revision);
     try std.testing.expectEqual(@as(usize, 0), cleared.roles.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
     tx.roster_reads = 0;
     _ = try state.list(w, .{ .kind = .groups, .limit = 200, .omit_members = true });
     try std.testing.expectEqual(@as(usize, 0), tx.roster_reads);
@@ -330,6 +336,8 @@ test "resource revisions isolate unrelated provisioning and fence stale writes" 
     try std.testing.expectError(error.Conflict, run(&state, w, 1, .{ .op = "activate_user", .id = uid }));
     _ = try run(&state, w, 3, .{ .op = "activate_user", .id = uid });
     try std.testing.expectError(error.Conflict, run(&state, w, 2, .{ .op = "put_group", .id = group, .external_id = "g", .display_name = "group", .members = .{uid} }));
+    state = try State.init(a, &tx, dir);
+    try std.testing.expectError(error.Conflict, run(&state, w, 2, .{ .op = "patch_members", .id = group, .add = .{uid} }));
     // Discard the failed write snapshot, then evict the original creation receipt.
     state = try State.init(a, &tx, dir);
     _ = try run(&state, w, 4, .{ .op = "remove_group", .id = group });
@@ -337,4 +345,82 @@ test "resource revisions isolate unrelated provisioning and fence stale writes" 
     const receipt = try std.mem.concat(a, u8, &.{ try model.namespace(a, dir.directory), "receipt:", w.authority, op });
     try std.testing.expect(tx.items.remove(receipt));
     try std.testing.expectError(error.Conflict, run(&state, w, 0, create_group));
+}
+
+test "ranked pages seek by offset, bind continuations and update display counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    var st = try Catalog(TestTx).init(a, &tx, dir);
+    const date = struct {
+        fn parse(_: S) ?i64 {
+            return null;
+        }
+    }.parse;
+    var ids: [48]S = undefined;
+    for (&ids, 0..) |*gid, i| {
+        const rev = try model.decimal(a, i);
+        const req = try model.encode(a, .{ .operation_id = (try model.digest(a, rev))[0..32], .expected_revision = rev, .change = .{ .op = "put_group", .external_id = rev, .display_name = "same", .members = [_]S{} } });
+        gid.* = (try model.decode(struct { id: S, revision: S }, a, (try st.apply(w, req, 1, date)).body)).id;
+    }
+    std.mem.sort(S, &ids, {}, struct {
+        fn lt(_: void, x: S, y: S) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    for ([_]bool{ false, true }) |filtered| {
+        const q = model.Query{ .kind = .groups, .limit = 2, .field = if (filtered) "displayname" else "", .value = if (filtered) "same" else "", .omit_members = true };
+        var offset = q;
+        offset.offset = 46;
+        tx.advances = 0;
+        const last = try st.list(w, offset);
+        try std.testing.expect(tx.advances < 5);
+        try std.testing.expect(std.mem.indexOf(u8, last, ids[46]) != null);
+        var next = q;
+        next.after = ids[45];
+        next.revision = "48";
+        try std.testing.expectEqualStrings(last, try st.list(w, next));
+        next.revision = "47";
+        try std.testing.expectError(error.Conflict, st.list(w, next));
+    }
+    const del = try model.encode(a, .{ .operation_id = second, .expected_revision = "48", .change = .{ .op = "remove_group", .id = ids[0] } });
+    _ = try st.apply(w, del, 1, date);
+    const result = try st.list(w, .{ .kind = .groups, .field = "displayname", .value = "same", .offset = 46, .limit = 1, .omit_members = true });
+    try std.testing.expect(std.mem.indexOf(u8, result, ids[47]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"total\":47") != null);
+}
+
+test "legacy roster migrates once and unrelated patches leave segments untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    var st = try Catalog(TestTx).init(a, &tx, dir);
+    st.meta.revision = 1;
+    st.meta.groups = 1;
+    const gid = "33333333333333333333333333333333";
+    const legacy = try std.mem.concat(a, u8, &.{ st.root, "roster:", gid, first });
+    try tx.put(legacy, try model.encode(a, .{ first, second }));
+    try tx.put(try std.mem.concat(a, u8, &.{ st.root, "group:", gid }), try model.encode(a, .{ .id = gid, .external_id = "all", .display_name = "All", .owner = first, .policy = 1, .writers = .{first} }));
+    const date = struct {
+        fn parse(_: S) ?i64 {
+            return null;
+        }
+    }.parse;
+    _ = try st.apply(w, try model.encode(a, .{ .operation_id = first, .expected_revision = "1", .change = .{ .op = "patch_members", .id = gid, .display_name = "All" } }), 1, date);
+    try std.testing.expect(!tx.items.contains(legacy));
+    const old = try st.list(w, .{ .kind = .groups, .resource_id = gid });
+    tx.segment_reads = 0;
+    _ = try st.apply(w, try model.encode(a, .{ .operation_id = second, .expected_revision = "2", .change = .{ .op = "patch_members", .id = gid, .remove = .{"44444444444444444444444444444444"} } }), 1, date);
+    try std.testing.expectEqual(@as(usize, 1), tx.segment_reads);
+    const updated = try st.list(w, .{ .kind = .groups, .resource_id = gid });
+    for ([_]S{ first, second }) |uid| {
+        try std.testing.expect(std.mem.indexOf(u8, old, uid) != null);
+        try std.testing.expect(std.mem.indexOf(u8, updated, uid) != null);
+    }
 }

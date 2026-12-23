@@ -76,7 +76,8 @@ pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, n
     const state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
     const external = c.managed_subject == .external;
     const r = try config.resolutions.resolve(false, server.embedding_provider_runtime.io, state, if (external) .{ .issuer = c.issuer, .subject = verified.subject } else null, if (external) null else verified.subject, now);
-    if (!catalog.eq(r.credential_generation, verified.generation) or !catalog.eq(r.authorization_revision, verified.revision)) return error.Unauthorized;
+    if (!catalog.eq(r.credential_generation, verified.generation)) return error.Unauthorized;
+    if (!catalog.eq(r.authorization_revision, verified.revision)) return error.StaleAuthorization;
     // Only current rosters and permitted native role IDs select privileges.
     // The portable issuer can additionally contribute manual and SSO grants.
     var roles: std.ArrayList(S) = .empty;
@@ -136,6 +137,8 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
             .kind = if (catalog.eq(kind, "users")) .users else if (catalog.eq(kind, "groups")) .groups else return error.Invalid,
             .limit = try number(ctx.query("limit"), 100),
             .offset = try number(ctx.query("offset"), 0),
+            .after = ctx.query("after") orelse "",
+            .revision = ctx.query("revision") orelse "",
             .resource_id = ctx.query("id") orelse "",
             .field = ctx.query("field") orelse "",
             .value = (try ctx.queryDecoded("value")) orelse "",

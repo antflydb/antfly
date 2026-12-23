@@ -121,6 +121,8 @@ func (s *nativeStore) call(ctx context.Context, method, path string, input, outp
 		return ErrConflict
 	case 400:
 		return ErrInvalid
+	case 413:
+		return ErrCapacity
 	default:
 		return ErrUnavailable
 	}
@@ -244,10 +246,18 @@ func (s *nativeStore) List(ctx context.Context, q DirectoryQuery) ([]Resource, i
 }
 
 func (s *nativeStore) Read(ctx context.Context, k ResourceKind, id string) (Resource, uint64, error) {
+	return s.readResource(ctx, k, id, false)
+}
+
+func (s *nativeStore) ReadGroupMetadata(ctx context.Context, id string) (Resource, uint64, error) {
+	return s.readResource(ctx, Groups, id, true)
+}
+
+func (s *nativeStore) readResource(ctx context.Context, k ResourceKind, id string, omit bool) (Resource, uint64, error) {
 	if !nativeID(id) {
 		return Resource{}, 0, ErrNotFound
 	}
-	items, _, rev, err := s.page(ctx, DirectoryQuery{Kind: k, Limit: 1}, id)
+	items, _, rev, err := s.page(ctx, DirectoryQuery{Kind: k, Limit: 1, OmitMembers: omit}, id)
 	if err != nil {
 		return Resource{}, 0, err
 	}
@@ -273,7 +283,7 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		}
 		change["id"] = c.ID
 		if c.Remove || (c.Kind == Users && r.Active == nil) {
-			old, at, err := s.Read(ctx, c.Kind, c.ID)
+			old, at, err := s.readResource(ctx, c.Kind, c.ID, c.Kind == Groups)
 			if err != nil {
 				return Resource{}, err
 			}
@@ -320,6 +330,40 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 	default:
 		return Resource{}, ErrInvalid
 	}
+	id, err := s.provision(ctx, r.ID, rev, change)
+	if err != nil {
+		return Resource{}, err
+	}
+	r.ID = id
+	if c.Kind == Users && r.Active != nil && !*r.Active {
+		// Coalesce hints. The durable queue also survives an issuer restart.
+		select {
+		case s.cleanup <- struct{}{}:
+		default:
+		}
+	}
+	return r, nil
+}
+
+func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, delta MembershipChange) error {
+	if !nativeID(id) || rev == 0 {
+		return ErrInvalid
+	}
+	change := map[string]any{"op": "patch_members", "id": id}
+	if len(delta.Add) > 0 {
+		change["add"] = delta.Add
+	}
+	if len(delta.Remove) > 0 {
+		change["remove"] = delta.Remove
+	}
+	if delta.DisplayName != nil {
+		change["display_name"] = *delta.DisplayName
+	}
+	_, err := s.provision(ctx, id, rev, change)
+	return err
+}
+
+func (s *nativeStore) provision(ctx context.Context, id string, rev uint64, change map[string]any) (string, error) {
 	var result struct{ ID, Revision string }
 	request := map[string]any{
 		"operation_id":      digest(RandomID())[:32],
@@ -334,25 +378,17 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 			break
 		}
 		if err != errCatalogContention || attempt >= 5 {
-			return Resource{}, err
+			return "", err
 		}
 		select {
 		case <-ctx.Done():
-			return Resource{}, ErrUnavailable
+			return "", ErrUnavailable
 		case <-time.After(time.Millisecond + rand.N(time.Millisecond<<(attempt+1))):
 		}
 	}
 	committed, err := strconv.ParseUint(result.Revision, 10, 64)
-	if !nativeID(result.ID) || (r.ID != "" && r.ID != result.ID) || err != nil || committed <= rev {
-		return Resource{}, ErrUnavailable
+	if !nativeID(result.ID) || (id != "" && id != result.ID) || err != nil || committed <= rev {
+		return "", ErrUnavailable
 	}
-	r.ID = result.ID
-	if c.Kind == Users && r.Active != nil && !*r.Active {
-		// Coalesce hints. The durable queue also survives an issuer restart.
-		select {
-		case s.cleanup <- struct{}{}:
-		default:
-		}
-	}
-	return r, nil
+	return result.ID, nil
 }

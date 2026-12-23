@@ -72,24 +72,43 @@ fn readHeader(a: Allocator, compact: []const u8) !Header {
     return header;
 }
 
-fn keySet(a: Allocator, bytes: []const u8) ![]const Key {
+// The parsed RSA value owns its limbs. Copy just the selected key into
+// the request so refreshes never pin a reader or borrow a request arena.
+const VerificationKey = struct {
+    public: std.crypto.Certificate.rsa.PublicKey,
+    len: usize,
+};
+const CachedKey = struct {
+    id: [256]u8 = undefined,
+    size: usize,
+    value: VerificationKey,
+};
+fn selectKey(keys: []const CachedKey, kid: []const u8) ?VerificationKey {
+    for (keys) |*k| if (eq(u8, k.id[0..k.size], kid)) return k.value;
+    return null;
+}
+fn keySet(a: Allocator, bytes: []const u8) ![]const CachedKey {
     if (bytes.len > max_keys_bytes) return error.InvalidKeySet;
     const jwks = try std.json.parseFromSliceLeaky(struct { keys: []const Key }, a, bytes, .{ .ignore_unknown_fields = true });
     if (jwks.keys.len > 256) return error.InvalidKeySet;
+    const entries = try a.alloc(CachedKey, jwks.keys.len);
+    var count: usize = 0;
     var ids: std.StringHashMapUnmanaged(void) = .empty;
     for (jwks.keys) |k| {
         if (k.kid.len == 0) continue;
         if (k.kid.len > 256 or (try ids.getOrPut(a, k.kid)).found_existing) return error.InvalidKeySet;
-        if (eq(u8, k.kty, "RSA") and eq(u8, k.use, "sig") and eq(u8, k.alg, "RS256")) {
-            const n = try decode(a, k.n);
-            if ((n.len != 256 and n.len != 384 and n.len != 512) or n[0] < 128) return error.InvalidKeySet;
-            _ = try std.crypto.Certificate.rsa.PublicKey.fromBytes(try decode(a, k.e), n);
-        }
+        if (!eq(u8, k.kty, "RSA") or !eq(u8, k.use, "sig") or !eq(u8, k.alg, "RS256")) continue;
+        if (k.key_ops) |ops| if (!contains(ops, "verify")) continue;
+        const n = try decode(a, k.n);
+        if ((n.len != 256 and n.len != 384 and n.len != 512) or n[0] < 128) return error.InvalidKeySet;
+        entries[count] = .{ .size = k.kid.len, .value = .{ .public = try std.crypto.Certificate.rsa.PublicKey.fromBytes(try decode(a, k.e), n), .len = n.len } };
+        @memcpy(entries[count].id[0..k.kid.len], k.kid);
+        count += 1;
     }
-    return jwks.keys;
+    return entries[0..count];
 }
 
-fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const u8 {
+fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const CachedKey {
     const uri = c.jwks_uri orelse blk: {
         const endpoint = try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, c.issuer, "/")});
         const body = try fetch(a, io, endpoint, c.jwks_ca_file);
@@ -98,14 +117,16 @@ fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const u8 {
         break :blk meta.jwks_uri;
     };
     const bytes = try fetch(a, io, uri, c.jwks_ca_file);
-    _ = try keySet(a, bytes);
-    return bytes;
+    return keySet(a, bytes);
 }
 
 const Counter = std.atomic.Value(u64);
 pub const KeyCache = struct {
     mutex: std.Io.Mutex = .init,
-    data: [max_keys_bytes]u8 = undefined,
+    changed: std.Io.Condition = .init,
+    keys: [256]CachedKey = undefined,
+    loaded: bool = false,
+    failed: bool = false,
     size: usize = 0,
     updated: i64 = 0,
     retry_after: i64 = 0,
@@ -115,40 +136,52 @@ pub const KeyCache = struct {
     accepted: Counter = .init(0),
     rejected: Counter = .init(0),
 
-    // One network request at a time per issuer. Concurrent readers can only
-    // use the previous snapshot while it is within its configured hard limit.
-    fn snapshot(self: *KeyCache, a: Allocator, io: std.Io, c: Config, fetch: Fetch, kid: []const u8, now: i64) ![]const u8 {
+    // Keep serving a known key inside its hard lifetime. Cold readers and
+    // readers waiting for a newly rotated kid join the single bounded fetch.
+    fn snapshot(self: *KeyCache, a: Allocator, io: std.Io, c: Config, fetch: Fetch, kid: []const u8, now: i64) !?VerificationKey {
+        const started = std.Io.Timestamp.now(io, .awake);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const age = now -| self.updated;
-        const usable = self.size != 0 and age >= 0 and age < c.jwks_max_age_seconds;
-        if (!self.refreshing and now >= self.retry_after) {
-            if (usable and age < c.jwks_refresh_seconds) {
-                for (try keySet(a, self.data[0..self.size])) |k| if (eq(u8, k.kid, kid)) return a.dupe(u8, self.data[0..self.size]);
+        const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(7) } };
+        const deadline = timeout.toDeadline(io);
+        var joined = false;
+        while (true) {
+            const elapsed = started.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds();
+            const current = now +| elapsed;
+            const age = current -| self.updated;
+            const usable = self.loaded and age >= 0 and age < c.jwks_max_age_seconds;
+            const key = if (usable) selectKey(self.keys[0..self.size], kid) else null;
+            if (key != null and (self.refreshing or age < c.jwks_refresh_seconds)) return key;
+            if (self.refreshing) {
+                self.changed.waitTimeout(io, &self.mutex, deadline) catch return error.KeyRefreshUnavailable;
+                joined = true;
+                continue;
+            }
+            if (joined or current < self.retry_after) {
+                if (!usable or (self.failed and (key == null or age +| 1 >= c.jwks_max_age_seconds))) return error.KeyRefreshUnavailable;
+                return key;
             }
             self.refreshing = true;
-            self.retry_after = now +| 5;
-            const started = std.Io.Timestamp.now(io, .awake);
             self.mutex.unlock(io);
             const result = download(a, io, c, fetch);
             self.mutex.lockUncancelable(io);
             self.refreshing = false;
-            if (result) |bytes| {
-                @memcpy(self.data[0..bytes.len], bytes);
-                self.size = bytes.len;
-                self.updated = now;
+            self.changed.broadcast(io);
+            self.retry_after = current +| 5;
+            joined = true;
+            if (result) |keys| {
+                @memcpy(self.keys[0..keys.len], keys);
+                self.size = keys.len;
+                self.loaded = true;
+                self.failed = false;
+                self.updated = current;
                 _ = self.successes.fetchAdd(1, .monotonic);
-                return bytes;
             } else |_| {
+                self.failed = true;
                 _ = self.failures.fetchAdd(1, .monotonic);
                 std.log.warn("OAuth key refresh failed", .{});
-                const elapsed = started.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds();
-                if (usable and age +| elapsed +| 1 < c.jwks_max_age_seconds) return a.dupe(u8, self.data[0..self.size]);
-                return error.KeyRefreshUnavailable;
             }
         }
-        if (!usable) return error.KeyRefreshUnavailable;
-        return a.dupe(u8, self.data[0..self.size]);
     }
 };
 
@@ -203,11 +236,14 @@ pub const Verifier = struct {
 
     pub fn verify(self: Verifier, a: Allocator, token: []const u8, now: i64) !Identity {
         if (token.len > 16384) return error.Unauthorized;
-        const keys = if (self.config.jwks_file) |path| try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes)) else blk: {
-            const h = try readHeader(a, std.mem.sliceTo(token, '.'));
-            break :blk try self.cache.snapshot(a, self.io, self.config, self.fetch, h.kid, now);
-        };
-        return verifyToken(a, self.config, keys, token, now);
+        const started = std.Io.Timestamp.now(self.io, .awake);
+        const h = try readHeader(a, std.mem.sliceTo(token, '.'));
+        const key = if (self.config.jwks_file) |path|
+            selectKey(try keySet(a, try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes))), h.kid)
+        else
+            try self.cache.snapshot(a, self.io, self.config, self.fetch, h.kid, now);
+        const elapsed = started.durationTo(std.Io.Timestamp.now(self.io, .awake)).toSeconds();
+        return verifySelected(a, self.config, key orelse return error.Unauthorized, token, now +| elapsed);
     }
 };
 pub const Identity = struct {
@@ -237,29 +273,24 @@ pub fn contains(list: []const []const u8, s: []const u8) bool {
 }
 
 fn verifyToken(a: Allocator, c: Config, keys: []const u8, token: []const u8, now: i64) !Identity {
+    const header = try readHeader(a, std.mem.sliceTo(token, '.'));
+    const key = selectKey(try keySet(a, keys), header.kid) orelse return error.Unauthorized;
+    return verifySelected(a, c, key, token, now);
+}
+
+fn verifySelected(a: Allocator, c: Config, key: VerificationKey, token: []const u8, now: i64) !Identity {
     if (token.len > 16384) return error.Unauthorized;
     var parts = std.mem.splitScalar(u8, token, '.');
     const h = parts.next() orelse return error.Unauthorized;
     const p = parts.next() orelse return error.Unauthorized;
     const s = parts.next() orelse return error.Unauthorized;
     if (parts.next() != null) return error.Unauthorized;
-    const header = try readHeader(a, h);
-    const jwks = try keySet(a, keys);
-    var selected: ?Key = null;
-    for (jwks) |key| if (eq(u8, key.kid, header.kid)) {
-        if (selected != null) return error.Unauthorized;
-        selected = key;
-    };
-    const key = selected orelse return error.Unauthorized;
-    if (!eq(u8, key.kty, "RSA") or !eq(u8, key.alg, "RS256") or !eq(u8, key.use, "sig")) return error.Unauthorized;
-    if (key.key_ops) |ops| if (!contains(ops, "verify")) return error.Unauthorized;
     const rsa = std.crypto.Certificate.rsa;
-    const n = try decode(a, key.n);
     const sig = try decode(a, s);
-    switch (n.len) {
+    switch (key.len) {
         inline 256, 384, 512 => |len| {
-            if (sig.len != len or n[0] < 128) return error.Unauthorized;
-            const public = try rsa.PublicKey.fromBytes(try decode(a, key.e), n);
+            if (sig.len != len) return error.Unauthorized;
+            const public = key.public;
             const signature = rsa.PKCS1v1_5Signature.fromBytes(len, sig);
             try rsa.PKCS1v1_5Signature.concatVerify(len, &signature, &.{token[0 .. h.len + 1 + p.len]}, public, std.crypto.hash.sha2.Sha256);
         },
@@ -368,9 +399,10 @@ test "discovery is issuer bound, refreshes on a new kid and has a hard outage li
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cache = KeyCache{};
+    const cache = try a.create(KeyCache);
+    cache.* = .{};
     const cfg = try Config.parse(a, "{\"issuer\":\"https://id.example\",\"audience\":\"antfly\",\"discovery\":true,\"jwks_refresh_seconds\":10,\"jwks_max_age_seconds\":30,\"mappings\":[{\"group\":\"engineering\",\"role\":\"role:reader\"}]}");
-    const v = Verifier{ .config = cfg, .io = std.testing.io, .cache = &cache, .fetch = Mock.fetch };
+    const v = Verifier{ .config = cfg, .io = std.testing.io, .cache = cache, .fetch = Mock.fetch };
     const now = 1700000001;
     const token = @embedFile("fixtures/oauth.jwt");
     Mock.other = true;

@@ -5,8 +5,10 @@ package pgxauth
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/identity/internal/reauth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,6 +17,22 @@ import (
 // Source returns the user, password and absolute session deadline for one
 // physical login. The password may have a shorter admission window.
 type Source func(context.Context) (string, string, time.Time, error)
+
+// StaleAuthorization is sent only during authentication for a valid
+// managed credential whose authorization revision has changed.
+const StaleAuthorization = "28A01"
+
+// Acquire retries one failed physical login, before handing a connection
+// to the caller. Already submitted SQL is never retried.
+func Acquire(ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Conn, error) {
+	conn, err := pool.Acquire(ctx)
+	var connectErr *pgconn.ConnectError
+	var pgErr *pgconn.PgError
+	if errors.As(err, &connectErr) && errors.As(connectErr, &pgErr) && pgErr.Code == StaleAuthorization && ctx.Err() == nil {
+		return pool.Acquire(ctx)
+	}
+	return conn, err
+}
 
 const deadlineKey = "antfly.identity.sessionEnd"
 
@@ -30,6 +48,7 @@ func Configure(cfg *pgxpool.Config, source Source) error {
 		return errors.New("pool configuration and credential source required")
 	}
 	before, prepare, acquire, release := cfg.BeforeConnect, cfg.PrepareConn, cfg.BeforeAcquire, cfg.AfterRelease
+	var rejected atomic.Pointer[reauth.Fingerprint]
 	cfg.BeforeConnect = func(ctx context.Context, c *pgx.ConnConfig) error {
 		if before != nil {
 			if err := before(ctx, c); err != nil {
@@ -39,12 +58,32 @@ func Configure(cfg *pgxpool.Config, source Source) error {
 		if c.TLSConfig == nil || c.TLSConfig.InsecureSkipVerify || c.TLSConfig.ServerName == "" || len(c.Fallbacks) > 0 {
 			return errors.New("use one verified TLS host with sslmode=verify-full")
 		}
+		prior := rejected.Load()
+		if prior != nil {
+			ctx = reauth.WithRejected(ctx, *prior)
+		}
 		user, password, until, err := source(ctx)
 		if err != nil {
 			return err
 		}
 		if user == "" || password == "" || !until.After(time.Now().Add(5*time.Second)) {
 			return errors.New("missing or expiring database login")
+		}
+		if user == "__antfly_oauth__" {
+			fp := reauth.Of(password)
+			if prior != nil && fp != *prior {
+				rejected.CompareAndSwap(prior, nil)
+			}
+			handler := c.OnPgError
+			c.OnPgError = func(conn *pgconn.PgConn, e *pgconn.PgError) bool {
+				if e.Code == StaleAuthorization && conn.PID() == 0 {
+					rejected.Store(&fp)
+				}
+				if handler != nil {
+					return handler(conn, e)
+				}
+				return e.Severity != "FATAL"
+			}
 		}
 		c.User, c.Password = user, password
 		after := c.Config.AfterConnect

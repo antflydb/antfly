@@ -13,12 +13,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/identity/internal/reauth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPoolRetiresExpiredLogin(t *testing.T) {
+	testPoolLogin(t, false)
+}
+func TestPoolRetriesOnlyStaleAdmission(t *testing.T) {
+	testPoolLogin(t, true)
+}
+func testPoolLogin(t *testing.T, stale bool) {
+	user := "account"
+	if stale {
+		user = "__antfly_oauth__"
+	}
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -44,7 +55,7 @@ func TestPoolRetiresExpiredLogin(t *testing.T) {
 				tc := tls.Server(conn, cert.TLS)
 				backend := pgproto3.NewBackend(tc, tc)
 				start, err := backend.ReceiveStartupMessage()
-				if err != nil || start.(*pgproto3.StartupMessage).Parameters["user"] != "account" {
+				if err != nil || start.(*pgproto3.StartupMessage).Parameters["user"] != user {
 					t.Error("wrong pool account")
 					return
 				}
@@ -54,6 +65,11 @@ func TestPoolRetiresExpiredLogin(t *testing.T) {
 				msg, err := backend.Receive()
 				if err != nil || msg.(*pgproto3.PasswordMessage).Password != fmt.Sprint(n) {
 					t.Error("wrong connection credential")
+					return
+				}
+				if stale && n == 1 {
+					backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: StaleAuthorization, Message: "stale"})
+					backend.Flush()
 					return
 				}
 				backend.Send(&pgproto3.AuthenticationOk{})
@@ -74,8 +90,12 @@ func TestPoolRetiresExpiredLogin(t *testing.T) {
 	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
 	var count, checkout atomic.Int32
 	cfg.PrepareConn = func(context.Context, *pgx.Conn) (bool, error) { checkout.Add(1); return true, nil }
-	if err := Configure(cfg, func(context.Context) (string, string, time.Time, error) {
-		return "account", fmt.Sprint(count.Add(1)), time.Now().Add(time.Minute), nil
+	if err := Configure(cfg, func(ctx context.Context) (string, string, time.Time, error) {
+		n := count.Add(1)
+		if stale && n == 2 && reauth.Rejected(ctx) != reauth.Of("1") {
+			t.Error("failed to identify stale login")
+		}
+		return user, fmt.Sprint(n), time.Now().Add(time.Minute), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +106,17 @@ func TestPoolRetiresExpiredLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
+	if stale {
+		conn, err := Acquire(ctx, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		if conn.Conn().PgConn().PID() != 2 || count.Load() != 2 || checkout.Load() != 1 {
+			t.Fatal("wrong number of login attempts")
+		}
+		return
+	}
 	for i, want := range []uint32{1, 1, 2} {
 		c, err := pool.Acquire(ctx)
 		if err != nil {

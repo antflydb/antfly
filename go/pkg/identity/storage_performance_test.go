@@ -2,16 +2,20 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,5 +160,111 @@ func BenchmarkMemberReplacement(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestStaleLoginRotation(t *testing.T) {
+	var refreshes, writes atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			i := refreshes.Add(1)
+			if r.PostFormValue("refresh_token") != fmt.Sprint(i-1) {
+				t.Error("wrong generation")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			send(w, 200, map[string]any{"access_token": "a" + fmt.Sprint(i), "refresh_token": fmt.Sprint(i), "expires_in": 300, "token_type": "Bearer"})
+			return
+		}
+		if r.Method == "POST" {
+			writes.Add(1)
+		}
+		if r.Header.Get("Authorization") == "Bearer a1" && r.Method == "GET" {
+			w.WriteHeader(200)
+			return
+		}
+		w.Header().Set("X-Antfly-Auth-Error", "stale_authorization")
+		w.WriteHeader(401)
+	}))
+	defer server.Close()
+	s := Session{Issuer: server.URL, Transport: server.Client().Transport, File: filepath.Join(t.TempDir(), "saved")}
+	if err := writePrivate(s.File, savedLogin{s.Issuer, oauth2.Token{AccessToken: "a0", RefreshToken: "0", TokenType: "Bearer", Expiry: time.Now().Add(Lifetime)}}); err != nil {
+		t.Fatal(err)
+	}
+	transport, err := s.DatabaseTransport(server.URL, s.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			resp, err := client.Get(server.URL + "/me")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Error("read did not recover")
+			}
+		})
+	}
+	wg.Wait()
+	if next, err := s.Refresh(t.Context(), "a0"); err != nil || next != "a1" || refreshes.Load() != 1 {
+		t.Fatal("late rejection rotated new login", err)
+	}
+	resp, err := client.Post(server.URL+"/sql", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 || writes.Load() != 1 || refreshes.Load() != 2 {
+		t.Fatal("wrong write/recovery count")
+	}
+	if _, token, _, err := s.DatabaseCredential(t.Context()); err != nil || token != "a2" {
+		t.Fatal("stale cache", err)
+	}
+}
+
+func TestNativeMembershipPatchIsBounded(t *testing.T) {
+	group := strings.Repeat("a", 32)
+	member := strings.Repeat("b", 32)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			if r.URL.Query().Get("members") != "false" {
+				t.Error("downloaded the entire roster")
+			}
+			_ = json.NewEncoder(w).Encode(nativePage{Revision: "19", Total: 1, Items: []nativeResource{{ID: group, ExternalID: "all", DisplayName: "all"}}})
+			return
+		}
+		var req struct {
+			Revision string `json:"resource_revision"`
+			Change   struct {
+				Op, ID               string
+				Add, Remove, Members []string
+			}
+		}
+		if r.ContentLength > 512 || json.NewDecoder(r.Body).Decode(&req) != nil || req.Revision != "19" || req.Change.Op != "patch_members" || req.Change.ID != group || !slices.Equal(req.Change.Add, []string{member}) || len(req.Change.Remove) != 0 || req.Change.Members != nil {
+			t.Error("expected a single delta")
+		}
+		if calls.Add(1) > 1 {
+			w.WriteHeader(413)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"revision": "20", "id": group})
+	}))
+	defer server.Close()
+	store := &nativeStore{client: server.Client(), base: server.URL + "/"}
+	h := scimHandler{store: store, token: sha256.Sum256([]byte("fixture")), audit: slog.Default()}
+	for _, status := range []int{204, 413} {
+		body := fmt.Sprintf(`{"Operations":[{"op":"remove","path":"members","value":[{"value":"%s"}]},{"op":"add","path":"members","value":[{"value":"%s"}]}]}`, member, member)
+		req := httptest.NewRequest("PATCH", "/scim/v2/Groups/"+group, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer fixture")
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		if out.Code != status {
+			t.Fatalf("SCIM status %d, expected %d", out.Code, status)
+		}
 	}
 }

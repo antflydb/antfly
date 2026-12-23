@@ -232,7 +232,7 @@ pub fn namespace(a: A, dir: S) !S {
     return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
 }
 
-const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
+const Meta = struct { issuer: S, ranked: bool = false, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
 const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
 const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bool };
 // The group external ID is immutable. Roster-only links need no group
@@ -243,7 +243,7 @@ const Record = struct { user: User, active_since: u64 = 0, generation: u64 = 1, 
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
 const View = struct { id: S, external_id: S, display_name: S, members: Strings };
 const Kind = enum { user, group };
-const Op = enum { put_user, create_users, put_group, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
+const Op = enum { put_user, create_users, put_group, patch_members, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
 const Receipt = struct {
     writer: S,
     operation_id: S,
@@ -282,7 +282,7 @@ pub const Resolved = struct {
         }, .{ .emit_null_optional_fields = false });
     }
 };
-pub const Query = struct { kind: enum { users, groups }, offset: usize = 0, limit: usize = 100, field: S = "", value: S = "", resource_id: S = "", omit_members: bool = false };
+pub const Query = struct { after: S = "", revision: S = "", kind: enum { users, groups }, offset: usize = 0, limit: usize = 100, field: S = "", value: S = "", resource_id: S = "", omit_members: bool = false };
 const Effective = struct {
     seen: std.StringHashMapUnmanaged(void) = .empty,
     roles: std.ArrayList(S) = .empty,
@@ -312,8 +312,9 @@ pub fn Catalog(comptime Tx: type) type {
         tx: *Tx,
         root: S,
         meta: Meta,
+        ranks: std.StringHashMapUnmanaged(*Rank) = .empty,
         pub fn init(a: A, tx: *Tx, dir: Directory) !Self {
-            var self = Self{ .a = a, .tx = tx, .root = try namespace(a, dir.directory), .meta = .{ .issuer = dir.issuer } };
+            var self = Self{ .a = a, .tx = tx, .root = try namespace(a, dir.directory), .meta = .{ .issuer = dir.issuer, .ranked = true } };
             if (try self.get(Meta, "meta", "")) |m| {
                 if (!eq(m.issuer, dir.issuer)) return error.Forbidden;
                 self.meta = m;
@@ -354,23 +355,25 @@ pub fn Catalog(comptime Tx: type) type {
         fn retirementKey(self: Self, rev: u64, uid: S) !S {
             return std.fmt.allocPrint(self.a, "{d:0>20}:{s}", .{ rev, uid });
         }
-        fn rawRoster(self: Self, suffix: S) ![]S {
-            return try self.get([]S, "roster", suffix) orelse &.{};
-        }
-        // The reverse links are authoritative. A replacement writes the complete
-        // effective roster and stamps it. A retirement can only hide older edges.
-        // Scan outstanding retirement keys once per page, without fetching
-        // one user record per member or decoding cleanup job payloads.
+        // Partition by the leading byte of the immutable random user ID.
+        // An edge's enrollment revision remains unchanged when other members
+        // in that partition change. The count includes pending retirements.
+        const Edge = struct { uid: S, enrolled: u64 };
         const Retired = std.StringHashMapUnmanaged(u64);
+        const Parts = std.StringHashMapUnmanaged(std.ArrayList(Edge));
+        fn partKey(self: Self, suffix: S, prefix: S) !S {
+            return std.mem.concat(self.a, u8, &.{ suffix, prefix });
+        }
+        fn writePart(self: Self, key_suffix: S, edges: []const Edge) !void {
+            if (edges.len == 0) return self.del("roster-part", key_suffix);
+            try self.put("roster-part", key_suffix, edges);
+        }
         fn roster(self: Self, gid: S, writer: S) ![]S {
             var cache: ?Retired = null;
             return self.visibleRoster(gid, writer, &cache);
         }
-        fn visibleRoster(self: Self, gid: S, writer: S, cache: *?Retired) ![]S {
-            const suffix = try std.mem.concat(self.a, u8, &.{ gid, writer });
-            const members = try self.rawRoster(suffix);
-            if (members.len == 0 or self.meta.retired_head == self.meta.retired_tail) return members;
-            const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
+        fn retirements(self: Self, cache: *?Retired) !void {
+            if (self.meta.retired_head == self.meta.retired_tail) return;
             if (cache.* == null) {
                 const prefix = try self.key("retired", "");
                 var retired: Retired = .empty;
@@ -388,9 +391,36 @@ pub fn Catalog(comptime Tx: type) type {
                 }
                 cache.* = retired;
             }
+        }
+        fn visibleRoster(self: Self, gid: S, writer: S, cache: *?Retired) ![]S {
+            const suffix = try std.mem.concat(self.a, u8, &.{ gid, writer });
+            try self.retirements(cache);
+            if (try self.get(usize, "roster-count", suffix)) |count| {
+                const prefix = try self.key("roster-part", suffix);
+                var cursor = try self.tx.openCursor();
+                defer cursor.close();
+                var item = try cursor.seekAtOrAfter(prefix);
+                var out: std.ArrayList(S) = .empty;
+                var seen: usize = 0;
+                while (item) |row| : (item = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                    const edges = try decode([]Edge, self.a, row.value);
+                    seen += edges.len;
+                    for (edges) |edge| {
+                        if (cache.*) |retired| if ((retired.get(edge.uid) orelse 0) > edge.enrolled) continue;
+                        try out.append(self.a, edge.uid);
+                    }
+                }
+                if (seen != count) return error.Corrupt;
+                return out.items;
+            }
+            // Existing single-record rosters migrate on their first edit.
+            const members = try self.get([]S, "roster", suffix) orelse return &.{};
+            const retired = cache.* orelse return members;
+            const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
             var count: usize = 0;
             for (members) |uid| {
-                if ((cache.*.?.get(uid) orelse 0) > stamp) continue;
+                if ((retired.get(uid) orelse 0) > stamp) continue;
                 members[count] = uid;
                 count += 1;
             }
@@ -408,7 +438,19 @@ pub fn Catalog(comptime Tx: type) type {
         // Retain the key even after the last grant is removed. Intersect the
         // ordered index with older inline links in this same read snapshot.
         // Seek across unrelated policies and skip entire gaps between keys.
-        const PolicySet = std.StringHashMapUnmanaged(void);
+        const Policy = struct {
+            revision: u64,
+            grants: bool,
+
+            fn read(value: S) !Policy {
+                // Older markers were decimal revisions with unknown grants.
+                if (value.len != 0 and std.ascii.isDigit(value[0]))
+                    return .{ .revision = std.fmt.parseInt(u64, value, 10) catch return error.Corrupt, .grants = true };
+                if (value.len != 9 or value[0] > 1) return error.Corrupt;
+                return .{ .revision = std.mem.readInt(u64, value[1..9], .little), .grants = value[0] != 0 };
+            }
+        };
+        const PolicySet = std.StringHashMapUnmanaged(Policy);
         fn groupLess(_: void, left: S, right: S) bool {
             return std.mem.lessThan(u8, left, right);
         }
@@ -416,7 +458,7 @@ pub fn Catalog(comptime Tx: type) type {
             var matches: PolicySet = .empty;
             var candidates: std.ArrayList(S) = .empty;
             for (links) |link| {
-                if (link.external_id.len != 0 and link.enrolled < self.meta.last_group_policy)
+                if (link.external_id.len == 0 or link.enrolled < self.meta.last_group_policy)
                     try candidates.append(self.a, link.group);
             }
             if (candidates.items.len == 0) return matches;
@@ -424,18 +466,22 @@ pub fn Catalog(comptime Tx: type) type {
             const prefix = try self.key("group-policy", "");
             var cursor = try self.tx.openCursor();
             defer cursor.close();
-            cursor.setKeysOnly();
+            // Read the stamp directly from the index. Advance sequentially
+            // on dense intersections, seeking only across unrelated ranges.
             var i: usize = 0;
-            while (i < candidates.items.len) {
-                const row = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i])) orelse break;
+            var item = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i]));
+            while (item) |row| {
                 if (!std.mem.startsWith(u8, row.key, prefix)) break;
                 const gid = row.key[prefix.len..];
                 if (!id(gid)) return error.Corrupt;
                 while (i < candidates.items.len and groupLess({}, candidates.items[i], gid)) i += 1;
-                if (i < candidates.items.len and eq(candidates.items[i], gid)) {
-                    try matches.put(self.a, candidates.items[i], {});
+                if (i == candidates.items.len) break;
+                if (eq(candidates.items[i], gid)) {
+                    try matches.put(self.a, candidates.items[i], try Policy.read(row.value));
                     while (i < candidates.items.len and eq(candidates.items[i], gid)) i += 1;
-                }
+                    if (i == candidates.items.len) break;
+                    item = try cursor.next();
+                } else item = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i]));
             }
             return matches;
         }
@@ -448,12 +494,12 @@ pub fn Catalog(comptime Tx: type) type {
             if (!rec.user.active) return error.Missing;
             const policies = try self.changedPolicies(rec.links);
             var rev = rec.revision;
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (rec.links) |link| {
-                if (link.external_id.len != 0 and !policies.contains(link.group)) continue;
-                if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
-                const stamp = try self.get(u64, "group-policy", link.group) orelse (try self.loadGroup(link.group)).policy;
-                rev = @max(rev, stamp);
+                if (policies.get(link.group)) |policy| {
+                    rev = @max(rev, policy.revision);
+                } else if (link.external_id.len == 0) {
+                    rev = @max(rev, (try self.loadGroup(link.group)).policy);
+                }
             }
             return rev;
         }
@@ -473,7 +519,9 @@ pub fn Catalog(comptime Tx: type) type {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (rec.links) |link| {
                 if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
-                if (link.external_id.len != 0 and !policies.contains(link.group)) {
+                const policy = policies.get(link.group);
+                if (policy) |stamp| rev = @max(rev, stamp.revision);
+                if (link.external_id.len != 0 and (policy == null or !policy.?.grants)) {
                     try groups.append(self.a, link.group);
                     try names.append(self.a, link.external_id);
                     continue;
@@ -485,6 +533,96 @@ pub fn Catalog(comptime Tx: type) type {
                 try effective.add(self.a, g.grants, now);
             }
             return .{ .user = rec.user, .authorization_revision = try decimal(self.a, rev), .directory_revision = try decimal(self.a, self.meta.revision), .credential_generation = try decimal(self.a, rec.generation), .groups = groups.items, .group_external_ids = names.items, .roles = effective.roles.items, .expires_at = effective.expires, .deadline = effective.deadline };
+        }
+
+        // Two radix levels give exact offsets without discarding all
+        // preceding keys. Each sparse node has at most 256 counters and
+        // is read and written only once per transaction, including batches.
+        const Rank = struct {
+            counts: [256]u64 = @splat(0),
+            fn locate(self: *const Rank, skip: *usize) !u8 {
+                for (self.counts, 0..) |n, i| {
+                    if (skip.* < n) return @intCast(i);
+                    skip.* -= @intCast(n);
+                }
+                return error.Corrupt;
+            }
+            fn total(self: *const Rank) usize {
+                var n: usize = 0;
+                for (self.counts) |count| n += @intCast(count);
+                return n;
+            }
+        };
+        fn readRank(self: Self, prefix: S) !?*Rank {
+            const data = try self.raw(try self.key("rank", prefix[self.root.len..])) orelse return null;
+            if (data.len % 9 != 0 or data.len > 256 * 9) return error.Corrupt;
+            const node = try self.a.create(Rank);
+            node.* = .{};
+            var pos: usize = 0;
+            while (pos < data.len) : (pos += 9) {
+                node.counts[data[pos]] = std.mem.readInt(u64, data[pos + 1 ..][0..8], .little);
+            }
+            return node;
+        }
+        fn incrementRank(self: *Self, prefix: S, uid: S, insert: bool) !void {
+            for ([_]usize{ 0, 2 }) |depth| {
+                const key_prefix = try std.mem.concat(self.a, u8, &.{ prefix, uid[0..depth] });
+                const cached = try self.ranks.getOrPut(self.a, key_prefix);
+                if (!cached.found_existing) {
+                    cached.value_ptr.* = try self.readRank(key_prefix) orelse blk: {
+                        const fresh = try self.a.create(Rank);
+                        fresh.* = .{};
+                        // Before the first write to an older unindexed range,
+                        // count its existing keys in this same transaction.
+                        if (!self.meta.ranked) {
+                            var cursor = try self.tx.openCursor();
+                            defer cursor.close();
+                            cursor.setKeysOnly();
+                            var item = try cursor.seekAtOrAfter(key_prefix);
+                            while (item) |row| : (item = try cursor.next()) {
+                                if (!std.mem.startsWith(u8, row.key, key_prefix)) break;
+                                if (row.key.len != prefix.len + 32) return error.Corrupt;
+                                fresh.counts[try std.fmt.parseInt(u8, row.key[key_prefix.len..][0..2], 16)] += 1;
+                            }
+                        }
+                        break :blk fresh;
+                    };
+                }
+                const n = &cached.value_ptr.*.counts[try std.fmt.parseInt(u8, uid[depth..][0..2], 16)];
+                if (!insert and n.* == 0) return error.Corrupt;
+                n.* = if (insert) n.* + 1 else n.* - 1;
+            }
+        }
+        fn flushRanks(self: *Self) !void {
+            var it = self.ranks.iterator();
+            while (it.next()) |entry| {
+                const k = try self.key("rank", entry.key_ptr.*[self.root.len..]);
+                var data: std.ArrayList(u8) = .empty;
+                for (entry.value_ptr.*.counts, 0..) |n, i| {
+                    if (n == 0) continue;
+                    const bytes = try data.addManyAsSlice(self.a, 9);
+                    bytes[0] = @intCast(i);
+                    std.mem.writeInt(u64, bytes[1..9], n, .little);
+                }
+                if (data.items.len == 0) try self.tx.delete(k) else try self.tx.put(k, data.items);
+            }
+            self.ranks = .empty;
+        }
+        fn indexDisplay(self: *Self, tag: S, name: S, uid: S, insert: bool) !void {
+            const prefix = try self.key(tag, try self.displayKey(name, ""));
+            try self.incrementRank(prefix, uid, insert);
+            const k = try std.mem.concat(self.a, u8, &.{ prefix, uid });
+            if (insert) try self.tx.put(k, "true") else try self.tx.delete(k);
+        }
+        fn rankStart(self: Self, prefix: S, root_node: *const Rank, skip: *usize) !S {
+            const top = try root_node.locate(skip);
+            const first = try std.mem.concat(self.a, u8, &.{ prefix, &std.fmt.bytesToHex([_]u8{top}, .lower) });
+            const child = try self.readRank(first) orelse {
+                if (self.meta.ranked) return error.Corrupt;
+                return first;
+            };
+            const second = try child.locate(skip);
+            return std.mem.concat(self.a, u8, &.{ first, &std.fmt.bytesToHex([_]u8{second}, .lower) });
         }
 
         fn page(self: Self, comptime T: type, writer: Writer, q: Query) !S {
@@ -505,23 +643,34 @@ pub fn Catalog(comptime Tx: type) type {
                     if (q.offset == 0 and q.limit != 0) try ids.append(a, uid);
                 };
             } else {
-                // Pages stop after the requested IDs. Unfiltered totals come
-                // from the same metadata snapshot as the ordered ID cursor.
                 const prefix = if (by_display) try self.key(display, try self.displayKey(q.value, "")) else try self.key(tag, "");
-                if (!by_display) total = if (users) self.meta.users else self.meta.groups;
-                if (by_display or (q.limit != 0 and q.offset < total)) {
+                const ranked = if (by_display or q.offset != 0) try self.readRank(prefix) else null;
+                const count_display = by_display and ranked == null and !self.meta.ranked;
+                total = if (by_display) (if (ranked) |node| node.total() else 0) else if (users) self.meta.users else self.meta.groups;
+                if (count_display or (q.limit != 0 and q.offset < total)) {
                     var cursor = try self.tx.openCursor();
                     defer cursor.close();
                     cursor.setKeysOnly();
-                    var item = try cursor.seekAtOrAfter(prefix);
-                    var pos: usize = 0;
+                    var skip = q.offset;
+                    const start = if (q.after.len != 0 and !count_display)
+                        try std.mem.concat(a, u8, &.{ prefix, q.after, "\x00" })
+                    else if (ranked != null and skip > 0)
+                        try self.rankStart(prefix, ranked.?, &skip)
+                    else
+                        prefix;
+                    var item = try cursor.seekAtOrAfter(start);
                     while (item) |row| : (item = try cursor.next()) {
                         if (!std.mem.startsWith(u8, row.key, prefix)) break;
-                        if (pos >= q.offset and ids.items.len < q.limit) try ids.append(a, try a.dupe(u8, row.key[prefix.len..]));
-                        pos += 1;
-                        if (!by_display and ids.items.len == q.limit) break;
+                        if (count_display) total += 1;
+                        const uid = row.key[prefix.len..];
+                        if (skip > 0) {
+                            skip -= 1;
+                            continue;
+                        }
+                        if (count_display and q.after.len != 0 and !groupLess({}, q.after, uid)) continue;
+                        if (ids.items.len < q.limit) try ids.append(a, try a.dupe(u8, uid));
+                        if (!count_display and ids.items.len == q.limit) break;
                     }
-                    if (by_display) total = pos;
                 }
             }
             var cache: ?Retired = null;
@@ -551,6 +700,8 @@ pub fn Catalog(comptime Tx: type) type {
         }
         pub fn list(self: Self, w: Writer, q: Query) !S {
             try w.require("identity.read");
+            if (q.after.len != 0 and (!id(q.after) or q.offset != 0 or q.resource_id.len != 0 or !has(&.{ "", "displayname" }, q.field) or q.revision.len == 0)) return error.Invalid;
+            if (q.revision.len != 0 and !eq(q.revision, try decimal(self.a, self.meta.revision))) return error.Conflict;
             if (q.limit > 200 or (q.resource_id.len > 0 and (!id(q.resource_id) or q.field.len > 0)) or !has(&.{ "", "externalid", "username", "displayname", "id" }, q.field)) return error.Invalid;
             return switch (q.kind) {
                 .users => self.page(User, w, q),
@@ -568,41 +719,105 @@ pub fn Catalog(comptime Tx: type) type {
                 if (!id(uid) or next.contains(uid)) return error.Invalid;
                 try next.put(self.a, uid, false);
             }
+            var additions: std.ArrayList(S) = .empty;
+            var removals: std.ArrayList(S) = .empty;
             for (old) |uid| {
                 if (next.getPtr(uid)) |unchanged| {
                     unchanged.* = true;
-                    continue;
+                } else try removals.append(self.a, uid);
+            }
+            for (members) |uid| if (!next.get(uid).?) {
+                try additions.append(self.a, uid);
+            };
+            try self.patchRoster(g, writer, additions.items, removals.items, observed);
+        }
+
+        fn patchRoster(self: Self, g: *Group, writer: S, additions: Strings, removals: Strings, observed: ?u64) !void {
+            const a = self.a;
+            const suffix = try std.mem.concat(a, u8, &.{ g.id, writer });
+            var parts: Parts = .empty;
+            const existing = try self.get(usize, "roster-count", suffix);
+            var count: usize = existing orelse 0;
+            if (existing == null and has(g.writers, writer)) {
+                const old = try self.roster(g.id, writer);
+                for (old) |uid| {
+                    const entry = try parts.getOrPut(a, uid[0..2]);
+                    if (!entry.found_existing) entry.value_ptr.* = .empty;
+                    try entry.value_ptr.append(a, .{ .uid = uid, .enrolled = self.meta.revision });
                 }
-                var rec = try self.loadUser(uid);
+                count = old.len;
+                try self.del("roster", suffix);
+                try self.del("roster-rev", suffix);
+            }
+            // Last-state deltas are disjoint. Each touched user and segment
+            // is observed once and committed under the same resource fence.
+            var changes: std.StringHashMapUnmanaged(bool) = .empty;
+            for ([_]Strings{ removals, additions }, 0..) |ids, index_| {
+                for (ids) |uid| {
+                    if (!id(uid) or changes.contains(uid)) return error.Invalid;
+                    try changes.put(a, uid, index_ == 1);
+                    const entry = try parts.getOrPut(a, uid[0..2]);
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = .empty;
+                        if (existing != null) {
+                            const part = try self.partKey(suffix, uid[0..2]);
+                            if (try self.get([]Edge, "roster-part", part)) |edges| entry.value_ptr.* = .fromOwnedSlice(edges);
+                        }
+                    }
+                }
+            }
+            var iter = parts.iterator();
+            while (iter.next()) |part| {
+                var kept: usize = 0;
+                const edges = part.value_ptr;
+                for (edges.items) |edge| {
+                    if (!changes.contains(edge.uid)) {
+                        edges.items[kept] = edge;
+                        kept += 1;
+                    }
+                }
+                count -= edges.items.len - kept;
+                edges.items.len = kept;
+            }
+            var it = changes.iterator();
+            while (it.next()) |change_| {
+                const uid = change_.key_ptr.*;
+                const adding = change_.value_ptr.*;
+                var rec = self.loadUser(uid) catch |err| {
+                    if (err == error.Missing and !adding) continue;
+                    return if (err == error.Missing) error.Invalid else err;
+                };
+                var found: ?usize = null;
                 for (rec.links, 0..) |link, i| {
                     if (eq(link.writer, writer) and eq(link.group, g.id)) {
-                        remove(&rec.links, i);
+                        found = i;
                         break;
                     }
-                } else return error.Corrupt;
+                }
+                if (adding) {
+                    if (observed) |at| if (rec.active_since > at or !rec.user.active) return error.Conflict;
+                    if (!rec.user.active) return error.Invalid;
+                    const enrolled = if (found) |i| rec.links[i].enrolled else self.meta.revision;
+                    try parts.getPtr(uid[0..2]).?.append(a, .{ .uid = uid, .enrolled = enrolled });
+                    count += 1;
+                    if (found != null) continue;
+                    try append(a, &rec.links, .{
+                        .writer = writer,
+                        .group = g.id,
+                        .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
+                        .enrolled = self.meta.revision,
+                    });
+                } else remove(&rec.links, found orelse continue);
                 rec.revision = self.meta.revision;
                 try self.put("user", uid, rec);
             }
-            for (members) |uid| {
-                if (next.get(uid).?) continue;
-                var rec = self.loadUser(uid) catch |err| return if (err == error.Missing) error.Invalid else err;
-                // A stale roster cannot restore an edge retired by offboarding.
-                if (observed) |at| if (rec.active_since > at or !rec.user.active) return error.Conflict;
-                if (!rec.user.active) return error.Invalid;
-                try append(self.a, &rec.links, .{
-                    .writer = writer,
-                    .group = g.id,
-                    .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
-                    .enrolled = self.meta.revision,
-                });
-                rec.revision = self.meta.revision;
-                try self.put("user", uid, rec);
+            iter = parts.iterator();
+            while (iter.next()) |part| {
+                try self.writePart(try self.partKey(suffix, part.key_ptr.*), part.value_ptr.items);
             }
-            const suffix = try std.mem.concat(self.a, u8, &.{ g.id, writer });
-            if (members.len > 0) {
-                if (!has(g.writers, writer)) try append(self.a, &g.writers, writer);
-                try self.put("roster", suffix, members);
-                try self.put("roster-rev", suffix, self.meta.revision);
+            if (count != 0) {
+                if (!has(g.writers, writer)) try append(a, &g.writers, writer);
+                if (existing != count) try self.put("roster-count", suffix, count);
             } else if (has(g.writers, writer)) try self.dropRoster(g, writer, suffix);
         }
         fn dropRoster(self: Self, g: *Group, writer: S, suffix: S) !void {
@@ -612,6 +827,7 @@ pub fn Catalog(comptime Tx: type) type {
                     break;
                 }
             }
+            try self.del("roster-count", suffix);
             try self.del("roster", suffix);
             try self.del("roster-rev", suffix);
         }
@@ -629,8 +845,27 @@ pub fn Catalog(comptime Tx: type) type {
                 const count = @min(job.links.len, limit - processed);
                 for (job.links[0..count]) |link| {
                     const suffix = try std.mem.concat(self.a, u8, &.{ link.group, link.writer });
+                    if (try self.get(usize, "roster-count", suffix)) |total| {
+                        const part = try self.partKey(suffix, job.uid[0..2]);
+                        var edges = try self.get([]Edge, "roster-part", part) orelse continue;
+                        for (edges, 0..) |edge, i| {
+                            if (eq(edge.uid, job.uid) and edge.enrolled < job.revision) {
+                                remove(&edges, i);
+                                try self.writePart(part, edges);
+                                if (total > 1) {
+                                    try self.put("roster-count", suffix, total - 1);
+                                } else if (try self.get(Group, "group", link.group)) |existing| {
+                                    var group = existing;
+                                    try self.dropRoster(&group, link.writer, suffix);
+                                    try self.storeGroup(group);
+                                } else try self.del("roster-count", suffix);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if ((try self.get(u64, "roster-rev", suffix) orelse 0) > job.revision) continue;
-                    var members = try self.rawRoster(suffix);
+                    var members = try self.get([]S, "roster", suffix) orelse continue;
                     if (members.len == 0) continue;
                     for (members, 0..) |uid, i| {
                         if (eq(uid, job.uid)) {
@@ -694,18 +929,22 @@ pub fn Catalog(comptime Tx: type) type {
                 rec = try self.loadUser(uid);
                 if (!rec.user.identity.eql(p.identity)) return error.Conflict;
                 if (!eq(rec.user.user_name, p.user_name)) try self.del("username", try digest(self.a, rec.user.user_name));
-                if (!eq(rec.user.display_name, p.display_name)) try self.del("user-display", try self.displayKey(rec.user.display_name, uid));
+                if (!eq(rec.user.display_name, p.display_name)) {
+                    try self.indexDisplay("user-display", rec.user.display_name, uid, false);
+                    try self.indexDisplay("user-display", p.display_name, uid, true);
+                }
                 try self.lifecycle(&rec, if (p.active) .activate else .deactivate);
                 // Region is the only profile attribute used in database policy.
                 if (!eq(rec.user.region, user.region)) rec.revision = self.meta.revision;
                 rec.user = user;
             } else {
                 if (try self.raw(try self.key("user", uid)) != null) return error.Conflict;
+                try self.incrementRank(try self.key("user", ""), uid, true);
+                try self.indexDisplay("user-display", p.display_name, uid, true);
                 self.meta.users += 1;
             }
             try self.unique("username", p.user_name, uid);
             try self.unique("subject", p.identity.subject, uid);
-            try self.put("user-display", try self.displayKey(p.display_name, uid), true);
             try self.put("user", uid, rec);
         }
 
@@ -777,7 +1016,8 @@ pub fn Catalog(comptime Tx: type) type {
                         if (!eq(entry.external_id, g.external_id)) return error.Conflict;
                         if (!eq(entry.display_name, g.display_name)) {
                             if (!eq(entry.owner, w.authority)) return error.Forbidden;
-                            try self.del("group-display", try self.displayKey(entry.display_name, gid));
+                            try self.indexDisplay("group-display", entry.display_name, gid, false);
+                            try self.indexDisplay("group-display", g.display_name, gid, true);
                             entry.display_name = g.display_name;
                         }
                     } else {
@@ -787,10 +1027,27 @@ pub fn Catalog(comptime Tx: type) type {
                         if (try self.raw(try self.key("resource-rev", entry.id)) != null or
                             try self.raw(try self.key("group", entry.id)) != null) return error.Conflict;
                         try self.unique("external", entry.external_id, entry.id);
+                        try self.incrementRank(try self.key("group", ""), entry.id, true);
+                        try self.indexDisplay("group-display", entry.display_name, entry.id, true);
                         self.meta.groups += 1;
                     }
                     try self.replaceRoster(&entry, w.authority, g.members, observed);
-                    try self.put("group-display", try self.displayKey(entry.display_name, entry.id), true);
+                    try self.storeGroup(entry);
+                },
+                .patch_members => {
+                    const patch = try change(struct { op: Op, id: S, add: Strings = &.{}, remove: Strings = &.{}, display_name: ?S = null }, a, v);
+                    var entry = try self.loadGroup(patch.id);
+                    receipt.id = entry.id;
+                    if (patch.display_name) |name_| {
+                        if (name_.len == 0) return error.Invalid;
+                        if (!eq(name_, entry.display_name)) {
+                            if (!eq(entry.owner, w.authority)) return error.Forbidden;
+                            try self.indexDisplay("group-display", entry.display_name, entry.id, false);
+                            entry.display_name = name_;
+                            try self.indexDisplay("group-display", name_, entry.id, true);
+                        }
+                    }
+                    try self.patchRoster(&entry, w.authority, patch.add, patch.remove, observed);
                     try self.storeGroup(entry);
                 },
                 .replace_roles => assign: {
@@ -829,7 +1086,10 @@ pub fn Catalog(comptime Tx: type) type {
                     } else {
                         group.policy = self.meta.revision;
                         self.meta.last_group_policy = group.policy;
-                        try self.put("group-policy", g.id, group.policy);
+                        const summary = try a.alloc(u8, 9);
+                        summary[0] = @intFromBool(group.grants.len != 0);
+                        std.mem.writeInt(u64, summary[1..9], group.policy, .little);
+                        try self.tx.put(try self.key("group-policy", g.id), summary);
                         try self.storeGroup(group);
                     }
                 },
@@ -844,7 +1104,8 @@ pub fn Catalog(comptime Tx: type) type {
                         }
                         try self.replaceRoster(&g, w.authority, &.{}, null);
                         try self.del("external", try digest(a, g.external_id));
-                        try self.del("group-display", try self.displayKey(g.display_name, g.id));
+                        try self.indexDisplay("group-display", g.display_name, g.id, false);
+                        try self.incrementRank(try self.key("group", ""), g.id, false);
                         try self.del("group-policy", g.id);
                         try self.del("group", g.id);
                         self.meta.groups -= 1;
@@ -860,6 +1121,7 @@ pub fn Catalog(comptime Tx: type) type {
                     }
                 },
             }
+            try self.flushRanks();
             if (op != .create_users) {
                 try self.put("resource-rev", receipt.id, self.meta.revision);
             }

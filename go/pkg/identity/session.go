@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/identity/internal/reauth"
 	"github.com/gofrs/flock"
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/singleflight"
@@ -187,6 +188,15 @@ func (s Session) Token(ctx context.Context) (string, error) {
 	return access, err
 }
 
+// Refresh obtains a successor only if rejected is still the saved token.
+// Use only after a stale-authorization response from the database.
+func (s Session) Refresh(ctx context.Context, rejected string) (string, error) {
+	if rejected == "" {
+		return "", ErrInvalid
+	}
+	return s.Token(reauth.WithRejected(ctx, reauth.Of(rejected)))
+}
+
 // DatabaseCredential is non-interactive. Share one Session across pool connections.
 // The caller must discard the pool on logout or account changes.
 func (s Session) DatabaseCredential(ctx context.Context) (username, password string, sessionEnd time.Time, err error) {
@@ -198,17 +208,25 @@ func (s Session) DatabaseCredential(ctx context.Context) (username, password str
 		return "", "", time.Time{}, err
 	}
 	key, slot := s.slot(path)
+	rejected := reauth.Rejected(ctx)
+	stale := func(token string) bool { return rejected != (reauth.Fingerprint{}) && rejected == reauth.Of(token) }
 	a := warmAccess(slot, key, path)
-	if a == nil {
-		done := accessFills.DoChan(key, func() (any, error) {
-			if hit := warmAccess(slot, key, path); hit != nil {
+	if a == nil || stale(a.token) {
+		// A normal expiry fill must not satisfy a waiter that has observed
+		// an explicit rejection. The file lock fences all rotation paths.
+		fillKey := key
+		if rejected != (reauth.Fingerprint{}) {
+			fillKey += "\x00" + string(rejected[:])
+		}
+		done := accessFills.DoChan(fillKey, func() (any, error) {
+			if hit := warmAccess(slot, key, path); hit != nil && !stale(hit.token) {
 				return hit, nil
 			}
 			// The first waiter may leave while another is using the same
 			// rotation. Bound the exchange independently of any one waiter.
 			fill, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer cancel()
-			return s.fillAccess(fill, path, key, slot)
+			return s.fillAccess(fill, path, key, slot, stale)
 		})
 		select {
 		case <-ctx.Done():
@@ -223,7 +241,7 @@ func (s Session) DatabaseCredential(ctx context.Context) (username, password str
 	return "__antfly_oauth__", a.token, a.expires, nil
 }
 
-func (s Session) fillAccess(ctx context.Context, path, key string, slot *atomic.Pointer[cachedAccess]) (*cachedAccess, error) {
+func (s Session) fillAccess(ctx context.Context, path, key string, slot *atomic.Pointer[cachedAccess], stale func(string) bool) (*cachedAccess, error) {
 	cfg, h, err := s.config()
 	if err != nil {
 		return nil, err
@@ -241,7 +259,7 @@ func (s Session) fillAccess(ctx context.Context, path, key string, slot *atomic.
 	if err != nil {
 		return nil, err
 	}
-	if saved != nil && usable(&saved.Token) {
+	if saved != nil && usable(&saved.Token) && !stale(saved.Token.AccessToken) {
 		if after, err := os.Lstat(path); err == nil && sameLoginFile(before, after) {
 			a := &cachedAccess{key: key, file: after, token: saved.Token.AccessToken, expires: saved.Token.Expiry}
 			slot.Store(a)
@@ -256,7 +274,7 @@ func (s Session) fillAccess(ctx context.Context, path, key string, slot *atomic.
 			return ErrNoSession
 		}
 		t := &login.Token
-		if !usable(t) {
+		if !usable(t) || stale(t.AccessToken) {
 			// Force refresh even during the last 30 seconds. Never retry a failed
 			// one-time exchange implicitly or expose a provider response in an error.
 			ctx = context.WithValue(ctx, oauth2.HTTPClient, h)
@@ -322,4 +340,51 @@ func (s Session) Logout(ctx context.Context) error {
 		}
 		return errors.Join(err, os.Remove(path))
 	})
+}
+
+// DatabaseTransport authenticates requests to one verified database origin.
+// Stale revisions rotate the saved token. Only bodyless GET/HEAD requests
+// are replayed, at most once. Caller-supplied authorization is left alone.
+func (s Session) DatabaseTransport(origin string, base http.RoundTripper) (http.RoundTripper, error) {
+	if !validHTTPS(origin, true) {
+		return nil, errors.New("expected HTTPS database origin")
+	}
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &databaseTransport{s, origin, base}, nil
+}
+
+type databaseTransport struct {
+	session Session
+	origin  string
+	base    http.RoundTripper
+}
+
+func (t *databaseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme+"://"+r.URL.Host != t.origin || r.Header.Get("Authorization") != "" || r.URL.User != nil {
+		return t.base.RoundTrip(r)
+	}
+	token, err := t.session.Token(r.Context())
+	if err != nil {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, err
+	}
+	send := func(value string) (*http.Response, error) {
+		request := r.Clone(r.Context())
+		request.Header.Set("Authorization", "Bearer "+value)
+		return t.base.RoundTrip(request)
+	}
+	resp, err := send(token)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Antfly-Auth-Error") != "stale_authorization" {
+		return resp, err
+	}
+	next, err := t.session.Refresh(r.Context(), token)
+	if err != nil || (r.Method != "GET" && r.Method != "HEAD") || (r.Body != nil && r.Body != http.NoBody) {
+		return resp, nil
+	}
+	resp.Body.Close()
+	return send(next)
 }

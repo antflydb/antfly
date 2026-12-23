@@ -178,7 +178,15 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		t.Fatal("quoted external ID did not select the exact SCIM user")
 	}
 	user := provision("Users", `{"externalId":"persistent-123","userName":"alice","region":"west"}`)
-	provision("Groups", `{"externalId":"engineering","displayName":"Engineering","members":[{"value":"`+user.ID+`"}]}`)
+	group := provision("Groups", `{"externalId":"engineering","displayName":"Engineering","members":[]}`)
+	patch := httptest.NewRequest("PATCH", "/scim/v2/Groups/"+group.ID, strings.NewReader(`{"Operations":[{"op":"add","path":"members","value":[{"value":"`+user.ID+`"}]}]}`))
+	patch.Header.Set("Authorization", "Bearer "+secret)
+	patched := httptest.NewRecorder()
+	peer.ServeHTTP(patched, patch)
+	if (d == nil && patched.Code != 204) || (d != nil && patched.Code != 200) {
+		t.Fatalf("SCIM membership update returned %d", patched.Code)
+	}
+
 	for _, expected := range []int{200, 400} {
 		payload := url.Values{"SAMLResponse": {form.SAMLResponse}, "RelayState": {form.RelayState}}
 		post := httptest.NewRequest("POST", form.URL, strings.NewReader(payload.Encode()))

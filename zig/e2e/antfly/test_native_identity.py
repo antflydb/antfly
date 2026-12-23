@@ -206,6 +206,25 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
             assert requests.get(server.url + "/auth/v1/me", headers=auth, timeout=5).ok
             reader.execute("SELECT id FROM managed_rows", prepare=True).fetchall()
             assert mcp("tools/list", {}).ok
+            # A changed revision can be refreshed. A revoked generation
+            # must retain the generic authentication failure instead.
+            membership = _provision(
+                api,
+                headers,
+                unchanged["revision"],
+                {
+                    "op": "put_group",
+                    "external_id": "another",
+                    "display_name": "Another",
+                    "members": [user["id"]],
+                },
+            )
+            stale = requests.get(server.url + "/auth/v1/me", headers=auth, timeout=5)
+            assert stale.status_code == 401
+            assert stale.headers["X-Antfly-Auth-Error"] == "stale_authorization"
+            with pytest.raises(psycopg.OperationalError, match="authorization changed"):
+                connect()
+            change["expected_revision"] = membership["revision"]
             change["change"] = {"op": "revoke_credentials", "id": user["id"]}
             revoked = requests.post(
                 api + "/provision", json=change, headers=headers, timeout=5
@@ -228,12 +247,9 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
                 writer.commit()
             with pytest.raises(psycopg.errors.InvalidAuthorizationSpecification):
                 reader.execute("SELECT id FROM managed_rows", prepare=True).fetchall()
-        assert (
-            requests.get(
-                server.url + "/auth/v1/me", headers=auth, timeout=5
-            ).status_code
-            == 401
-        )
+        denied = requests.get(server.url + "/auth/v1/me", headers=auth, timeout=5)
+        assert denied.status_code == 401
+        assert "X-Antfly-Auth-Error" not in denied.headers
         assert mcp("tools/list", {}).status_code == 401
         with pytest.raises(psycopg.OperationalError):
             connect()
@@ -580,8 +596,12 @@ def test_directory_contributions_and_generation(tmp_path):
         )
         group_data = {"external_id": "engineering", "display_name": "Engineering"}
         group = apply(scim, "put_group", members=[user], **group_data)
-        apply(manual, "put_group", id=group, members=[user], **group_data)
-        apply(scim, "put_group", id=group, members=[], **group_data)
+        apply(manual, "patch_members", id=group, add=[user])
+        applied = resolve()
+        apply(manual, "patch_members", id=group, add=[user])
+        assert resolve()["authorization_revision"] == applied["authorization_revision"]
+        apply(scim, "patch_members", 400, id=group, add=[user], remove=[user])
+        apply(scim, "patch_members", id=group, remove=[user])
         assert resolve()["groups"] == [group]
         for token, roster in [(scim, []), (manual, [user])]:
             page = requests.get(
@@ -1041,6 +1061,7 @@ def test_large_native_directory(tmp_path):
                 status=409,
             )
             assert page(limit=0)["total"] == 0
+            roster = []
             for start in range(0, count, 256):
                 profiles = [_profile(i) for i in range(start, min(count, start + 256))]
                 receipt = _provision(
@@ -1048,6 +1069,8 @@ def test_large_native_directory(tmp_path):
                 )
                 assert len(receipt["ids"]) == len(profiles)
                 rev = receipt["revision"]
+                if len(roster) < 15_001:
+                    roster.extend(receipt["ids"])
             assert page(limit=0) == {"total": count, "revision": rev, "items": []}
             for i in (0, count // 2, count - 1):
                 item = page(field="username", value=f"user-{i}")["items"][0]
@@ -1057,8 +1080,52 @@ def test_large_native_directory(tmp_path):
                 ).json()
                 assert state["user"] == item
                 assert state["directory_revision"] == rev
+            for offset in (0, count // 2, count - 20):
+                durations = []
+                for _ in range(7):
+                    started = time.monotonic()
+                    last = page(limit=10, offset=offset)["items"][-1]["id"]
+                    durations.append(time.monotonic() - started)
+                print(f"Offset {offset} median {median(durations) * 1000:.2f} ms")
+                expected = page(limit=10, offset=offset + 10)
+                assert page(limit=10, after=last, revision=rev) == expected
+                assert (
+                    page(field="displayname", value="", limit=10, offset=offset + 10)
+                    == expected
+                )
             assert len(page(limit=10, offset=count - 5)["items"]) == 5
+            group = _provision(
+                api,
+                headers,
+                rev,
+                {
+                    "op": "put_group",
+                    "external_id": "all",
+                    "display_name": "All",
+                    "members": [],
+                },
+            )
+            assert (
+                client.get(
+                    api + "/resources/users",
+                    params={"after": last, "revision": rev},
+                    timeout=10,
+                ).status_code
+                == 409
+            )
+            rev = group["revision"]
+            for start in range(0, 15_001, 1000):
+                delta = {
+                    "op": "patch_members",
+                    "id": group["id"],
+                    "add": roster[start : min(15_001, start + 1000)],
+                }
+                rev = _provision(api, headers, rev, delta)["revision"]
             server.restart()
+            full = client.get(
+                api + "/resources/groups", params={"id": group["id"]}, timeout=30
+            ).json()["items"][0]
+            assert sorted(full["members"]) == sorted(roster[:15_001])
             assert page(limit=1)["total"] == count
             assert page(field="externalid", value=f"subject-{count - 1}")["items"] == [
                 item
@@ -1116,10 +1183,12 @@ def test_sparse_group_policy_resolution(tmp_path):
                     stamps.append(resolved["authorization_revision"])
                 return stamps, median(durations) * 1000
 
+            groups = []
             for i in range(128):
                 group = apply(
                     "put_group", external_id=str(i), display_name=str(i), members=ids
                 )["id"]
+                groups.append(group)
             before, baseline = measure()
 
             def assign(target, roles):
@@ -1149,5 +1218,11 @@ def test_sparse_group_policy_resolution(tmp_path):
                 > int(current["authorization_revision"])
                 > int(before[0])
             )
+            for target in groups[:-1]:
+                assign(target, [role])
+                assign(target, [])
+            churned, latency = measure()
+            assert int(churned[0]) > int(cleared[0])
+            print(f"Median resolve after policy removal {latency:.2f} ms")
     finally:
         server.stop()

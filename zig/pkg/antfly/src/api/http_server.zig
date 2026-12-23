@@ -10154,8 +10154,14 @@ pub const ApiHttpServer = struct {
             return error.Unauthorized;
         };
         errdefer _ = verifier.cache.rejected.fetchAdd(1, .monotonic);
-        var verified = verifier.verify(a, token, now) catch return error.Unauthorized;
-        const binding = @import("identity_store.zig").bind(self, a, verifier.config, &verified, now) catch return error.Unauthorized;
+        var verified = verifier.verify(a, token, now) catch |err| return switch (err) {
+            error.KeyRefreshUnavailable => error.KeyRefreshUnavailable,
+            else => error.Unauthorized,
+        };
+        const binding = @import("identity_store.zig").bind(self, a, verifier.config, &verified, now) catch |err| return switch (err) {
+            error.StaleAuthorization => error.StaleAuthorization,
+            else => error.Unauthorized,
+        };
         var lease = try manager.acquireSnapshotLease();
         defer lease.release();
         const revision = manager.authorization_revision.load(.acquire);
@@ -10537,6 +10543,7 @@ pub const ApiHttpServer = struct {
 
         var identity = self.authenticateRequest(request) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.KeyRefreshUnavailable => return .not_ready,
             else => return .unauthorized,
         };
         defer identity.deinit(self.alloc);

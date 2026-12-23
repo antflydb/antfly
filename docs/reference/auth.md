@@ -3381,7 +3381,7 @@ For pgwire use username `__antfly_oauth__` with the access token in the password
 psql "host=db.example.com dbname=default user=__antfly_oauth_sasl__ sslmode=verify-full require_auth=oauth oauth_issuer=https://login.example.com oauth_client_id=antfly-cli"
 ```
 
-The password mode works with older drivers. Supply a fresh token on each new connection. Put the standalone listener behind a PostgreSQL-aware TLS endpoint before sending bearer credentials over a network.
+The password mode works with older drivers. Supply a fresh token on each new connection. A valid managed token with a stale authorization revision gets SQLSTATE `28A01` during login or HTTP 401 with `X-Antfly-Auth-Error: stale_authorization`. Refresh that token once before reconnecting. A revoked generation requires a new login. Put the standalone listener behind a PostgreSQL-aware TLS endpoint before sending bearer credentials over a network.
 
 ### Verification keys
 
@@ -3393,7 +3393,7 @@ Choose exactly one source in `antfly.oauth.config`.
 | `"discovery": true` | Fetch `/.well-known/openid-configuration` below the issuer over HTTPS. The returned issuer must match exactly and `jwks_uri` must have the same host and port. |
 | `"jwks_uri": "https://keys.example.com/jwks"` | Fetch a fixed HTTPS endpoint, including when keys use a different host. |
 
-Remote URLs disallow credentials, queries, fragments and redirects. Configure an absolute `jwks_ca_file` for a private CA. The verifier refreshes on demand after `jwks_refresh_seconds` (60 by default) or for an unknown key ID. Attempts are separated by at least five seconds. A failed refresh can reuse the last successful set only until `jwks_max_age_seconds` (300 by default). Configure 5 ≤ refresh ≤ maximum age ≤ 3600. An empty valid set removes all keys immediately on refresh. Cold starts without a usable set reject logins. The limit is 128 KiB and 256 keys per set.
+Remote URLs disallow credentials, queries, fragments and redirects. Configure an absolute `jwks_ca_file` for a private CA. The verifier refreshes on demand after `jwks_refresh_seconds` (60 by default) or for an unknown key ID. Attempts are separated by at least five seconds. A failed refresh can reuse the last successful set only until `jwks_max_age_seconds` (300 by default). Configure 5 ≤ refresh ≤ maximum age ≤ 3600. An empty valid set removes all keys immediately on refresh. Concurrent logins share a single refresh. A usable cached key remains available during refresh. Requests without a matching usable key wait up to seven seconds for the in-flight fetch. Temporary key unavailability returns HTTP 503 or SQLSTATE `57P03`. Invalid credentials still fail authentication. The limit is 128 KiB and 256 keys per set.
 
 For a planned rotation, publish the new verification key alongside the current key. With the portable service put the next public RS256 signing JWK in a `{"keys":[...]}` document at `AdditionalJWKSFile` and restart. Allow every verifier to fetch both keys and verify a canary. Switch `SigningKeyFile` to the new key, put only the previous public key in the additional set and restart. After the last old token expires, remove the additional set. During an incident, remove the compromised key and restart or refresh every verifier, then close affected sessions. A cached old key can admit new connections until it ages out.
 
