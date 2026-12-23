@@ -517,6 +517,14 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
 
     migrate, state = campaign("migrate")
     assert migrate("--dry-run")["count"] == 2 and not list(state.iterdir())
+    later = tmp_path / "source1.aflite"
+    original = later.read_bytes()
+    later.write_bytes(original[:-1])
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="fleet migration source changed"):
+            migrate(*flags)
+        assert not list(state.iterdir())
+    later.write_bytes(original)
     assert migrate()["step"]["phase"] == "staged"
     assert migrate()["cursor"] == 1
     first = state / "members" / "0.json"
@@ -704,8 +712,16 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
     preview = call("--dry-run")
     assert preview["targets"][0]["store"] != preview["targets"][1]["store"]
     assert not list(state.iterdir())
+    rows.reverse()
+    with pytest.raises(ValueError, match="approved plan"):
+        call("--expect-plan-sha256", preview["plan_sha256"])
+    rows.reverse()
+    assert not list(state.iterdir())
     step.assert_not_called()
-    assert call()["plan_sha256"] == preview["plan_sha256"]
+    assert (
+        call("--expect-plan-sha256", preview["plan_sha256"])["plan_sha256"]
+        == preview["plan_sha256"]
+    )
     rows.reverse()
     with pytest.raises(ValueError, match="plan changed"):
         call()

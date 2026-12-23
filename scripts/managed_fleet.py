@@ -166,6 +166,9 @@ def run(argv=None):
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--operator-secret-file", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--expect-plan-sha256", help="approved plan_sha256 from --dry-run"
+    )
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--reclaim", action="store_true")
     actions.add_argument("--cancel", action="store_true")
@@ -190,6 +193,9 @@ def run(argv=None):
         {"stores": [member.identity for member in members], "inputs": inputs}
     )
 
+    if args.expect_plan_sha256 is not None and binding != args.expect_plan_sha256:
+        raise ValueError("fleet inputs differ from approved plan")
+
     def check():
         if not current_generations(observed):
             raise ValueError("fleet authority changed during rollout")
@@ -209,6 +215,18 @@ def run(argv=None):
         progress = lifecycle._load(control, secret, initial)
         if progress is initial and any(state.iterdir()):
             raise ValueError("expected empty fleet state directory")
+        # Validate every source before staging the first member. Once the
+        # rollout starts, native migration verifies each source as consumed.
+        # Published members no longer depend on their plaintext originals.
+        if kind == "migrate" and progress["phase"] == "planned":
+            for member in members:
+                source = Path(member.plan["source"])
+                observed.append(recovery_generation(source))
+                with source.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != member.plan["source_sha256"]:
+                    raise ValueError("fleet migration source changed")
+            check()
         if args.reclaim and progress["phase"] not in {
             "verified",
             "reclaiming",
