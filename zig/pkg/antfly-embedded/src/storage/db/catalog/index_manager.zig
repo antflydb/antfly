@@ -1536,8 +1536,6 @@ pub const IndexManager = struct {
     // prevents those appenders and idle maintenance from consuming the same
     // generation number through a delta checkpoint.
     vector_block_base_staging: std.atomic.Value(bool) = .init(false),
-    // Scale down the existing exact-vector WAL cut only in the DB fixture.
-    test_ann_checkpoint_bytes: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     // The owning index's public readiness remains closed from stable-tip
     // vector publication through posting-generation flattening. Siblings keep
     // serving from any generation that independently matches their posting
@@ -5144,8 +5142,13 @@ pub const IndexManager = struct {
         const prepared_ns = platform_time.monotonicNs();
         try store.appendEncodedBatch(&encoded, records, .{});
         const committed_ns = platform_time.monotonicNs();
-        const fixture_cut = builtin.is_test and self.test_ann_checkpoint_bytes != 0 and
-            opened.store.wal_committed_bytes >= self.test_ann_checkpoint_bytes;
+        // The linked engine checks the IndexManager layout even for test
+        // consumers. Keep the process-isolated fixture's override out of it.
+        const fixture_limit = if (builtin.is_test)
+            @import("antfly_platform").env.getenvUsize("ANTFLY_BENCH_MEMORY_ANN_CUT") orelse 0
+        else
+            0;
+        const fixture_cut = fixture_limit != 0 and opened.store.wal_committed_bytes >= fixture_limit;
         if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(fixture_cut)) {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
