@@ -3436,28 +3436,31 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             )
         ), key
     visible()
-    # The public ranked seed and the generated edge have different source
-    # dependencies. A stale combined response must release neither half.
-    fresh = _check_rerank_revision(
-        api,
-        inference_reranker_server,
-        query_path,
-        {
-            **primary_walk,
-            "profile": True,
-            "reranker": {
-                "provider": "antfly",
-                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                "url": inference_reranker_server.url,
-                "field": "body",
+    # Supply query text for the reranker but no lexical hits in the
+    # vector cases. Only the generated edge depends on edge_inputs.
+    # A grant change during reranking must invalidate both result sets.
+    for seeded_walk in (primary_walk, *vector_walks):
+        fresh = _check_rerank_revision(
+            api,
+            inference_reranker_server,
+            query_path,
+            {
+                "full_text_search": {"field": "body", "match": "unmatched"},
+                **seeded_walk,
+                "profile": True,
+                "reranker": {
+                    "provider": "antfly",
+                    "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                    "url": inference_reranker_server.url,
+                    "field": "body",
+                },
             },
-        },
-        reader,
-        f"/auth/v1/users/{reader}/row-filters/edge_inputs",
-        ("classified", '"fact"', '"origin"'),
-    )
-    assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
-    assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
+            reader,
+            f"/auth/v1/users/{reader}/row-filters/edge_inputs",
+            ("classified", '"fact"', '"origin"'),
+        )
+        assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
+        assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
     removed = api.request_raw(
