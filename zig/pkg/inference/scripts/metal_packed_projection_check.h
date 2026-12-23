@@ -30,11 +30,11 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
         id<MTLDevice> device = runtime->device;
         if (@available(macOS 26.1, *)) {
             if (!runtime->apple_simdgroup_device) {
-                fprintf(stderr, "Packed Q4 cache check requires Apple GPU family 7 or later\n");
+                fprintf(stderr, "Tiled Q4 projection check requires Apple GPU family 7 or later\n");
                 return 0;
             }
         } else {
-            fprintf(stderr, "Packed Q4 cache check requires macOS 26.1\n");
+            fprintf(stderr, "Tiled Q4 projection check requires macOS 26.1\n");
             return 0;
         }
         runtime->workload_profile_active = 1;
@@ -83,25 +83,21 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
                 if (i == 2) {
                     antfly_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
                         ANTFLY_METAL_QUANT_FORMAT_Q4_0, 0, weights[1], 0, k, n, 32, 18);
-                    if (runtime->tiled_weight_bytes != 0 || runtime->tiled_weights[0].packed != nil) return 4;
                     descriptor.weight_buffer = weights[1];
                 }
                 descriptor.rows = rows[i];
                 descriptor.output_buffer = output[i];
                 if (antfly_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor) != 0) return 5;
-                if (runtime->tiled_weights[0].source != descriptor.weight_buffer ||
-                    runtime->tiled_weights[0].producer != command ||
-                    runtime->tiled_input.length < rows[i] * k * sizeof(uint16_t)) {
+                if (runtime->tiled_input.length < rows[i] * k * sizeof(uint16_t)) {
                     fprintf(stderr, "tiled route declined rows=%zu device=%s\n", rows[i], device.name.UTF8String);
                     return 6;
                 }
-                // The previous allocations may be replaced while their dispatches
+                // The previous input plane may be replaced while its dispatches
                 // are still pending in this unretained command buffer.
                 CFArrayRef retained = runtime->active_frame_retained_resources;
                 if (retained == NULL) return 6;
                 const CFRange range = CFRangeMake(0, CFArrayGetCount(retained));
-                if (!CFArrayContainsValue(retained, range, (__bridge const void *)runtime->tiled_input) ||
-                    !CFArrayContainsValue(retained, range, (__bridge const void *)runtime->tiled_weights[0].packed)) return 6;
+                if (!CFArrayContainsValue(retained, range, (__bridge const void *)runtime->tiled_input)) return 6;
             }
         } @finally {
             [encoder endEncoding];
@@ -122,7 +118,7 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
                 entry->dispatch == ANTFLY_METAL_QUANT_MATMUL_DISPATCH_MM) profiled += entry->call_count;
         }
         if (profiled != 3) return 9;
-        puts("Metal packed Q4 projection passed raw-weight decline, unretained scratch growth, and slot rebind");
+        puts("Metal tiled Q4 projection passed raw-weight decline, unretained scratch growth, and slot rebind");
         return 0;
     }
 }
