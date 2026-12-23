@@ -376,10 +376,10 @@ func apply(res *Resource, group bool, o operation) bool {
 		var active bool
 		if json.Unmarshal(o.Value, &active) != nil {
 			var s string
-			if json.Unmarshal(o.Value, &s) != nil || (s != "true" && s != "false") {
+			if json.Unmarshal(o.Value, &s) != nil || (!strings.EqualFold(s, "true") && !strings.EqualFold(s, "false")) {
 				return false
 			}
-			active = s == "true"
+			active = strings.EqualFold(s, "true")
 		}
 		res.Active = &active
 		return !group
