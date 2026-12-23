@@ -13833,7 +13833,7 @@ extern "C" __global__ void antfly_group_routes_u32_tile16384_pad64(const unsigne
 // tile-codegen:begin expert.projection.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 extern "C" __global__ void antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
-    routed_q4_q8_block_projection<true, 2>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k, gate_expert_stride, up_expert_stride, activation);
+    routed_q4_q8_block_projection<true, 2, 4>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k, gate_expert_stride, up_expert_stride, activation);
 }
 #endif
 
@@ -13841,10 +13841,26 @@ extern "C" __global__ void antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32(ANTFLY_C
 // tile-codegen:begin expert.projection.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 extern "C" __global__ void antfly_routed_down_q4_0_q8_1_mma64x32_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
-    routed_q4_q8_block_projection<false, 4>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0, 0);
+    routed_q4_q8_block_projection<false, 4, 4>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0, 0);
 }
 #endif
+
 // tile-codegen:end expert.projection.direct.13 family
+// tile-codegen:begin expert.projection.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_gate_up_q4_0_q8_1_mma16x16_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_block_projection<true, 2, 1>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k, gate_expert_stride, up_expert_stride, activation);
+}
+#endif
+
+// tile-codegen:end expert.projection.direct.14 family
+// tile-codegen:begin expert.projection.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_down_q4_0_q8_1_mma16x32_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_block_projection<false, 4, 1>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0, 0);
+}
+#endif
+// tile-codegen:end expert.projection.direct.15 family
 
 // tile-codegen:begin expert.projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_moe_combine_rows_f32(

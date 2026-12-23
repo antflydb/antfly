@@ -152,6 +152,8 @@ static bool verify_blocks(CUmodule module, std::ifstream &model, uint64_t offset
                                              : "antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32");
     CUfunction candidate = entry(module, paired ? "antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32"
                                                : "antfly_routed_down_q4_0_q8_1_mma64x32_f32");
+    CUfunction narrow = entry(module, paired ? "antfly_routed_gate_up_q4_0_q8_1_mma16x16_f32"
+                                            : "antfly_routed_down_q4_0_q8_1_mma16x32_f32");
     std::mt19937 rng(23);
     for (unsigned rows : {64u, 128u, 202u, 256u, 511u, 870u, 2048u, 2049u, 3750u}) {
         unsigned routes = rows * top_k;
@@ -191,35 +193,39 @@ static bool verify_blocks(CUmodule module, std::ifstream &model, uint64_t offset
                 seen[route] = true;
             }
             if (std::count(seen.begin(), seen.end(), true) != routes) return false;
-            double times[2] = {1e30, 1e30};
-            for (bool use_blocks : {false, true}) {
-                CUdeviceptr table = use_blocks ? packed64.ptr : packed16.ptr;
+            double times[3] = {1e30, 1e30, 1e30};
+            // 0: planes, 1: four-tile blocks, 2: one-tile blocks on the pad16 grouping.
+            for (unsigned variant = 0; variant < 3; ++variant) {
+                const bool use_blocks = variant != 0;
+                CUdeviceptr table = variant == 1 ? packed64.ptr : packed16.ptr;
                 CUdeviceptr first = use_blocks ? bank.ptr : planes.ptr, other = use_blocks ? second : second_plane;
                 unsigned k = top_k;
                 void *gate_args[] = {&y.ptr, &x.ptr, &first, &other, &table, &stride, &stride, &rows, &k, &width, &columns, &activation};
                 void *down_args[] = {&y.ptr, &x.ptr, &first, &table, &stride, &rows, &k, &width, &columns};
                 for (int repeat = 0; repeat < 4; ++repeat) {
-                    check(cuMemsetD32(y.ptr, use_blocks ? 0x7fc00001 : 0x7fc00002, count));
+                    check(cuMemsetD32(y.ptr, 0x7fc00001 + variant, count));
                     check(cuCtxSynchronize());
                     timespec t0, t1;
                     clock_gettime(CLOCK_MONOTONIC, &t0);
-                    check(cuLaunchKernel(use_blocks ? candidate : control, use_blocks ? tiles64 / 4 : tiles16,
+                    check(cuLaunchKernel(variant == 0 ? control : variant == 1 ? candidate : narrow,
+                                         variant == 1 ? tiles64 / 4 : tiles16,
                                          columns / (use_blocks ? (paired ? 64 : 128) : 64), 1, 32, 4, 1, 0, nullptr,
                                          paired ? gate_args : down_args, nullptr));
                     check(cuCtxSynchronize());
                     clock_gettime(CLOCK_MONOTONIC, &t1);
-                    times[use_blocks] = std::min(times[use_blocks], (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6);
+                    times[variant] = std::min(times[variant], (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6);
                 }
                 check(cuMemcpyDtoH((use_blocks ? actual : reference).data(), y.ptr, count * 4));
+                if (!use_blocks) continue;
+                const auto mismatch = std::mismatch(reference.begin(), reference.end(), actual.begin());
+                if (mismatch.first != reference.end()) {
+                    std::fprintf(stderr, "blocks variant=%u rows=%u index=%zu expected=%08x observed=%08x\n", variant,
+                                 rows, size_t(mismatch.first - reference.begin()), *mismatch.first, *mismatch.second);
+                    return false;
+                }
             }
-            const auto mismatch = std::mismatch(reference.begin(), reference.end(), actual.begin());
-            if (mismatch.first != reference.end()) {
-                std::fprintf(stderr, "blocks rows=%u index=%zu expected=%08x observed=%08x\n",
-                             rows, size_t(mismatch.first - reference.begin()), *mismatch.first, *mismatch.second);
-                return false;
-            }
-            std::printf("%s_blocks,%u,%s,%zu,planes_ms=%.3f,blocks_ms=%.3f\n", paired ? "gate_up" : "down", rows,
-                        skewed ? "skewed" : "uniform", count, times[0], times[1]);
+            std::printf("%s_blocks,%u,%s,%zu,planes_ms=%.3f,blocks64_ms=%.3f,blocks16_ms=%.3f\n", paired ? "gate_up" : "down", rows,
+                        skewed ? "skewed" : "uniform", count, times[0], times[1], times[2]);
         }
     }
     return true;

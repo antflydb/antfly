@@ -2636,42 +2636,71 @@ match llama.cpp exactly as before (13 of 16 to the end, zero logit
 difference against the staged kernel).
 `ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES=0` keeps the staged kernel.
 
-**Expert block projections (fallback when planes are off).**
+**Expert block projections (default).** The block kernels run the plane
+kernels' arithmetic on the packed GGUF expert banks the decode kernels
+already read, so the server holds one copy of every expert.
 `antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32` and
-`antfly_routed_down_q4_0_q8_1_mma64x32_f32` run the plane kernels'
-arithmetic on the packed GGUF expert banks the row kernels already
-read, over routes grouped by `antfly_group_routes_u32_tile16384_pad64`.
-`scripts/gemma4/check_routed_q4_mma.cpp` shows their outputs bit-identical
-to the plane kernels on the real banks, and the ids and the 13 long
-prompts are identical to planes. They are in the main image, so it was
-regenerated with CUDA 13.2.86 and the four Q4 receipts
-(`native_source_rename_{fatbin,sm89}`, `native_source_q8_1_{fatbin,sm89}`)
-were re-bound with no changed instruction or resource.
-`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS` (default 128,
-0 disables) sets where they replace the row kernels.
+`antfly_routed_down_q4_0_q8_1_mma64x32_f32` take four 16-route tiles of
+an expert a warp over routes grouped by
+`antfly_group_routes_u32_tile16384_pad64`;
+`antfly_routed_gate_up_q4_0_q8_1_mma16x16_f32` and
+`antfly_routed_down_q4_0_q8_1_mma16x32_f32` take one tile a warp on the
+pad16 grouping and serve packets under 768 rows, where most of a
+four-tile block would be empty (`RoutedBlocks.forRows`).
+`scripts/gemma4/check_routed_q4_mma.cpp` shows all four bit-identical to
+the plane kernels on the real banks, and the ids and the 13 long prompts
+are identical to planes. They are in the main image, regenerated with
+CUDA 13.2.86; the Q4 receipts were re-bound with no changed instruction
+or resource. `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS`
+(default 128, 0 disables) sets where they replace the row kernels.
 
-What each resident copy buys on A4B (ReleaseFast, warm, one-token
-requests, median of five against the defaults in the same pair; device
-memory of the server process after a 3,483-token request):
+Reading the GGUF layout was the cost at small packets: at 202 rows
+every expert is touched, so a layer streams the whole bank (428 MiB) for
+about 13 routes an expert, and the first block kernels took 2.72 ms a
+gate/up layer where the planes took 1.61. A warp's eight weight rows are
+eight streams of 18-byte blocks. Two changes brought that to 2.02 ms
+(down 1.42 to 1.04) with the same sums: two GGUF blocks are read as nine
+aligned words, a lane taking the bytes that straddle its word from its
+neighbour, and sixteen blocks of every column tile are loaded before any
+is multiplied, so a weight line is consumed by one burst of loads
+instead of staying live across seven K steps of every resident warp.
+Per layer, milliseconds, uniform routing (planes, four-tile blocks,
+one-tile blocks):
+
+| Rows | Gate/up | Down |
+|------|---------|------|
+| 128 | 1.52, 1.96, 2.11 | 0.82, 1.00, 1.07 |
+| 256 | 1.69, 2.38, 2.06 | 0.91, 1.09, 1.12 |
+| 511 | 1.91, 3.03, 2.14 | 1.06, 1.25, 1.23 |
+| 870 | 3.16, 2.85, 3.69 | 1.28, 1.68, 1.82 |
+| 2,048 | 6.30, 3.19, 7.19 | 4.69, 4.22, 4.21 |
+| 3,750 | 10.76, 6.79, 13.18 | 11.51, 8.12, 7.07 |
+
+Packed planes are opt-in
+(`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=both`, with
+`..._PLANES_MIN_ROWS=128` for the requalified threshold): they are a
+second copy of every expert, 12,252 MiB, and asking for them adds
+`resident_expert_prefill_planes_mb` to the weight share. The default
+share is the dense BF16 mirrors alone
+(`resident_expert_prefill_weights_mb`, 3,200 MiB), a 27,200 MiB backend
+budget on the GB10.
+
+Device memory of the server process after a 3,484-token request, and
+what the earlier layouts measured before the block kernels were
+reworked (ReleaseFast, warm, one-token requests, milliseconds):
 
 | Layout | Device MiB | 202 | 805 | 3,485 |
 |--------|-----------|-----|-----|-------|
-| Planes and mirrors (default) | 31,020 | 108 | 242 | 1,006 |
-| Blocks, mirrors (planes off) | 18,769 | 158 | 268 | 1,011 |
-| Row kernels, mirrors (planes and blocks off) | as above | 144 | 311 | 1,285 |
-| Planes, no mirrors | 27,940 | 136 (122) | 271 | 1,070 |
-| Neither copy (blocks) | 15,689 | 171 | 289 | 1,054 |
+| Blocks and mirrors (default, reworked kernels) | 18,983 | 122 | 218 | 980 |
+| Planes and mirrors | 31,230 | 108 | 242 | 1,006 |
+| Blocks and mirrors, first kernels | 18,769 | 158 | 268 | 1,011 |
+| Row kernels and mirrors | as above | 144 | 311 | 1,285 |
+| Planes, no mirrors | 27,940 | 136 | 271 | 1,070 |
+| Neither copy, first block kernels | 15,689 | 171 | 289 | 1,054 |
+| llama.cpp | 14,673 | 157 | 394 | 1,253 |
 
-The 35-token request is 83 to 84 ms in every layout. Planes are 12,251
-MiB and buy 50 ms at 202 tokens and 26 at 805, nothing at 3,485; mirrors
-are 3,080 MiB and buy 14, 27 and 57 ms (the default measured 122 ms at
-202 tokens in the mirrors pair). The block kernels are the one-resident-form
-layout: against llama.cpp (159 to 161, 396 to 413, 1,215 to 1,241) they
-stay ahead at 805 and 3,485 tokens and tie at 202, so planes remain
-the default and `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off`
-gives the 12 GB back at that cost. At 128 to about 600 routed rows a
-block launch is slower than a plane launch (gate/up 2.62 against 1.47 ms
-at 128 rows, 2.86 against 3.10 at 870, 3.38 against 6.22 at 2,048).
+Mirrors are 3,080 MiB and bought 14, 27 and 57 ms at the three lengths.
+The 35-token request is 83 to 85 ms in every layout.
 
 Warm servers, ReleaseFast, one-token requests, GPU idle at the start of
 each model (E2B started at 9%), median of seven, first order then the
