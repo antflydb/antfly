@@ -756,6 +756,46 @@ share copy-on-write extents, so these figures cannot predict free space
 after deletion. Use the sampled disk counters below for live traffic.
 Time spent in fsync needs a separate measurement.
 
+#### Statement capture follow-up on macOS arm64, December 23
+
+The [20 short trials after the capture change](results/hosted-paired-capture-2026-12-23-macos-arm64.jsonl)
+used one stripped ReleaseFast binary at `9af92eaa68` (SHA-256
+`9af013287481265c17f0bbaec9a4cefae54e156fc5a023f5ce81530e8589d566`).
+Both roles used the same engine with three voters each. The driver ran
+`--rounds 2 --cooldown-seconds 20` and reversed engine order for round
+two. All 20 trials passed cold verification. The host was heavily loaded,
+with median host utilization above 96% in every engine/profile pair.
+These are shared-host observations. Use a dedicated host for sizing.
+
+Each cell reports the median of the two trials in **Raft / QuePaxa**
+order. Data rates count mixed operations except during data voter loss,
+where they count acknowledged writes. CPU seconds and peak RSS cover
+the sampled voter processes. Allocated MiB sum the two role totals after
+cold verification and shutdown.
+
+| Profile | Data ops/s | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | CPU s | Peak RSS MiB | Allocated MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent keys | 227 / 339 | 221 / 287 | 217 / 116 | 44 / 35 | 73 / 72 | 9.0 / 7.5 | 1204 / 1784 | 9.0 / 4.2 |
+| Shared key | 372 / 462 | 120 / 120 | 102 / 121 | 40 / 36 | 52 / 77 | 9.5 / 7.0 | 1165 / 1988 | 8.8 / 3.5 |
+| Four catalog clients | 271 / 236 | 455 / 868 | 118 / 145 | 75 / 58 | 327 / 605 | 9.7 / 9.5 | 871 / 1485 | 8.7 / 4.4 |
+| Metadata voter loss | 138 / 198 | 2311 / 1238 | 3895 / 538 | 4 / 24 | 3799 / 88 | 8.7 / 7.8 | 729 / 973 | 8.4 / 3.5 |
+| Data voter loss | 51 / 237 | 536 / 113 | 5208 / 58 | — | — | 14.0 / 5.3 | 863 / 1568 | 7.6 / 3.7 |
+
+After metadata loss the first new update acknowledgment took 3,841 / 128 ms
+and the first new catalog commit took 3,807 / 70 ms. After data voter loss
+the first new write acknowledgment took 5,139 / 34 ms. QuePaxa used more
+peak resident memory in every profile and trailed on concurrent catalog
+creation and its associated data writes.
+
+An earlier run stopped in trial 11 after cold verification. A minority
+SQL read returned HTTP 400 with SQLSTATE 57014 instead of retryable 503.
+The shared statement reader could expose its internal five-second capture
+timeout as caller cancellation. An injected capture timeout reproduced
+that classification. The fix checks the original deadline and cancellation
+token before returning temporary unavailability. The failed process did
+not trace which timeout reached SQL. The same minority assertion remains
+in the successful trials.
+
 #### Matched release trials on macOS arm64, December 23
 
 The [20 short trials](results/hosted-paired-failover-2026-12-23-macos-arm64.jsonl)
