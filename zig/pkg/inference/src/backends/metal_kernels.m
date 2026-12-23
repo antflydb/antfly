@@ -45760,6 +45760,23 @@ static bool antfly_metal_qwen35_parallel_norm_available(antfly_metal_decode_runt
         runtime->qwen35_norm_parallel_pipeline.maxTotalThreadsPerThreadgroup >= 32;
 }
 
+// A full page is 2,094 prompt rows. Past 2,048 rows the recurrent prefill core
+// prepared its gates and normalised its output one thread per row and head,
+// and ran the recurrence on the schedule that takes two SIMD-group sums per
+// value column and token. Both now keep the schedules shorter prompts use,
+// up to 4,096 rows; the reduction order differs from the long-row schedules,
+// so each has its own switch back to the 2,048-row limit:
+// ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_CORE_NORM=1 and
+// ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE=1. They are read
+// per call so the paired hardware check can hold the strict schedule.
+static size_t antfly_metal_lightonocr3_prefill_core_norm_row_limit(void) {
+    return antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_CORE_NORM")) ? 2048u : 4096u;
+}
+
+static size_t antfly_metal_lightonocr3_prefill_recurrence_row_limit(void) {
+    return antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE")) ? 2048u : 4096u;
+}
+
 static bool antfly_metal_qwen35_prefill_conv_vec4_available(antfly_metal_decode_runtime *runtime,
     size_t seq, size_t dim, size_t kernel, const size_t *offsets) {
     return seq > 1 && dim == 128 && kernel == 4 && runtime->qwen35_ocr_vector_loads_enabled &&
@@ -46192,7 +46209,7 @@ static int antfly_metal_encode_recurrent_core(
             pipelines[0] = runtime->qwen35_prefill_conv_vec4_pipeline;
             grids[0] /= 4;
         }
-        if (runtime->qwen35_ocr_vector_loads_enabled && seq >= 2 && seq <= 2048 &&
+        if (runtime->qwen35_ocr_vector_loads_enabled && seq >= 2 && seq <= antfly_metal_lightonocr3_prefill_recurrence_row_limit() &&
             dim == 128 && key_heads == 16 && (value_heads == 16 || value_heads == 32) && kernel == 4 &&
             !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_QWEN35_PREFILL_COLUMNS) &&
             runtime->qwen35_recurrent_columns4_pipeline != nil &&
@@ -46213,7 +46230,7 @@ static int antfly_metal_encode_recurrent_core(
                 antfly_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
                 fprintf(stderr, "LIGHTONOCR3 recurrent_strict_columns4=1 seq=%zu value_heads=%zu\n", seq, value_heads);
         }
-        const bool prefill_norm = seq >= 2 && seq <= 2048 && key_heads == 16 &&
+        const bool prefill_norm = seq >= 2 && seq <= antfly_metal_lightonocr3_prefill_core_norm_row_limit() && key_heads == 16 &&
             (value_heads == 16 || value_heads == 32) && runtime->lightonocr3_projections_enabled &&
             runtime->qwen35_ocr_vector_loads_enabled &&
             antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM) &&
