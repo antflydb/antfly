@@ -1261,6 +1261,43 @@ test "lite status marks index inventory unavailable during apply contention" {
     antfly_buffer_free(&status);
 }
 
+test "storage owner runtime status reports real query-time block reclamation through the context" {
+    const mib = 1024 * 1024;
+    var context: ?*anyopaque = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&.{ .memory_limit_bytes = 128 * mib }, &context));
+    defer std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(context)) catch unreachable;
+    const owner = asStorageOwnerContext(context).?;
+    const cache = &owner.resources.lsm_cache;
+    const manager = &owner.resources.resource_manager;
+    const soft = manager.sliceStats(.lsm_block_table_cache).soft_limit_bytes;
+    try std.testing.expect(soft > 0 and soft <= 64 * mib);
+    const len = 16 * 1024;
+    for (0..@as(usize, @intCast(soft / len))) |i| {
+        const data = try cache.allocator.alloc(u8, len);
+        @memset(data, @truncate(i));
+        var block = try cache.putRunTableBlock("linked-trim", 1, 1, i * len, len, data);
+        block.release();
+    }
+    manager.post_ingest_reclaim = true;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    manager.post_ingest_read_trim = false;
+    try std.testing.expectEqual(0, server_api.storageOwnerContextTrimDuringQueries(context));
+    var before: kernel_owner_abi.ContextMetricsResult = .{};
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextMetrics(context, &before));
+    try std.testing.expect(before.lsm_cache_data_block_used_bytes > soft - soft / 8);
+    manager.post_ingest_read_trim = true;
+    const freed = server_api.storageOwnerContextTrimDuringQueries(context);
+    try std.testing.expect(freed > 0);
+    var after: kernel_owner_abi.ContextMetricsResult = .{};
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextMetrics(context, &after));
+    try std.testing.expectEqual(freed, after.read_trim_bytes);
+    try std.testing.expectEqual(before.lsm_cache_data_block_used_bytes - freed, after.lsm_cache_data_block_used_bytes);
+    try std.testing.expectEqual(before.lsm_cache_data_block_peak_used_bytes, after.lsm_cache_data_block_peak_used_bytes);
+    try std.testing.expect(after.lsm_run_table_block.peak_used_bytes > after.lsm_run_table_block.used_bytes);
+}
+
 test "storage owner runtime status distinguishes absent and busy source vectors" {
     const alloc = std.testing.allocator;
     var test_tmp = try TestDirectory.init("storage-owner-source-status-busy");

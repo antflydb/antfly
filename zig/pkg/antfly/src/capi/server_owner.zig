@@ -975,6 +975,11 @@ pub fn storageOwnerContextCheckpointRelay(context: ?*anyopaque, target: *anyopaq
     return .ok;
 }
 
+pub fn storageOwnerContextTrimDuringQueries(context: ?*anyopaque) callconv(.c) u64 {
+    const owner = asStorageOwnerContext(context) orelse return 0;
+    return owner.resources.resource_manager.trimDuringQueries();
+}
+
 pub fn storageOwnerContextStopPhysicalMaintenance(context: ?*anyopaque) callconv(.c) void {
     const owner_context = asStorageOwnerContext(context) orelse return;
     owner_context.resources.resource_manager.physical_maintenance_stopping.store(true, .release);
@@ -1229,6 +1234,9 @@ pub fn storageOwnerContextCacheKindStats(stats: anytype) kernel_owner_abi.Contex
         .hits = stats.hits,
         .misses = stats.misses,
         .inserts = stats.inserts,
+        .policy_bypasses = stats.policy_bypasses,
+        .transient_serves = stats.transient_serves,
+        .peak_used_bytes = @intCast(stats.peak_used_bytes),
         .evictions = stats.evictions,
         .invalidations = stats.invalidations,
         .waits = stats.waits,
@@ -1248,6 +1256,9 @@ pub fn storageOwnerContextMetrics(
     const stats = owner_context.resources.lsm_cache.snapshotStats();
     out_result.* = .{
         .lsm_cache_used_bytes = @intCast(stats.used_bytes),
+        .lsm_cache_peak_used_bytes = @intCast(stats.peak_used_bytes),
+        .lsm_cache_data_block_used_bytes = @intCast(stats.data_block_used_bytes),
+        .lsm_cache_data_block_peak_used_bytes = @intCast(stats.data_block_peak_used_bytes),
         .lsm_cache_entry_count = @intCast(stats.entry_count),
         .lsm_run_state = storageOwnerContextCacheKindStats(stats.run_state),
         .lsm_run_table_raw = storageOwnerContextCacheKindStats(stats.run_table_raw),
@@ -1256,6 +1267,7 @@ pub fn storageOwnerContextMetrics(
         .lsm_run_table_physical_block = storageOwnerContextCacheKindStats(stats.run_table_physical_block),
     };
     const resources = owner_context.resources.resource_manager.snapshot();
+    out_result.read_trim_bytes = resources.read_trim_bytes;
     out_result.resource_memory = kernel_owner_abi.ContextResourceBudgetStats.fromResourceStats(resources.memory);
     comptime std.debug.assert(@import("antfly_local_sources").storage_resource_manager.slice_count <= kernel_owner_abi.context_resource_slice_capacity);
     const slice_count = resources.slices.len;

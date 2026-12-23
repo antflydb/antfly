@@ -2672,6 +2672,18 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    /// Borrow the already configured context only. Background reclamation
+    /// must not create a cold owner or wait behind its initialization. The
+    /// server joins maintenance workers before releasing this source.
+    pub fn trimDuringQueries(self: *ProvisionedKernelOwnerSource) u64 {
+        if (!self.context_init_mutex.tryLock()) return 0;
+        const context = self.context;
+        const ready = self.remote_content_configured;
+        self.context_init_mutex.unlock();
+        if (!ready or context.handle == null) return 0;
+        return context.trimDuringQueries();
+    }
+
     pub fn contextMetrics(self: *ProvisionedKernelOwnerSource) !abi.ContextMetricsResult {
         try self.ensureContextConfigured();
         return try self.context.metrics();

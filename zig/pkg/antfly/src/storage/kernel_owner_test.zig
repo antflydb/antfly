@@ -2927,16 +2927,27 @@ test "opaque storage context enforces owner lifetime and shares process storage 
     try std.testing.expectEqual(abi.Status.ok, abi.antfly_storage_context_metrics(context, &metrics));
     try std.testing.expectEqual(abi.abi_version, metrics.version);
     try std.testing.expectEqual(@as(u64, 0), metrics.lsm_cache_entry_count);
-    for (71..abi.abi_version) |version| {
-        const old_version: u32 = @intCast(version);
-        // Reject every earlier layout, including main's independent ABI
-        // changes, without writing past the version word.
-        var old_caller: [@sizeOf(abi.ContextMetricsResult)]u8 align(@alignOf(abi.ContextMetricsResult)) = @splat(0xaa);
-        std.mem.writeInt(u32, old_caller[0..4], old_version, .native);
-        const as_result: *abi.ContextMetricsResult = @ptrCast(&old_caller);
-        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_context_metrics(context, as_result));
-        try std.testing.expectEqual(old_version, std.mem.readInt(u32, old_caller[0..4], .native));
-        for (old_caller[4..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+    const storage_context: client.Context = .{ .handle = context };
+    try std.testing.expectEqual(0, metrics.read_trim_bytes);
+    try std.testing.expectEqual(0, storage_context.trimDuringQueries());
+    try std.testing.expectEqual(0, abi.antfly_storage_context_trim_during_queries(null));
+    try std.testing.expectEqual(0, metrics.lsm_cache_data_block_used_bytes);
+    try std.testing.expectEqual(0, metrics.lsm_cache_data_block_peak_used_bytes);
+    try std.testing.expectEqual(0, metrics.lsm_cache_peak_used_bytes);
+    // Exercise older layouts and the other branch's version namespace
+    // without iterating through the 2^31 gap between the branches.
+    const branch_bit: u32 = 0x8000_0000;
+    for (71..(abi.abi_version & ~branch_bit) + 2) |version| {
+        for ([_]u32{ 0, branch_bit }) |prefix| {
+            const old_version = prefix | @as(u32, @intCast(version));
+            if (old_version == abi.abi_version) continue;
+            var old_caller: [@sizeOf(abi.ContextMetricsResult)]u8 align(@alignOf(abi.ContextMetricsResult)) = @splat(0xaa);
+            std.mem.writeInt(u32, old_caller[0..4], old_version, .native);
+            const as_result: *abi.ContextMetricsResult = @ptrCast(&old_caller);
+            try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_context_metrics(context, as_result));
+            try std.testing.expectEqual(old_version, std.mem.readInt(u32, old_caller[0..4], .native));
+            for (old_caller[4..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+        }
     }
     try std.testing.expectEqual(
         abi.Status.invalid_argument,
