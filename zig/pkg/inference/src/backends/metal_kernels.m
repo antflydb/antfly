@@ -2117,6 +2117,7 @@ typedef struct antfly_metal_decode_runtime {
     ANTFLY_METAL_PIPELINE_GROUP_11(ANTFLY_METAL_DECLARE_PIPELINE)
     id<MTLComputePipelineState> lightonocr3_tiled_pipelines[17];
     id<MTLComputePipelineState> lightonocr3_mpp_f32_pipeline;
+    id<MTLComputePipelineState> lightonocr3_mpp_f32_two_groups_pipeline;
     id<MTLComputePipelineState> f16_encoder_mpp_pipeline;
     id<MTLComputePipelineState> f32_encoder_mpp_pipeline;
     id<MTLComputePipelineState> f32_affine_gelu_exact_pipeline;
@@ -2458,6 +2459,8 @@ typedef struct antfly_metal_decode_runtime {
     // timer requests residency from its own queue.
     os_unfair_lock mapped_moe_residency_lock;
     dispatch_source_t mapped_moe_residency_keep_alive;
+    id token_table_residency_set;
+    id<MTLBuffer> token_table_residency_buffer;
     dispatch_queue_t mapped_moe_residency_keep_alive_queue;
     _Atomic uint64_t mapped_moe_residency_keep_alive_requests;
     // Residency sets retain the allocations themselves. This non-owning list
@@ -8249,6 +8252,7 @@ static NSString *antfly_metal_mpp_bf16_gate_source(void) {
     X(antfly_f16_encoder_mpp_float_32_64,float,half,32,64,4,true) \
     X(antfly_f32_encoder_mpp_float_16_64,float,float,16,64,4,true) \
     X(antfly_lightonocr3_mpp_float_32_64,float,bfloat,32,64,4,true) \
+    X(antfly_lightonocr3_mpp_float_32_64_two_groups,float,bfloat,32,64,2,true) \
     X(antfly_lightonocr3_mpp_float_64_32,float,bfloat,64,32,4,true) \
     X(antfly_lightonocr3_mpp_bfloat_32_64,bfloat,bfloat,32,64,4,true) \
     X(antfly_lightonocr3_mpp_bfloat_64_32,bfloat,bfloat,64,32,4,true) \
@@ -41125,6 +41129,8 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_sdpa_f32_hd64_online_tensor_rows");
             runtime->lightonocr3_mpp_f32_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_32_64");
+            runtime->lightonocr3_mpp_f32_two_groups_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_32_64_two_groups");
             runtime->lightonocr3_down_split32_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_down_split32");
             runtime->lightonocr3_down_split64_pipeline =
@@ -42675,12 +42681,76 @@ static void antfly_metal_residency_keep_alive_start(antfly_metal_decode_runtime 
                 [residency_set requestResidency];
                 atomic_fetch_add_explicit(&unretained->mapped_moe_residency_keep_alive_requests, 1, memory_order_relaxed);
             }
+            id<MTLResidencySet> token_table_set = unretained->token_table_residency_set;
+            if (token_table_set != nil) [token_table_set requestResidency];
             os_unfair_lock_unlock(&unretained->mapped_moe_residency_lock);
         }
     });
     runtime->mapped_moe_residency_keep_alive_queue = queue;
     runtime->mapped_moe_residency_keep_alive = timer;
     dispatch_resume(timer);
+}
+
+// A token table of a gigabyte is read twice a request, by the prompt's lookup
+// and by the first output projection, far enough apart that the system has
+// stopped keeping it resident: each use then waited about 10 to 20 ms in the
+// kernel before the device started. A residency set on the queue keeps the
+// table resident while the queue is in use, and the keep-alive timer renews
+// it between requests. ANTFLY_METAL_DISABLE_TOKEN_TABLE_RESIDENCY=1 leaves
+// the table to the system. Smaller tables are left alone.
+#define ANTFLY_METAL_TOKEN_TABLE_RESIDENCY_MIN_BYTES ((size_t)64 * 1024 * 1024)
+static void antfly_metal_token_table_residency_track(antfly_metal_decode_runtime *runtime, id<MTLBuffer> buffer) {
+    if (runtime == NULL || runtime->token_table_residency_buffer == buffer) return;
+    if (@available(macOS 15.0, *)) {
+        // A small table leaves the tracked one in place: the two can alternate.
+        if (buffer != nil && (buffer.length < ANTFLY_METAL_TOKEN_TABLE_RESIDENCY_MIN_BYTES ||
+            antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_TOKEN_TABLE_RESIDENCY")))) return;
+        id<MTLResidencySet> set = runtime->token_table_residency_set;
+        if (set == nil) {
+            MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+            descriptor.initialCapacity = 1;
+            descriptor.label = @"antfly token table";
+            NSError *error = nil;
+            set = [runtime->device newResidencySetWithDescriptor:descriptor error:&error];
+            if (set == nil || error != nil) return;
+            [runtime->queue addResidencySet:set];
+        }
+        os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
+        if (runtime->token_table_residency_buffer != nil) [set removeAllocation:runtime->token_table_residency_buffer];
+        if (buffer != nil) [set addAllocation:buffer];
+        [set commit];
+        if (buffer != nil) [set requestResidency];
+        runtime->token_table_residency_buffer = buffer;
+        runtime->token_table_residency_set = set;
+        os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
+        if (buffer != nil) antfly_metal_residency_keep_alive_start(runtime);
+    }
+}
+
+// The table's cache entry is being replaced: stop holding its buffer.
+static void antfly_metal_token_table_residency_forget(antfly_metal_decode_runtime *runtime, id<MTLBuffer> buffer) {
+    if (buffer == nil || runtime->token_table_residency_buffer != buffer) return;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> set = runtime->token_table_residency_set;
+        os_unfair_lock_lock(&runtime->mapped_moe_residency_lock);
+        [set removeAllocation:buffer];
+        [set commit];
+        runtime->token_table_residency_buffer = nil;
+        os_unfair_lock_unlock(&runtime->mapped_moe_residency_lock);
+    }
+}
+
+static void antfly_metal_token_table_residency_shutdown(antfly_metal_decode_runtime *runtime) {
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> set = runtime->token_table_residency_set;
+        if (set == nil) return;
+        [runtime->queue removeResidencySet:set];
+        [set endResidency];
+        [set removeAllAllocations];
+        [set commit];
+        runtime->token_table_residency_set = nil;
+        runtime->token_table_residency_buffer = nil;
+    }
 }
 
 static void antfly_metal_residency_keep_alive_stop(antfly_metal_decode_runtime *runtime) {
@@ -42714,6 +42784,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     antfly_metal_ocr_residency_shutdown(runtime);
     if (@available(macOS 15.0, *)) {
         antfly_metal_residency_keep_alive_stop(runtime);
+        antfly_metal_token_table_residency_shutdown(runtime);
         id<MTLResidencySet> mapped_moe_residency_set = runtime->mapped_moe_residency_set;
         if (mapped_moe_residency_set != nil) {
             const unsigned long long allocated_bytes = (unsigned long long)mapped_moe_residency_set.allocatedSize;
@@ -42807,6 +42878,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     for (size_t rows = 0; rows < 17; rows++) runtime->lightonocr3_tiled_pipelines[rows] = nil;
 
     runtime->lightonocr3_mpp_f32_pipeline = nil;
+    runtime->lightonocr3_mpp_f32_two_groups_pipeline = nil;
     runtime->f16_encoder_mpp_pipeline = nil;
     runtime->f32_encoder_mpp_pipeline = nil;
     runtime->f32_affine_gelu_exact_pipeline = nil;
@@ -44027,6 +44099,7 @@ static void antfly_metal_store_embedding_cache_source(
     }
 
     antfly_metal_embedding_table_cache_entry *entry = &runtime->generic_embedding_cache[slot];
+    antfly_metal_token_table_residency_forget(runtime, entry->buffer);
     entry->buffer = buffer;
     entry->buffer_offset = buffer_offset;
     entry->bytes = bytes;
@@ -44603,6 +44676,7 @@ int antfly_metal_decode_runtime_embedding_lookup_bf16_prepared_device(
     if (runtime->generic_embedding_table_buffer == nil) return -3;
     if (total == 0 || dim == 0 || dim != runtime->generic_embedding_dim) return -4;
     @autoreleasepool {
+        antfly_metal_token_table_residency_track(runtime, runtime->generic_embedding_table_buffer);
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
         antfly_metal_row_workspace_sizes geometry;
         if (antfly_workspace_geometry_rows(total, dim, &geometry) != 0) return -5;
@@ -52713,11 +52787,24 @@ static bool antfly_metal_lighton_bf16_prefill_inputs(antfly_metal_decode_runtime
 
 // Narrow recurrent gates underfill an ordinary prefill matrix tile. Split K
 // within each eight-row group, without global scratch or another dispatch.
+// A full page is 2,094 prompt rows. The prefill gate tiles and the 2048 to
+// 1024 output projection stopped at 2,048 rows, so every page-sized prompt
+// fell back to the row kernels: 35 ms of a 0.8B page's prefill and 83 ms of
+// a 4B page's on an M4 Max. The tensor-op paths now take the row counts the
+// other prefill projections do. ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_PROJECTIONS=1
+// restores the 2,048-row limit.
+static size_t antfly_metal_lightonocr3_prefill_projection_row_limit(void) {
+    static size_t limit = 0;
+    if (limit == 0)
+        limit = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_PROJECTIONS")) ? 2048u : 16384u;
+    return limit;
+}
+
 static int antfly_metal_try_lightonocr3_prefill_gate(antfly_metal_decode_runtime *r, size_t slot,
                                                       id<MTLBuffer> input, size_t input_offset, size_t rows,
                                                       size_t in, size_t out, id<MTLBuffer> output,
                                                       size_t output_offset) {
-    if (!antfly_metal_lightonocr3_fast_projections(r) || rows < 32 || rows > 2048 ||
+    if (!antfly_metal_lightonocr3_fast_projections(r) || rows < 32 || rows > antfly_metal_lightonocr3_prefill_projection_row_limit() ||
         slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || input == output || input_offset % 16 ||
         output_offset % 4 || !((in == 1024 && out == 16) || (in == 2048 && out == 16) || (in == 2560 && out == 32)) ||
         r->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16 ||
@@ -52857,7 +52944,11 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
         output_offset % 4 != 0 || antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) ||
         runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16)
         return 0;
-    const bool shape = prefill_post || wide_head || (in_dim == 768 && (out_dim == 768 || out_dim == 2304 || out_dim == 3072)) ||
+    // Past the small tile's 2,048 rows the output projection takes the 32x64 tile.
+    const bool long_prefill_post = rows > 2048 && rows <= antfly_metal_lightonocr3_prefill_projection_row_limit() &&
+        in_dim == 2048 && out_dim == 1024 &&
+        !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS);
+    const bool shape = prefill_post || long_prefill_post || wide_head || (in_dim == 768 && (out_dim == 768 || out_dim == 2304 || out_dim == 3072)) ||
                        (in_dim == 3072 && (out_dim == 768 || out_dim == 1024 || out_dim == 3072)) ||
                        (in_dim == 1024 && (out_dim == 512 || out_dim == 2048 || out_dim == 3584 || out_dim == 6144)) ||
                        (in_dim == 3584 && out_dim == 1024) ||
@@ -52878,10 +52969,17 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     const bool n32 = (in_dim == 4096 && out_dim == 4096) ||
         (rows > 32 && (wide_decode || wide_head) &&
          !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_64_ROW_TILE));
+    // The 32x64 product on two SIMD groups a tile stores the same bits as on
+    // four and ran 2 to 3.5% faster at 2,100 and 8,320 rows on an M4 Max
+    // (ANTFLY_METAL_DISABLE_LIGHTONOCR3_MPP_TWO_GROUPS=1 restores four).
+    static int two_groups_disabled = -1;
+    if (two_groups_disabled < 0) two_groups_disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MPP_TWO_GROUPS")) ? 1 : 0;
+    const bool two_groups = !segment4 && !small_tile && !bf16 && !n32 && rows > 64u && two_groups_disabled == 0 &&
+        runtime->lightonocr3_mpp_f32_two_groups_pipeline != nil;
     id<MTLComputePipelineState> pipeline =
         segment4 ? runtime->lightonocr3_four_row_segment_pipeline : small_tile ? small_pipeline : bf16 ? (n32 ? runtime->lightonocr3_mpp_bf16_n32_pipeline : runtime->lightonocr3_mpp_bf16_pipeline)
-             : (n32 ? runtime->lightonocr3_mpp_f32_n32_pipeline : runtime->lightonocr3_mpp_f32_pipeline);
-    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < ((small_tile || segment4) ? 32 : 128) ||
+             : (n32 ? runtime->lightonocr3_mpp_f32_n32_pipeline : two_groups ? runtime->lightonocr3_mpp_f32_two_groups_pipeline : runtime->lightonocr3_mpp_f32_pipeline);
+    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < ((small_tile || segment4) ? 32 : two_groups ? 64 : 128) ||
         (bf16 && runtime->lightonocr3_pack_bf16_pipeline == nil))
         return 0;
     if (rows > UINT32_MAX / in_dim || rows > UINT32_MAX / out_dim || out_dim > UINT32_MAX / in_dim)
@@ -52985,7 +53083,7 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
     size_t tm = (small_tile || segment4) ? 8 : (n32 ? 64 : 32), tn = segment4 ? 8 : small_tile ? (four_row_mpp ? 16 : 32) : (n32 ? 32 : 64);
-    antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + tn - 1) / tn, (rows + tm - 1) / tm, 1), MTLSizeMake((small_tile || segment4) ? 32 : 128, 1, 1));
+    antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + tn - 1) / tn, (rows + tm - 1) / tm, 1), MTLSizeMake((small_tile || segment4) ? 32 : two_groups ? 64 : 128, 1, 1));
     if (!planned) [enc endEncoding];
     if (reuse_packed) {
         // Transfer a new +1 into the existing in-frame allocator. Its prior
