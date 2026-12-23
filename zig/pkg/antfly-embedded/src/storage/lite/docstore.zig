@@ -10555,6 +10555,7 @@ fn scanReplayJournalLedger(txn: *Txn) !internal_keys.JournalCreditLedger {
 }
 
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
+    if (sequence == std.math.maxInt(u64)) return error.InvalidBatchRequest;
     // WS5: upgrade a journal the base revision initialized in this append's
     // own transaction (a DocStore open normally already did it), and stamp
     // a fresh journal with the current version so every later append (and
@@ -10566,6 +10567,18 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     if (!already_initialized) {
         const version_raw = internal_keys.encodeReplayJournalFormatVersion(internal_keys.replay_journal_format_current);
         try txn.put(internal_keys.replay_journal_format_version_key[0..], version_raw[0..]);
+    } else {
+        // Native batches can append directly, bypassing DocStore's check.
+        // After the upgrade the current key is authoritative, including
+        // any earlier append in this transaction and any imported floor.
+        const next = txn.get(internal_keys.replay_meta_next_sequence_key[0..]) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (next) |raw| {
+            if (raw.len != 8) return error.CorruptReplayMetadata;
+            if (sequence < std.mem.readInt(u64, raw[0..8], .little)) return error.InvalidBatchRequest;
+        }
     }
 
     // Journal sharing: one physical entry per commit, under the "all" lane,
@@ -11091,6 +11104,11 @@ test "lite native docstore prefixed runtimes isolate keys cursors and replay" {
 
     try runtime_a.appendReplayOpaque(allocator, 7, "a-replay");
     try runtime_b.appendReplayOpaque(allocator, 2, "b-replay");
+    // A stale append must not rewind this namespace's cut or charge the
+    // ledger twice for an overwritten sequence. Gaps remain legal.
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, 6, "stale"));
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, 7, "duplicate"));
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, std.math.maxInt(u64), "overflow"));
     try std.testing.expectEqual(@as(u64, 8), runtime_a.nextReplaySequence(0));
     try std.testing.expectEqual(@as(u64, 3), runtime_b.nextReplaySequence(0));
 }
@@ -15385,7 +15403,7 @@ test "lite replay cleanup commits bounded chunks isolates namespaces and retries
     // The unscoped yielding entry point shares the same exclusive cutoff.
     try store.appendReplayOpaque(a, 0, "zero");
     try store.appendReplayOpaque(a, std.math.maxInt(u64) - 1, "penultimate");
-    // Avoid appendReplayOpaque's next-sequence metadata overflow at u64 max.
+    // A synthetic terminal key can be retired only by a wider cutoff.
     const last = internal_keys.replayEntryKey(kind, std.math.maxInt(u64));
     {
         var write = try store.beginWrite();
