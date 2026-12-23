@@ -633,10 +633,10 @@ pub const EmbeddingPipeline = struct {
             for (order[0..cursor]) |i| a.free(rows[i]);
         };
         while (cursor < order.len) {
-            var sorted_lengths: [4]usize = undefined;
-            const candidates = @min(@as(usize, 4), order.len - cursor);
-            for (order[cursor..][0..candidates], sorted_lengths[0..candidates]) |i, *length| length.* = lengths[i];
+            var sorted_lengths: [gemma_text_admission.max_compact_cohort]usize = undefined;
             const compact_policy = @import("../architectures/embedding_gemma2.zig").compactRowsEnabled(self.session.backend() == .metal);
+            const candidates = @min(gemma_text_admission.textCohortLimit(compact_policy), order.len - cursor);
+            for (order[cursor..][0..candidates], sorted_lengths[0..candidates]) |i, *length| length.* = lengths[i];
             var count = gemma_text_admission.cohortCount(sorted_lengths[0..candidates], candidates, compact_policy);
             if (count == 0) return error.EmbeddingInputTooLong;
             while (true) {
@@ -976,7 +976,9 @@ pub const EmbeddingPipeline = struct {
             value.finishOutsideExecution();
         };
         var task_output: GemmaTaskHostOutput = .{ .producer = &producer, .rows = texts.len, .width = self.config.embedding_gemma2_dimensions };
-        const windowed = self.execution_lane != null and texts.len > 4;
+        // A window is one encoder cohort: four padded rows, or the compact limit.
+        const window = gemma_text_admission.textCohortLimit(@import("../architectures/embedding_gemma2.zig").compactRowsEnabled(self.session.backend() == .metal));
+        const windowed = self.execution_lane != null and texts.len > window;
         // SAME public raw whole-call retained-row floor, independent of the
         // ADDITIONAL named final bank on the first actual original Source.
         const row_bytes = try std.math.add(usize, @sizeOf([]f32), try std.math.mul(usize, self.config.embedding_gemma2_dimensions, @sizeOf(f32)));
@@ -992,7 +994,7 @@ pub const EmbeddingPipeline = struct {
         var tokens: usize = 0;
         while (cursor < texts.len) {
             if (self.execution_control) |control| try control.check();
-            const count = if (windowed) @min(@as(usize, 4), texts.len - cursor) else texts.len;
+            const count = if (windowed) @min(window, texts.len - cursor) else texts.len;
             task_output.row_base = cursor;
             // SAME original public window boundary, allocator and length-bucket
             // body. Do not sort or compact across another raw window's rows.

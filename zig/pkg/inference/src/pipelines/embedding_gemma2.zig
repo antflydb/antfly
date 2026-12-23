@@ -5490,6 +5490,57 @@ test "embeddinggemma2 CUDA audio admission preserves decode hint precedence" {
     try std.testing.expectEqual(@as(usize, 8192), request.sequence);
 }
 
+test "embeddinggemma2 Metal text embeds the same alone and in a 32-text cohort" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const model = @import("antfly_platform").env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try factory.createMetalSession(a, model);
+    defer session.close();
+    const cfg = factory.getEmbeddingGemma2Config(session) orelse return error.SkipZigTest;
+    var managed = try compute_provider.acquire(session, a, null, .{ .native_call_policy = .in_process });
+    defer managed.deinit();
+    const cb = &managed.backend;
+    const seq = 14;
+    const texts = 32;
+    var ids: [texts * seq]i64 = undefined;
+    var mask: [texts * seq]i64 = @splat(1);
+    for (0..texts) |row| for (0..seq) |col| {
+        ids[row * seq + col] = if (col == 0) 2 else if (col + 1 == seq) 1 else @intCast(1000 + 37 * row + 11 * col);
+    };
+    const cohort = try preparedTexts(cb, a, cfg, &ids, &mask, texts, seq, 768);
+    defer {
+        for (cohort) |vector| a.free(vector);
+        a.free(cohort);
+    }
+    // The pooled projection is a matrix product over the cohort's rows, and
+    // the device rounds it differently by row count (alone, 2 to 15, 16 up).
+    // A text's vector therefore moves with the number of texts beside it,
+    // never with their content, and by a few units in the last place.
+    const bound = 1e-6;
+    for ([_]usize{ 0, 17, 31 }) |row| {
+        const alone = try preparedText(cb, a, cfg, ids[row * seq ..][0..seq], mask[0..seq], 768);
+        defer a.free(alone);
+        for (alone, cohort[row]) |x, y| try std.testing.expectApproxEqAbs(x, y, bound);
+    }
+    const eight = try preparedTexts(cb, a, cfg, ids[0 .. 8 * seq], mask[0 .. 8 * seq], 8, seq, 768);
+    defer {
+        for (eight) |vector| a.free(vector);
+        a.free(eight);
+    }
+    for (eight, cohort[0..8]) |small, large| for (small, large) |x, y| try std.testing.expectApproxEqAbs(x, y, bound);
+    // Other texts' content does not reach a row: swap every other row.
+    var changed = ids;
+    for (1..texts) |row| for (1..seq - 1) |col| {
+        changed[row * seq + col] = @intCast(5000 + 13 * row + 7 * col);
+    };
+    const beside = try preparedTexts(cb, a, cfg, &changed, &mask, texts, seq, 768);
+    defer {
+        for (beside) |vector| a.free(vector);
+        a.free(beside);
+    }
+    try std.testing.expectEqualSlices(f32, cohort[0], beside[0]);
+}
+
 test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and retry after cancellation" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
