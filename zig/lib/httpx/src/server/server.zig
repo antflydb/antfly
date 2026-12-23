@@ -2002,17 +2002,14 @@ pub const Server = struct {
             const active = self.active_connections.fetchAdd(1, .acq_rel) + 1;
             updateAtomicMax(&self.peak_active_connections, active);
             switch (self.config.connection_execution) {
-                .serial => self.handleConnection(connection) catch |err| {
-                    self.recordConnectionError(err);
-                    logConnectionError(err);
-                },
-                .concurrent => self.connections.concurrent(self.connectionIo(), handleConnectionFiber, .{ self, connection }) catch {
-                    _ = self.connection_dispatch_rejections_total.fetchAdd(1, .monotonic);
-                    _ = self.active_connections.fetchSub(1, .acq_rel);
+                .serial => self.handleConnectionFiber(connection),
+                .concurrent => self.dispatchConnection(connection) catch |err| {
                     self.unregisterConnection(&connection.control);
                     connection.socket.close();
                     self.allocator.destroy(connection);
-                    self.conn_semaphore.post(self.connectionIo());
+                    self.finishConnection();
+                    if (err == error.Canceled) break;
+                    _ = self.connection_dispatch_rejections_total.fetchAdd(1, .monotonic);
                 },
             }
         }
@@ -2115,9 +2112,34 @@ pub const Server = struct {
         self.wakeListener();
     }
 
+    /// A native lane reserves capacity for every admitted connection. Its
+    /// last worker can still be returning to Threaded after posting the
+    /// socket permit. Keep the permit and the unconsumed socket through
+    /// that handoff. Bound the wait even if thread creation or allocation
+    /// fails. Borrowed executors retain their own saturation policy.
+    fn dispatchConnection(self: *Self, connection: *ConnectionContext) (Io.ConcurrentError || Io.Cancelable)!void {
+        const io = self.connectionIo();
+        var delay_us: i64 = 50;
+        while (true) {
+            self.connections.concurrent(io, handleConnectionFiber, .{ self, connection }) catch |err| {
+                if (self.http_runtime_lease.runtime.?.borrowed_io != null or delay_us > 1600) return err;
+                try self.listenerIo().sleep(.fromMicroseconds(delay_us), .awake);
+                if (self.shutdown_mode.load(.acquire) != 0) return error.Canceled;
+                delay_us *= 2;
+                continue;
+            };
+            return;
+        }
+    }
+
+    fn finishConnection(self: *Self) void {
+        _ = self.active_connections.fetchSub(1, .acq_rel);
+        self.conn_semaphore.post(self.connectionIo());
+    }
+
     /// Fiber entry point for concurrent connection handling.
-    /// Signature returns `Io.Cancelable!void` as required by Group.concurrent.
-    fn handleConnectionFiber(self: *Self, connection: *ConnectionContext) Io.Cancelable!void {
+    fn handleConnectionFiber(self: *Self, connection: *ConnectionContext) void {
+        defer self.finishConnection();
         self.handleConnection(connection) catch |err| {
             self.recordConnectionError(err);
             logConnectionError(err);
@@ -2213,8 +2235,6 @@ pub const Server = struct {
 
     /// Handles a single connection.
     fn handleConnection(self: *Self, connection: *ConnectionContext) !void {
-        defer _ = self.active_connections.fetchSub(1, .acq_rel);
-        defer self.conn_semaphore.post(self.connectionIo());
         defer self.allocator.destroy(connection);
         defer connection.socket.close();
         defer self.unregisterConnection(&connection.control);
@@ -6064,6 +6084,51 @@ test "HTTP runtime tasks do not consume the nested-operation executor" {
     const response_len = try client.recv(&response);
     try std.testing.expect(mem.indexOf(u8, response[0..response_len], "200") != null);
     try std.testing.expectEqual(@as(u64, 0), server.runtimeStats().connection_dispatch_rejections_total);
+}
+
+test "HTTP connection permit handoff survives a retiring native worker" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return;
+    const io = std.testing.io;
+    var server = Server.initWithConfig(std.testing.allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_connections = 1,
+        .h1_disconnect_cancellation = .disabled,
+    });
+    defer server.deinit();
+    try server.get("/work", struct {
+        fn run(ctx: *Context) anyerror!Response {
+            return ctx.text("ok");
+        }
+    }.run);
+    var listener = Server.ListenerTask.init(&server);
+    try listener.start();
+    defer {
+        listener.requestStop();
+        listener.join() catch {};
+    }
+
+    // Model a worker that already closed its socket and posted its permit.
+    // Keep the native executor slot busy until the next accept has completed.
+    const lane = server.connectionIo();
+    var finishing = try lane.concurrent(struct {
+        fn run(s: *Server, worker: Io) Io.Cancelable!void {
+            while (s.peak_active_connections.load(.acquire) == 0)
+                try worker.sleep(.fromMicroseconds(50), .awake);
+        }
+    }.run, .{ &server, lane });
+    defer finishing.cancel(lane) catch {};
+
+    var client = try Socket.connect(server.boundAddress().?, io);
+    defer client.close();
+    try client.setRecvTimeout(5_000);
+    try client.sendAll("GET /work HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    var response: [1024]u8 = undefined;
+    const count = try client.recv(&response);
+    try std.testing.expect(mem.indexOf(u8, response[0..count], " 200 ") != null);
+    const stats = server.runtimeStats();
+    try std.testing.expectEqual(@as(usize, 1), stats.peak_active_connections);
+    try std.testing.expectEqual(@as(u64, 0), stats.connection_dispatch_rejections_total);
 }
 
 test "HTTP/1 and h2c request saturation reject before application work" {

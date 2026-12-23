@@ -1375,7 +1375,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa coalesces only the uncustomized system full-text index", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
+        .filters = &.{ "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces only the uncustomized system full-text index", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -1533,6 +1533,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client maps remote repair cancel unavailable",
             "api http client encodes table name for repair cancel callback",
             "public api routes compile",
+            "operation names are ordinary table names until a separate suffix follows",
             "table repair job records bounded pass and continuation",
             "table repair job continues bounded passes across restart",
             "table repair job verifies earlier pending shards before success",
@@ -2509,6 +2510,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HBC recall",
     } ++ hot_standby_test_filters;
     const lib_unit_default_filters = [_][]const u8{
+        "context host caches catalog declarations",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",
@@ -2712,6 +2714,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract preserves typed artifact-backed graph configuration",
         "table contract preserves graph metric configuration and rejects malformed nested values",
         "table contract rejects unknown fields in closed nested index objects",
+        "table contract preserves boolean hard separators in chunked indexes",
         "table contract treats nullable nested index fields as omitted",
         "table contract preserves artifact-backed public full text indexes",
         "table contract accepts the transcriber enrichment shorthand",
@@ -4293,6 +4296,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const antfly_test_step = b.step("antfly-test", "Run default Antfly unit, VOPR, integration, chaos, and recall checks");
 
     const unit_test_step = b.step("antfly-unit-test", "Run hermetic unit and focused integration test buckets without metadata chaos simulations");
+    // These dependency-free contracts span server and embedded modules.
+    // Zig does not discover tests through their production module aliases.
+    const tenant_step = b.step("antfly-tenant-placement-test", "Run tenant admission, partition, pool and search activity contracts");
+    {
+        const support = @import("../../../build_support/antfly/test_support.zig");
+        const roots = [_][]const u8{
+            "pkg/antfly-embedded/src/common/tenant_profile.zig",
+            "pkg/antfly-embedded/src/sql/tenant_partitions_scale_test.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_pool.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_search_activity.zig",
+        };
+        var shards: [roots.len]support.OwnerTests = undefined;
+        for (roots, &shards) |root, *shard| {
+            shard.* = .{
+                .artifact = b.addTest(.{
+                    .root_module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize }),
+                    .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+                }),
+                .filters = &.{},
+            };
+        }
+        support.addOwnerTestRuns(b, tenant_step, &shards, &.{});
+    }
+    unit_test_step.dependOn(tenant_step);
     unit_test_step.dependOn(&schema_submission_run.step);
     unit_test_step.dependOn(&index_candidate_run.step);
     unit_test_step.dependOn(&lifecycle_lock_run.step);
@@ -4841,6 +4868,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cypher_status_protocol_tests).step);
 
     const lib_metadata_logic_default_filters = [_][]const u8{
+        "linearizable metadata read tracker",
+        "restore progress synchronization",
+        "table provisioner reads restore progress through shard owner adapter",
         "metadata reconciler",
         "transition state",
         "metadata server ",
@@ -4885,6 +4915,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata linearizable snapshot detects concurrent projection changes",
         "coherent linearizable snapshot retries a torn capture and preserves request context",
         "metadata http client signs internal routes without leaking authority to public routes",
+        "metadata http client releases catalog retry scratch under the caller budget",
+        "metadata http client requires a unique recognized SQL snapshot version",
         "metadata http client fetches one bounded linearizable snapshot",
         "stamped definition replacement falls back to v0.2 text route",
         "definition replacement does not replay an ambiguous admitted request",
@@ -8389,7 +8421,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const graph_metric_fan_in_filters = [_][]const u8{
         "graph capability diagnostic forwards into its owning request across bindings",
-        "incoming resolver qualification recognizes the owning logical table",
         "local graph metric reads reject invalid freshness without leaking",
         "query parser accepts direct graph metric reads",
         "query parser accepts graph metric rerank",

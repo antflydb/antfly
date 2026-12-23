@@ -345,6 +345,26 @@ Use a full index write barrier before relying on the issuer's batch
 queries. The server checks committed primary rows even if the issuer
 worker is offline.
 
+### Moving a projection between storage layouts
+
+The default layout stores immutable manifests, directories and vector
+blocks at `p1/<digest>` in the private grants table. An operator can stage
+the same projection with `StagePartitionedTenantKnowledge` to put those
+objects below the tenant's key prefix. This makes the objects eligible
+for [range placement](tenant-placement-controller.md#moving-sql-relations-and-immutable-indexes).
+The source catalog, live permissions and visibility pages keep their
+original identities and locations.
+
+For existing readers, call `MoveTenantIndex` once per grant with its
+observed row version. The SDK verifies the visibility binding and copies
+children in batches of at most 64 pages and 1 MiB of payload, with a
+separate readback of each page. The manifest follows all child batches.
+Only the conditional grant write changes the selected layout. On conflict,
+read the latest decision. Never republish a cached allowlist to force
+the move. A watcher may continue to remove contributions from the same
+immutable snapshot after relocation. A new generation needs its own
+approval. Retain the old layout while another grant or reader can use it.
+
 ### Large shared deployments
 
 A standalone profile accepts up to 10,000 sources, 64 MiB each for the
@@ -403,6 +423,17 @@ Use RFC3339 instants with explicit UTC/offsets and preserve available precision.
 Corrections update native projections. To preserve independently queryable historical assertions, publish separately identified retained claims with their actual knowledge intervals and retract/supersede them explicitly. Updating a mutable edge alone does not preserve its prior value. Discovery therefore advertises `history: current_state`: temporal predicates filter retained current relationship metadata, and **do not promise complete historical replay**. Historical access cannot resurrect revoked evidence.
 
 ## Bounded query, readiness and lifecycle
+
+The [tenant placement profile](tenant-placement.md) can further limit the
+number of locally admitted evidence rows and the bytes fetched for an
+immutable publication. By default the 24 MiB publication limit and each
+reader’s 32 KiB visibility limit are independent. When an operator sets
+`evidence_bytes`, charge the manifest and visibility record to that limit
+before reading the directory. Charge each directory and lazily loaded
+vector block against the remaining budget.
+Reject exhausted requests before releasing results. A larger physical
+partition or dedicated group never changes eligibility or allows reuse of
+a different reader's resolved entities.
 
 `BuildKnowledgeQuery` emits ordinary native traversal. `QueryKnowledge` verifies installed graph/resolver compatibility and complete/queryable readiness around execution. It pins native configuration/readiness, checks source freshness and preserves opaque native response JSON, including exact numeric evidence. An incompatible generation or expired access fails instead of returning apparently current results. Standalone publications carry an opaque acquisition identity covering source selection, permissions, connection configuration and row-key namespace. Query admission compares it against a consistent live source/connection snapshot before and after native execution, and pins the catalog endpoint. Processing-only edits can republish discovery without extending access; selector, credential-reference or keying changes require a matching publication. Legacy publications without this witness fail closed until a successful run or verified processing-only discovery refresh.
 

@@ -19,7 +19,7 @@
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
 const request_identity = @import("../replication/request_identity.zig");
-const writes = @import("../api/table_writes.zig");
+const writes = @import("antfly_source_root").antfly_sources.table_writes;
 const catalog = @import("../api/table_catalog.zig");
 const group_ops = @import("../api/internal_group_operations.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -556,6 +556,15 @@ pub const TableHost = struct {
         return control(entry.work.ptr, a, table, command, context);
     }
 
+    /// Only the private policy owner may supply the immutable catalog
+    /// bundle. Ordinary routed batches cannot enter this port.
+    pub fn installPolicy(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
+        try validatePolicyControl(req, fence);
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
+        defer self.release(entry);
+        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+    }
+
     pub fn submitSqlLock(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
         try sql_locks.validateBatch(req);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
@@ -674,7 +683,7 @@ pub const TableHost = struct {
 
     fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        if (req.sql_lock != null) return error.InvalidBatchRequest;
+        if (req.sql_lock != null or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
         const context = try request.platformDeadline();
         var fence = switch (authority) {
             .catalog => |route| route,
@@ -703,7 +712,7 @@ pub const TableHost = struct {
 
     fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        if (req.sql_lock != null) return error.UnsupportedTableCommand;
+        if (req.sql_lock != null or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) return error.UnsupportedTableCommand;
         if (req.relational_topology) |command| {
             if (command.fence.role != .backup_snapshot) return error.UnsupportedTableCommand;
         }
@@ -1659,6 +1668,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or ack.kind != .source_ack or
                     ack.source_group_id != group or ack.range_start.len != 0 or ack.range_end.len != 0 or ack.history_policy != null or
                     !std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .split_checkpoint = ack })) return error.UnsupportedTableCommand;
+            } else if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+                if (self.binding.native_first or work_token != null or identity != null or parent_generation) return error.UnsupportedTableCommand;
+                try validatePolicyControl(req, fence);
             } else if (req.sql_lock) |command| {
                 if (self.binding.native_first or self.sql_lock_authorizer == null or req.sync_level != .write or
                     work_token != null or identity != null or command.native_control != null) return error.UnsupportedTableCommand;
@@ -2072,7 +2084,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null) proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
+            } else if (req.split_transition == null and req.row_policy_publication == null) proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
         }
 
@@ -2458,7 +2470,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null) {
+            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -2893,7 +2905,37 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
         return error.TopologyChanged;
 }
 
+fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFence) !void {
+    try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
+    const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
+    if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
+        fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+}
+
+test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls" {
+    const fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 1,
+        .table_id = 2,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+    };
+    var req: types.BatchRequest = .{
+        .row_policy_publication = .{ .table_id = 2, .owner_group_id = 3, .expected_generation = 5, .expected_catalog_epoch = 9, .expected_phase = .pending_install, .expected_descriptor_digest = @splat(7) },
+        .row_policy_install_bundle = "{}",
+    };
+    try validatePolicyControl(req, fence);
+    var host: TableHost = undefined;
+    try std.testing.expectError(error.UnsupportedTableCommand, TableHost.routed(&host, std.testing.allocator, fence, "docs", req, .{}));
+    req.row_policy_publication.?.owner_group_id = 4;
+    try std.testing.expectError(error.TopologyChanged, validatePolicyControl(req, fence));
+    req.row_policy_publication.?.owner_group_id = 3;
+    req.deletes = &.{"a"};
+    try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
+}
+
 fn writeProtocol(req: types.BatchRequest) u16 {
+    if (req.row_policy_publication != null) return protocol.batch_coupled_schema_policy_protocol_version;
     // Qualify cancellation before preparing a split so losing a voter after
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;

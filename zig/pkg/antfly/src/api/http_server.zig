@@ -2316,7 +2316,7 @@ pub const AuthenticatedIdentity = struct {
         expires: i64,
         write_table: ?u64 = null,
         // Set only on the request's credential after checking the live grant.
-        write_admitted: bool = false,
+        admitted_table: ?u64 = null,
     } = null,
     tenant_session: []u8 = &.{},
 
@@ -2375,6 +2375,8 @@ pub const AuthenticatedIdentity = struct {
 
 pub const StatusSource = struct {
     ptr: *anyopaque,
+    /// Optional operator observation. SQL admission always takes its own cut.
+    ranked_sql_ready: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!bool = null,
     vtable: *const VTable,
     standalone_hot_standby: ?@import("standalone_hot_standby.zig").Port = null,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -4629,6 +4631,10 @@ pub const ApiHttpServer = struct {
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
     tenant_admission: common_config.TenantAdmission = .{},
+    tenant_work: common_config.TenantProfile.placement_types.control.Meter = .{},
+    tenant_maintenance: common_config.TenantAdmission = .{},
+    tenant_document_units: common_config.TenantAdmission = .{},
+    tenant_search_activity: @import("sql/execution/tenant_search_activity.zig").Activity = .{},
     tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
     query_embedding_cache: query_embedding_cache.QueryEmbeddingCache,
@@ -5648,6 +5654,8 @@ pub const ApiHttpServer = struct {
         self.embedding_provider_runtime.deinit();
         self.incoming_graph_routes.deinit();
         self.tenant_admission.deinit(self.owner_alloc);
+        self.tenant_maintenance.deinit(self.owner_alloc);
+        self.tenant_document_units.deinit(self.owner_alloc);
         self.local_resource_manager.deinit(self.owner_alloc);
         self.table_definition_cache.deinit();
         self.* = undefined;
@@ -6361,26 +6369,38 @@ pub const ApiHttpServer = struct {
     }
 
     fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        // Drain can race a maintenance quantum already submitted to the
+        // job lane. Finish an admitted operation, then leave subsequent
+        // scans for recovery instead of accumulating one quorum timeout
+        // per independent task while the SQL owner is joining.
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.runSqlCommandProducerMaintenanceOnce();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").recoverUnpublished(self, self.alloc, 32) catch |err| {
             std.log.warn("unpublished SQL completion cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").retireSettledObservations(self, self.alloc, 64) catch |err| {
             std.log.warn("SQL completion observation retirement deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.retryPendingTransactionRecovery(32) catch |err| {
             std.log.warn("failed to advance stable transaction recovery err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (self.txn_sessions.durable) |store| {
             const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             @import("sql/session/connections.zig").reconcileExpired(store, &self.txn_sessions, self.alloc, now_ms) catch |err| {
                 std.log.warn("expired SQL connection cleanup deferred err={s}", .{@errorName(err)});
             };
         }
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.maybeCleanupExpiredSqlAbortReceipts() catch |err| {
             std.log.warn("SQL abort receipt cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeCleanupExpiredSessions();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeRenewOwnedSessionLeases();
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
@@ -6650,6 +6670,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
             error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
             else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
@@ -6692,11 +6713,11 @@ pub const ApiHttpServer = struct {
             // The metadata issuer owns prepared decisions and native source
             // cleanup even when session maintenance is local-only.
             defer {
-                if (self.mutationBackgroundExecutionPermitted()) {
+                if (!self.sql_command_upkeep_closing.load(.acquire) and self.mutationBackgroundExecutionPermitted()) {
                     self.runPreparedRecoveryOnce();
                     self.runSqlLockMaintenanceOnce();
                 }
-                self.runScopeRetirementMaintenanceOnce();
+                if (!self.sql_command_upkeep_closing.load(.acquire)) self.runScopeRetirementMaintenanceOnce();
             }
             return self.runLocalSessionMaintenanceOnce();
         }
@@ -8312,6 +8333,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSqlLockMaintenanceOnce(self: *ApiHttpServer) void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (!self.sql_prepared_work_mutex.tryLock()) return;
         defer self.sql_prepared_work_mutex.unlock();
         const now = self.apiMonotonicNs();
@@ -10090,6 +10112,8 @@ pub const ApiHttpServer = struct {
 
     pub const TenantLease = common_config.TenantAdmission.Lease;
 
+    pub const TenantLimits = common_config.TenantProfile.placement_types.Limits;
+
     pub fn tenantProfile(self: *const ApiHttpServer) ?common_config.TenantProfile {
         const config = self.cfg.node_config orelse return null;
         return config.tenant_isolation;
@@ -10188,11 +10212,11 @@ pub const ApiHttpServer = struct {
             // Each proof is scoped to one phase on the admitted target.
             const mutation_phase = switch (scope.purpose) {
                 .update, .update_select, .delete, .delete_select, .normalize, .normalize_select, .integrity => scope.access == .read,
-                .sql_write => scope.access == .write,
+                .sql_write, .tenant_sql_v1 => scope.access == .write,
                 .ordinary => false,
             };
             const write = permission == .write and mutation_phase and
-                gateway.write_admitted and gateway.write_table == scope.table_id and identity.tenant_session.len != 0 and
+                gateway.admitted_table == scope.table_id and identity.tenant_session.len != 0 and
                 (if (self.tenantProfile()) |profile| profile.gateway_sql_writes else false) and
                 try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read);
             if ((!read and !write) or
@@ -10234,7 +10258,7 @@ pub const ApiHttpServer = struct {
             .write => .write,
             else => return error.RowPolicyAuthenticationRequired,
         };
-        if (scope.purpose != .ordinary and scope.purpose != .sql_write) {
+        if (scope.purpose != .ordinary and !scope.purpose.sqlMutation()) {
             if (permission != .write) return error.RowPolicyAuthenticationRequired;
             bound_scope.access = .read;
         }
@@ -10270,7 +10294,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
-        if (purpose == .ordinary or purpose == .sql_write) return error.RowPolicyAuthenticationRequired;
+        if (purpose == .ordinary or purpose.sqlMutation()) return error.RowPolicyAuthenticationRequired;
         return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
     }
 
@@ -10343,8 +10367,8 @@ pub const ApiHttpServer = struct {
             .purpose = purpose,
             // Local users derive access when the manager signs. Gateway
             // credentials have no local manager to perform that conversion.
-            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
-                (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
+            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose.sqlMutation())) or
+                (authenticated.gateway_policy != null and purpose.sqlMutation()))) .write else .read,
         };
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
@@ -17305,16 +17329,15 @@ pub const ApiHttpServer = struct {
         while (start < participants.count()) {
             const end = @min(participants.count(), start + 256);
             const names = participants.keys()[start..end];
-            const bytes = try self.source.systemCatalog(alloc, request, .{ .resolve_many = .{ .storage_names = names, .expected_revision = revision } });
-            const resolved = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{});
-            if (resolved.logical_names.len != names.len) return error.RowPolicyCatalogChanged;
+            var scratch = std.heap.ArenaAllocator.init(@import("antfly_local_sources").sql_memory_budget.reclaimingAllocator(alloc));
+            defer scratch.deinit();
+            const resolved = try @import("sql/execution/policy_integrity_reads.zig").resolveOwners(self.source, scratch.allocator(), request, names, revision, .sign);
             revision = resolved.revision;
-            for (names, resolved.logical_names, participants.values()[start..end]) |physical, logical, *participant| {
-                const id = participant.table_id orelse return error.RowPolicyCatalogChanged;
-                const target = try system_catalog.Target.parse(logical orelse return error.RowPolicyCatalogChanged);
-                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, target.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
+            for (names, resolved.owners, participants.values()[start..end]) |physical, owner, *participant| {
+                const id = try owner.requireId(participant.table_id);
+                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, owner.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
                     participant.proof = proof;
-                    participant.database = target.database;
+                    participant.database = try alloc.dupe(u8, owner.database);
                     participant.admitted_at = @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s));
                 }
             }
@@ -69497,6 +69520,12 @@ test "SQL shutdown joins main pgwire ingress before source retirement and backen
     try server.drainSqlConnections(@import("../common/runtime_lifecycle.zig").ShutdownDeadline.afterMilliseconds(1000));
     try std.testing.expect(server.pgwire_listener == null);
     try std.testing.expect(server.sql_command_upkeep_closing.load(.acquire));
+    // A queued job can start after ingress has stopped. It must leave
+    // deferred work for the next live owner, not begin another scan.
+    server.sql_lock_work_pending.store(true, .release);
+    server.runSqlLockMaintenanceOnce();
+    try server.runSessionMaintenanceOnce();
+    try std.testing.expect(server.sql_lock_work_pending.load(.acquire));
     // The shared backend is still borrowed and usable after accept is joined.
     var rebound = try address.listen(io, .{ .reuse_address = true });
     rebound.deinit(io);

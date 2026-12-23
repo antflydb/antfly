@@ -16,7 +16,7 @@
 //! Build a bounded, request-local projection from the owner-filtered range.
 //! This module has no storage handle and cannot hydrate an invisible ID.
 const std = @import("std");
-const scoring = @import("exact_search.zig");
+pub const scoring = @import("exact_search.zig");
 const retrieval = @import("tenant_retrieval.zig");
 const A = std.mem.Allocator;
 const Json = std.json.Value;
@@ -27,10 +27,14 @@ fn eq(l: S, r: S) bool {
 
 pub const search_statement = "SEARCH TENANT DOCUMENTS $1 ON $2";
 pub const change_log = @import("tenant_changes.zig");
+pub const partitions = @import("tenant_partitions.zig");
 pub const changes_statement = "POLL TENANT CHANGES $1 ON $2";
 
 pub const Query = struct {
     indexed: bool = false,
+    index_stats: bool = false,
+    audit_recall: bool = false,
+    full_text: ?S = null,
     table: ?S = null,
     query: ?Json = null,
     filter_query: ?Json = null,
@@ -55,13 +59,21 @@ pub const Input = union(enum) {
             return .{ .search = req };
         }
         const q = std.json.parseFromSliceLeaky(Query, a, raw, .{}) catch return error.InvalidQueryRequest;
+        if (q.full_text) |native| {
+            if (native.len == 0 or native.len > 4096 or q.vector != null or q.text != null or q.indexed or
+                q.query != null or q.filter_query != null) return error.InvalidQueryRequest;
+        }
         if (q.indexed and (q.query != null or q.filter_query != null or (q.text == null and q.vector == null))) return error.InvalidQueryRequest;
+        if (q.audit_recall and (!q.index_stats or !q.indexed or q.vector == null or q.offset != 0 or q.count or q.limit == 0)) return error.InvalidQueryRequest;
         if (q.table) |name| if (!eq(table, name)) return error.Forbidden;
         if (q.limit > 1000 or q.offset > retrieval.row_limit or q.fields.len > 128 or (q.search_after != null and q.search_before != null)) return error.InvalidQueryRequest;
         if (q.search_after orelse q.search_before) |cursor| {
             if (cursor.len != 1 or q.offset != 0 or q.count or q.vector != null or q.text != null) return error.InvalidQueryRequest;
         }
-        if (q.vector) |v| _ = try scoring.cosine(v, v);
+        if (q.vector) |v| {
+            _ = try scoring.cosine(v, v);
+            if (q.indexed and v.array.items.len > 1024) return error.InvalidQueryRequest;
+        }
         if (q.text) |text| {
             if (text.len > 4096) return error.InvalidQueryRequest;
             _ = try scoring.coverage("", text);
