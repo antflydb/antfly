@@ -220,8 +220,15 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
     var arena_impl = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, config_json, .{}) catch return;
-    if (parsed.value != .object or parsed.value.object.get("enrichments") == null) return;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    return registerParsedLiteIndexEnrichments(handle, parsed, rollback);
+}
+
+fn registerParsedLiteIndexEnrichments(handle: *Handle, recipe: std.json.Value, rollback: *LiteCatalogRollback) !void {
+    if (recipe != .object or recipe.object.get("enrichments") == null) return;
 
     const alloc = handle.alloc;
     var collected: std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig) = .empty;
@@ -229,26 +236,39 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
         for (collected.items) |*cfg| cfg.deinit(alloc);
         collected.deinit(alloc);
     }
-    try indexes_api.collectArtifactEnrichmentsFromValueWithOptions(
+    const dependencies = @import("context_dependencies.zig");
+    try indexes_api.collectResolvedArtifactEnrichments(
         alloc,
-        parsed.value,
+        recipe,
         .{ .antfly_provider = handle.liteAntflyProvider() },
+        dependencies.resolver(handle),
         &collected,
     );
     if (collected.items.len == 0) return;
-    for (collected.items) |*cfg| try @import("context_dependencies.zig").resolveStored(handle, alloc, cfg);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, collected.items);
+    try dependencies.rejectCrossTableCycles(handle, collected.items);
+    var context_changed = false;
     for (collected.items) |cfg| {
         // Record the touch before mutating, so a mid-loop failure still rolls
         // back every enrichment this call may have changed.
         try rollback.willTouchEnrichment(cfg.kind, cfg.name);
-        _ = try handle.database().*.upsertEnrichment(cfg);
+        const result = try handle.database().*.upsertEnrichment(cfg);
+        if (cfg.context_sources_json.len != 0) {
+            context_changed = true;
+        } else if (result == .updated and !context_changed) {
+            // A replacement may remove the last foreign source.
+            for (rollback.prior) |prior| {
+                if (prior.context_sources_json.len != 0 and std.mem.eql(u8, prior.name, cfg.name)) {
+                    context_changed = true;
+                    break;
+                }
+            }
+        }
     }
-    for (collected.items) |cfg| if (cfg.context_sources_json.len != 0) {
-        try @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle));
-        try @import("context_dependencies.zig").sync(handle);
-        break;
-    };
+    if (context_changed) {
+        rollback.context_touched = true;
+        try dependencies.sync(handle);
+    }
 }
 
 /// Undo buffer for the catalog mutations an embedded AddIndex performs
@@ -272,6 +292,7 @@ pub const LiteCatalogRollback = struct {
     prior_resolvers: []db_mod.ResolverConfig,
     touched: std.ArrayListUnmanaged(TouchedEnrichment) = .empty,
     touched_resolvers: std.ArrayListUnmanaged([]u8) = .empty,
+    context_touched: bool = false,
 
     pub fn init(handle: *Handle) !LiteCatalogRollback {
         const prior = try handle.database().*.listEnrichments(handle.alloc);
@@ -299,7 +320,8 @@ pub const LiteCatalogRollback = struct {
         for (self.touched.items) |touch| {
             if (touch.kind == kind and std.mem.eql(u8, touch.name, name)) return;
         }
-        try self.touched.append(alloc, .{ .kind = kind, .name = try alloc.dupe(u8, name) });
+        try self.touched.ensureUnusedCapacity(alloc, 1);
+        self.touched.appendAssumeCapacity(.{ .kind = kind, .name = try alloc.dupe(u8, name) });
     }
 
     pub fn willTouchResolver(self: *LiteCatalogRollback, name: []const u8) !void {
@@ -307,7 +329,8 @@ pub const LiteCatalogRollback = struct {
         for (self.touched_resolvers.items) |touched| {
             if (std.mem.eql(u8, touched, name)) return;
         }
-        try self.touched_resolvers.append(alloc, try alloc.dupe(u8, name));
+        try self.touched_resolvers.ensureUnusedCapacity(alloc, 1);
+        self.touched_resolvers.appendAssumeCapacity(try alloc.dupe(u8, name));
     }
 
     /// Best-effort restore of every touched enrichment to its pre-call
@@ -326,10 +349,15 @@ pub const LiteCatalogRollback = struct {
                 std.log.warn("AddIndex rollback failed to restore resolver identity {s}: {s}", .{ name, @errorName(err) });
             };
         }
-        for (self.touched.items) |touch| {
+        // Undo dependents before their producers. Upsert replaces by name,
+        // including when an existing producer changes kind.
+        var i = self.touched.items.len;
+        while (i > 0) {
+            i -= 1;
+            const touch = self.touched.items[i];
             const prior = blk: {
                 for (self.prior) |cfg| {
-                    if (cfg.kind == touch.kind and std.mem.eql(u8, cfg.name, touch.name)) break :blk cfg;
+                    if (std.mem.eql(u8, cfg.name, touch.name)) break :blk cfg;
                 }
                 break :blk null;
             };
@@ -343,6 +371,7 @@ pub const LiteCatalogRollback = struct {
                 };
             }
         }
+        if (self.context_touched) restoreContextTopology(self.handle);
     }
 };
 
@@ -360,8 +389,7 @@ pub const LiteCatalogRollback = struct {
 /// invalid declaration must not race replay started by an earlier registration,
 /// return Busy instead of its config error, or need to undo a partial activation.
 /// The caller owns an arena; parsed strings and normalized configs share it.
-fn parseLiteIndexResolvers(arena: Allocator, config_json: []const u8) ![]db_mod.ResolverConfig {
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{});
+fn parseLiteIndexResolvers(arena: Allocator, parsed: std.json.Value) ![]db_mod.ResolverConfig {
     if (parsed != .object) return error.InvalidIndexConfig;
     const declarations = parsed.object.get("resolvers") orelse return &.{};
     if (declarations != .array) return error.InvalidResolverConfig;
@@ -401,7 +429,7 @@ pub fn registerLiteIndexResolvers(handle: *Handle, config_json: []const u8, roll
     var arena_impl = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    const configs = try parseLiteIndexResolvers(arena, config_json);
+    const configs = try parseLiteIndexResolvers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{}));
     try registerParsedLiteIndexResolvers(handle, configs, rollback);
 }
 
@@ -3189,10 +3217,7 @@ pub fn openDefaultDirectoryHandle(path: []const u8) !*Handle {
         handle.lease_snapshot = true;
         handles.closeHandle(handle);
     }
-    @import("entity_sink.zig").attach(handle, &handle.db);
-    try refreshLiteManagedEmbeddingRuntime(handle);
-    try @import("tables.zig").loadCatalog(handle);
-    handle.database().*.startResidentBackgroundWorkersIfNeeded();
+    try activateDirectoryHandle(handle);
     return handle;
 }
 
@@ -3924,9 +3949,9 @@ fn openLiteHandleOnOpenStack(
     // `startLiteEmbeddedInference` so an embedded local provider is already
     // attached to the handle when this reads it.
     if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
+    try @import("context_dependencies.zig").restoreRoot(handle);
     try refreshLiteManagedEmbeddingRuntime(handle);
     @import("entity_sink.zig").attach(handle, &handle.db);
-    try @import("tables.zig").loadCatalog(handle);
     if (!resolved.externally_locked) handle.database().*.startQuarantineRetryWorkerIfNeeded();
     return handle;
 }
@@ -4001,12 +4026,18 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
         handle.lease_snapshot = true;
         handles.closeHandle(handle);
     }
-    @import("entity_sink.zig").attach(handle, &handle.db);
     if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
-    try refreshLiteManagedEmbeddingRuntime(handle);
-    try @import("tables.zig").loadCatalog(handle);
-    handle.database().*.startResidentBackgroundWorkersIfNeeded();
+    try activateDirectoryHandle(handle);
     return handle;
+}
+
+/// Install callbacks at the DB's final address before replay starts. An
+/// in-place directory restore replaces the DB, including all these bindings.
+fn activateDirectoryHandle(handle: *Handle) !void {
+    @import("entity_sink.zig").attach(handle, &handle.db);
+    try @import("context_dependencies.zig").restoreRoot(handle);
+    try refreshLiteManagedEmbeddingRuntime(handle);
+    handle.db.startResidentBackgroundWorkersIfNeeded();
 }
 
 pub fn openGenericHandle(
@@ -4309,7 +4340,14 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {
-        @import("database_backup.zig").importLite(handle, backup.bytes()) catch |err| return capi.mapError(err);
+        @import("database_backup.zig").importLite(handle, backup.bytes()) catch |err| {
+            if (err == error.DurabilityOutcomeUnknown) handle.sql_decision_uncertain = true;
+            return capi.mapError(err);
+        };
+        handle.embedded_tables_discovered = false;
+        @import("context_dependencies.zig").restoreRoot(handle) catch |err| return importActivationFailure(handle, err);
+        if (handle.db.core.index_manager.hasAssetContextSources())
+            refreshLiteManagedEmbeddingRuntime(handle) catch |err| return importActivationFailure(handle, err);
     } else {
         if (!(handle.db.isPortableImportTargetEmpty(handle.alloc) catch |err| return capi.mapError(err))) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires an empty destination database");
         const path = handle.embedded_path orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": operation requires a file-backed Lite database");
@@ -4327,13 +4365,33 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         opts.prefer_existing_identity_namespace = true;
         handle.db = db_mod.DB.open(handle.alloc, path, opts) catch |err| {
             handle.sql_decision_uncertain = true;
-            return capi.mapError(err);
+            restored catch |restore_err| return capi.mapError(restore_err);
+            return importActivationFailure(handle, err);
         };
         handle.db_live = true;
         handle.embedded_catalog_loaded = false;
-        restored catch |err| return capi.mapError(err);
+        handle.embedded_tables_discovered = false;
+        restored catch |err| {
+            if (err == error.DurabilityOutcomeUnknown) {
+                handle.sql_decision_uncertain = true;
+            } else {
+                // A pre-publication failure reopened the original DB. It
+                // still needs its callbacks before the caller can retry.
+                activateDirectoryHandle(handle) catch {
+                    handle.sql_decision_uncertain = true;
+                };
+            }
+            return capi.mapError(err);
+        };
+        activateDirectoryHandle(handle) catch |err| return importActivationFailure(handle, err);
     }
     return .ok;
+}
+
+fn importActivationFailure(handle: *Handle, err: anyerror) capi.ErrorCode {
+    handle.sql_decision_uncertain = true;
+    var detail: [192]u8 = undefined;
+    return capi.recordError(.stalled, std.fmt.bufPrint(&detail, "backup published, reopen to restore database services ({s})", .{@errorName(err)}) catch "backup published, reopen to restore database services");
 }
 
 pub const RestoreReport = struct {
@@ -6974,6 +7032,9 @@ pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !boo
 
 pub const LiteSemanticResolver = struct {
     handle: *Handle,
+    /// A context query borrows its provider from the root but binds indexes
+    /// and generates query vectors against the pinned input namespace.
+    input: ?*db_mod.DB = null,
     /// Profiles without managed embedders still bind index names.
     embeds: bool = true,
     /// Candidate names for an ambiguous unnamed index, for the error detail.
@@ -6990,7 +7051,7 @@ pub const LiteSemanticResolver = struct {
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
         const selection = @import("../api/index_selection.zig");
         if (!try selection.mentionsAuto(alloc, body)) return null;
-        const merged_json = try liteMergedIndexesJsonAlloc(self.handle);
+        const merged_json = try liteMergedIndexesForDatabaseJsonAlloc(self.handle.alloc, self.input orelse self.handle.database());
         defer self.handle.alloc.free(merged_json);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -7022,7 +7083,7 @@ pub const LiteSemanticResolver = struct {
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
         if (!self.embeds) return error.UnsupportedQueryRequest;
         const handle = self.handle;
-        const merged_json = try liteMergedIndexesJsonAlloc(handle);
+        const merged_json = try liteMergedIndexesForDatabaseJsonAlloc(handle.alloc, self.input orelse handle.database());
         defer handle.alloc.free(merged_json);
         var managed = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(
             handle.alloc,
@@ -10321,7 +10382,11 @@ fn addIndexJsonRegistered(
         else => return capi.mapError(error.InvalidIndexConfig),
     } else std.json.Stringify.valueAlloc(a, index_value, .{}) catch |err| return capi.mapError(err);
     const policy = @import("../api/coverage_policy.zig");
-    const recipe = if (config_value != null) std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err) else index_value;
+    const recipe = if (config_value) |config| switch (config) {
+        .string => std.json.parseFromSliceLeaky(std.json.Value, a, config.string, .{}) catch |err| return capi.mapError(err),
+        .object => config,
+        else => unreachable, // rejected while normalizing above
+    } else index_value;
     policy.validateIndexRecipeFields(recipe) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
     const kind: db_mod.types.IndexKind = if (std.mem.eql(u8, discriminator.string, "embeddings")) blk: {
         const config = recipe;
@@ -10332,7 +10397,7 @@ fn addIndexJsonRegistered(
         }
         break :blk .dense_vector;
     } else std.meta.stringToEnum(db_mod.types.IndexKind, discriminator.string) orelse return capi.mapError(error.InvalidIndexType);
-    const inline_resolvers = if (kind == .graph) parseLiteIndexResolvers(a, normalized_config) catch |err| return capi.mapError(err) else &.{};
+    const inline_resolvers = if (kind == .graph) parseLiteIndexResolvers(a, recipe) catch |err| return capi.mapError(err) else &.{};
     // Validate command targets before registering any inline producers/resolvers.
     if (replacement) |old| {
         if (old != .string or old.string.len == 0 or std.mem.eql(u8, old.string, name.string))
@@ -10368,11 +10433,14 @@ fn addIndexJsonRegistered(
             return .ok;
         }
     }
+    // Ordinary indexes never mutate either inline catalog. Avoid copying
+    // all existing producers and resolvers for that common case.
+    const inline_enrichments = handle.lite_profile == .native and recipe == .object and recipe.object.contains("enrichments");
     var rollback: ?LiteCatalogRollback = null;
     defer if (rollback) |*undo| undo.deinit();
-    {
+    if (inline_enrichments or inline_resolvers.len != 0) {
         rollback = LiteCatalogRollback.init(handle) catch |err| return capi.mapError(err);
-        if (handle.lite_profile == .native) registerLiteIndexEnrichments(handle, parsed.value.config_json, &rollback.?) catch |err| {
+        if (inline_enrichments) registerParsedLiteIndexEnrichments(handle, recipe, &rollback.?) catch |err| {
             rollback.?.restore();
             return capi.mapError(err);
         };
@@ -10382,7 +10450,9 @@ fn addIndexJsonRegistered(
     // (see `litePhysicalIndexConfigJson`). Every other handle keeps calling
     // `db.addIndex` with exactly the config it was given, unchanged.
     const connections = inferenceConnections(handle);
-    const stored_config_json = if (handle.lite_profile == .native or connections != null)
+    const translate = (kind == .dense_vector or kind == .sparse_vector) and
+        (handle.lite_profile == .native or connections != null);
+    const stored_config_json = if (translate)
         litePhysicalIndexConfigJson(handle.alloc, kind, parsed.value.name, parsed.value.config_json, .{
             .antfly_provider = handle.liteAntflyProvider(),
             .inference_connections = connections,
@@ -10395,7 +10465,7 @@ fn addIndexJsonRegistered(
         }
     else
         parsed.value.config_json;
-    defer if (handle.lite_profile == .native) handle.alloc.free(@constCast(stored_config_json));
+    defer if (translate) handle.alloc.free(@constCast(stored_config_json));
     // Embedded clients replay inline configs on every open. Admit an identical
     // existing index idempotently, while retaining duplicate-config conflicts.
     var existing_index = false;
@@ -10424,7 +10494,7 @@ fn addIndexJsonRegistered(
     // resolver is retired, then skip already-current resolutions on replay.
     // The undo buffer restores both active and retired state on failed admission.
     const shadow_replacement = !existing_index and replacement != null and handle.database().core.index_manager.get(replacement.?.string) != null;
-    if (kind == .graph and !shadow_replacement) {
+    if (inline_resolvers.len != 0 and !shadow_replacement) {
         registerParsedLiteIndexResolvers(handle, inline_resolvers, &rollback.?) catch |err| {
             rollback.?.restore();
             if (err == error.ResolverMergeNamespaceChange)
@@ -10453,7 +10523,9 @@ fn addIndexJsonRegistered(
                 // A pre-publication failure must undo inline config changes.
                 // After publication the index is gone and its new identity state
                 // must remain consistent with the committed catalog.
-                if (handle.database().core.index_manager.get(replacement.?.string) != null) rollback.?.restore();
+                if (rollback) |*undo| {
+                    if (handle.database().core.index_manager.get(replacement.?.string) != null) undo.restore();
+                }
                 return capi.mapError(err);
             };
         }
@@ -10523,24 +10595,32 @@ pub fn antfly_db_add_enrichment_json(
     var parsed = std.json.parseFromSlice(std.json.Value, handle.alloc, config_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     policy.validateRecipeFields(parsed.value) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
-    var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    defer config.deinit(handle.alloc);
     const context_dependencies = @import("context_dependencies.zig");
-    context_dependencies.resolveEnrichment(handle, handle.alloc, parsed.value, &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    // A derived enrichment without its own sources can still close a loop
-    // through what its source artifact reads.
-    if (config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) {
-        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
-        context_dependencies.rejectCrossTableCycle(handle, handle.database(), config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    }
-    handle.database().*.addEnrichment(config) catch |err| return capi.mapError(err);
-    if (config.context_sources_json.len != 0) {
-        // Every namespace must be open so inbound dependents are complete.
-        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
-    }
-    context_dependencies.sync(handle) catch |err| return capi.mapError(err);
-    refreshLiteManagedEmbeddingRuntime(handle) catch |err| return capi.mapError(err);
+    var config = indexes_api.parseArtifactEnrichmentWithResolver(handle.alloc, parsed.value, null, context_dependencies.resolver(handle)) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    defer config.deinit(handle.alloc);
+    context_dependencies.rejectCrossTableCycles(handle, &.{config}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    addLiteEnrichment(handle, config) catch |err| return capi.mapError(err);
     return .ok;
+}
+
+fn restoreContextTopology(handle: *Handle) void {
+    @import("context_dependencies.zig").sync(handle) catch |err| {
+        std.log.warn("lite enrichment rollback failed to restore context topology: {s}", .{@errorName(err)});
+    };
+}
+
+fn addLiteEnrichment(handle: *Handle, config: db_mod.types.EnrichmentConfig) !void {
+    const db = handle.database();
+    const has_context = config.context_sources_json.len != 0;
+    try db.addEnrichment(config);
+    errdefer {
+        _ = db.deleteEnrichment(config.kind, config.name) catch |err| {
+            std.log.warn("lite enrichment rollback failed to remove {s}: {s}", .{ config.name, @errorName(err) });
+        };
+        if (has_context) restoreContextTopology(handle);
+    }
+    if (has_context) try @import("context_dependencies.zig").sync(handle);
+    try refreshLiteManagedEmbeddingRuntime(handle);
 }
 
 pub fn antfly_db_delete_enrichment(
@@ -10560,10 +10640,26 @@ pub fn antfly_db_delete_enrichment(
     defer guard.leave();
     const out = out_deleted orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = false;
-    const handle = guard.handle;
     const kind = parseEnrichmentKind(kind_slice.bytes()) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": unknown enrichment kind");
-    out.* = handle.database().*.deleteEnrichment(kind, name.bytes()) catch |err| return capi.mapError(err);
+    out.* = deleteLiteEnrichment(guard.handle, kind, name.bytes()) catch |err| return capi.mapError(err);
     return .ok;
+}
+
+fn deleteLiteEnrichment(handle: *Handle, kind: db_mod.types.EnrichmentKind, name: []const u8) !bool {
+    const db = handle.database();
+    if (kind != .asset or !db.core.index_manager.hasAssetContextSources()) return db.deleteEnrichment(kind, name);
+    var prior = (try db.getEnrichment(handle.alloc, kind, name)) orelse return false;
+    defer prior.deinit(handle.alloc);
+    if (!try db.deleteEnrichment(kind, name)) return false;
+    if (prior.context_sources_json.len == 0) return true;
+    errdefer {
+        _ = db.upsertEnrichment(prior) catch |err| {
+            std.log.warn("lite enrichment rollback failed to restore {s}: {s}", .{ name, @errorName(err) });
+        };
+        restoreContextTopology(handle);
+    }
+    try @import("context_dependencies.zig").sync(handle);
+    return true;
 }
 
 pub fn antfly_db_get_edges_json(

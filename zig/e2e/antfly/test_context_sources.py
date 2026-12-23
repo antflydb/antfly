@@ -450,7 +450,7 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     # closing the loop back through generated inputs is a cycle.
     stateful_api.put(
         f"/tables/{left}/artifacts/brief/enrichment",
-        _enrichment(echo_generator, peers(right, ["title"])),
+        _enrichment(echo_generator, peers(right, ["title", "_artifacts.parts"])),
     )
     stateful_api.put(
         f"/tables/{right}/artifacts/digest/enrichment",
@@ -465,6 +465,23 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     assert "context_source_cycle" in getattr(response, "text", ""), getattr(
         response, "text", response
     )
+
+    # The derived stream would close parts -> digest -> brief -> parts.
+    # A serializer that sends an explicit null must get the same rejection.
+    for optional in ({}, {"context_sources": None}):
+        response = stateful_api._request(
+            "PUT",
+            f"/tables/{right}/artifacts/parts/enrichment",
+            {
+                "kind": "chunk",
+                "source_artifact_name": "digest",
+                "field": "text",
+                "chunk_size": 64,
+                **optional,
+            },
+        )
+        assert _status(response) == 400, getattr(response, "text", response)
+        assert "context_source_cycle" in response.text, response.text
 
     # A ranking clause makes a query a snapshot; asserting live is refused
     # rather than silently downgraded, and the default reports the reason.

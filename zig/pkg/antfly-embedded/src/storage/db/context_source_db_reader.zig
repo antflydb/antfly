@@ -320,18 +320,28 @@ pub fn Adapter(comptime DB: type) type {
     };
 }
 
-/// Embedded multi-table reader: resolves table identities to resident DBs.
-/// The registry callback must return a DB that stays open for the read; Lite
-/// table handles outlive the enrichment workers of every table they host.
+/// The owning runtime pins its own DB. Foreign targets must stay pinned
+/// for the full operation, including failed and cancelled reads.
 pub fn Registry(comptime DB: type) type {
     return struct {
         ptr: *anyopaque,
         own: *DB,
         own_table_id: []const u8,
-        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?*DB,
+        own_name: []const u8,
+        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?Target,
         /// Host query engine for snapshot sources declaring a full public
         /// `QueryRequest` (parsing it needs the API layer).
-        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, name: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+
+        pub const Target = struct {
+            db: *DB,
+            name: []const u8,
+            pin: ?struct { lock: *std.Io.RwLock, io: std.Io } = null,
+
+            pub fn release(self: Target) void {
+                if (self.pin) |pin| pin.lock.unlockShared(pin.io);
+            }
+        };
 
         const Self = @This();
         const Impl = Adapter(DB);
@@ -342,47 +352,63 @@ pub fn Registry(comptime DB: type) type {
 
         fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.request_fn.?(self.ptr, alloc, try self.target(table_id), request_json, k);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return self.request_fn.?(self.ptr, alloc, lease.db, lease.name, request_json, k);
         }
 
-        fn target(self: *Self, table_id: []const u8) !*DB {
-            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return self.own;
+        fn target(self: *Self, table_id: []const u8) !Target {
+            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return .{ .db = self.own, .name = self.own_name };
             return self.resolve_fn(self.ptr, table_id) orelse error.ContextSourceTableUnavailable;
         }
 
         fn lookupImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.lookup(try self.target(table_id), alloc, key);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.lookup(lease.db, alloc, key);
         }
 
         fn queryImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.query(try self.target(table_id), alloc, filter, offset, limit);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.query(lease.db, alloc, filter, offset, limit);
         }
 
         fn scanImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.queryPage(try self.target(table_id), alloc, filter, 0, after, limit);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.queryPage(lease.db, alloc, filter, 0, after, limit);
         }
 
         fn edgesImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.edges(try self.target(table_id), alloc, graph_index, node, types, direction, options);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.edges(lease.db, alloc, graph_index, node, types, direction, options);
         }
 
         fn artifactsImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.artifacts(try self.target(table_id), alloc, key, names);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.artifacts(lease.db, alloc, key, names);
         }
 
         fn searchImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, q: context_resolution.SearchQuery) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.search(try self.target(table_id), alloc, q);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.search(lease.db, alloc, q);
         }
 
         fn frontierImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.frontier(try self.target(table_id), alloc);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.frontier(lease.db, alloc);
         }
     };
 }

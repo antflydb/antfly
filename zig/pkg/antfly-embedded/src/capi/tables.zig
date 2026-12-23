@@ -27,6 +27,10 @@ pub const Table = struct {
     id: u64,
     namespace: []u8,
     db: h.db_mod.DB,
+    context_host: @import("context_dependencies.zig").Host = .{},
+    // The open mutex protects the transition from an internal recovery
+    // handle to a namespace other tables' workers may read.
+    context_published: bool = false,
     owned_query_embedder: @FieldType(h.db_mod.DB, "resolution_embedder") = null,
 };
 
@@ -66,19 +70,19 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     if (handle.lite_scheduling_owner) |owner|
         table.db.borrowed_group_source_state = try owner.groupSourceState(&table.db);
     @import("entity_sink.zig").attach(handle, &table.db);
-    {
-        // Context dependencies: identity, cross-table reads, and inbound
-        // dependents before any write or enrichment worker reaches this table.
-        const identity = try @import("context_dependencies.zig").identityAlloc(alloc, id);
-        defer alloc.free(identity);
-        try @import("context_dependencies.zig").attach(handle, &table.db, identity);
-    }
+    try @import("context_dependencies.zig").attach(handle, table);
     try api.refreshLiteManagedEmbeddingRuntimeForDatabase(handle, &table.db, table.name, &table.owned_query_embedder);
     if (handle.embedded_open_options.start_optional_runtime_workers) table.db.startResidentBackgroundWorkersIfNeeded();
     return table;
 }
 
+fn publishContext(handle: *h.Handle, table: *Table) !void {
+    try handle.context_directory.publish(handle.alloc, table);
+    table.context_published = true;
+}
+
 fn destroy(handle: *h.Handle, table: *Table) void {
+    handle.context_directory.retire(table, handle.embedded_table_records.get(table.name) != table.id);
     if (handle.lease_snapshot) table.db.closeImmutableSnapshot() else table.db.close();
     if (table.owned_query_embedder) |embedder| embedder.deinit(handle.alloc);
     handle.alloc.free(table.name);
@@ -126,6 +130,7 @@ pub fn loadCatalog(handle: *h.Handle) !void {
         errdefer handle.alloc.free(name);
         try handle.embedded_table_records.putNoClobber(handle.alloc, name, record.id);
     }
+    try handle.context_directory.load(handle.alloc, handle.embedded_table_records);
     handle.embedded_next_table_id = parsed.value.next_id;
     handle.embedded_catalog_loaded = true;
 }
@@ -136,7 +141,7 @@ pub fn load(handle: *h.Handle) !void {
     try loadCatalog(handle);
     var names = handle.embedded_table_records.keyIterator();
     while (names.next()) |name| _ = try get(handle, name.*);
-    handle.embedded_tables_discovered = true;
+    handle.embedded_tables_discovered = !admissionDeferred(handle);
 }
 
 /// Integrity and unqualified DDL need every namespace, including inbound FK
@@ -164,7 +169,7 @@ pub fn loadAvailable(handle: *h.Handle) !void {
     }
     // Keep unavailable namespaces retryable on hosted handles too: they may
     // have no maintenance worker to retry a transient open failure for us.
-    handle.embedded_tables_discovered = handle.embedded_table_errors.count() == 0;
+    handle.embedded_tables_discovered = handle.embedded_table_errors.count() == 0 and !admissionDeferred(handle);
 }
 
 fn persist(handle: *h.Handle) !void {
@@ -237,32 +242,62 @@ pub fn liteSchemaJson(handle: *h.Handle, alloc: std.mem.Allocator, id: u64) !?[]
 }
 
 pub fn get(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
-    const database = try getUnrecovered(handle, name);
-    try @import("sql_ddl.zig").requireRecovered(handle, database, name);
-    return database;
+    const opened = try openNamespace(handle, name);
+    if (opened.fresh) |table| try @import("context_dependencies.zig").restoreInputs(handle, &table.context_host);
+    return opened.db;
 }
 
-fn getUnrecovered(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
-    try loadCatalog(handle);
-    if (std.mem.eql(u8, name, "default")) return &handle.db;
+const Opened = struct { db: *h.db_mod.DB, fresh: ?*Table = null };
+
+/// Native recovery opens participants internally, bypassing per-namespace
+/// admission. Directory and legacy stores recover the catalog as a whole.
+fn admissionDeferred(handle: *h.Handle) bool {
+    if (!handle.sql_ddl_recovering) return false;
+    const backend = if (handle.owned_lite_backend) |*value| value else return false;
+    const storage = backend.native_docstore orelse return false;
+    return storage.file.header.indexed_reclamation;
+}
+
+/// Open just this namespace. Context input discovery drives its own worklist.
+pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
+    const opened = try getUnrecovered(handle, name);
+    try @import("sql_ddl.zig").requireRecovered(handle, opened.db, name);
+    const table = opened.fresh orelse return opened;
+    if (admissionDeferred(handle)) return .{ .db = opened.db };
+    // Recovery runs outside the open mutex and can itself resolve tables.
+    // Exactly one successful admission publishes and discovers the inputs.
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
-    if (handle.embedded_tables.get(name)) |table| return &table.db;
+    if (table.context_published) return .{ .db = opened.db };
+    try publishContext(handle, table);
+    return opened;
+}
+
+fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
+    try loadCatalog(handle);
+    if (std.mem.eql(u8, name, "default")) return .{ .db = &handle.db };
+    handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+    defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+    if (handle.embedded_tables.get(name)) |table| return .{
+        .db = &table.db,
+        .fresh = if (table.context_published) null else table,
+    };
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    // Reserve before publishing a borrowable table. An allocation failure
+    // after open would have to join readers under their own open mutex.
+    try handle.embedded_tables.ensureUnusedCapacity(handle.alloc, 1);
     const table = openTable(handle, name, id) catch |err| {
         const owned_name = handle.embedded_table_records.getKey(name).?;
         try handle.embedded_table_errors.put(handle.alloc, owned_name, @errorName(err));
         return err;
     };
-    errdefer destroy(handle, table);
-    try handle.embedded_tables.putNoClobber(handle.alloc, table.name, table);
+    handle.embedded_tables.putAssumeCapacityNoClobber(table.name, table);
     _ = handle.embedded_table_errors.remove(name);
-    return &table.db;
+    return .{ .db = &table.db, .fresh = table };
 }
 
 pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_exists: bool) !void {
     try api.requireEmbeddedCatalogOwnership(handle);
-    @import("sql_ddl.zig").invalidate(handle);
     try requireDatabase(handle);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
     if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidSqlParameters;
@@ -274,6 +309,9 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
         }
         return error.TableAlreadyExists;
     }
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
+    @import("sql_ddl.zig").invalidate(handle);
     var parsed_schema = try h.tables_api.parseValidatedTableSchema(handle.alloc, schema);
     defer parsed_schema.deinit(handle.alloc);
     const id = handle.embedded_next_table_id;
@@ -283,6 +321,7 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     try persist(handle);
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
+    try publishContext(handle, table);
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -318,9 +357,12 @@ pub fn recoverCreate(handle: *h.Handle, name: []const u8, id: u64) !void {
         if (existing.id != id) return error.IdentityNamespaceMismatch;
         return;
     }
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
     if (std.mem.eql(u8, name, "default") or id >= handle.embedded_next_table_id) return error.InvalidGenerationPublication;
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
+    try publishContext(handle, table);
     try handle.embedded_tables.putNoClobber(handle.alloc, table.name, table);
     errdefer _ = handle.embedded_tables.remove(table.name);
     const owned_name = try handle.alloc.dupe(u8, name);
@@ -392,17 +434,23 @@ fn ensureTableUnused(handle: *h.Handle, name: []const u8, table_id: u64) !void {
 
 /// Recovery calls this only after the exact outgoing generation retirement.
 pub fn finishDrop(handle: *h.Handle, name: []const u8) !void {
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
     const table = handle.embedded_tables.get(name) orelse return;
     // Durable FK jobs can finish a drop during recovery on another connection.
     // Recheck borrowed resources before retiring the shared table runtime.
     try ensureTableUnused(handle, name, table.id);
-    _ = handle.embedded_tables.remove(name);
-    errdefer handle.embedded_tables.putAssumeCapacity(table.name, table);
-    const record = handle.embedded_table_records.fetchRemove(name) orelse return error.UndefinedTable;
-    errdefer handle.embedded_table_records.putAssumeCapacity(record.key, record.value);
-    try persist(handle);
-    handle.alloc.free(record.key);
+    const had_context = table.db.core.index_manager.hasAssetContextSources();
+    {
+        _ = handle.embedded_tables.remove(name);
+        errdefer handle.embedded_tables.putAssumeCapacity(table.name, table);
+        const record = handle.embedded_table_records.fetchRemove(name) orelse return error.UndefinedTable;
+        errdefer handle.embedded_table_records.putAssumeCapacity(record.key, record.value);
+        try persist(handle);
+        handle.alloc.free(record.key);
+    }
     destroy(handle, table);
+    if (had_context) try @import("context_dependencies.zig").sync(handle);
 }
 
 fn checkDependency(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8) !void {
