@@ -2404,6 +2404,10 @@ pub const Opened = struct {
     wal_order: std.ArrayListUnmanaged(usize),
     wal_tree: ?*wal_view.Node = null,
     wal_tree_initialized: bool = false,
+    // Only installed ANN generations participate. Source payloads have a
+    // separate WAL, even when both stores use the same resource manager.
+    serving_memory: ?*resource_manager_mod.ServingWalMemory = null,
+
     /// Installation-only hint, validated against the previous durable prefix.
     /// Ordinary clones/appends deliberately do not inherit it.
     wal_inventory_delta: ?Store.WalReuse = null,
@@ -2413,6 +2417,21 @@ pub const Opened = struct {
     reference_location_cache: ?*ReferenceLocationCache = null,
     /// Only immutable digest-keyed source stores may attach this hint index.
     source_directory: ?*@import("source_location_directory.zig").Directory = null,
+
+    fn replayBytes(self: *const Opened) u64 {
+        return self.wal_bytes.len + self.wal_order.capacity * @sizeOf(usize) +
+            self.wal.records.capacity * @sizeOf(vector_wal.Record);
+    }
+
+    pub fn attachServingMemory(self: *Opened, manager: *resource_manager_mod.ResourceManager) void {
+        if (self.serving_memory) |m| {
+            std.debug.assert(m == &manager.serving_wal);
+            return;
+        }
+        self.serving_memory = &manager.serving_wal;
+        const bytes = self.replayBytes();
+        if (bytes != 0) _ = manager.serving_wal.replay.fetchAdd(bytes, .monotonic);
+    }
 
     // A source read view can release its ownership while a snapshot still
     // pins the backing segment catalog. Track the two lifetimes separately.
@@ -2469,6 +2488,8 @@ pub const Opened = struct {
     /// Recovered source payloads and their lookup tree then have one owner
     /// shared by subsequent leases, checkpoint cuts, and the next append.
     pub fn shareRecoveredWal(self: *Opened) !void {
+        // Source payloads only. Installed serving replay buffers are immutable.
+        std.debug.assert(self.serving_memory == null);
         if (self.wal_tree_initialized) return;
         const alloc = self.store.alloc;
         self.wal_tree = try wal_view.adoptReplay(alloc, &self.wal_bytes, self.wal.records.items, self.wal_order.items);
@@ -2556,8 +2577,8 @@ pub const Opened = struct {
         var base = if (self.wal_tree) |tree| tree.retain() else null;
         defer if (base) |tree| tree.release();
         if (!self.wal_tree_initialized and self.wal_bytes.len != 0)
-            base = try wal_view.extend(alloc, null, self.wal_bytes);
-        const tree = try wal_view.extend(alloc, base, writer.bytes());
+            base = try wal_view.extendServing(alloc, null, self.wal_bytes, self.serving_memory);
+        const tree = try wal_view.extendServing(alloc, base, writer.bytes(), self.serving_memory);
         errdefer if (tree) |node| node.release();
         var store = try self.store.clone(alloc);
         errdefer store.deinit();
@@ -2775,6 +2796,10 @@ pub const Opened = struct {
 
     pub fn deinit(self: *Opened) void {
         const alloc = self.store.alloc;
+        if (self.serving_memory) |m| {
+            const bytes = self.replayBytes();
+            if (bytes != 0) _ = m.replay.fetchSub(bytes, .monotonic);
+        }
         self.store.deinit();
         if (self.shared_catalog) |catalog| catalog.release() else {
             for (self.blocks) |*block| block.deinit(alloc);
@@ -8055,6 +8080,9 @@ test "incremental vector WAL successor agrees with recovery and checkpoint" {
     const alloc = std.testing.allocator;
     var memory = lsm_backend.MemoryStorage.init(alloc);
     defer memory.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    defer std.testing.expectEqual(resource_manager_mod.ServingWalMemory.Snapshot{}, manager.serving_wal.snapshot()) catch unreachable;
     const root = "/incremental-vector-wal";
     var store = try Store.open(alloc, memory.storage(), root);
     defer store.deinit();
@@ -8064,15 +8092,35 @@ test "incremental vector WAL successor agrees with recovery and checkpoint" {
     const rows = [_]BatchRecord{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{ 1, 2 } }};
     var encoded = try store.encodeBatch(try store.nextBatchId(), &rows, 1);
     defer encoded.deinit();
+    empty.attachServingMemory(&manager);
     var first = try empty.prepareWalSuccessor(alloc, &encoded, true);
     defer first.deinit();
+    first.attachServingMemory(&manager);
+    const pinned_usage = manager.serving_wal.snapshot();
+    try std.testing.expectEqual(@sizeOf(wal_view.Node), pinned_usage.nodes);
+    try std.testing.expect(pinned_usage.chunks > encoded.bytes().len);
     try store.appendEncodedBatch(&encoded, &rows, .{});
+    {
+        var replay = try Store.openWithBlocks(alloc, memory.storage(), root);
+        defer replay.deinit();
+        replay.attachServingMemory(&manager);
+        replay.attachServingMemory(&manager);
+        try std.testing.expect(replay.replayBytes() > encoded.bytes().len);
+        try std.testing.expectEqual(replay.replayBytes(), manager.serving_wal.snapshot().replay);
+        try std.testing.expectEqual(pinned_usage.chunks, manager.serving_wal.snapshot().chunks);
+    }
+    try std.testing.expectEqual(pinned_usage, manager.serving_wal.snapshot());
     const updates = [_]BatchRecord{.{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 2, .vector = &.{ 3, 4 } }};
     var second_bytes = try store.encodeBatch(try store.nextBatchId(), &updates, 2);
     defer second_bytes.deinit();
     var second = try first.prepareWalSuccessor(alloc, &second_bytes, true);
     defer second.deinit();
     try store.appendEncodedBatch(&second_bytes, &updates, .{});
+    // The first reader still owns the original node. The successor stores
+    // one new node and one path copy but only one new transaction chunk.
+    try std.testing.expectEqual(3 * @sizeOf(wal_view.Node), manager.serving_wal.snapshot().nodes);
+    try std.testing.expectEqual(pinned_usage.chunks + second_bytes.bytes().len +
+        (pinned_usage.chunks - encoded.bytes().len), manager.serving_wal.snapshot().chunks);
     try std.testing.expectEqual(@as(usize, 0), second.wal_bytes.len);
     var scratch: [2]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, try (try first.get("a", 2, 1)).vector.decodeInto(&scratch));

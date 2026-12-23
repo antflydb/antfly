@@ -550,7 +550,44 @@ pub const SliceStats = struct {
     hard_action: PressureAction = .report,
 };
 
+/// Physical ownership of the serving exact-vector WAL. The raw recovery
+/// arrays, shared transaction allocations and AVL versions have different
+/// lifetimes. These gauges overlap any charges made by a parent allocator.
+/// They never reserve memory or participate in admission while publishing.
+pub const ServingWalMemory = struct {
+    const Bytes = @import("antfly_platform").atomic.Value(u64);
+    chunks: Bytes = .init(0),
+    nodes: Bytes = .init(0),
+    replay: Bytes = .init(0),
+    pool: Bytes = .init(0),
+    pooled_nodes: Bytes = .init(0),
+    pool_enabled: bool = false,
+
+    pub const Snapshot = struct {
+        chunks: u64 = 0,
+        nodes: u64 = 0,
+        replay: u64 = 0,
+        pool: u64 = 0,
+        pooled_nodes: u64 = 0,
+
+        pub fn retained(self: Snapshot) u64 {
+            return self.chunks +| self.replay +| self.pool +| self.nodes;
+        }
+    };
+
+    pub fn snapshot(self: *const ServingWalMemory) Snapshot {
+        return .{
+            .chunks = self.chunks.load(.monotonic),
+            .nodes = self.nodes.load(.monotonic),
+            .replay = self.replay.load(.monotonic),
+            .pool = self.pool.load(.monotonic),
+            .pooled_nodes = self.pooled_nodes.load(.monotonic),
+        };
+    }
+};
+
 pub const Stats = struct {
+    serving_wal: ServingWalMemory.Snapshot = .{},
     memory: MemoryStats,
     slices: [slice_count]SliceStats,
     read_trim_bytes: u64 = 0,
@@ -1460,6 +1497,7 @@ test "storage io reservations preserve replay and interactive progress under che
 }
 
 pub const ResourceManager = struct {
+    serving_wal: ServingWalMemory = .{},
     // Scheduling hint only. Includes finished builders until handoff or
     // cancellation. Never consulted for visibility or WAL coverage.
     dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1693,6 +1731,7 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .serving_wal = .{ .pool_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_SERVING_WAL_POOL") },
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
@@ -4287,6 +4326,7 @@ pub const ResourceManager = struct {
                 .pressure = pressureFor(self.memory.budget, self.memory.used_bytes),
             },
             .slices = stats,
+            .serving_wal = self.serving_wal.snapshot(),
             .read_trim_bytes = self.read_trim_bytes.load(.monotonic),
             .reclaim_requests = self.reclaim_requests.load(.monotonic),
             .reclaimed_bytes = self.reclaimed_bytes.load(.monotonic),

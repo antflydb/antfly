@@ -19,10 +19,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
+import time
+from itertools import pairwise
+from pathlib import Path
 
 PREFIX = "ANTFLY_BENCH_MEMORY_"
 CASES = {
@@ -32,6 +34,13 @@ CASES = {
     "both": {},
     "sync": {"SYNC": "1"},
     "collect": {"SYNC": "1", "COLLECT": "1"},
+    "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
+    "pool_cut": {
+        "SYNC": "1",
+        "COLLECT": "1",
+        "WAL_POOL": "1",
+        "ANN_CUT": str(2 * 1024**2),
+    },
     "ann_cut": {"SYNC": "1", "COLLECT": "1", "ANN_CUT": str(2 * 1024**2)},
     "buckets": {"BUCKETS": "1"},
     "buckets_collect": {"BUCKETS": "1", "SYNC": "1", "COLLECT": "1"},
@@ -61,6 +70,30 @@ def summarize(samples, cycles, purge):
     ):
         if closed[field] != baseline[field]:
             raise ValueError(f"{field} did not return to its baseline")
+    for sample in samples:
+        if "serving_wal_retained" in sample:
+            expected_bytes = sum(
+                sample[f"serving_wal_{part}"]
+                for part in ("nodes", "chunks", "replay", "pool")
+            )
+            if (
+                expected_bytes != sample["serving_wal_retained"]
+                or sample["serving_wal_pooled_nodes"] > sample["serving_wal_pool"]
+                or (sample["phase"] in ("db_closed", "closed") and expected_bytes)
+            ):
+                raise ValueError("inconsistent serving WAL ownership")
+        if sample.get("small_seen_bytes") is not None:
+            seen = sample["small_seen_bytes"]
+            resident = sample["small_resident_bytes"]
+            unmapped = sample["small_unmapped_bytes"]
+            unoccupied = sample.get("small_resident_without_live_bytes")
+            if unoccupied is not None and (
+                not 0 <= unoccupied <= resident
+                or (sample["phase"] == "closed" and unoccupied != resident)
+            ):
+                raise ValueError("invalid live allocation page coverage")
+            if min(seen, resident, unmapped) < 0 or resident + unmapped > seen:
+                raise ValueError("invalid small-allocation page coverage")
     idle = [s for s in samples if s["phase"] == "idle"]
     resumed = [s for s in samples if s["phase"] == "resumed"]
     # Report the raw series so step changes and plateaus remain visible.
@@ -83,9 +116,7 @@ def summarize(samples, cycles, purge):
     if any(cut is not None for cut in cuts):
         if any(cut is None for cut in cuts) or cuts != sorted(cuts):
             raise ValueError("incomplete or regressing serving checkpoint")
-        report["serving_checkpoint_advances"] = sum(
-            a < b for a, b in zip(cuts, cuts[1:])
-        )
+        report["serving_checkpoint_advances"] = sum(a < b for a, b in pairwise(cuts))
     if purge:
         after = [s for s in samples if s["phase"] == "purged"]
         if any(s["anon"] is None or s["malloc_used"] is None for s in after):
@@ -96,6 +127,18 @@ def summarize(samples, cycles, purge):
             x["anon"] - y["anon"] for x, y in zip(idle, after)
         )
     return report
+
+
+def check_order(samples, baseline):
+    indexed = [s.get("ordered_rows") for s in samples if s["phase"] == "indexed"]
+    resumed = [s.get("ordered_rows") for s in samples if s["phase"] == "resumed"]
+    if not indexed or any(not order or order[0] is None for order in indexed):
+        raise ValueError("missing ordered dense hits")
+    if indexed != resumed:
+        raise ValueError("dense order changed after reclamation")
+    if baseline is not None and indexed != baseline:
+        raise ValueError("dense order changed between cases")
+    return indexed
 
 
 def site_totals(lines, cycles):
@@ -110,7 +153,7 @@ def site_totals(lines, cycles):
         group = totals.setdefault(cycle, {})
         if address in group or min(site["bytes"], site["count"]) <= 0:
             raise ValueError("inconsistent live allocation site")
-        group[address] = dict(bytes=site["bytes"], count=site["count"])
+        group[address] = {"bytes": site["bytes"], "count": site["count"]}
     if set(totals) != expected:
         raise ValueError("missing allocation census")
     return totals
@@ -122,6 +165,11 @@ def main():
     parser.add_argument("--rows", type=int, default=1024)
     parser.add_argument("--cycles", type=int, default=8)
     parser.add_argument("--idle-ms", type=int, default=3000)
+    parser.add_argument(
+        "--check-order",
+        action="store_true",
+        help="require identical ordered hits before and after trim and across dense cases",
+    )
     parser.add_argument(
         "--sites",
         action="store_true",
@@ -135,6 +183,7 @@ def main():
     )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
+    order = None
     for name in args.cases:
         config = dict(
             CASES[name],
@@ -146,13 +195,16 @@ def main():
             config["SITES"] = "1"
         env = {**base, **{PREFIX + k: v for k, v in config.items()}}
         print(f"measuring {name}", file=sys.stderr, flush=True)
+        started = time.monotonic_ns()
         result = subprocess.run(
             [str(args.binary.resolve()), "--require-no-skips"],
             env=env,
+            check=False,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        elapsed_ms = (time.monotonic_ns() - started) / 1e6
         if result.returncode:
             sys.stderr.write(result.stdout[-4000:])
             result.check_returncode()
@@ -162,7 +214,12 @@ def main():
             if "memory_cycle {" in line
         ]
         summary = summarize(samples, args.cycles, name == "purge")
-        if name == "ann_cut" and not summary.get("serving_checkpoint_advances"):
+        if args.check_order:
+            order = check_order(samples, order)
+        summary["elapsed_ms"] = elapsed_ms
+        if "WAL_POOL" in config and not any(summary["idle"]["serving_wal_pool"]):
+            raise ValueError("no large WAL batch exercised the pool")
+        if "ANN_CUT" in config and not summary.get("serving_checkpoint_advances"):
             raise ValueError(
                 "no observed serving checkpoint, increase --cycles or --rows"
             )
@@ -170,7 +227,7 @@ def main():
             summary["sites"] = site_totals(result.stdout.splitlines(), args.cycles)
         print(
             json.dumps(
-                dict(case=name, config=config, summary=summary, samples=samples)
+                {"case": name, "config": config, "summary": summary, "samples": samples}
             ),
             flush=True,
         )

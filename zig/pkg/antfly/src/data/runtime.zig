@@ -4252,6 +4252,12 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_read_helpers_denied", "counter", "Bounded vector read helpers denied", snapshot.dense_read_tasks.denied);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_batches_total", "counter", "Rerank payload batches ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_batches);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_requests_total", "counter", "Rerank payload requests ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_requests);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_nodes_bytes", "gauge", "Bytes in individually allocated serving WAL tree nodes", snapshot.serving_wal.nodes);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_chunks_bytes", "gauge", "Bytes in shared serving WAL transaction buffers and headers", snapshot.serving_wal.chunks);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_pool_bytes", "gauge", "Bytes reserved by serving WAL node pools including unused slots", snapshot.serving_wal.pool);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_pooled_nodes_bytes", "gauge", "Live node bytes within serving WAL pools already included in pool bytes", snapshot.serving_wal.pooled_nodes);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_replay_bytes", "gauge", "Bytes in serving WAL recovery arrays and buffers", snapshot.serving_wal.replay);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_retained_bytes", "gauge", "Serving WAL allocation bytes including pool slack, excluding source payloads, may overlap resource charges", snapshot.serving_wal.retained());
     try health_metrics.appendPromMetric(writer, "antfly_resource_post_ingest_read_trim_bytes", "counter", "Bytes released from cold LSM blocks during post-ingest search traffic", snapshot.read_trim_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_used_bytes", "gauge", "Aggregate physical host memory currently charged to ResourceManager", snapshot.memory.used_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_peak_bytes", "gauge", "Upper bound on aggregate charged memory, summing independently recorded ledger peaks", snapshot.memory.peak_bytes);
@@ -9296,6 +9302,11 @@ pub const DataServer = struct {
     /// bound, since independently recorded peaks need not occur together.
     fn mergeStorageOwnerResourceStats(stats: *resource_manager_mod.Stats, metrics: *const kernel_owner_client.ContextMetricsResult) void {
         stats.read_trim_bytes +|= metrics.read_trim_bytes;
+        stats.serving_wal.nodes +|= metrics.serving_wal_nodes;
+        stats.serving_wal.pooled_nodes +|= metrics.serving_wal_pooled_nodes;
+        stats.serving_wal.chunks +|= metrics.serving_wal_chunks;
+        stats.serving_wal.replay +|= metrics.serving_wal_replay;
+        stats.serving_wal.pool +|= metrics.serving_wal_pool;
         mergeStorageOwnerBudgetStats(&stats.memory, metrics.resource_memory);
         const count = @min(@min(stats.slices.len, metrics.resource_slices.len), @as(usize, metrics.resource_slice_count));
         for (stats.slices[0..count], metrics.resource_slices[0..count]) |*slice, kernel| mergeStorageOwnerBudgetStats(slice, kernel);
@@ -55717,8 +55728,14 @@ fn consumerTests() type {
             defer manager.deinit(std.testing.allocator);
             var snapshot = manager.snapshot();
             snapshot.read_trim_bytes = 11;
+            snapshot.serving_wal.chunks = 19;
             const owner: kernel_owner_client.ContextMetricsResult = .{
                 .read_trim_bytes = 37,
+                .serving_wal_chunks = 81,
+                .serving_wal_nodes = 80,
+                .serving_wal_replay = 120,
+                .serving_wal_pool = 200,
+                .serving_wal_pooled_nodes = 90,
                 .lsm_cache_used_bytes = 400,
                 .lsm_cache_peak_used_bytes = 620,
                 .lsm_cache_data_block_used_bytes = 300,
@@ -55730,6 +55747,8 @@ fn consumerTests() type {
             };
             DataServer.mergeStorageOwnerResourceStats(&snapshot, &owner);
             try std.testing.expectEqual(48, snapshot.read_trim_bytes);
+            try std.testing.expectEqual(500, snapshot.serving_wal.retained());
+            try std.testing.expectEqual(90, snapshot.serving_wal.pooled_nodes);
             const stats = storageOwnerLsmCacheStats(&owner);
             try std.testing.expectEqual(620, stats.peak_used_bytes);
             try std.testing.expectEqual(300, stats.data_block_used_bytes);

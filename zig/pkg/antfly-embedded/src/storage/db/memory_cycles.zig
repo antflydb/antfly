@@ -31,16 +31,98 @@ const Atomic = std.atomic.Value(usize);
 // Resizing and moving an allocation preserve its original requesting site.
 const Census = struct {
     const Block = struct { site: usize, len: usize };
+    const PageMask = struct { seen: u64 = 0, live: u64 = 0 };
     const Totals = struct { bytes: usize = 0, count: usize = 0 };
     const allocator = std.heap.page_allocator;
     mutex: std.atomic.Mutex = .unlocked,
     items: std.AutoHashMapUnmanaged(usize, Block) = .empty,
+
+    // Diagnostic only. Remember pages intersecting requests up to 32 KiB.
+    // After teardown these addresses are only hints about historical use.
+    // Never dereference an old pointer or assume the page is still ours.
+    history: std.AutoHashMapUnmanaged(usize, PageMask) = .empty,
+    const window = 64 * 1024;
+
+    fn observe(self: *Census, address: usize, len: usize) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (len == 0 or len > 32 * 1024) return;
+        const page = std.heap.pageSize();
+        if (page > window or window / page > 64) return;
+        self.mark(address, len, page, false);
+    }
+
+    // Record all current live spans, including large allocations that may
+    // have reused pages touched by a previously freed small allocation.
+    fn mark(self: *Census, address: usize, len: usize, page: usize, comptime current: bool) void {
+        const last = address + len;
+        var cur = address;
+        while (cur < last) {
+            const start = std.mem.alignBackward(usize, cur, window);
+            const end = @min(start + window, last);
+            const mask: ?*PageMask = if (current) self.history.getPtr(start) else blk: {
+                const slot = self.history.getOrPut(allocator, start) catch @panic("cannot track small pages");
+                if (!slot.found_existing) slot.value_ptr.* = .{};
+                break :blk slot.value_ptr;
+            };
+            if (mask) |m| {
+                const target = if (current) &m.live else &m.seen;
+                for ((cur - start) / page..((end - 1 - start) / page + 1)) |i| {
+                    target.* |= @as(u64, 1) << @as(u6, @intCast(i));
+                }
+            }
+            cur = end;
+        }
+    }
+
+    fn residency(self: *Census, sample: *Sample) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const page = std.heap.pageSize();
+        if (page > window or window / page > 64) return;
+        self.lock();
+        defer self.mutex.unlock();
+        var masks = self.history.valueIterator();
+        while (masks.next()) |mask| mask.live = 0;
+        var blocks = self.items.iterator();
+        while (blocks.next()) |block| self.mark(block.key_ptr.*, block.value_ptr.len, page, true);
+        var without_live: usize = 0;
+        var seen: usize = 0;
+        var resident: usize = 0;
+        var unmapped: usize = 0;
+        var it = self.history.iterator();
+        while (it.next()) |entry| {
+            var bits: [64]u8 = undefined;
+            const base = entry.key_ptr.*;
+            const whole = std.os.linux.mincore(@ptrFromInt(base), window, &bits) == 0;
+            for (0..window / page) |i| {
+                const bit = @as(u64, 1) << @as(u6, @intCast(i));
+                if ((entry.value_ptr.seen & bit) == 0) continue;
+                seen += page;
+                if (!whole) {
+                    const result = std.os.linux.mincore(@ptrFromInt(base + i * page), page, @ptrCast(&bits[i]));
+                    if (result != 0) {
+                        if (std.os.linux.errno(result) != .NOMEM) return;
+                        unmapped += page;
+                        continue;
+                    }
+                }
+                if (bits[i] & 1 != 0) {
+                    resident += page;
+                    if ((entry.value_ptr.live & bit) == 0) without_live += page;
+                }
+            }
+        }
+        sample.small_resident_without_live_bytes = without_live;
+        sample.small_seen_bytes = seen;
+        sample.small_resident_bytes = resident;
+        sample.small_unmapped_bytes = unmapped;
+    }
 
     fn lock(self: *Census) void {
         while (!self.mutex.tryLock()) platform.time.yieldNow();
     }
 
     fn record(self: *Census, ptr: [*]u8, len: usize, site: usize) void {
+        self.observe(@intFromPtr(ptr), len);
         self.items.putNoClobber(allocator, @intFromPtr(ptr), .{ .site = site, .len = len }) catch
             @panic("out of memory recording benchmark allocations");
     }
@@ -114,7 +196,10 @@ const Counter = struct {
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
         if (!self.backing.rawResize(memory, alignment, len, ra)) return false;
-        if (self.census) |ledger| ledger.items.getPtr(@intFromPtr(memory.ptr)).?.len = len;
+        if (self.census) |ledger| {
+            ledger.observe(@intFromPtr(memory.ptr), len);
+            ledger.items.getPtr(@intFromPtr(memory.ptr)).?.len = len;
+        }
         self.change(old, len);
         return true;
     }
@@ -190,6 +275,16 @@ const Sample = struct {
     anon: ?u64 = null,
     footprint: ?u64 = null,
     backing_bytes: ?usize = null,
+    small_seen_bytes: ?usize = null,
+    small_resident_without_live_bytes: ?usize = null,
+    small_resident_bytes: ?usize = null,
+    small_unmapped_bytes: ?usize = null,
+    serving_wal_chunks: u64 = 0,
+    serving_wal_nodes: u64 = 0,
+    serving_wal_replay: u64 = 0,
+    serving_wal_pool: u64 = 0,
+    serving_wal_pooled_nodes: u64 = 0,
+    serving_wal_retained: u64 = 0,
     malloc_used: ?u64 = null,
     malloc_reserved: ?u64 = null,
     views: usize = 0,
@@ -218,6 +313,7 @@ const Sample = struct {
     trim_pending: bool = false,
     search_us: ?u64 = null,
     self_rank: ?usize = null,
+    ordered_rows: ?[10]?usize = null,
 
     fn emit(self: *Sample, c: *Counter) !void {
         if (c.pages) |pages| self.backing_bytes = pages.live.load(.monotonic);
@@ -242,12 +338,19 @@ const Sample = struct {
             self.malloc_used = info.uordblks + info.hblkhd;
             self.malloc_reserved = info.arena + info.hblkhd;
         }
-        var buf: [2048]u8 = undefined;
+        if (c.census) |ledger| {
+            if (std.mem.eql(u8, self.phase, "closed") or std.mem.eql(u8, self.phase, "idle")) ledger.residency(self);
+        }
+        var buf: [3072]u8 = undefined;
         std.debug.print("memory_cycle {s}\n", .{try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(self.*, .{})})});
     }
 };
 
-const Search = struct { us: u64, rank: usize = 0 };
+const Search = struct {
+    us: u64,
+    rank: usize = 0,
+    rows: [10]?usize = @splat(null),
+};
 
 const Fixture = struct {
     counter: *Counter,
@@ -262,6 +365,12 @@ const Fixture = struct {
         const source = db.sourceVectorStats() catch null;
         const stats = self.manager.snapshot();
         var point: Sample = .{
+            .serving_wal_chunks = stats.serving_wal.chunks,
+            .serving_wal_nodes = stats.serving_wal.nodes,
+            .serving_wal_replay = stats.serving_wal.replay,
+            .serving_wal_pool = stats.serving_wal.pool,
+            .serving_wal_pooled_nodes = stats.serving_wal.pooled_nodes,
+            .serving_wal_retained = stats.serving_wal.retained(),
             .cycle = cycle,
             .phase = phase,
             .charged = stats.memory.used_bytes,
@@ -281,6 +390,7 @@ const Fixture = struct {
             .trim_pending = self.manager.nextTrimDelayNs() != null,
             .search_us = if (search) |s| s.us else null,
             .self_rank = if (search) |s| s.rank else null,
+            .ordered_rows = if (search) |s| s.rows else null,
         };
         // Measure the serving generation separately from source payloads.
         // Never walk the tree on a timed search or while holding admission.
@@ -327,7 +437,7 @@ const Fixture = struct {
     fn verify(self: Fixture, db: anytype, cycle: usize) !?Search {
         const a = self.counter.allocator();
         try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
-        const Expected = struct { revision: usize };
+        const Expected = struct { revision: usize, page: []const u8 };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         var doc = (try db.getDocument(a, "row-0", .{})) orelse return error.MissingUpdatedDocument;
         defer doc.deinit(a);
@@ -347,13 +457,19 @@ const Fixture = struct {
         });
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
-        try std.testing.expect(result.hits.len != 0);
+        try std.testing.expect(result.hits.len != 0 and result.hits.len <= 10);
         var search: Search = .{ .us = us };
         for (result.hits, 1..) |hit, rank| {
             if (std.mem.eql(u8, hit.id, "row-0")) search.rank = rank;
             const projected = try std.json.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
             defer projected.deinit();
             try std.testing.expectEqual(cycle, projected.value.revision);
+            try std.testing.expectEqualStrings(hit.id, projected.value.page);
+            try std.testing.expect(std.mem.startsWith(u8, hit.id, "row-"));
+            const id = try std.fmt.parseInt(usize, hit.id[4..], 10);
+            try std.testing.expect(id < self.rows);
+            for (search.rows[0 .. rank - 1]) |previous| try std.testing.expect(previous.? != id);
+            search.rows[rank - 1] = id;
         }
         // Record an ANN miss without confusing it with a stale vector.
         // Independently require the current vector at cosine one with an
@@ -394,6 +510,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     };
     var census: Census = .{};
     defer census.items.deinit(Census.allocator);
+    defer census.history.deinit(Census.allocator);
     var counter: Counter = .{
         .census = if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SITES")) &census else null,
         .backing = if (buckets) heap.allocator() else platform.allocator.processAllocator(std.heap.page_allocator),
@@ -407,6 +524,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try initial.emit(&counter);
     {
         var manager = Manager.init(.{});
+        manager.serving_wal.pool_enabled = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL");
         defer manager.deinit(a);
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
@@ -473,6 +591,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         }
         db.close();
         open = false;
+        const remaining = manager.serving_wal.snapshot();
+        try std.testing.expectEqual(0, remaining.retained());
+        try std.testing.expectEqual(0, remaining.pooled_nodes);
         var released: Sample = .{
             .phase = "db_closed",
             .cycle = cycles,

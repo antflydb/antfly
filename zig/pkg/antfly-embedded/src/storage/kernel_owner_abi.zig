@@ -89,7 +89,7 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
 // Version 149 carries cache occupancy and post-ingest trim counters.
-pub const abi_version: u32 = 149;
+pub const abi_version: u32 = 150;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -366,6 +366,11 @@ pub const ContextMetricsResult = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
     read_trim_bytes: u64 = 0,
+    serving_wal_nodes: u64 = 0,
+    serving_wal_pooled_nodes: u64 = 0,
+    serving_wal_chunks: u64 = 0,
+    serving_wal_replay: u64 = 0,
+    serving_wal_pool: u64 = 0,
     lsm_cache_peak_used_bytes: u64 = 0,
     lsm_cache_data_block_used_bytes: u64 = 0,
     lsm_cache_data_block_peak_used_bytes: u64 = 0,

@@ -422,3 +422,116 @@ These results identify retained state below a checkpoint threshold.
 They do not establish an unbounded leak or size the effect on OfficeQA.
 The extra checkpoints change I/O and cache pressure. Measure those costs
 and search latency before considering a production threshold change.
+
+#### Serving WAL ownership and allocator retention
+
+The `antfly_dense_serving_wal_*` gauges count requested allocation bytes across
+installed and still-pinned serving views. A successor being built from a
+tracked parent can also contribute. The payload source has its own WAL.
+These observations may overlap resource-manager charges. Do not add them to
+the charged-byte total or interpret the logical WAL length as extra memory.
+
+| Gauge suffix | What it counts |
+| --- | --- |
+| `replay_bytes` | Recovery buffer and allocated record and ordering arrays |
+| `chunks_bytes` | Immutable transaction bytes and chunk headers, once per shared allocation |
+| `nodes_bytes` | Individually allocated version tree nodes, including path copies |
+| `pool_bytes` | Node pool headers and pages including unused slots |
+| `pooled_nodes_bytes` | Live slots already included in pool bytes |
+| `retained_bytes` | Sum of replay, chunks, individual nodes and pool bytes |
+
+The counters follow ownership through reader retirement. A scrape during a
+mutation can observe different instants across counters. At idle the fixture
+can compare individual and pooled node bytes against a separate traversal of
+the current tree. Old pinned readers can keep additional nodes alive.
+
+`ANTFLY_EXPERIMENT_SERVING_WAL_POOL=1` lets a sufficiently large serving
+transaction allocate nodes in pages of approximately 64 KiB. Later appends
+reuse slots after the final reference to each node is gone. Checkpoint cuts
+that drop only a prefix can copy the remaining nodes to a fresh pool and
+share the immutable transaction bytes. Releasing the final pin frees the old
+pages. Small chains use ordinary allocations. Page allocation failure falls
+back to individual nodes, and a failed checkpoint copy can use the normal
+subtree-sharing path. The experiment leaves WAL bytes, the 64 MiB checkpoint
+threshold and the acknowledgement contract unchanged.
+
+The following runs use a fresh process for each case. Use the benchmark's
+`pool` case to select the pool in that process. Timings include process
+startup and teardown in `elapsed_ms`. Keep the census separate from the
+timed runs because it serializes allocation bookkeeping.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 24 --idle-ms 0 --cases pool collect collect pool
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 24 --idle-ms 0 --sites --cases collect pool buckets_collect
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --check-order --cases pool_cut ann_cut
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --check-order --cases collect pool
+```
+
+On Linux, `--sites` records the union of virtual pages touched by tracked
+requests of at most 32 KiB. At idle and after close, `mincore` counts resident
+pages without reading their contents. `small_resident_without_live_bytes`
+excludes every page intersecting a current tracked allocation of any size.
+After close, all tracked allocations and reader counts must return to their
+baselines. An address may have been reused by other code or allocator
+metadata. This measure indicates potential retention and cannot establish
+exclusive ownership or how much memory the OS would reclaim.
+
+##### Synthetic retention measurements
+
+On Stinkbug, an ARM64 Linux container used four CPUs, 3 GiB RAM and no
+swap. A static Zig Debug build targeted `aarch64-linux-musl`. Each cycle
+replaced the same 1,024 documents and their 128-dimensional vectors, synced
+and collected source payloads, then checked the new projections and vectors.
+All cases used zero idle delay. Time includes the full 24-cycle process.
+For the reverse order use `--cases collect pool pool collect`.
+
+The first prototype reserved a separate pool per transaction. Surviving
+nodes across 23,552 version records kept 17.96 MiB allocated for 3.23 MiB of
+nodes. The revised pool reused slots across appends and reserved 4.12 MiB.
+The table compares the revised pool against individual allocations. Each
+entry is the median of four runs per case. The latency statistic is the
+median of four within-run p95s, each based on just 24 resumed searches.
+
+| Allocation | Serving WAL MiB | Live MiB | Idle anonymous MiB | After close MiB | Elapsed s | Resumed p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Individual | 6.02 | 15.90 | 101.63 | 87.44 | 41.37 | 1.834 |
+| Pooled | 6.90 | 16.83 | 84.40 | 66.22 | 41.56 | 1.841 |
+
+Individual runs ended at 91.42–109.26 MiB anonymous and pooled runs at
+73.23–101.67 MiB. The ranges overlap. Pooling spent 0.88 MiB more in
+requested WAL allocations while median anonymous memory declined about
+17%. All 192 idle samples agreed with the independent tree walk. All eight
+runs returned the same self-match ranks before and after collection. Each had one top-ten miss with the current vector
+verified through the ID-constrained check. These runs preceded the
+full-order check below. No serving checkpoint was observed in this short
+comparison. Keep pooling opt-in pending larger tests under pressure.
+
+##### Checkpoint and ordered search checks
+
+For each of four fresh 72-cycle runs, the fixture issued a dense search
+after indexing and another after reclamation on every cycle. It checked
+the projected page against each hit ID and the revision against the
+current update. All 576 top tens matched in document order for their
+respective cycles, including across the two checkpoint thresholds. The
+same five queries missed the self-match in all runs, with the current
+vector verified separately by ID. The counters matched the independent
+node traversal in all 288 idle samples. No tracked allocation, catalog
+or reader survived teardown.
+
+| Serving threshold | Allocation | Observed advances | Final nodes | Final live node MiB | Final pool MiB | Final chunks MiB | Final serving WAL MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 MiB | Individual | 0 | 72,704 | 9.98 | 0 | 8.61 | 18.59 |
+| 64 MiB | Pooled | 0 | 72,704 | 9.98 | 11.16 | 8.61 | 19.77 |
+| 2 MiB | Individual | 4 | 3,072 | 0.42 | 0 | 0.36 | 0.79 |
+| 2 MiB | Pooled | 4 | 3,072 | 0.42 | 0.75 | 0.36 | 1.11 |
+
+The test-only 2 MiB threshold reached 16,384 live nodes at peak.
+The pool peaked at 2.99 MiB there and ended at 0.75 MiB. With the
+normal threshold, pooled anonymous memory ended higher in this pair
+(169.52 vs 156.92 MiB). The shorter-run reduction did not repeat
+consistently. These four correctness runs shared the host with an
+allocator diagnostic. Exclude them from latency comparisons.
