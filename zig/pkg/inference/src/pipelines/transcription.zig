@@ -1154,7 +1154,6 @@ test "exhausted transcription fails before touching model resources" {
 
 fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expected: ?PipelinedTermination, remaining: ?usize) !void {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    if (!platform.env.getenvBool("ANTFLY_WHISPER_ENABLE_PIPELINED_DECODE")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     const fixture = @import("../ops/media_residency_test.zig");
@@ -1183,6 +1182,9 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
         }
         fn activeFrame(raw: *anyopaque) bool {
             return get(raw).active;
+        }
+        fn submittedFrame(raw: *anyopaque) bool {
+            return get(raw).submitted;
         }
         fn submit(raw: *anyopaque) !void {
             const self = get(raw);
@@ -1245,7 +1247,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     a.free(warm);
     var table = base.vtable.*;
     table.backendKind = Probe.kind;
-    table.regions.commands = .{ .setPipelinedFrames = Probe.pipeline, .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .submitAndWaitFrame = Probe.finish, .cancelFrame = Probe.cancel };
+    table.regions.commands = .{ .setPipelinedFrames = Probe.pipeline, .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .hasSubmittedFrame = Probe.submittedFrame, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .submitAndWaitFrame = Probe.finish, .cancelFrame = Probe.cancel };
     table.regions.decoder.beginPlannedComputeScope = Probe.scope;
     table.regions.decoder.setActiveFrameRegime = Probe.regime;
     table.regions.token_selection.writeGrammar = Probe.grammar;
@@ -1265,18 +1267,22 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     defer suppressed.deinit(a);
     var logprob: f64 = 0;
     var timing = Timing{};
-    if (fail_on_encode == 0) {
-        try std.testing.expectError(error.InferenceOutputTokensExceeded, task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing));
-        try std.testing.expect(!probe.active and !probe.submitted);
-        return;
-    }
     if (expected) |reason| {
         const actual = try task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing);
         try std.testing.expectEqual(reason, actual);
         try std.testing.expect(!probe.active and !probe.submitted);
+        try std.testing.expectEqual(probe.submits, probe.waits);
         if (reason == .eos) {
             try std.testing.expectEqual(@as(usize, 0), generated.items.len);
             try std.testing.expectEqual(@as(usize, 2), length);
+        } else if (reason == .output_budget) {
+            // The budget bounds the step and its lookahead: the prefix that
+            // fit is kept and reported as the synchronous loop reports it,
+            // and no step is encoded past the budget.
+            try std.testing.expectEqual(@as(usize, remaining.?), generated.items.len);
+            try std.testing.expectEqual(2 + remaining.?, length);
+            try std.testing.expectEqual(remaining.?, probe.encodes);
+            try std.testing.expectEqual(@as(?usize, 0), task.output_token_budget.remaining);
         } else {
             try std.testing.expectEqual(@as(usize, 2), generated.items.len);
             try std.testing.expectEqual(@as(usize, 4), length);
@@ -1288,8 +1294,10 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     try std.testing.expect(!probe.active and !probe.submitted);
     try std.testing.expectEqual(@as(usize, 0), generated.items.len);
     try std.testing.expectEqual(@as(usize, 2), length);
+    // Every frame that was submitted is waited for before the error leaves;
+    // a failure at the first encode has submitted none.
     try std.testing.expectEqual(fail_on_encode - 1, probe.submits);
-    try std.testing.expectEqual(@as(usize, 1), probe.waits);
+    try std.testing.expectEqual(probe.submits, probe.waits);
 }
 
 test "transcription initial pipeline error cannot decline after actual decoder projection" {
@@ -1327,7 +1335,7 @@ test "transcription actual pipelined EOT and context limit have distinct termina
 
 test "transcription actual last output budget slot can be EOS while a partial prefix reports exhaustion" {
     try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, 1);
-    try checkTranscriptionPendingFault(0, 1, .output_budget, 1);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .output_budget, 1);
 }
 
 const utf8_test_tokenizer =
