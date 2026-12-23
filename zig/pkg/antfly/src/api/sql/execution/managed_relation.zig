@@ -72,11 +72,13 @@ const ScalarInputs = struct {
     // Resolve a name in its length bucket on each eligibility and grant
     // walk. Keep the allowlist closed when the SQL engine grows new calls.
     const row_functions = std.StaticStringMap(local.sql_scalar.Function).initComptime(.{
+        .{ "$array", .@"$array" },
         .{ "$array_pattern_quantified", .@"$array_pattern_quantified" },
         .{ "$array_quantified", .@"$array_quantified" },
         .{ "$array_subscript", .@"$array_subscript" },
         .{ "$like_escape", .@"$like_escape" },
         .{ "abs", .abs },
+        .{ "armor", .armor },
         .{ "array_append", .array_append },
         .{ "array_cat", .array_cat },
         .{ "array_length", .array_length },
@@ -102,6 +104,7 @@ const ScalarInputs = struct {
         .{ "concat_ws", .concat_ws },
         .{ "convert_from", .convert_from },
         .{ "convert_to", .convert_to },
+        .{ "dearmor", .dearmor },
         .{ "difference", .difference },
         .{ "digest", .digest },
         .{ "floor", .floor },
@@ -127,6 +130,7 @@ const ScalarInputs = struct {
         .{ "nullif", .nullif },
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
+        .{ "pgp_key_id", .pgp_key_id },
         .{ "power", .power },
         .{ "regexp_count", .regexp_count },
         .{ "regexp_instr", .regexp_instr },
@@ -1908,4 +1912,34 @@ test "managed JSONB binds object keys, unselected values and dynamic paths" {
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
     const missing: Scalar = .{ .call = .{ .name = "jsonb_extract_path", .args = &.{&object} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &missing));
+}
+
+test "managed pgcrypto armor binds optional header arrays and skips unrelated columns" {
+    const Scalar = local.sql_ast.Scalar;
+    const data: Scalar = .{ .column = "payload" };
+    const name: Scalar = .{ .column = "header" };
+    const value: Scalar = .{ .column = "value" };
+    const keys: Scalar = .{ .call = .{ .name = "$array", .args = &.{&name} } };
+    const values: Scalar = .{ .call = .{ .name = "$array", .args = &.{&value} } };
+    const encoded: Scalar = .{ .call = .{ .name = "armor", .args = &.{ &data, &keys, &values } } };
+    const decoded: Scalar = .{ .call = .{ .name = "dearmor", .args = &.{&encoded} } };
+    const recipient: Scalar = .{ .call = .{ .name = "pgp_key_id", .args = &.{&decoded} } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "payload", "header", "value", "other" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &recipient);
+    try std.testing.expect(selected.count() == 3 and !selected.isSet(3));
+    selected = .empty;
+    const simple: Scalar = .{ .call = .{ .name = "armor", .args = &.{&data} } };
+    try ScalarInputs.visitProjection(inputs, &simple);
+    try std.testing.expect(selected.count() == 1 and selected.isSet(0));
+    const invalid: Scalar = .{ .call = .{ .name = "armor", .args = &.{ &data, &keys } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
+    const aggregate: Scalar = .{ .call = .{ .name = "count", .star = true, .args = &.{} } };
+    const nested: Scalar = .{ .call = .{ .name = "$array", .args = &.{&aggregate} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
 }

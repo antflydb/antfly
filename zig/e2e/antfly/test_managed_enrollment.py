@@ -7150,6 +7150,30 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def payload_only():
+            # Joining on public IDs must not require the unused label secret.
+            return reads.execute(
+                "SELECT dearmor(armor(r.notes)) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_armor():
+            # Dearmor discards the header. Computing it must still require
+            # the label grant, including on a prepared plan after failover.
+            return reads.execute(
+                "SELECT dearmor(armor(r.notes, ARRAY['Comment'], "
+                "ARRAY[CASE WHEN l.notes = %s THEN 'matched' ELSE 'other' END])), "
+                "pgp_key_id(CASE WHEN r.notes = %s THEN %s END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker, rows[0][2], bytes.fromhex("8409030123456789abcdef")),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_text():
             # Only the first label is UTF-8. Both private columns contribute
             # to the result even though only one supplies bytes to convert.
@@ -7768,6 +7792,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     hmac.digest(rows[0][2], rows[-1][2], "sha256"),
                 ),
             ]
+            assert protected_armor() == [
+                (rows[0][2], "0123456789ABCDEF"),
+                (rows[1][2], None),
+                (rows[-1][2], None),
+            ]
             assert protected_text() == [
                 (True, label_marker.upper()),
                 (None, None),
@@ -8012,6 +8041,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_armor,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8140,6 +8170,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_armor,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8197,6 +8228,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
         assert joined_private() == expected_private
+        assert payload_only() == [(data,) for _, _, data in rows]
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -8939,8 +8971,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_comparisons()
         for query in (
+            payload_only,
             conditional_projection,
             derived_bytes,
+            protected_armor,
             protected_text,
             protected_escape,
             protected_text_part,

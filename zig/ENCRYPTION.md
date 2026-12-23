@@ -8775,6 +8775,24 @@ respectively. Managed reads also accept `digest(data, algorithm)` and
 `hmac(data, key, algorithm)` and return binary results. The key argument
 is an SQL value supplied by the caller or read from a column. These
 functions have no access to storage keys. SQL NULL stays NULL.
+
+Managed reads can also use `armor`, `dearmor` and `pgp_key_id` on
+authorized values. ASCII armor encodes bytes for transport and provides
+no confidentiality. The planner checks every element of an `ARRAY[...]`
+expression, including optional header names and values. For example,
+`dearmor(armor(payload, ARRAY['Comment'], ARRAY[label]))` requires
+access to both protected inputs even though decoding discards the label.
+Omitting the headers removes that dependency.
+
+Stripped Debug CLI `36595ef6c936` passed the [managed range test](e2e/antfly/test_managed_enrollment.py)
+on encrypted APFS. A prepared left join round-tripped binary values,
+including zero bytes, and selected a recipient ID with a protected
+condition. Revoking access to the header input blocked that query
+while the payload-only join still succeeded. The test repeated the
+authorized results after leader replacement and checked revocation
+of the payload grant. The [Pgwire comparison](e2e/antfly/test_pgcrypto.py)
+also passed against PostgreSQL 18.7.
+
 Each protected operand requires its decrypt grant, including operands in a conditional branch that the executor
 might skip. A changed receipt
 aborts the read before row delivery. The stripped pgwire fixture on encrypted APFS verified
