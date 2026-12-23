@@ -3462,6 +3462,21 @@ test "opaque storage context reports the configured process budget" {
     const large_metrics = try large.metrics();
     try std.testing.expect(small_metrics.resource_memory.hard_limit_bytes > 0);
     try std.testing.expect(large_metrics.resource_memory.hard_limit_bytes > small_metrics.resource_memory.hard_limit_bytes);
+    const env = @import("antfly_platform").env;
+    for ([_]*const abi.ContextMetricsResult{ &small_metrics, &large_metrics }) |metrics| {
+        const limit: u64 = if (env.getenvU64("ANTFLY_DENSE_ORDINAL_MAP_MIB")) |mib|
+            @as(u64, @min(mib, 4096)) << 20
+        else
+            @min(metrics.resource_memory.hard_limit_bytes / 32, 128 << 20);
+        try std.testing.expectEqual(limit, metrics.ordinal_limit);
+        try std.testing.expectEqual(0, metrics.ordinal_forward);
+        try std.testing.expectEqual(0, metrics.ordinal_reverse);
+        try std.testing.expectEqual(0, metrics.ordinal_bypasses);
+        const enabled = @import("builtin").os.tag == .linux and env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS");
+        try std.testing.expectEqual(@as(u64, @intFromBool(enabled)), metrics.probe_enabled);
+        try std.testing.expect(metrics.probe_idle_resident <= metrics.probe_sampled);
+        if (!enabled) try std.testing.expectEqual(0, metrics.probe_live);
+    }
     try std.testing.expect(small_metrics.resource_slice_count > 0);
     try std.testing.expect(small_metrics.resource_slice_count <= small_metrics.resource_slices.len);
 }

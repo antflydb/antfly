@@ -138,7 +138,10 @@ pub const scraping = antfly.scraping;
 pub const raft_catalog = antfly.raft_catalog;
 pub const kernel_runtime_services = antfly.kernel_runtime_services;
 
+const AllocationProbe = @import("antfly_local_sources").storage_resource_manager.LinkedAllocationProbe;
+
 pub const StorageOwnerContext = struct {
+    allocation_probe: ?*AllocationProbe = null,
     native_queries: ?*@import("../api/native_query_repository.zig").Repository = null,
     allocator_bridge: ?kernel_runtime_services.memory.Allocator = null,
     io_receiver: ?kernel_runtime_services.executor.Receiver = null,
@@ -269,9 +272,13 @@ pub const StorageOwnerContext = struct {
         // The standard allocator adapter points into this context. Copy its
         // table before poisoning/freeing the object that contains the adapter.
         const bridge = self.allocator_bridge;
-        const alloc = if (bridge) |*value| value.asStd() else self.alloc;
+        // The context itself predates the optional allocator wrapper.
+        const backing = if (self.allocation_probe) |probe| probe.backing else self.alloc;
+        const alloc = if (bridge) |*value| value.asStd() else backing;
+
         std.debug.assert(self.lifetime_owners.count() == 0 and self.lifetime_opening == 0);
-        self.lifetime_owners.deinit(alloc);
+        self.lifetime_owners.deinit(self.alloc);
+        if (self.allocation_probe) |probe| std.heap.page_allocator.destroy(probe);
         self.* = undefined;
         alloc.destroy(self);
         return true;
@@ -1055,7 +1062,14 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         .resources = undefined,
         .backend_runtime = undefined,
     };
-    const alloc = if (context.allocator_bridge) |*value| value.asStd() else std.heap.c_allocator;
+    const backing = if (context.allocator_bridge) |*value| value.asStd() else std.heap.c_allocator;
+    if (builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS")) {
+        const probe = try std.heap.page_allocator.create(AllocationProbe);
+        probe.* = .{ .backing = backing };
+        context.allocation_probe = probe;
+    }
+    errdefer if (context.allocation_probe) |probe| std.heap.page_allocator.destroy(probe);
+    const alloc = if (context.allocation_probe) |probe| probe.allocator() else backing;
     context.alloc = alloc;
     const memory_budget = antfly.memory_budget;
     const memory_limit = std.math.cast(usize, services.memory_limit_bytes) orelse return error.InvalidArgument;
@@ -1419,6 +1433,19 @@ pub fn storageOwnerContextMetrics(
         .execution_instance = owner_context.execution_instance,
     };
     const resources = owner_context.resources.resource_manager.snapshot();
+    out_result.hot_posting = antfly.hbc.hotPostingBytes();
+    out_result.idle_workspace = antfly.hbc.retainedWorkspaceBytes();
+    out_result.ordinal_forward = resources.ordinal_forward;
+    out_result.ordinal_reverse = resources.ordinal_reverse;
+    out_result.ordinal_limit = resources.ordinal_limit;
+    out_result.ordinal_bypasses = resources.ordinal_bypasses;
+    if (owner_context.allocation_probe) |probe| {
+        const sample = probe.snapshot();
+        out_result.probe_enabled = 1;
+        out_result.probe_live = sample.live;
+        out_result.probe_sampled = sample.sampled;
+        out_result.probe_idle_resident = sample.idle_resident;
+    }
     out_result.read_trim_bytes = resources.read_trim_bytes;
     out_result.serving_wal_nodes = resources.serving_wal.nodes;
     out_result.serving_wal_pooled_nodes = resources.serving_wal.pooled_nodes;

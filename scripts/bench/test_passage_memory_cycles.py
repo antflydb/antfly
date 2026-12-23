@@ -46,6 +46,53 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_repeated_reads_require_the_same_fixed_index_and_order(self):
+        samples = receipt()
+        samples[-3]["ordered_rows"] = [2, 1]
+        for phase in ("fixed_start", "fixed_dense", "fixed_paired"):
+            samples.insert(
+                -2,
+                dict(
+                    samples[-3],
+                    phase=phase,
+                    resident=12,
+                    charged=4,
+                    cache=1,
+                    ordinal_forward=1,
+                    ordinal_reverse=2,
+                    idle_workspace=3,
+                    hot_posting=0,
+                    ordinal_bypasses=4,
+                    malloc_reserved=None,
+                    serving_wal_chunks=0,
+                    serving_wal_nodes=0,
+                    serving_wal_replay=0,
+                    serving_wal_pool=0,
+                    serving_wal_pooled_nodes=0,
+                    serving_wal_retained=0,
+                ),
+            )
+        fixed = summarize(samples, 2, False, 408)["fixed_reads"]
+        self.assertEqual(fixed["ordinal_forward"], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summarize(samples[:-4] + samples[-3:], 2, False, 408)
+        samples[-3]["ordered_rows"] = [1, 2]
+        with self.assertRaisesRegex(ValueError, "result order"):
+            summarize(samples, 2, False, 408)
+
+    def test_rejects_negative_or_retained_map_bytes(self):
+        for field in (
+            "ordinal_forward",
+            "ordinal_reverse",
+            "idle_workspace",
+            "hot_posting",
+        ):
+            for amount in (-1, 3):
+                samples = receipt()
+                samples[-1][field] = amount
+                with self.assertRaisesRegex(ValueError, field):
+                    summarize(samples, 2, False)
+
     def test_keeps_signed_changes_and_all_idle_samples(self):
         report = summarize(receipt(True), 2, True)
         self.assertEqual(report["median_anon_release_bytes"], 5)

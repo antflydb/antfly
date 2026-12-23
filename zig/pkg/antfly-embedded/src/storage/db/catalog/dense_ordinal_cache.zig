@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const budget = @import("../../ordinal_map_budget.zig");
 const ApplyRwLock = @import("../apply_rw_lock.zig").ApplyRwLock;
 
 // The catalog service fence records queue timing and admission statistics.
@@ -65,8 +66,35 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
             gate: Gate = .{},
         };
         const all_stripes: u16 = if (striped) 0xffff else 1;
+        shared: ?*budget.Budget = null,
+        local: budget.Budget = .{},
+
         stripes: [if (striped) 16 else 1]Stripe = @splat(.{}),
         epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
+
+        fn tableAllocator(self: *Self, alloc: std.mem.Allocator) budget.TableAllocator {
+            return .{ .backing = alloc, .budget = self.shared orelse &self.local, .forward = striped };
+        }
+
+        // Caller owns this stripe. Always overwrite an existing mapping,
+        // even when there is no room for a new key. Uncached keys are
+        // resolved from the same primary snapshot as other cold misses.
+        pub fn putLocked(self: *Self, alloc: std.mem.Allocator, key: Key, value: Value) !void {
+            const map = &self.stripe(key).values;
+            if (map.available != 0) return map.putAssumeCapacity(key, value);
+            if (map.getPtr(key)) |ptr| {
+                ptr.* = value;
+                return;
+            }
+            var table = self.tableAllocator(alloc);
+            if (table.budget.limit == 0) {
+                _ = table.budget.bypasses.fetchAdd(1, .monotonic);
+                return;
+            }
+            map.put(table.allocator(), key, value) catch |err| {
+                if (!table.refused) return err;
+            };
+        }
 
         pub fn page(key: Key) Key {
             return key >> 8;
@@ -134,14 +162,14 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
             part.gate.lockExclusive();
             defer part.gate.unlockExclusive();
             self.invalidate();
-            try part.values.put(alloc, key, value);
+            try self.putLocked(alloc, key, value);
         }
 
         pub fn fill(self: *Self, alloc: std.mem.Allocator, expected: u64, key: Key, value: Value) !void {
             const part = self.stripe(key);
             part.gate.lockExclusive();
             defer part.gate.unlockExclusive();
-            if (self.revision() == expected) try part.values.put(alloc, key, value);
+            if (self.revision() == expected) try self.putLocked(alloc, key, value);
         }
 
         pub fn remove(self: *Self, key: Key) bool {
@@ -160,7 +188,8 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
         }
 
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-            for (&self.stripes) |*part| part.values.deinit(alloc);
+            var table = self.tableAllocator(alloc);
+            for (&self.stripes) |*part| part.values.deinit(table.allocator());
         }
     };
 }
@@ -194,4 +223,28 @@ test "cold dense ordinal fills survive concurrent growth and cannot resurrect an
     try std.testing.expect(cache.remove(1));
     try cache.fill(std.testing.allocator, old, 1, 2000);
     try std.testing.expectEqual(null, cache.get(1));
+}
+
+test "ordinal map budget includes both directions and failed growth preserves existing entries" {
+    const a = std.testing.allocator;
+    var shared: budget.Budget = .{ .limit = 4096 };
+    var forward: Cache(u32, u64) = .{ .shared = &shared };
+    var reverse: ReverseCache(u64, u32) = .{ .shared = &shared };
+    {
+        defer forward.deinit(a);
+        defer reverse.deinit(a);
+        for (0..4096) |k| {
+            try forward.put(a, @intCast(k), k);
+            try reverse.put(a, k, @intCast(k));
+        }
+        const bytes = shared.total.load(.monotonic);
+        try std.testing.expect(bytes <= shared.limit and shared.bypasses.load(.monotonic) > 0);
+        try std.testing.expectEqual(bytes, shared.forward.load(.monotonic) + shared.reverse.load(.monotonic));
+        try forward.put(a, 0, 555);
+        try reverse.put(a, 0, 777);
+        try std.testing.expectEqual(@as(?u64, 555), forward.get(0));
+        try std.testing.expectEqual(@as(?u32, 777), reverse.get(0));
+        try std.testing.expect(reverse.get(4095) == null);
+    }
+    try std.testing.expectEqual(0, shared.total.load(.monotonic));
 }

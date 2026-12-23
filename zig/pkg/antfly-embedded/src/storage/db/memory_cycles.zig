@@ -279,6 +279,11 @@ const Sample = struct {
     small_resident_without_live_bytes: ?usize = null,
     small_resident_bytes: ?usize = null,
     small_unmapped_bytes: ?usize = null,
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
     serving_wal_chunks: u64 = 0,
     serving_wal_nodes: u64 = 0,
     serving_wal_replay: u64 = 0,
@@ -317,6 +322,8 @@ const Sample = struct {
 
     fn emit(self: *Sample, c: *Counter) !void {
         if (c.pages) |pages| self.backing_bytes = pages.live.load(.monotonic);
+        self.hot_posting = @import("../hbc_adapter.zig").hotPostingBytes();
+        self.idle_workspace = @import("../hbc_adapter.zig").retainedWorkspaceBytes();
         self.live = c.live.load(.monotonic);
         self.blocks = c.blocks.load(.monotonic);
         self.peak = c.peak.load(.monotonic);
@@ -339,7 +346,7 @@ const Sample = struct {
             self.malloc_reserved = info.arena + info.hblkhd;
         }
         if (c.census) |ledger| {
-            if (std.mem.eql(u8, self.phase, "closed") or std.mem.eql(u8, self.phase, "idle")) ledger.residency(self);
+            if (std.mem.eql(u8, self.phase, "closed") or std.mem.eql(u8, self.phase, "idle") or std.mem.startsWith(u8, self.phase, "fixed_")) ledger.residency(self);
         }
         var buf: [3072]u8 = undefined;
         std.debug.print("memory_cycle {s}\n", .{try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(self.*, .{})})});
@@ -365,6 +372,9 @@ const Fixture = struct {
         const source = db.sourceVectorStats() catch null;
         const stats = self.manager.snapshot();
         var point: Sample = .{
+            .ordinal_forward = stats.ordinal_forward,
+            .ordinal_reverse = stats.ordinal_reverse,
+            .ordinal_bypasses = stats.ordinal_bypasses,
             .serving_wal_chunks = stats.serving_wal.chunks,
             .serving_wal_nodes = stats.serving_wal.nodes,
             .serving_wal_replay = stats.serving_wal.replay,
@@ -434,6 +444,51 @@ const Fixture = struct {
         }
     }
 
+    fn lexical(self: Fixture, db: anytype) ![10]?usize {
+        var result = try db.search(self.counter.allocator(), .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "synthetic" } },
+            .limit = 10,
+            .fields = &.{"page"},
+            .include_all_fields = false,
+        });
+        defer result.deinit();
+        var order: [10]?usize = @splat(null);
+        try std.testing.expect(result.hits.len > 0 and result.hits.len <= order.len);
+        for (result.hits, 0..) |hit, rank| {
+            if (!std.mem.startsWith(u8, hit.id, "row-")) return error.InvalidFixture;
+            order[rank] = try std.fmt.parseInt(usize, hit.id[4..], 10);
+            try std.testing.expect(order[rank].? < self.rows);
+        }
+        return order;
+    }
+
+    // No writes between these samples. Keep the lexical and dense calls
+    // separate, matching the two requests used by the passage client.
+    fn fixedReads(self: Fixture, db: anytype, cycle: usize, repeat: usize) !void {
+        const order = try self.lexical(db);
+        const ref = (try self.verify(db, cycle)).?;
+        try self.sample(db, cycle, "fixed_start", ref);
+        for ([_]bool{ false, true }) |paired| {
+            var last = ref;
+            for (0..repeat) |_| {
+                if (paired) try std.testing.expectEqualDeep(order, try self.lexical(db));
+                last = (try self.verify(db, cycle)).?;
+                try std.testing.expectEqualDeep(ref.rows, last.rows);
+            }
+            try self.sample(db, cycle, if (paired) "fixed_paired" else "fixed_dense", last);
+        }
+
+        // Compare the exact same serving tree after dropping both directions.
+        // Independent asynchronous builds can have different ANN top tens.
+        // Do this after the last memory boundary to isolate read-only growth.
+        const entry = db.core.index_manager.denseIndex("vec") orelse return error.IndexNotFound;
+        entry.ordinal_vector_ids.clearRetainingCapacity();
+        entry.vector_ordinals.clearRetainingCapacity();
+        try std.testing.expectEqualDeep(order, try self.lexical(db));
+        try std.testing.expectEqualDeep(ref.rows, (try self.verify(db, cycle)).?.rows);
+    }
+
     fn verify(self: Fixture, db: anytype, cycle: usize) !?Search {
         const a = self.counter.allocator();
         try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
@@ -497,6 +552,8 @@ const Fixture = struct {
 pub fn run(comptime DB: type, path: []const u8) !void {
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 128;
     const cycles = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CYCLES") orelse 3;
+    const repeats = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_READ_REPEATS") orelse 0;
+    if (repeats > 100000) return error.InvalidFixture;
     const wait = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_IDLE_MS") orelse 0;
     if (rows < 10 or rows > 1_000_000 or cycles < 2 or cycles > 1000 or wait > 60_000) return error.InvalidFixture;
     // Keep allocation policy changes in this fixture. Count backing page
@@ -589,8 +646,13 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             }
             try f.sample(&db, cycle, "resumed", try f.verify(&db, cycle));
         }
+        if (repeats != 0) {
+            if (!dense or !text) return error.InvalidFixture;
+            try f.fixedReads(&db, cycles - 1, repeats);
+        }
         db.close();
         open = false;
+        try std.testing.expectEqual(0, manager.ordinal_maps.total.load(.monotonic));
         const remaining = manager.serving_wal.snapshot();
         try std.testing.expectEqual(0, remaining.retained());
         try std.testing.expectEqual(0, remaining.pooled_nodes);

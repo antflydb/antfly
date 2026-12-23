@@ -48,13 +48,17 @@ CASES = {
 }
 
 
-def summarize(samples, cycles, purge):
+def summarize(samples, cycles, purge, read_repeats=0):
     stages = ["ack", "indexed", "consolidated", "idle"]
     if purge:
         stages.append("purged")
     stages.append("resumed")
     expected = [("baseline", 0)]
     expected.extend((p, i) for i in range(cycles) for p in stages)
+    if read_repeats:
+        expected.extend(
+            (p, cycles - 1) for p in ("fixed_start", "fixed_dense", "fixed_paired")
+        )
     expected.extend([("db_closed", cycles), ("closed", cycles)])
     if [(s["phase"], s["cycle"]) for s in samples] != expected:
         raise ValueError("incomplete or out-of-order lifecycle")
@@ -71,6 +75,19 @@ def summarize(samples, cycles, purge):
         if closed[field] != baseline[field]:
             raise ValueError(f"{field} did not return to its baseline")
     for sample in samples:
+        for name in (
+            "idle_workspace",
+            "hot_posting",
+            "ordinal_forward",
+            "ordinal_reverse",
+        ):
+            if name not in sample:
+                continue
+            value = sample[name]
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid {name} ownership")
+            if sample["phase"] == "closed" and value != baseline.get(name, 0):
+                raise ValueError(f"{name} did not return to its baseline")
         if "serving_wal_retained" in sample:
             expected_bytes = sum(
                 sample[f"serving_wal_{part}"]
@@ -126,6 +143,33 @@ def summarize(samples, cycles, purge):
         report["median_anon_release_bytes"] = statistics.median(
             x["anon"] - y["anon"] for x, y in zip(idle, after)
         )
+    if read_repeats:
+        fixed = [s for s in samples if s["phase"].startswith("fixed_")]
+        order = resumed[-1].get("ordered_rows")
+        if (
+            not order
+            or order[0] is None
+            or any(s.get("ordered_rows") != order for s in fixed)
+        ):
+            raise ValueError("fixed-index result order changed")
+        report["fixed_reads"] = {
+            field: [s[field] for s in fixed]
+            for field in (
+                "live",
+                "anon",
+                "resident",
+                "charged",
+                "cache",
+                "ordinal_forward",
+                "ordinal_reverse",
+                "idle_workspace",
+                "ordinal_bypasses",
+                "malloc_used",
+                "malloc_reserved",
+                "hot_posting",
+                "serving_wal_retained",
+            )
+        }
     return report
 
 
@@ -163,6 +207,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--rows", type=int, default=1024)
+    parser.add_argument(
+        "--read-repeats",
+        type=int,
+        default=0,
+        help="Append fixed-index dense then lexical+dense repetitions (requires both indexes)",
+    )
     parser.add_argument("--cycles", type=int, default=8)
     parser.add_argument("--idle-ms", type=int, default=3000)
     parser.add_argument(
@@ -183,12 +233,20 @@ def main():
     )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
+    if not 0 <= args.read_repeats <= 100000 or (
+        args.read_repeats
+        and any("NO_TEXT" in CASES[c] or "NO_VECTOR" in CASES[c] for c in args.cases)
+    ):
+        parser.error(
+            "use --read-repeats with both indexes and at most 100000 repetitions"
+        )
     order = None
     for name in args.cases:
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
             CYCLES=str(args.cycles),
+            READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
         if args.sites:
@@ -213,7 +271,7 @@ def main():
             for line in result.stdout.splitlines()
             if "memory_cycle {" in line
         ]
-        summary = summarize(samples, args.cycles, name == "purge")
+        summary = summarize(samples, args.cycles, name == "purge", args.read_repeats)
         if args.check_order:
             order = check_order(samples, order)
         summary["elapsed_ms"] = elapsed_ms

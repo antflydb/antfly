@@ -586,7 +586,24 @@ pub const ServingWalMemory = struct {
     }
 };
 
+test {
+    _ = @import("linked_allocation_probe.zig");
+}
+
+pub const LinkedAllocationProbe = @import("linked_allocation_probe.zig").Probe;
+
 pub const Stats = struct {
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_limit: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
+    probe_enabled: u64 = 0,
+    probe_live: u64 = 0,
+    probe_sampled: u64 = 0,
+    probe_idle_resident: u64 = 0,
+
     serving_wal: ServingWalMemory.Snapshot = .{},
     memory: MemoryStats,
     slices: [slice_count]SliceStats,
@@ -1498,6 +1515,7 @@ test "storage io reservations preserve replay and interactive progress under che
 
 pub const ResourceManager = struct {
     serving_wal: ServingWalMemory = .{},
+    ordinal_maps: @import("ordinal_map_budget.zig").Budget = .{},
     // Scheduling hint only. Includes finished builders until handoff or
     // cancellation. Never consulted for visibility or WAL coverage.
     dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1558,6 +1576,11 @@ pub const ResourceManager = struct {
     read_trim_left: u64 = 0,
     read_trim_misses: u8 = 0,
     read_trim_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    rss_trim: bool = false,
+    rss_next_ns: u64 = 0,
+    rss_left: u64 = 0,
+    rss_armed: bool = true,
+    rss_misses: u8 = 0,
     trim_lock: std.atomic.Mutex = .unlocked,
     trimmed_write_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     trim_resume_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1731,7 +1754,9 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .ordinal_maps = .init(options.memory_budget.hard_limit_bytes),
             .serving_wal = .{ .pool_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_SERVING_WAL_POOL") },
+            .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
@@ -2161,8 +2186,67 @@ pub const ResourceManager = struct {
     }
 
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
-        if (!self.post_ingest_reclaim or !self.post_ingest_read_trim) return 0;
-        return self.trimDuringQueriesAt(self.quietWindowNowNs());
+        if (!self.post_ingest_reclaim) return 0;
+        const now = self.quietWindowNowNs();
+        if (self.rss_trim) {
+            const released = self.trimForAnonymousAt(now, null);
+            if (released != 0) return released;
+        }
+        if (!self.post_ingest_read_trim) return 0;
+        return self.trimDuringQueriesAt(now);
+    }
+
+    // The existing maintenance worker invokes this outside admission. Do
+    // not count file-backed mappings as non-reclaimable heap, or add RSS to
+    // the resource ledger. Sample at most once a second. One pressure episode
+    // can evict at most one eighth of the LSM soft budget, in cold-block
+    // batches, until anonymous RSS falls below the low watermark.
+    fn trimForAnonymousAt(self: *ResourceManager, now: u64, injected_anon: ?u64) u64 {
+        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        if (now -| epoch < trim_idle_ns or self.readTrimBlocked(epoch) or
+            now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
+        defer self.trim_lock.unlock();
+        if (now < self.rss_next_ns or self.readTrimBlocked(epoch)) return 0;
+        self.rss_next_ns = now +| std.time.ns_per_s;
+        const anonymous = injected_anon orelse blk: {
+            if (builtin.os.tag != .linux) return 0;
+            const proc = @import("antfly_platform").process_memory.snapshot();
+            if (!proc.available or proc.anonymous_bytes == 0) return 0;
+            break :blk proc.anonymous_bytes;
+        };
+        lockAtomic(&self.mutex);
+        const soft = self.memory.budget.soft_limit_bytes;
+        const cache_soft = self.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes;
+        const debt = self.readTrimDebtLocked();
+        self.mutex.unlock();
+        if (soft == 0 or cache_soft == 0) return 0;
+        if (anonymous <= soft) {
+            self.rss_left = 0;
+            if (anonymous <= soft - soft / 8) self.rss_armed = true;
+            return 0;
+        }
+        if (debt == 0) return 0;
+        if (self.rss_armed) {
+            self.rss_armed = false;
+            self.rss_left = @min(debt, cache_soft / 8);
+            self.rss_misses = 0;
+        }
+        if (self.rss_left == 0) return 0;
+        var calls: u8 = read_trim_step / trim_chunk_bytes;
+        const freed = self.reclaimToTarget(.lsm_block_table_cache, 0, .{
+            .epoch = epoch,
+            .limit = @min(self.rss_left, anonymous - soft, read_trim_step),
+            .remaining_calls = &calls,
+        });
+        if (freed != 0) {
+            self.rss_left -|= freed;
+            self.rss_misses = 0;
+            _ = self.read_trim_bytes.fetchAdd(freed, .monotonic);
+        } else if (!self.readTrimBlocked(epoch)) {
+            self.rss_misses += 1;
+            if (self.rss_misses == read_trim_attempts) self.rss_left = 0;
+        }
+        return freed;
     }
 
     // Insertion already evicts down to the soft limit. A busy pass that
@@ -4326,6 +4410,10 @@ pub const ResourceManager = struct {
                 .pressure = pressureFor(self.memory.budget, self.memory.used_bytes),
             },
             .slices = stats,
+            .ordinal_forward = self.ordinal_maps.forward.load(.monotonic),
+            .ordinal_reverse = self.ordinal_maps.reverse.load(.monotonic),
+            .ordinal_limit = self.ordinal_maps.limit,
+            .ordinal_bypasses = self.ordinal_maps.bypasses.load(.monotonic),
             .serving_wal = self.serving_wal.snapshot(),
             .read_trim_bytes = self.read_trim_bytes.load(.monotonic),
             .reclaim_requests = self.reclaim_requests.load(.monotonic),
@@ -6970,6 +7058,23 @@ test "post-ingest trim makes bounded progress through a steady stream of readers
     owner.refill = false;
     try std.testing.expectEqual(17, manager.trimDuringQueriesAt(std.math.maxInt(u64)));
     try std.testing.expectEqual(floor, owner.bytes);
+
+    // The process can be over its soft threshold while every cache and the
+    // aggregate resource ledger are within budget. No extra foreground work.
+    manager.memory.budget.soft_limit_bytes = 8 * step;
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    manager.trim_resume_ns.store(0, .release);
+    const second = std.time.ns_per_s;
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(10 * second, 7 * step));
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(11 * second, 9 * step));
+    manager.finishLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(12 * second, 9 * step));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(13 * second, 9 * step));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second, 7 * step));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second + 1, 9 * step));
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(15 * second, 9 * step));
 }
 
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {

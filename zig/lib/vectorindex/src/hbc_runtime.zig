@@ -888,12 +888,14 @@ pub fn acquireSearchScratchForConfig(self: anytype, geometry: anytype) !ScratchH
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch) |scratch| {
         self.cached_scratch = null;
+        if (comptime @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
         self.scratch_mu.unlock();
         return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
     }
     const Index = @TypeOf(self.*);
     if (comptime @hasField(Index, "cached_search_scratches")) {
         if (self.cached_search_scratches.pop()) |scratch| {
+            if (comptime @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
             self.scratch_mu.unlock();
             return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
         }
@@ -955,6 +957,7 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch == null) {
         self.cached_scratch = handle.scratch;
+        if (comptime @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
         self.scratch_mu.unlock();
         return;
     }
@@ -967,6 +970,7 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
                 deinitReleasedSearchScratch(self, handle);
                 return;
             };
+            if (comptime @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
             self.scratch_mu.unlock();
             return;
         }

@@ -89,7 +89,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
 // Version 149 carries cache occupancy and post-ingest trim counters.
-pub const abi_version: u32 = 150;
+// Version 150 reports physical ownership of the serving vector WAL.
+// Version 151 includes dense map, residency, scratch and allocator counters.
+pub const abi_version: u32 = 151;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -385,6 +387,16 @@ pub const ContextMetricsResult = extern struct {
     /// Slices are indexed by the manager's slice ordinal.
     resource_memory: ContextResourceBudgetStats = .{},
     resource_slice_count: u32 = 0,
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_limit: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
+    probe_enabled: u64 = 0,
+    probe_live: u64 = 0,
+    probe_sampled: u64 = 0,
+    probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),
     /// Generated inside the compiled storage context, independently of SQL
     /// connection issuers and catalog descriptors. Never supplied by a caller.
