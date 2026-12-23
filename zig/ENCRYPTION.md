@@ -5259,9 +5259,15 @@ includes encrypted active-root pointers and generation manifests. The
 native verifier authenticates each pointer under the logical index and
 each manifest under its repair directory and index name. The receipt
 identifies the selected relative path by its SHA-256 digest. Retirement
-requires that manifest and data under the same physical primary. A
-native v2 pointer also requires the matching dense format and a verified
-posting authority. A different retained generation cannot satisfy the pin.
+requires that manifest and the corresponding stores under the same
+physical primary and selected generation. Both mounted audits and fleet
+replay require forward and reverse graph stores together, or the text
+catalog and its WAL store together. Each store needs a verified live
+manifest or sealed checkpoint. Individual segments and runs cannot
+establish a store root. Native v2 publication also requires the matching
+dense format and a verified posting authority bound to that primary's
+envelope, owner and recovery profile. A different retained generation
+cannot satisfy the pin.
 
 The inventory includes text segments and the WAL segments and immutable
 runs of the text catalog, text WAL, graph adjacency stores, sparse

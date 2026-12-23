@@ -449,7 +449,7 @@ class PublishedRoots:
     """Match each encrypted locator to audited data under its own primary."""
 
     def __init__(self):
-        self.targets = set()
+        self.targets = {}
         self.manifests = {}
         self.native = set()
         self.pointers = []
@@ -458,14 +458,27 @@ class PublishedRoots:
         parts = path.relative_to(primary).parts
         name = item.get("index_name")
         kind = item.get("kind")
-        if kind in ("active_index_root", "index_generation"):
+        verified = result.get("status") in (
+            "verified",
+            "verified_other_key",
+            "requires_key",
+            "uses_retiring_archive_cipher",
+        )
+        if kind in ("active_index_root", "index_generation") or path.name in (
+            ROOT_POINTER,
+            GENERATION,
+        ):
             digest = result.get("target_sha256")
             native = result.get("native_v2")
             if (
-                not isinstance(digest, str)
+                item.get("format") != "directory_index_artifact"
+                or kind not in ("active_index_root", "index_generation")
+                or type(item.get("artifact_id")) is not int
+                or item["artifact_id"] != 0
+                or not isinstance(digest, str)
                 or not re.fullmatch("[0-9a-f]{64}", digest)
                 or type(native) is not bool
-                or result.get("status") == "unverified"
+                or not verified
             ):
                 raise ValueError("invalid active index receipt")
             if kind == "active_index_root":
@@ -483,21 +496,59 @@ class PublishedRoots:
             self.manifests[primary, name, digest] = (parts[0], native)
             return
         if (
-            len(parts) > 3
-            and parts[0].startswith(".repair-shadow-")
-            and parts[1] == "indexes"
-            and name == parts[2]
-            and result.get("status") != "unverified"
+            len(parts) < 3
+            or not parts[0].startswith(".repair-shadow-")
+            or parts[1] != "indexes"
+            or name != parts[2]
+            or not verified
         ):
-            key = (primary, name, parts[0])
-            self.targets.add(key)
+            return
+        key = (primary, name, parts[0])
+        lanes = self.targets.setdefault(key, set())
+        relative = parts[3:]
+        if (
+            item.get("format") == "directory_index_control"
+            and kind == "hbc_posting"
+            and relative == ("posting-segments", "CURRENT")
+        ):
             if (
-                kind == "hbc_posting"
-                and parts[3:] == ("posting-segments", "CURRENT")
-                and item.get("authority_sha256")
+                isinstance(item.get("authority_sha256"), str)
+                and re.fullmatch("[0-9a-f]{64}", item["authority_sha256"])
                 and item["authority_sha256"] == result.get("authority_sha256")
             ):
                 self.native.add(key)
+            lanes.add("posting")
+        elif (
+            item.get("format") == "directory_index_artifact"
+            and kind == "leann_graph"
+            and len(relative) == 1
+            and relative[0] in LEANN_FILES
+            and item.get("artifact_id") == LEANN_FILES[relative[0]]
+        ):
+            lanes.add("leann")
+        elif item.get("format") == "directory_index_checkpoint" or (
+            item.get("format") == "directory_manifest_artifact"
+            and kind in ("descriptor", "sealed")
+            and path.name == "manifest.bin"
+        ):
+            # WAL segments, runs and historical journals have key dependencies
+            # of their own. None establishes the current root of a store.
+            store = (
+                relative
+                if item["format"] == "directory_index_checkpoint"
+                else relative[:-1]
+            )
+            if not store:
+                scope = item.get("lsm_scope")
+                if scope not in ("sparse", "hbc_compatibility"):
+                    raise ValueError("unexpected active index store")
+            elif len(store) == 1 and store[0] in LSM_SUBDIRECTORIES:
+                scope = LSM_SUBDIRECTORIES[store[0]]
+                if scope != item.get("lsm_scope"):
+                    raise ValueError("wrong active index store scope")
+            else:
+                raise ValueError("unexpected active index store")
+            lanes.add(scope)
 
     def verify(self):
         for root, name, digest, native in self.pointers:
@@ -506,12 +557,36 @@ class PublishedRoots:
                 raise ValueError("missing authenticated active index manifest")
             shadow, is_native = manifest
             key = (root, name, shadow)
-            if (
-                key not in self.targets
-                or native
-                and (not is_native or key not in self.native)
+            lanes = self.targets.get(key, set())
+            if native or is_native:
+                if (
+                    not is_native
+                    or key not in self.native
+                    or lanes - {"posting", "hbc_compatibility"}
+                ):
+                    raise ValueError("missing authenticated active index target")
+            elif lanes not in (
+                {"graph_forward", "graph_reverse"},
+                {"text_catalog", "text_wal"},
+                {"sparse"},
+                {"leann"},
+                {"hbc_compatibility", "leann"},
+                {"hbc_compatibility"},
+                {"hbc_compatibility", "posting"},
             ):
-                raise ValueError("missing authenticated active index target")
+                raise ValueError("incomplete authenticated active index stores")
+
+
+def _verify_index_parent(base, parent, item):
+    if (
+        "envelope" not in item
+        or Path(os.path.abspath(base / item["envelope"]))
+        != Path(os.path.abspath(base / parent["path"]))
+        or item.get("owner") != parent["owner"]
+        or item.get("envelope_sha256") != parent["sha256"]
+        or item.get("recovery_profile") != parent.get("recovery_profile")
+    ):
+        raise ValueError("index member differs from audited primary")
 
 
 def secondary_commitment(root, base, copies, results):
@@ -521,6 +596,8 @@ def secondary_commitment(root, base, copies, results):
         path = Path(os.path.abspath(base / item["path"]))
         primary = index_primary(item, path)
         if primary is not None and primary.is_relative_to(root):
+            if primary in primaries:
+                raise ValueError("duplicate index owner")
             primaries[primary] = item
     if not primaries:
         return None
@@ -531,7 +608,7 @@ def secondary_commitment(root, base, copies, results):
     members = {}
     published = PublishedRoots()
     for item in copies:
-        if "disposition" in item or "envelope" not in item:
+        if "disposition" in item:
             continue
         path = Path(os.path.abspath(base / item["path"]))
         primary = next((p for p in path.parents if p in primaries), None)
@@ -544,14 +621,7 @@ def secondary_commitment(root, base, copies, results):
         ):
             continue
         parent = primaries[primary]
-        if (
-            Path(os.path.abspath(base / item["envelope"]))
-            != Path(os.path.abspath(base / parent["path"]))
-            or item.get("owner") != parent["owner"]
-            or item.get("envelope_sha256") != parent["sha256"]
-            or item.get("recovery_profile") != parent.get("recovery_profile")
-        ):
-            raise ValueError("index member differs from audited primary")
+        _verify_index_parent(base, parent, item)
         if Path(parent["path"]).parent.name == "primary-lsm":
             identity = native_member(path)
             if identity is not None:
@@ -681,12 +751,12 @@ class SecondaryInventory:
                 ):
                     return  # Duplicate envelopes are checked by the directory audit.
                 raise ValueError("duplicate index owner")
-            self.primaries[owner_root] = dict(item, path=source)
+            self.primaries[owner_root] = dict(item, path=path)
         elif (
             item["format"] == "directory_index_control"
             and item.get("kind") == "hbc_posting"
         ):
-            self.postings.append((path, item, result))
+            self.postings.append((base, path, item, result))
         elif (
             secondary_candidate(path.name)
             or item["format"] == "directory_index_checkpoint"
@@ -707,9 +777,10 @@ class SecondaryInventory:
         # Only registered physical artifacts can satisfy a pointer. An empty
         # shadow or the same generation name on another table cannot do so.
         published = PublishedRoots()
-        for path, item, result in self.postings:
+        for base, path, item, result in self.postings:
             primary = next((p for p in path.parents if p in primaries), None)
             if primary is not None and path in generations and path.name == "CURRENT":
+                _verify_index_parent(base, primaries[primary], item)
                 published.record(primary, path, item, result)
         for primary, path, identity in secondary_members(generations, primaries):
             parent = primaries[primary]

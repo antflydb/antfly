@@ -865,7 +865,18 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         assert secondary_commitment(root, root, copies, results)
 
 
-@pytest.mark.parametrize("fault", [None, "no_pin", "different", "other_generation"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "no_pin",
+        "different",
+        "other_generation",
+        "wrong_format",
+        "invalid_pin",
+        "unknown_status",
+    ],
+)
 def test_native_index_pointer_requires_same_generation_posting_authority(
     tmp_path, fault
 ):
@@ -881,22 +892,32 @@ def test_native_index_pointer_requires_same_generation_posting_authority(
         published.record(
             tmp_path,
             tmp_path / path,
-            dict(kind=kind, index_name="dense"),
+            dict(
+                format="directory_index_artifact",
+                artifact_id=0,
+                kind=kind,
+                index_name="dense",
+            ),
             dict(status="requires_key", target_sha256=target, native_v2=True),
         )
     current = tmp_path / shadow / "posting-segments/CURRENT"
     if fault == "other_generation":
         current = tmp_path / ".repair-shadow-3/indexes/dense/posting-segments/CURRENT"
-    item = dict(kind="hbc_posting", index_name="dense")
+    item = dict(
+        format="directory_index_control", kind="hbc_posting", index_name="dense"
+    )
+    if fault == "wrong_format":
+        item["format"] = "directory_index_artifact"
+    pin = "invalid" if fault == "invalid_pin" else "bc" * 32
     if fault != "no_pin":
-        item["authority_sha256"] = "bc" * 32
+        item["authority_sha256"] = pin
     published.record(
         tmp_path,
         current,
         item,
         dict(
-            status="requires_key",
-            authority_sha256="ab" * 32 if fault == "different" else "bc" * 32,
+            status="unknown" if fault == "unknown_status" else "requires_key",
+            authority_sha256="ab" * 32 if fault == "different" else pin,
         ),
     )
     if fault:
@@ -904,3 +925,173 @@ def test_native_index_pointer_requires_same_generation_posting_authority(
             published.verify()
     else:
         published.verify()
+
+
+@pytest.mark.parametrize("family", ["graph", "text"])
+@pytest.mark.parametrize("mode", ["live", "checkpoint"])
+@pytest.mark.parametrize(
+    "fault", [None, "first", "second", "retained", "bare_wal", "mixed"]
+)
+def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode, fault):
+    from recovery.index_controls import SecondaryInventory, secondary_commitment
+
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    parent = primary / "indexes/search"
+    parent.mkdir(parents=True)
+    shadow = primary / ".repair-shadow-12-0/indexes/search"
+    shadow.mkdir(parents=True)
+    digest = hashlib.sha256(str(shadow.relative_to(primary)).encode()).hexdigest()
+    key = primary / "directory.key"
+    key.touch()
+    copies = []
+    results = {}
+    mounted = SecondaryInventory()
+
+    def register(path, fmt, **fields):
+        item = dict(
+            ref=str(path),
+            path=str(path),
+            format=fmt,
+            owner="table",
+            sha256="aa" * 32,
+            **fields,
+        )
+        receipt = dict(status="verified_other_key")
+        if path != key:
+            item.update(
+                envelope=str(key), envelope_sha256="aa" * 32, index_name="search"
+            )
+        if fields.get("kind") in {"index_generation", "active_index_root"}:
+            receipt.update(target_sha256=digest, native_v2=False)
+        results[str(path)] = receipt
+        copies.append(item)
+        mounted.register(root, item, receipt)
+
+    register(key, "directory_key", secondary_index_version=2)
+    for path, kind in (
+        (parent / ".antfly-active-index-root", "active_index_root"),
+        (shadow / ".antfly-index-generation", "index_generation"),
+    ):
+        path.touch()
+        register(path, "directory_index_artifact", kind=kind, artifact_id=0)
+    lanes = (
+        [("forward", "graph_forward"), ("reverse", "graph_reverse")]
+        if family == "graph"
+        else [("index", "text_catalog"), ("wal", "text_wal")]
+    )
+    if fault == "mixed":
+        lanes.append(
+            ("index", "text_catalog")
+            if family == "graph"
+            else ("forward", "graph_forward")
+        )
+    for i, (lane, scope) in enumerate(lanes):
+        if fault == ("first" if i == 0 else "second"):
+            continue
+        target = shadow / lane
+        if fault == "retained" and i == 1:
+            target = primary / ".repair-shadow-11-0/indexes/search" / lane
+        target.mkdir(parents=True)
+        if fault == "bare_wal" and i == 1:
+            (target / "wal.protection").write_bytes(bytes(64))
+            segment = target / "wal/00000000000000000001.log"
+            segment.parent.mkdir()
+            segment.touch()
+            register(
+                segment,
+                "directory_wal_segment",
+                lane="main",
+                segment=1,
+                lsm_scope=scope,
+            )
+            continue
+        descriptor = target / "manifest.bin"
+        descriptor.write_bytes(b"AFDMCK04" + bytes(80))
+        if mode == "live":
+            (target / "wal.protection").write_bytes(bytes(64))
+            register(
+                descriptor,
+                "directory_manifest_artifact",
+                kind="sealed",
+                manifest_id=0,
+                sequence=0,
+                lsm_scope=scope,
+            )
+        else:
+            register(target, "directory_index_checkpoint", lsm_scope=scope)
+    generations = retention.directory_envelope_members(root)[2]
+    if fault:
+        with pytest.raises(ValueError, match="active index"):
+            mounted.verify(generations)
+        with pytest.raises(ValueError, match="active index"):
+            secondary_commitment(root, root, copies, results)
+    else:
+        mounted.verify(generations)
+        assert secondary_commitment(root, root, copies, results)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "owner",
+        "envelope",
+        "envelope_sha256",
+        "recovery_profile",
+        "duplicate_primary",
+        "missing_envelope",
+    ],
+)
+def test_posting_current_bound_to_physical_primary(tmp_path, fault):
+    from recovery.index_controls import SecondaryInventory, secondary_commitment
+
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    current = primary / "indexes/dense/posting-segments/CURRENT"
+    current.parent.mkdir(parents=True)
+    current.touch()
+    key = primary / "directory.key"
+    key.touch()
+    parent = dict(
+        format="directory_key",
+        path="table-db/directory.key",
+        owner="table",
+        sha256="aa" * 32,
+        secondary_index_version=2,
+        recovery_profile="local",
+    )
+    item = dict(
+        format="directory_index_control",
+        ref="posting",
+        path=str(current.relative_to(root)),
+        kind="hbc_posting",
+        index_name="dense",
+        envelope=parent["path"],
+        envelope_sha256=parent["sha256"],
+        owner="table",
+        recovery_profile="local",
+    )
+    copies = [parent, item]
+    if fault == "duplicate_primary":
+        copies.append(dict(parent))
+    elif fault == "missing_envelope":
+        del item["envelope"]
+    elif fault:
+        item[fault] = "other"
+    results = {"posting": dict(status="verified")}
+
+    def check_mounted():
+        mounted = SecondaryInventory()
+        for copy in copies:
+            mounted.register(root, copy, results["posting"])
+        mounted.verify(retention.directory_envelope_members(root)[2])
+
+    if fault:
+        with pytest.raises(ValueError, match="audited primary|duplicate index owner"):
+            check_mounted()
+        with pytest.raises(ValueError, match="audited primary|duplicate index owner"):
+            secondary_commitment(root, root, copies, results)
+    else:
+        check_mounted()
+        assert secondary_commitment(root, root, copies, results)
