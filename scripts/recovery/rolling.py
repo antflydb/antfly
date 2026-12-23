@@ -216,11 +216,26 @@ def membership_schedule(pin, voters):
     return stages
 
 
+def check_live_inputs(observed, expected, rings):
+    """Reconcile a fresh read of every store, including pending voters."""
+    if not isinstance(observed, dict) or observed.keys() != rings.keys():
+        raise ValueError("incomplete live voter inventory")
+    for voter, row in observed.items():
+        if (
+            not isinstance(row, dict)
+            or row.keys() != {"stores", "available_keys"}
+            or row["stores"] != expected[voter]
+            or string_set(row["available_keys"]) != set(rings[voter])
+        ):
+            raise ValueError("live voter stores or keyring changed")
+
+
 def check_transition(proof, prior, target, processes, previous, started):
     if (
         not isinstance(proof, dict)
         or proof.keys()
         != {
+            "live_inputs",
             "from_membership_sha256",
             "membership_sha256",
             "verified_at",
@@ -292,6 +307,12 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
         step.update(next_check="final_local_reads", required_ready=sorted(order))
     else:
         step["next_check"] = "verify_retirement"
+    if (
+        step["next_check"] in {"membership_transition", "final_local_reads"}
+        and "initial_processes" in pin
+        and "keyrings" in pin
+    ):
+        step["required_live_inputs"] = sorted(order)
     return step
 
 
@@ -395,6 +416,7 @@ def check_rolling_recovery(
     targets,
     now,
     *,
+    audited_stores=None,
     progress=False,
     record_steps=False,
 ):
@@ -451,6 +473,11 @@ def check_rolling_recovery(
                 if used or unknown or not required <= approved:
                     raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters)
+        live = None
+        if initial and "keyrings" in pin:
+            if audited_stores is None:
+                raise ValueError("missing audited voter stores")
+            live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0]
         group_count += len(pin["groups"])
         # Handoffs rely on all the stores, including voters awaiting restart.
@@ -501,6 +528,7 @@ def check_rolling_recovery(
                     previous,
                     started,
                 )
+                check_live_inputs(restart["transition"]["live_inputs"], live, rings)
             if initial:
                 successor = restart["after_process"]
                 if (
@@ -564,6 +592,7 @@ def check_rolling_recovery(
             not isinstance(result, dict)
             or result.keys()
             != ({"processes"} if initial else set())
+            | ({"live_inputs"} if live is not None else set())
             | {
                 "membership_sha256",
                 "rollout",
@@ -579,6 +608,8 @@ def check_rolling_recovery(
             or string_set(result["local_reads"]) != voters
         ):
             raise ValueError("incomplete or stale final cluster verification")
+        if live is not None:
+            check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:
         summary["steps"] = steps

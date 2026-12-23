@@ -1808,6 +1808,7 @@ def match_voter_recovery(
         retained_count += len(selected)
 
     store_ids = set()
+    audited_stores = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():
         row = observed.get(identity)
@@ -1833,6 +1834,7 @@ def match_voter_recovery(
         used, unknown = retiring.application(member["stores"].values())
         if used or unknown:
             raise ValueError("missing, reused or mismatched voter store")
+        stores = audited_stores[identity] = {}
         for ref, key in member["stores"].items():
             copy = indexes[scope].get(ref)
             if (
@@ -1841,16 +1843,14 @@ def match_voter_recovery(
                 or ref not in remaining[scope]
                 or copy["object_id"] in store_ids
                 or key != copy["wrapping_key_id"]
-                or (
-                    row is not None
-                    and row["stores"][ref]
-                    != {
-                        "store_id": copy["object_id"],
-                        "envelope_sha256": copy["expected_sha256"],
-                        "wrapping_key_id": key,
-                    }
-                )
             ):
+                raise ValueError("missing, reused or mismatched voter store")
+            stores[ref] = {
+                "store_id": copy["object_id"],
+                "envelope_sha256": copy["expected_sha256"],
+                "wrapping_key_id": key,
+            }
+            if row is not None and row["stores"][ref] != stores[ref]:
                 raise ValueError("missing, reused or mismatched voter store")
             remaining[scope].remove(ref)
             store_ids.add(copy["object_id"])
@@ -1873,6 +1873,7 @@ def match_voter_recovery(
             reports,
             targets,
             now,
+            audited_stores=audited_stores,
             progress=progress,
             record_steps=record_steps,
         )

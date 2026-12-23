@@ -245,6 +245,19 @@ def handoff():
             dict(deepcopy(stages[i]), after_restarts=i) for i in (1, 2)
         ],
     )
+    audited = {
+        ("primary", v): {
+            v: dict(store_id=v, envelope_sha256=digest(v), wrapping_key_id="new")
+        }
+        for v in order
+    }
+
+    def live_inputs():
+        return {
+            v: dict(stores=deepcopy(audited["primary", v]), available_keys=["new"])
+            for v in order
+        }
+
     processes = pin["initial_processes"].copy()
     planned = {}
     observed = {}
@@ -281,6 +294,7 @@ def handoff():
                 ready=order,
                 local_reads=order,
                 processes=processes.copy(),
+                live_inputs=live_inputs(),
             )
         processes[voter] = restart["after_process"]
         observed["primary", voter] = dict(
@@ -293,6 +307,7 @@ def handoff():
         ready=order,
         local_reads=order,
         processes=processes,
+        live_inputs=live_inputs(),
     )
     recovery = dict(rolling={"primary": pin}, roster=list(planned.values()))
 
@@ -305,6 +320,7 @@ def handoff():
             reports,
             ["old"],
             timestamp(at(50)),
+            audited_stores=audited,
             progress=count != 4,
             record_steps=True,
         )["steps"]["primary"]
@@ -444,3 +460,49 @@ def test_pending_voter_must_be_audited_before_first_restart(handoff):
     reports["d"][1]["completed_at"] = "2026-01-01T00:00:03Z"
     with pytest.raises(ValueError, match="fleet audit"):
         check(1)
+
+
+@pytest.mark.parametrize("boundary", ["joint", "stable", "final"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "departing",
+        "pending",
+        "envelope",
+        "store",
+        "key",
+        "extra",
+        "duplicate",
+        "omitted",
+    ],
+)
+def test_live_inventory_at_each_membership_boundary(handoff, boundary, fault):
+    _, observed, final, check, _ = handoff
+    if boundary == "final":
+        proof = final
+        count = 4
+    else:
+        voter, count = ("b", 2) if boundary == "joint" else ("c", 3)
+        proof = observed["primary", voter]["restart"]["transition"]
+    inputs = proof["live_inputs"]
+    if fault == "missing":
+        del proof["live_inputs"]
+    elif fault == "departing":
+        del inputs["a"]
+    elif fault == "pending":
+        inputs["d"]["stores"].clear()
+    elif fault == "envelope":
+        inputs["a"]["stores"]["a"]["envelope_sha256"] = digest("different")
+    elif fault == "store":
+        inputs["d"]["stores"]["d"]["store_id"] = "a"
+    elif fault == "key":
+        inputs["b"]["stores"]["b"]["wrapping_key_id"] = "old"
+    elif fault == "extra":
+        inputs["c"]["available_keys"].append("old")
+    elif fault == "duplicate":
+        inputs["c"]["available_keys"].append("new")
+    elif fault == "omitted":
+        inputs["a"]["available_keys"].clear()
+    with pytest.raises(ValueError):
+        check(count)

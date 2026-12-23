@@ -10987,15 +10987,18 @@ def _roll_recovered_voters(
     def verify_stores(node, receipt):
         assert receipt["voter"] == str(node)
         assert stores[node].keys() == receipt["stores"].keys()
+        opened = {}
         for ref, (path, owner) in stores[node].items():
             verified = _verify_directory_key(
                 cluster.cli_binary, path, owner, ring, "table-next"
             )
-            assert receipt["stores"][ref] == {
+            opened[ref] = {
                 "store_id": verified["store_id"],
                 "envelope_sha256": verified["sha256"],
                 "wrapping_key_id": verified["wrapping_key_id"],
-            }, ref
+            }
+            assert receipt["stores"][ref] == opened[ref], ref
+        return opened
 
     def available():
         ids = []
@@ -11103,15 +11106,19 @@ def _roll_recovered_voters(
         )
     assert advance()["next_check"] == "final_local_reads"
     reads = scan()
+    live_inputs = {}
     for node, receipt in zip(nodes, recovered, strict=True):
-        verify_stores(node, receipt)
-        assert available() == voter_plan["rolling"][name]["keyrings"][str(node)]
+        opened = verify_stores(node, receipt)
+        keys = available()
+        assert keys == voter_plan["rolling"][name]["keyrings"][str(node)]
+        live_inputs[str(node)] = dict(stores=opened, available_keys=keys)
     report["final"][name] = dict(
         membership_sha256=membership,
         rollout=str(group),
         verified_at=later(previous),
         ready=reads,
         local_reads=reads,
+        live_inputs=live_inputs,
         processes=processes(),
     )
     assert advance()["next_check"] == "verify_retirement"

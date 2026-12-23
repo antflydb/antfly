@@ -101,7 +101,11 @@ including its next voter, scope, required keys and readiness set.
 Pin `initial_processes` and `keyrings` in each cluster for exact restart
 evidence. The verifier checks that each successor is new to the cluster,
 that the final reads use those successors and that every observed key
-set equals the approved set. The operator supplies process identities
+set equals the approved set. With both pins, the operator reopens every
+voter envelope and collects the full keyring ID list at each membership
+handoff and at the final local reads. The verifier compares those
+observations with the audited store IDs, envelope digests, wrapping
+keys and approved keyrings. The operator supplies process identities
 and collects readiness and read evidence.
 The offline verifier also accepts planned joint membership changes
 between restarts within a fixed audited fleet. It checks both majorities,
@@ -114,14 +118,16 @@ stores and restart positions, including voters still awaiting recovery. Progress
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
-Stripped Debug CLI `22d00c94fdd7` passed the document and relational
+Stripped Debug CLI `8e0f23c14403` passed the document and relational
 QuePaxa rotation drills on disposable encrypted APFS volumes. Each
 single-shard drill restarted three data voters one at a time under a
 pinned five-key inventory. The two surviving voters each served a
 read-index request and a full local scan during each outage. All three
 served complete scans after each restart and again at the final check.
 The verifier resumed from disk between steps and checked process IDs
-within the local host. The final manifest covered nine live envelopes.
+within the local host. The final report included fresh observations for
+all nine live envelopes and all three voters’ keyring IDs. The verifier
+reconciled them against the independent inventory and plan.
 The retained primary and archive still required the original table key.
 These drills exercised the local operator contract. They did not
 exercise a hosted key service or a production Kubernetes rollout.

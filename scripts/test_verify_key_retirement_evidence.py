@@ -12087,6 +12087,13 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
     stages = pin["membership_transitions"] = []
     processes = pin["initial_processes"].copy()
     voters = document["voters"]
+
+    def live_inputs():
+        return {
+            row["voter"]: dict(stores=deepcopy(row["stores"]), available_keys=["new"])
+            for row in voters
+        }
+
     for i, shard in enumerate([dict(incoming, outgoing=original), incoming], 1):
         target = f"{i:02x}" * 32
         stages.append(
@@ -12109,12 +12116,14 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
                 ready=order,
                 local_reads=order,
                 processes=processes.copy(),
+                live_inputs=live_inputs(),
             ),
         )
         previous = target
     voters[-1]["restart"]["membership_sha256"] = previous
     final = document["final"]
     final["cluster-1"].update(
+        live_inputs=live_inputs(),
         membership_sha256=previous,
         verified_at=(
             evidence.timestamp(voters[-1]["recovered_at"]) + timedelta(seconds=1)
@@ -12140,5 +12149,12 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
     assert proofs["1"]["restart_membership_sha256"] == pin["membership_sha256"]
     assert proofs["2"]["restart_membership_sha256"] == stages[0]["membership_sha256"]
     assert all(p["membership_sha256"] == previous for p in proofs.values())
+    pending = voters[1]["restart"]["transition"]["live_inputs"]["4"]["stores"]["live-4"]
+    original = pending["envelope_sha256"]
+    pending["envelope_sha256"] = "ff" * 32
+    document.update(voters=voters[:2], final={})
+    assert reconcile(rotation_progress=True)["status"] == evidence.UNVERIFIED
+    pending["envelope_sha256"] = original
+    document.update(voters=voters, final=final)
     voters[1]["restart"]["transition"]["local_reads"] = order[1:]
     assert reconcile()["status"] == evidence.UNVERIFIED

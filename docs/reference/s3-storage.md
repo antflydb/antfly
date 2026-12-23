@@ -815,7 +815,8 @@ At a `membership_transition` checkpoint, confirm the prior and target
 exports against the plan and wait for the target configuration to commit.
 Before restarting the next voter, collect fresh readiness and local reads
 on **every** voter, including any voter leaving the group. Include the
-following object inside that next voter's `restart` receipt.
+following fields inside that next voter's `restart.transition` receipt.
+Add the required `live_inputs` map described below before submitting it.
 
 ```json
 {
@@ -878,6 +879,35 @@ successors exactly. If any voter restarted again, collect new evidence.
 The dependency manifest records the process pair for each live store.
 Without this pin the verifier checks the operator's cold reopen and
 readiness observations but cannot establish process continuity.
+
+When the plan pins both `initial_processes` and `keyrings`, collect
+`live_inputs` with each transition and the final local reads. The
+checkpoint lists every required voter under `required_live_inputs`.
+For each voter, reopen the live envelopes and read the available key
+identifiers again. Use the same store references and receipt fields as
+the cold reopen. Include all pending and departing voters. For example,
+a voter with one store contributes this entry to the map.
+
+```json
+{
+  "4": {
+    "available_keys": ["table-next", "wal-4-next"],
+    "stores": {
+      "primary-4": {
+        "store_id": "<verified store ID>",
+        "envelope_sha256": "<verified envelope digest>",
+        "wrapping_key_id": "table-next"
+      }
+    }
+  }
+}
+```
+
+The verifier compares each observation with the independent directory
+audit and approved keyring. Do not copy earlier receipts into this map.
+If a store generation or keyring changes, stop and review the inventory
+before starting a new plan. The offline verifier cannot independently
+observe the time at which an operator opened a live file.
 
 Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
@@ -985,7 +1015,7 @@ Each cluster advances independently in its pinned order.
 |---|---|
 | `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
 | `membership_transition` | Verify the pinned handoff and collect all voter reads before proceeding with the indicated restart. |
-| `final_local_reads` | Verify readiness and direct reads on all voters, then pin the final record. |
+| `final_local_reads` | Verify readiness, direct reads and any required live inputs on all voters, then pin the final record. |
 | `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
 
 The verifier checks the entire voter roster, including pending stores.
