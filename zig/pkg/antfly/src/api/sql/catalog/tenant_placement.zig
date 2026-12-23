@@ -292,6 +292,9 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
     const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
     if (snapshot.tables.len != 1) return error.Forbidden;
     const table = snapshot.tables[0] orelse return error.Forbidden;
+    // Ticket generations are local to a physical table. Check the pin on
+    // the same resolution that supplies the ticket key, including no-ops.
+    if (command.physical_id) |id| if (id != table.table_id) return error.VersionConflict;
     const entry = try catalog.server.tenantProfile().?.lookup(table.table_id);
     if (table.native_service != null) return error.Forbidden;
     if (command.writer_check) {
@@ -314,12 +317,13 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
         try authorize(catalog.server, identity);
         return try std.json.Stringify.valueAlloc(a, .{ .table_id = try decimal(a, table.table_id), .new_id = new }, .{});
     }
-    if (!entry.online_rekey and (!entry.tenant_keys or (command.mode != null and command.physical_id == null))) return error.Forbidden;
+    const lifecycle = command.mappingLifecycle();
+    if (!entry.online_rekey and (!entry.tenant_keys or (command.mode != null and !lifecycle))) return error.Forbidden;
     const id = try managed.ticketKey(a, true, table.table_id, prefix);
     const prior = try catalog.read(a, id);
     const previous = if (prior) |r| try managed.parse(a, r) else null;
     if (previous) |p| if (!p.migration or p.root != table.table_id or p.target != table.table_id or !std.mem.eql(u8, p.source, name)) return error.VersionConflict;
-    if (command.physical_id != null) return mappingLifecycle(a, catalog, identity, command, prefix, old, id, prior orelse return error.VersionConflict, previous orelse return error.VersionConflict);
+    if (lifecycle) return mappingLifecycle(a, catalog, identity, command, prefix, old, id, prior orelse return error.VersionConflict, previous orelse return error.VersionConflict);
     const generation = if (previous) |p| p.generation else 0;
     if (command.expected) |expected| if (expected != generation) return error.VersionConflict;
     const goal = command.mode orelse {

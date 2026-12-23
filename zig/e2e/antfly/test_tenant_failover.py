@@ -3479,22 +3479,28 @@ def test_tenant_online_rekey(tenant_cluster):
     def state():
         return _placement_sql(base, status)
 
-    def change(mode, gen, expected=200):
+    def change(mode, gen, expected=200, physical=table_id):
         arg = " USING 'basic:tenant-worker'" if mode == "running" else ""
         _placement_sql(
             base,
-            action + f"'{mode}'" + arg + f" IF GENERATION {gen}",
+            action + f"'{mode}'" + arg + f" AT {physical} IF GENERATION {gen}",
             expected=expected,
         )
 
     assert state()["phase"] == "idle"
     sql(status, ["t0"], 403)
+    # A replacement relation may have the same generation, even when idle.
+    other = 1 if table_id != 1 else 2
+    change("running", 0, 409, other)
+    assert state()["phase"] == "idle"
     change("running", 0)
     change("running", 0, 409)
     assert wait_until(
         lambda: state()["blocked_reason"] == "authorization", timeout_s=25
     ), state()
     _replace_migration_voter(c, status, ("t0",), state())
+    change("canceled", 1, 409, other)
+    assert state()["phase"] != "canceled"
     change("canceled", 1)
     assert state()["phase"] == "canceled"
     grant(rekey=True)

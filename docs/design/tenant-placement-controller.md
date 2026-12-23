@@ -174,6 +174,13 @@ writer cannot introduce another legacy key between validation and the
 routing change. This is a permanent table property, independent of the
 worker lease, grant, job phase and choice of shared or dedicated ranges.
 
+A job generation belongs to one physical table and tenant. Controllers
+submit the approved table ID with `AT` and the observed generation with
+`IF GENERATION` on preflight, start, resume and cancellation. The engine
+checks the ID against the resolution used to address the ticket, even
+when the requested state already matches. This prevents a stale decision
+from affecting a successor that has reused a logical name and generation.
+
 Each attempt starts with a bounded inspection under the same worker
 permissions. A standalone preflight finishes at `checked` without changing
 application rows or enabling prefix pruning. A run repeats inspection

@@ -130,6 +130,41 @@ func TestTenantPlacementStatements(t *testing.T) {
 	}
 }
 
+func TestTenantMigrationTablePin(t *testing.T) {
+	if err := new(AntflyClient).SetTenantMigrationAt(t.Context(), "t0", "docs", "running", "basic:move", 0, 0); !errors.Is(err, ErrPlacementConflict) {
+		t.Fatalf("empty pin: %v", err)
+	}
+	for _, pinned := range []bool{false, true} {
+		want := `ALTER TENANT $1 SET MIGRATION ON "docs" = 'running' USING 'basic:move'`
+		if pinned {
+			want += " AT 18446744073709551615"
+		}
+		want += " IF GENERATION 0"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req SQLRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Statement != want || len(req.Parameters) != 1 || string(req.Parameters[0]) != `"t0"` {
+				t.Errorf("unexpected statement %v, %v", req, err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"command_tag":"ALTER TENANT","columns":[],"rows":[],"mutation_outcome":"committed","rows_affected":0}`)
+		}))
+		t.Cleanup(server.Close)
+		c, err := NewAntflyClient(server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pinned {
+			err = c.SetTenantMigrationAt(t.Context(), "t0", "docs", "running", "basic:move", ^uint64(0), 0)
+		} else {
+			err = c.SetTenantMigration(t.Context(), "t0", "docs", "running", "basic:move", 0)
+		}
+		c.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestTenantMaintenanceSQL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call SQLRequest
@@ -327,7 +362,11 @@ func TestTenantWorkerNative(t *testing.T) {
 	if _, err := admin.CreateTenantWorker(ctx, spec); !errors.Is(err, ErrTenantGrantConflict) {
 		t.Fatal(err)
 	}
-	if err := admin.SetTenantMigration(ctx, spec.TenantID, "documents", "running", spec.Worker, 0); err != nil {
+	tableID := spec.Tables["documents"]
+	if err := admin.SetTenantMigrationAt(ctx, spec.TenantID, "documents", "running", spec.Worker, tableID^1, 0); err == nil {
+		t.Fatal("accepted a different physical table at the same generation")
+	}
+	if err := admin.SetTenantMigrationAt(ctx, spec.TenantID, "documents", "running", spec.Worker, tableID, 0); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; ; i++ {

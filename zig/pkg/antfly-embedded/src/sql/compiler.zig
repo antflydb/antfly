@@ -426,6 +426,11 @@ pub const TenantPlacement = struct {
     worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
+
+    pub fn mappingLifecycle(self: TenantPlacement) bool {
+        return self.mappings or self.retention_seconds != null or
+            (self.migration != null and std.mem.eql(u8, self.mode orelse "", "collect"));
+    }
 };
 
 fn tenantNumber(p: *Parser) Error!u64 {
@@ -500,15 +505,18 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
         result.retention_seconds = try tenantNumber(&p);
         if (result.retention_seconds.? == 0) return error.InvalidSqlSyntax;
     }
-    const lifecycle = ack or result.mappings or (alter and result.migration != null and std.mem.eql(u8, result.mode.?, "collect"));
-    if (lifecycle) {
-        if (result.worker != null or !p.ddlWord("AT")) return error.InvalidSqlSyntax;
+    const lifecycle = result.mappingLifecycle();
+    if (lifecycle and result.worker != null) return error.InvalidSqlSyntax;
+    if ((lifecycle or (alter and result.migration != null)) and p.ddlWord("AT")) {
         result.physical_id = try tenantNumber(&p);
+        if (result.physical_id.? == 0) return error.InvalidSqlSyntax;
+    } else if (lifecycle) {
+        return error.InvalidSqlSyntax;
     }
     if ((alter or lifecycle) and p.ddlWord("IF")) {
         if (!p.ddlWord("GENERATION")) return error.InvalidSqlSyntax;
         result.expected = try tenantNumber(&p);
-    } else if (lifecycle) {
+    } else if (result.physical_id != null) {
         return error.InvalidSqlSyntax;
     }
     _ = p.take(.semicolon);
@@ -6356,6 +6364,11 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqual(std.math.maxInt(u64), move.expected.?);
     const migrate = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON \"docs\" = 'running' USING 'basic:worker' IF GENERATION 3;")).?;
     try std.testing.expectEqualStrings("docs", migrate.migration.?);
+    const pinned = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'running_mapped' USING 'basic:worker' AT 18446744073709551615 IF GENERATION 0;")).?;
+    try std.testing.expect(pinned.physical_id == std.math.maxInt(u64) and pinned.expected == 0);
+    try std.testing.expectEqualStrings("basic:worker", pinned.worker.?);
+    const cancel = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'canceled' AT 72 IF GENERATION 2")).?;
+    try std.testing.expect(cancel.physical_id == 72 and cancel.expected == 2 and cancel.worker == null);
     const lookup = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $2")).?;
     try std.testing.expect(lookup.lookup_key);
     const page = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs MAPPINGS $2 AT 72 IF GENERATION 2;")).?;
@@ -6383,6 +6396,10 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
         "SHOW TENANT $1 PLACEMENT AT 0",
         "SHOW TENANT $1 PLACEMENT AT 1 IF GENERATION 2",
         "ALTER TENANT $1 SET PLACEMENT = 'shared' AT 1",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'canceled' AT 1",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'running' AT 0 IF GENERATION 0",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'collect' USING 'basic:copy' AT 1 IF GENERATION 1",
+        "SHOW TENANT $1 MIGRATION ON docs AT 1 IF GENERATION 0",
         "ALTER TENANT $1 SET PLACEMENT = 'observe' USING 'basic:a'",
         "SHOW TENANT $1 MIGRATION ON a; DELETE FROM a",
     }) |bad| try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, bad));

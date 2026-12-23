@@ -599,16 +599,21 @@ Submit standalone local operator statements to `POST /db/v1/sql`.
 ```sql
 SHOW TENANT 'acme' MIGRATION ON documents;
 ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
-    USING 'basic:acme-move' IF GENERATION 0;
+    USING 'basic:acme-move' AT 18 IF GENERATION 0;
 ```
 
 Read the JSON value in the `migration` column. The initial state is
 `idle` at generation zero. Expect `inspecting`, `copying`, `validating`
 and finally `ready`. Inspect `blocked_at`, `blocked_reason` and
 `rows_moved` if progress stops. A missing local account needs attention
-on the worker ingress. Never infer completion from a row count. A stale
-generation returns HTTP 409. Check status after an uncertain response.
-The Go equivalents are `ShowTenantMigration` and `SetTenantMigration`.
+on the worker ingress. Never infer completion from a row count.
+
+Use the approved physical `table_id` in `AT` and the observed job generation
+in `IF GENERATION`. A replacement table can restart at generation zero.
+A stale ID or generation returns HTTP 409. Check status after an uncertain
+response. In Go use `ShowTenantMigration` and `SetTenantMigrationAt`.
+The earlier `SetTenantMigration` and SQL without `AT` address whichever
+table currently holds the name. Never drop an ID check on retry.
 
 For a read-only inspection of application rows, start with `preflight`
 instead. This publishes checkpoints and stops at `checked`. Review
@@ -620,9 +625,9 @@ before submitting the second.
 
 ```sql
 ALTER TENANT 'acme' SET MIGRATION ON events = 'preflight'
-    USING 'basic:acme-move' IF GENERATION 0;
+    USING 'basic:acme-move' AT 72 IF GENERATION 0;
 ALTER TENANT 'acme' SET MIGRATION ON events = 'running_mapped'
-    USING 'basic:acme-move' IF GENERATION 1;
+    USING 'basic:acme-move' AT 72 IF GENERATION 1;
 SHOW TENANT $1 MIGRATION ON events KEY $2;
 ```
 
@@ -636,9 +641,9 @@ To pause an unfinished conversion, use the observed generation. Resume
 with the next observed generation after correcting the worker or policy.
 
 ```sql
-ALTER TENANT 'acme' SET MIGRATION ON documents = 'canceled' IF GENERATION 1;
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'canceled' AT 18 IF GENERATION 1;
 ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
-    USING 'basic:acme-move' IF GENERATION 2;
+    USING 'basic:acme-move' AT 18 IF GENERATION 2;
 ```
 
 Cancellation fences the next page and retains all committed rows. Resume

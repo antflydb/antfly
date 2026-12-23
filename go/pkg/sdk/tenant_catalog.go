@@ -528,7 +528,22 @@ func (c *AntflyClient) mappingDecision(ctx context.Context, tenant, table string
 // SetTenantMigration starts or resumes a job using a separately authorized
 // worker. For cancellation pass "canceled" and an empty worker. An uncertain
 // result must be reconciled by reading the generation before retrying.
+// This addresses the current relation by name. Use SetTenantMigrationAt when
+// the decision depends on a particular physical table.
 func (c *AntflyClient) SetTenantMigration(ctx context.Context, tenant, table, state, worker string, expected uint64) error {
+	return c.setTenantMigration(ctx, tenant, table, state, worker, 0, expected)
+}
+
+// SetTenantMigrationAt requires both the approved physical table and the
+// observed generation. Never fall back to name-only SQL on a rejected pin.
+func (c *AntflyClient) SetTenantMigrationAt(ctx context.Context, tenant, table, state, worker string, tableID, expected uint64) error {
+	if tableID == 0 {
+		return ErrPlacementConflict
+	}
+	return c.setTenantMigration(ctx, tenant, table, state, worker, tableID, expected)
+}
+
+func (c *AntflyClient) setTenantMigration(ctx context.Context, tenant, table, state, worker string, tableID, expected uint64) error {
 	req, err := rekeyRequest(tenant, table)
 	if err != nil {
 		return err
@@ -543,6 +558,9 @@ func (c *AntflyClient) SetTenantMigration(ctx context.Context, tenant, table, st
 			return errors.New("invalid migration worker")
 		}
 		req.Statement += " USING '" + worker + "'"
+	}
+	if tableID != 0 {
+		req.Statement += fmt.Sprintf(" AT %d", tableID)
 	}
 	req.Statement += fmt.Sprintf(" IF GENERATION %d", expected)
 	return c.commitTenantMigration(ctx, req)
