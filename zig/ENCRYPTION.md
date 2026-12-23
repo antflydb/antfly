@@ -5243,6 +5243,27 @@ blocks clearance. The scanner recognizes live, frozen and staged table
 roots from their physical layout. Dropping the coverage flag from a table
 with secondary members leaves the audit incomplete.
 
+Include each physical table primary in a directory audit even if it has
+no indexes. For a native snapshot supply the parent of `primary-lsm`
+as the root so the walk includes sibling indexes. Each such root records
+`secondary_index_sha256` in `directory_envelope_coverage`. The digest
+covers the primary inventory entries, index members by relative path and
+manifest frame counts. A different ordering of receipts is harmless.
+
+Use fleet plan version 3 or newer with `require_audit_pins: true` and
+pin both `inventory_sha256` and `report_sha256` in each scope. Re-run
+older table audits to produce the coverage digest before retirement.
+Offline verification reconstructs the digest from the pinned evidence
+without reading the original volume. A missing or changed digest blocks
+clearance, including for an empty index set. The digest describes the
+audited cut. Use mounted verification for changes since that cut.
+
+Mounted verification keeps up to 4,096 SHA-256 digests of hard-linked
+files per scan. Reuse requires the same scope, device, inode, size and
+modification and change timestamps. Each name still gets its own open,
+metadata checks and receipt comparison. A later scan reads the bytes
+again.
+
 For live LEANN indexes the standalone `leann.store` and replicated
 `leann.replica` graphs bind to artifact IDs 0 and 1 respectively. Their
 companion LSM uses the dense compatibility scope. For segmented LSMs the
@@ -15705,6 +15726,12 @@ for SQL to observe the published policy revision and then checks MATCH,
 semantic and hybrid search against the same populated index and session.
 The DDL response alone acknowledges a draft. It cannot establish when
 revocation took effect on each reader.
+
+A second one- and two-shard test kept both endpoints visible while
+revoking, restoring and revoking access to the document that supplied
+the edge. Forward and reverse MATCH queries returned the edge metadata
+and a count of one only while the producer was visible. The same graph
+and session were used across all policy revisions.
 
 New relational index source acceptance and completion require the activated
 ML-DSA-87 protocol. Standby replay can retain an identical prior record.

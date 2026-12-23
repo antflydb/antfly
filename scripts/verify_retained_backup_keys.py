@@ -61,7 +61,9 @@ from recovery.index_controls import (
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
     SecondaryInventory,
-    secondary_root,
+    directory_scope_members,
+    secondary_commitment,
+    require_secondary_roots,
     wal_member_path,
     VectorInventory,
     native_member,
@@ -681,6 +683,20 @@ def directory_cipher_counts(report, fields):
     if counters != fields.keys():
         raise ValueError("unexpected directory cipher counters")
     return {suite: report[name] for name, suite in fields.items()}
+
+
+def valid_manifest_frames(item, counts):
+    """Require the native frame semantics even during offline fleet replay."""
+    if not isinstance(counts, dict) or counts.keys() != {"aes256-gcm"}:
+        return False
+    frames = counts["aes256-gcm"]
+    if not valid_cipher_count(frames):
+        return False
+    if item["kind"] in ("descriptor", "next"):
+        return frames == 0
+    if item["kind"] in ("checkpoint", "sealed"):
+        return frames == 1
+    return item["kind"] == "journal" and item["sequence"] + frames < 2**64
 
 
 def raft_directory_ciphers(copy):
@@ -1896,16 +1912,12 @@ def verify_directory_artifact(
             or (is_index and not initial.st_size)
             or (
                 copy["format"] == "directory_manifest_artifact"
-                and copy["kind"] in ("descriptor", "next")
                 and (
-                    sum(counts.values()) != 0
-                    or initial.st_size != (64 if copy["kind"] == "descriptor" else 56)
+                    not valid_manifest_frames(copy, counts)
+                    or not initial.st_size
+                    or (copy["kind"] == "descriptor" and initial.st_size != 64)
+                    or (copy["kind"] == "next" and initial.st_size != 56)
                 )
-            )
-            or (
-                not is_wal
-                and copy.get("kind") in ("checkpoint", "sealed")
-                and sum(counts.values()) != 1
             )
         ):
             return {"status": "unverified", "reason": "incomplete_scan"}
@@ -3465,6 +3477,10 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
             path = Path(os.path.abspath(source))
             declared.setdefault(path, []).append((source, result))
     coverage = []
+    by_ref = {item["ref"]: result for item, result in zip(copies, results, strict=True)}
+    scopes = directory_scope_members(
+        snapshots, inventory_dir, copies, tree_formats=MOUNTED_TREES
+    )
     for root, snapshot in snapshots.items():
         report = {"path": str(root)}
         coverage.append(report)
@@ -3483,18 +3499,25 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
             )
             continue
         envelopes, required, generations, snapshot_files = snapshot
+        members = scopes[root]
+        receipts = [by_ref[item["ref"]] for item in members]
         try:
-            check_vector_coverage(root, generations, copies, results, inventory_dir)
+            check_vector_coverage(root, generations, members, receipts, inventory_dir)
         except (ValueError, OSError, RuntimeError):
             report.update(status="unverified", reason="incomplete_vector_inventory")
             continue
         try:
-            check_secondary_coverage(root, generations, copies, results, inventory_dir)
+            check_secondary_coverage(
+                root, generations, members, receipts, inventory_dir
+            )
+            digest = secondary_commitment(root, inventory_dir, members, by_ref)
+            if digest is not None:
+                report["secondary_index_sha256"] = digest
         except (ValueError, OSError, RuntimeError):
             report.update(status="unverified", reason="incomplete_secondary_inventory")
             continue
         try:
-            voters, payloads = raft_snapshot_members(root, copies, inventory_dir)
+            voters, payloads = raft_snapshot_members(root, members, inventory_dir)
             # Each retained name needs its own receipt even if it is still
             # hard-linked to the current file. Rewrap can split those links.
             required_files = {
@@ -3513,12 +3536,16 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
             refs = {item["ref"] for item in payloads.values()}
             report["raft_snapshot_refs"] = sorted(refs)
             if any(
-                row["status"] == "unverified" and row["ref"] in refs for row in results
+                row["status"] == "unverified" and row["ref"] in refs for row in receipts
             ):
                 report.update(status="unverified", reason="unverified_raft_snapshot")
                 continue
         report["envelope_count"] = len(envelopes)
-        listed = {path for path in declared if path.is_relative_to(root)}
+        listed = {
+            Path(os.path.abspath(inventory_dir / item["path"]))
+            for item in members
+            if item["format"] == "directory_key"
+        }
         duplicates = {path for path in listed if len(declared[path]) != 1}
         inherited = set()
         for path in envelopes & listed:
@@ -3829,15 +3856,10 @@ def main(argv=None):
             directory_snapshots[root] = directory_envelope_members(root)
         except (OSError, ValueError, RuntimeError):
             directory_snapshots[root] = None
-    for copy in copies:
-        if "secondary_index_version" in copy:
-            primary = secondary_root(
-                Path(os.path.abspath(args.inventory.parent / copy["path"]))
-            )
-            if not any(primary.is_relative_to(root) for root in directory_snapshots):
-                parser.error(
-                    "secondary index inventory requires a covering directory root"
-                )
+    try:
+        require_secondary_roots(copies, args.inventory.parent, directory_snapshots)
+    except ValueError as exc:
+        parser.error(str(exc))
     records_path = args.destruction_records
     args.destruction_records = {}
     if records_path is not None:

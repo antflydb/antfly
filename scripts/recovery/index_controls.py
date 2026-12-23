@@ -20,7 +20,7 @@ import re
 import stat
 from pathlib import Path
 
-from .evidence import file_generation, table_primary
+from .evidence import canonical_json_sha256, file_generation, table_primary
 
 from .key_dependency import ARCHIVE_CIPHERS, valid_cipher_count
 
@@ -289,6 +289,99 @@ def secondary_root(envelope):
     return primary.parent if primary.name == "primary-lsm" else primary
 
 
+def index_primary(item, path):
+    if item["format"] != "directory_key" or "disposition" in item:
+        return None
+    if (
+        "secondary_index_version" in item
+        or table_primary(path.parent)
+        or path.parent.name == "primary-lsm"
+    ):
+        return secondary_root(path)
+    return None
+
+
+def require_secondary_roots(copies, base, roots):
+    """Cover the entire physical primary, including sibling snapshot indexes."""
+    roots = set(roots)
+    for item in copies:
+        if item["format"] != "directory_key":
+            continue
+        primary = index_primary(item, Path(os.path.abspath(base / item["path"])))
+        if (
+            primary is not None
+            and primary not in roots
+            and roots.isdisjoint(primary.parents)
+        ):
+            raise ValueError(
+                "secondary index inventory requires a covering directory root"
+            )
+
+
+def directory_scope_members(roots, base, copies, *, tree_formats=()):
+    """Group inventory rows once. A nested audit must retain every parent claim."""
+    scopes = {root: [] for root in roots}
+    enclosing = {}
+    for item in copies:
+        if "disposition" in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        if path in scopes:
+            scopes[path].append(item)
+        for parent in path.parents:
+            if parent in scopes:
+                scopes[parent].append(item)
+        if item["format"] in tree_formats:
+            enclosing.setdefault(path, []).append(item)
+    # A native aggregate can cover a child root even when its own path
+    # is above the walk. Its tree verifier still owns those vector files.
+    if enclosing:
+        for root, rows in scopes.items():
+            for parent in root.parents:
+                rows.extend(enclosing.get(parent, ()))
+    return scopes
+
+
+def secondary_commitment(root, base, copies, results):
+    """Replay the physical audit's membership without reopening a voter volume."""
+    primaries = {}
+    for item in copies:
+        path = Path(os.path.abspath(base / item["path"]))
+        primary = index_primary(item, path)
+        if primary is not None and primary.is_relative_to(root):
+            primaries[primary] = item
+    if not primaries:
+        return None
+
+    # Include empty primaries. Inventory order and the location of the
+    # auditor's working directory must not affect the commitment.
+    entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
+    members = {}
+    for item in copies:
+        if "disposition" in item or "envelope" not in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        primary = next((p for p in path.parents if p in primaries), None)
+        if primary is None or "indexes" not in path.relative_to(primary).parts:
+            continue
+        parent = primaries[primary]
+        if (
+            Path(os.path.abspath(base / item["envelope"]))
+            != Path(os.path.abspath(base / parent["path"]))
+            or item.get("owner") != parent["owner"]
+            or item.get("envelope_sha256") != parent["sha256"]
+            or item.get("recovery_profile") != parent.get("recovery_profile")
+        ):
+            raise ValueError("index member differs from audited primary")
+        name = str(path.relative_to(root))
+        if name in members:
+            raise ValueError("duplicate physical index member")
+        members[name] = (item, results[item["ref"]].get("manifest_cipher_counts"))
+    return canonical_json_sha256(
+        ["antfly/secondary-index-coverage/v1", entries, members]
+    )
+
+
 def check_detached_indexes(root, generations):
     """A detached sealed projection has no live metadata or repair lanes."""
     indexes = root / "indexes"
@@ -337,11 +430,8 @@ class SecondaryInventory:
         marked = "secondary_index_version" in item
         # A legacy or truncated inventory can lose the coverage flag. The
         # physical table layout still requires all its index dependencies.
-        if marked or (
-            item["format"] == "directory_key"
-            and (table_primary(path.parent) or path.parent.name == "primary-lsm")
-        ):
-            owner_root = secondary_root(path)
+        owner_root = index_primary(item, path)
+        if owner_root is not None:
             if owner_root in self.primaries:
                 if (
                     not marked

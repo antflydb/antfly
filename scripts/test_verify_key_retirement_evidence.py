@@ -8013,7 +8013,7 @@ def test_mounted_raft_snapshot_requires_audit_for_every_name(
         extra.unlink()
 
 
-def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path):
+def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     snapshots = root / "snapshots"
     retained = snapshots / "retained"
@@ -8028,8 +8028,27 @@ def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path):
         [active, link], hashlib.sha256(b"snapshot").hexdigest()
     )
     args = ({root: "restore"}, {"restore"}, {})
+    read = hashlib.file_digest
+    calls = []
+
+    def count_reads(stream, algorithm):
+        calls.append(algorithm)
+        return read(stream, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", count_reads)
     result = evidence.verify_mounted_files(*args, inventory=pins)
     assert result["verified_payloads"] == 2
+    assert calls == ["sha256"]
+    for path in (active, link):
+        original = pins.payloads[path]
+        pins.payloads[path] = "ff" * 32
+        with pytest.raises(ValueError, match="differs from audit"):
+            evidence.verify_mounted_files(*args, inventory=pins)
+        pins.payloads[path] = original
+    active.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="differs from audit"):
+        evidence.verify_mounted_files(*args, inventory=pins)
+    active.write_bytes(b"snapshot")
     (retained / ("ab" * 32 + ".snap")).hardlink_to(active)
     with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
         evidence.verify_mounted_files(*args, inventory=pins)
@@ -12193,3 +12212,44 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
     document.update(voters=voters, final=final)
     voters[1]["restart"]["transition"]["local_reads"] = order[1:]
     assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_path):
+    from pathlib import Path
+
+    plan, reports, write, now = inventories
+    report = reports["local"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory_path = tmp_path / scope["inventory"]
+    doc = json.loads(inventory_path.read_bytes())
+    (primary,) = doc["copies"]
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=1)
+    raw = json.dumps(doc).encode()
+    inventory_path.write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    (coverage,) = report["directory_envelope_coverage"]
+    coverage["secondary_index_sha256"] = evidence.secondary_commitment(
+        Path(coverage["path"]), tmp_path, doc["copies"], {}
+    )
+
+    def check(expected):
+        result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        assert result["status"] == expected, result
+        assert ("dependency_manifest" in result) == (expected == evidence.CLEAR)
+
+    check(evidence.UNVERIFIED)
+    plan["require_audit_pins"] = True
+    write()
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (tmp_path / entry["report"]).read_bytes()
+        ).hexdigest()
+    check(evidence.CLEAR)
+    del coverage["secondary_index_sha256"]
+    write()
+    scope["report_sha256"] = hashlib.sha256(
+        (tmp_path / scope["report"]).read_bytes()
+    ).hexdigest()
+    check(evidence.UNVERIFIED)

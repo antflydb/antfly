@@ -155,6 +155,11 @@ from recovery.generations import (
     root_generation,
     recovery_generation,
 )
+from recovery.index_controls import (
+    directory_scope_members,
+    require_secondary_roots,
+    secondary_commitment,
+)
 from verify_retained_backup_keys import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -179,6 +184,7 @@ from verify_retained_backup_keys import (
     reconcile_index_control_members,
     s3_dependencies,
     validate_root_evidence,
+    valid_manifest_frames,
 )
 
 LOCAL = "retained-backup-keys"
@@ -1296,6 +1302,13 @@ def match_report(entry, report, start, end, now, fleet):
         raise ValueError("retirement targets differ from plan")
     if mode == LOCAL:
         status = local_status(report, scope, keys, ciphers, fleet)
+        if not {"inventory", "report_sha256"} <= entry.keys() and any(
+            "secondary_index_sha256" in row
+            for row in report.get("directory_envelope_coverage", [])
+        ):
+            raise ValueError(
+                "secondary index coverage requires pinned inventory and audit"
+            )
         if "inventory" not in entry and any(
             copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
             or "quepaxa_history" in copy
@@ -1389,6 +1402,11 @@ def match_local_artifact(item, row):
             and item["sha256"] == EMPTY_SHA256
         ):
             raise ValueError("empty index artifact cannot prove recovery")
+        if fmt == "directory_manifest_artifact" and (
+            item["sha256"] == EMPTY_SHA256
+            or not valid_manifest_frames(item, row.get("manifest_cipher_counts"))
+        ):
+            raise ValueError("invalid retained manifest frame evidence")
         if fmt == "directory_wal_segment" and "wal_cipher_counts" in row:
             counts = row["wal_cipher_counts"]
             nonempty = item["sha256"] != EMPTY_SHA256
@@ -1544,9 +1562,17 @@ def match_local_inventory(
 
     bindings.extend(directory_claims)
     if inventory_dir is not None:
-        for coverage in report.get("directory_envelope_coverage", []):
+        coverage_rows = report.get("directory_envelope_coverage", [])
+        roots = [Path(row["path"]) for row in coverage_rows]
+        require_secondary_roots(expected, inventory_dir, roots)
+        scopes = directory_scope_members(roots, inventory_dir, expected)
+        for root, coverage in zip(roots, coverage_rows, strict=True):
+            members_in_root = scopes[root]
+            digest = secondary_commitment(root, inventory_dir, members_in_root, copies)
+            if coverage.get("secondary_index_sha256") != digest:
+                raise ValueError("secondary index coverage differs from inventory")
             voters, payloads = raft_snapshot_members(
-                Path(coverage["path"]), expected, inventory_dir
+                root, members_in_root, inventory_dir
             )
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)

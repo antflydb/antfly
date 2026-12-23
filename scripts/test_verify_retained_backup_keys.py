@@ -372,6 +372,44 @@ def test_ordinary_raft_inventory_does_not_cover_sibling_vector_stores(tmp_path):
         verify()
 
 
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "table-db",
+        "table-db.restore-stage-a-1",
+        "table-db.frozen-import-" + "a" * 64,
+        "primary-lsm",
+    ],
+)
+def test_unmarked_physical_primary_still_needs_full_coverage(tmp_path, capsys, layout):
+    entry = dict(
+        ref="primary",
+        path=f"{layout}/directory.key",
+        owner="table",
+        sha256="ab" * 32,
+        format="directory_key",
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[entry])))
+    # A primary-lsm-only root cannot attest the sibling indexes directory.
+    root = (
+        tmp_path / layout if layout == "primary-lsm" else tmp_path / layout / "indexes"
+    )
+    root.mkdir(parents=True)
+    with pytest.raises(SystemExit) as error:
+        retention.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                "old",
+                "--directory-envelope-root",
+                str(root),
+            ]
+        )
+    assert error.value.code == 2
+    assert "requires a covering directory root" in capsys.readouterr().err
+
+
 def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
     entry = dict(
         ref="primary",
@@ -534,6 +572,9 @@ def test_directory_envelope_coverage(
     if scenario == "symlink":
         (group / "follow").symlink_to(tmp_path, target_is_directory=True)
     if scenario == "empty":
+        # A declared physical primary without its covering root is rejected
+        # at argument validation. Keep an unrelated copy for the empty scan.
+        entries = entries[1:]
         root = tmp_path / "wrong-root"
         root.mkdir()
     if scenario == "aliased_entry":
@@ -1707,6 +1748,23 @@ def test_directory_manifest_audit_covers_controls_and_payloads(
         assert result["manifest_cipher_counts"] == {
             "aes256-gcm": frames,
         }
+        (item,) = json.loads(inventory.read_bytes())["copies"]
+        fleet.match_local_artifact(item, result)
+        for invalid in (
+            None,
+            {"aes256-gcm": True},
+            {"aes256-gcm": frames, "other": 0},
+            {"aes256-gcm": 2**64 if kind == "journal" else 1 - frames},
+        ):
+            with pytest.raises(ValueError, match="manifest frame evidence"):
+                fleet.match_local_artifact(
+                    item, dict(result, manifest_cipher_counts=invalid)
+                )
+        if kind == "journal":
+            with pytest.raises(ValueError, match="manifest frame evidence"):
+                fleet.match_local_artifact(
+                    dict(item, sequence=2**64 - 1), dict(result, sequence=2**64 - 1)
+                )
         assert result["sequence"] == sequence
     else:
         assert "manifest_cipher_counts" not in result
@@ -5871,3 +5929,33 @@ with tempfile.NamedTemporaryFile() as file:
     scratch.rmdir()
     with pytest.raises(FileNotFoundError):
         run()
+
+
+def test_directory_scope_members_preserve_overlaps_and_enclosing_cuts(tmp_path):
+    from recovery.index_controls import directory_scope_members
+
+    outer = tmp_path / "replica"
+    inner = outer / "group-17/table-db"
+    other = tmp_path / "replica-2"
+    rows = [
+        dict(path="replica/group-17", format="cut"),
+        dict(path="replica/group-17/table-db/directory.key", format="directory_key"),
+        dict(
+            path="replica/group-17/table-db/indexes/a/segments/1.seg",
+            format="directory_index_artifact",
+        ),
+        dict(
+            path="replica/group-17/table-db/history",
+            format="afe",
+            disposition="destroyed",
+        ),
+        dict(path="replica/other", format="afe"),
+        dict(path="replica-2", format="cut"),
+    ]
+    grouped = directory_scope_members(
+        [outer, inner, other], tmp_path, rows, tree_formats={"cut"}
+    )
+    assert grouped[outer] == [rows[0], rows[1], rows[2], rows[4]]
+    assert grouped[inner] == [rows[1], rows[2], rows[0]]
+    assert grouped[other] == [rows[5]]
+    assert directory_scope_members([inner], tmp_path, rows)[inner] == rows[1:3]

@@ -20,7 +20,7 @@ import hashlib
 import os
 import stat
 import struct
-from collections import Counter
+from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
@@ -587,6 +587,9 @@ def verify_mounted_files(
     observed = scan.observed
     identities = {}
     links = Counter()
+    # Retained snapshots and immutable index runs can have many names.
+    # Bound digest reuse to this scan and retain no file data or descriptors.
+    linked_digests = OrderedDict()
     inventory = inventory or SnapshotPaths()
     inventory.vectors.validate()
     payloads = inventory.payloads
@@ -715,15 +718,24 @@ def verify_mounted_files(
         with os.fdopen(fd, "rb") as stream:
             if file_generation(os.fstat(fd)) != generation:
                 raise ValueError("mounted file differs from audit")
-            digest = hashlib.file_digest(stream, "sha256")
+            # Open and stat every name, even on a hit. A replacement, a
+            # different scope or a changed inode generation needs its own read.
+            cache_key = (scope, generation) if info.st_nlink > 1 else None
+            digest = linked_digests.get(cache_key)
+            if digest is None:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+                if cache_key is not None:
+                    if len(linked_digests) >= 4096:
+                        linked_digests.popitem(last=False)
+                    linked_digests[cache_key] = digest
             if file_generation(os.fstat(fd)) != generation:
                 raise ValueError("mounted snapshot changed during verification")
-            if expected is not aggregate_only and digest.hexdigest() != expected:
+            if expected is not aggregate_only and digest.hex() != expected:
                 raise ValueError("mounted file differs from audit")
             if path in checkpoints.members:
-                checkpoints.members[path] = digest.digest()
+                checkpoints.members[path] = digest
             if aggregate is not None:
-                aggregate.observe(path, info.st_size, digest.digest())
+                aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
     for index_scope in (inventory.secondary, *inventory.secondary_scopes):
         index_scope.verify(observed)

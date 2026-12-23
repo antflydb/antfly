@@ -10174,7 +10174,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             replacement_store_ids = set()
             live_stores = {}
             retirement_copies = []
-            retirement_roots = [archived.resolve()]
+            retirement_roots = [archived.resolve().parent]
 
             def record_directory_key(ref, path, owner, profile, digest):
                 retirement_copies.append(
@@ -10327,15 +10327,16 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 from recovery.index_controls import secondary_root
                 from verify_retained_backup_keys import directory_envelope_members
 
-                if (archived.parent / "indexes").is_dir():
-                    retirement_roots[0] = archived.resolve().parent
                 indexes = ReplicaIndexes(Path(binary), profiles)
                 for row in list(retirement_copies):
                     key = Path(row["path"])
                     if key.parent.name not in ("table-db", "primary-lsm"):
                         continue
                     root = secondary_root(key)
-                    if key.parent.name == "primary-lsm" and root != retirement_roots[0]:
+                    if (
+                        key.parent.name == "primary-lsm"
+                        and not (root / "indexes").is_dir()
+                    ):
                         continue
                     cut = directory_envelope_members(root, track_payloads=True)
                     indexes.extend(retirement_copies, cut[2], {root: row})
@@ -11261,12 +11262,14 @@ def _check_voter_retirement(
         },
         "inventory": inventory.name,
         "inventory_sha256": digest,
+        "report_sha256": file_sha256(audit).hex(),
         "report": audit.name,
         "retiring_keys": ["table-original", "inspection"],
         "retiring_archive_ciphers": [],
     }
     plan = directory / "retirement-plan.json"
     settings = {
+        "require_audit_pins": True,
         "version": 4,
         "not_before": report["started_at"],
         "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),

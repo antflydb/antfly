@@ -500,6 +500,37 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
         if item.get("reason")
     ]
     assert all(row["status"] == "requires_key" for row in report["copies"])
+    # Fleet reconciliation may run after the volume has been detached.
+    # Require the same coverage even if both the copy and its receipt vanish.
+    raw = source.read_bytes()
+    offline = root / "detached"
+    primary.rename(offline)
+    try:
+        (coverage,) = report["directory_envelope_coverage"]
+        pin = coverage["secondary_index_sha256"]
+        assert len(bytes.fromhex(pin)) == 32
+        report["copies"].reverse()
+        fleet.match_local_inventory(raw, report, inventory_dir=root)
+        for replacement in (None, "00" * 32):
+            if replacement is None:
+                del coverage["secondary_index_sha256"]
+            else:
+                coverage["secondary_index_sha256"] = replacement
+            with pytest.raises(ValueError, match="secondary index coverage"):
+                fleet.match_local_inventory(raw, report, inventory_dir=root)
+        coverage["secondary_index_sha256"] = pin
+        missing = json.dumps(dict(version=1, copies=[c for c in copies if c != member]))
+        trimmed = dict(
+            report, copies=[r for r in report["copies"] if r["ref"] != member["ref"]]
+        )
+        with pytest.raises(ValueError, match="secondary index coverage"):
+            fleet.match_local_inventory(missing, trimmed, inventory_dir=root)
+        with pytest.raises(ValueError, match="covering directory root"):
+            fleet.match_local_inventory(
+                raw, dict(report, directory_envelope_coverage=[]), inventory_dir=root
+            )
+    finally:
+        offline.rename(primary)
     member["artifact_id"] = 1
     assert audit()[0] == 2
     copies.remove(member)
