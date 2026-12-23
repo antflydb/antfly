@@ -69,10 +69,10 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 	return checkPublishedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, nil)
 }
 func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int) (int, error) {
-	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, failedPages, nil, nil)
+	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, failedPages, nil, nil, nil)
 }
 
-func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, visit func(int, string) error) (int, error) {
+func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
 		uri, err := url.Parse(source)
@@ -132,9 +132,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				Live     bool            `json:"live_read"`
 				Hits     *struct {
 					Hits []struct {
-						ID     string   `json:"_id"`
-						Sort   []string `json:"_sort"`
-						Source struct {
+						ID        string `json:"_id"`
+						Hierarchy struct{ Artifact struct{ Name string } }
+						Sort      []string `json:"_sort"`
+						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
 								Digest string `json:"source_sha256"`
@@ -190,6 +191,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
+			if name := hit.Hierarchy.Artifact.Name; name != "" && name != unitsArtifact {
+				return 0, fmt.Errorf("%s: unit belongs to another producer", id)
+			}
 			// A pre-digest v1 page is usable solely as a reference. Its raw
 			// manifest must bind the same PDF as the pinned source URL.
 			legacy := unitsArtifact == corpusUnits && baseline != nil && baseline.PDFDigest == expectedPDF && unit.Provenance.Digest == ""
@@ -227,6 +231,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 
 			if profile.Evidence == pdfPageEvidence {
 				p := unit.Provenance
+				var reason string
 				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
 					// Only retain the original literal evidence. A generated replacement
 					// cannot satisfy an incomplete transcription.
@@ -236,9 +241,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				} else if expectedPDF != "" && !visual && baseline == nil && unitsArtifact != corpusUnits && p.Attempted != nil {
-					if reason := incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons); reason != "" {
-						return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
-					}
+					reason = incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
 				}
 				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
 					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
@@ -262,6 +265,17 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				if visit != nil {
 					if err := visit(units+1, text); err != nil {
 						return 0, err
+					}
+				}
+				// Human verification can resolve only the literal quality flag. All
+				// independent source, task, stamp and baseline checks still apply.
+				if reason != "" {
+					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+					if review == nil || !canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text) {
+						return 0, blocked
+					}
+					if err := review(units+1, text, reason); err != nil {
+						return 0, fmt.Errorf("%w: %w", blocked, err)
 					}
 				}
 				units++
@@ -375,7 +389,7 @@ var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (descri
 // Earlier readers also marked risky transcripts completed. Use the independent
 // quality reasons for those generations. Visual-only defects do not invalidate text.
 func incompleteLiteral(attempted bool, task, quality string, reasons []string) string {
-	if attempted && task != "completed" {
+	if attempted && task != "completed" && task != "partial" {
 		return "missing or incomplete OCR task"
 	}
 	if !attempted && task != "" && task != "not_applicable" && task != "unknown" {
@@ -391,6 +405,9 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 				return reason
 			}
 		}
+	}
+	if task == "partial" {
+		return "partial OCR task"
 	}
 	return ""
 }

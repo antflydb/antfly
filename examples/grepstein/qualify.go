@@ -159,6 +159,7 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 type extractionQualification struct {
 	Baseline           string             `json:"baseline_units,omitempty"`
 	Compared           int                `json:"compared_pages,omitempty"`
+	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
 	RetainedFailures   int                `json:"still_failed_pages,omitempty"`
 	CaptionedPages     int                `json:"captioned_pages,omitempty"`
@@ -322,6 +323,7 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline)
 			counts.Lock()
 			q.Compared += result.Compared
+			q.VerifiedPages += result.VerifiedPages
 			q.BaselineFailures += result.BaselineFailures
 			q.RetainedFailures += result.RetainedFailures
 			q.Records += result.Records
@@ -523,7 +525,14 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, visit)
+	var receipts verificationChecks
+	var review literalReview
+	if profile.Evidence == pdfPageEvidence && (unitsArtifact == "document_units_v2" || unitsArtifact == "document_units_v3") {
+		review = func(n int, text, reason string) error {
+			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+		}
+	}
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit)
 	if err != nil {
 		return q, err
 	}
@@ -588,6 +597,10 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 		q.AudioRecords = 1
 		q.TranscriptSegments = segments
 	}
+	if err := receipts.recheck(ctx, client); err != nil {
+		return q, err
+	}
+	q.VerifiedPages = receipts.pages
 	q.Records++
 	q.Units = *artifact.Units
 	return q, nil

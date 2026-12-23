@@ -139,7 +139,7 @@ function reviewQueue(collection) {
   results.before(panel);
 }
 
-function reviewControls(side, original, page, version) {
+function reviewControls(side, original, page, version, pipeline) {
   const endpoint = original.replace(/^\/original\?/, "/api/reviews?") + "&page=" + page;
   const token = document.createElement("input"), message = document.createElement("p");
   token.type = "password";
@@ -164,7 +164,9 @@ function reviewControls(side, original, page, version) {
       headers: {"X-Grepstein-Reviewer": token.value, "Content-Type": "application/json"},
       body: command && JSON.stringify(command)
     });
-    if (!response.ok) throw new Error(response.status === 409 ? "Review changed. Load the latest decision." :
+    if (!response.ok) throw new Error(response.status === 409 && suffix.startsWith("&pipeline=") ?
+      "No eligible flagged transcript or review state changed. Check the candidate and reload." :
+      response.status === 409 ? "Review changed. Load the latest decision." :
       response.status === 401 ? "Check your reviewer token." : "Review unavailable. Check access, source and fragments.");
     return { data: await response.json(), pending: response.status === 202,
       repair: response.headers?.get("X-Antfly-Commit-Status") === "committed_repair_required" };
@@ -198,6 +200,8 @@ function reviewControls(side, original, page, version) {
       const {pending, repair} = await request("", {action, version, row_version:data.row_version, previous:head.event,
         fragments:action === "publish" ? JSON.parse(fragments.value) : []});
       editor.replaceChildren();
+      loadID++;
+      verification.replaceChildren();
       token.value = "";
       message.textContent = repair ? "Decision committed. Contact the operator for transaction repair." : pending ? "Decision committed. Visibility pending." : "Decision saved.";
     }
@@ -206,7 +210,42 @@ function reviewControls(side, original, page, version) {
     if (head.action === "publish") button(editor, "Withdraw fragments", () => commit("withdraw"));
     message.textContent = "";
   });
-  side.append(editor, message);
+  const verification = document.createElement("div");
+  const candidates = pipeline ? [pipeline] : ["v2", "v3"];
+  let loadID = 0;
+  for (const name of candidates) {
+    if (name !== "v2" && name !== "v3") continue;
+    const suffix = "&pipeline=" + name;
+    button(side, "Review full " + name + " transcript", async () => {
+      const id = ++loadID;
+      verification.replaceChildren();
+      message.textContent = "Loading the published transcript…";
+      const {data} = await request(suffix);
+      if (id !== loadID) return;
+      if (data.version !== version || !data.verification || !data.text) throw new Error("Source changed. Search again.");
+      const info = document.createElement("p"), text = document.createElement("pre");
+      const receipt = data.verification, head = data.decision;
+      info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
+        (data.verified ? " · Verified by " + head.reviewer : head.event ? " · Previous verification revoked or stale" : " · Unverified");
+      text.style.whiteSpace = "pre-wrap";
+      text.textContent = data.text;
+      verification.append(info, text);
+      const help = document.createElement("p");
+      help.textContent = "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
+      verification.append(help);
+      button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
+        const {pending, repair} = await request(suffix, {action:data.verified ? "revoke" : "verify",
+          version, row_version:data.row_version, previous:head.event, verification:receipt});
+        if (id !== loadID) return;
+        verification.replaceChildren();
+        token.value = "";
+        message.textContent = repair ? "Decision committed. Contact the operator for repair." : pending ?
+          "Decision committed. Visibility pending." : data.verified ? "Verification revoked." : "Transcript verified. Qualification still checks for lost evidence.";
+      });
+      message.textContent = "";
+    });
+  }
+  side.append(editor, verification, message);
 }
 
 function pageReview(card, info, url, offset, transcript, version) {
@@ -262,7 +301,7 @@ function pageReview(card, info, url, offset, transcript, version) {
           if (error.name !== "AbortError") side.append("Region map unavailable. Refresh the search to retry.");
         });
     }
-    if (version && info.reviewsEnabled) reviewControls(side, url, page, version);
+    if (version && info.reviewsEnabled) reviewControls(side, url, page, version, info.pipeline);
     compare.append(frame, side);
     panel.append(compare);
   };

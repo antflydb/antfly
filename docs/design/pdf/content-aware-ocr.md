@@ -224,6 +224,14 @@ Use an isolated producer to investigate intentional changes. A different
 source digest represents a new document version. Comparing separate
 producers and authorizing a search alias change remain caller decisions.
 
+Grepstein keeps explicit whole-page verification in its private review
+journal, separate from fragment decisions. Bind each decision to the
+immutable source, original page, physical producer, published generation,
+manifest, literal transcript and fragment head. Only the current,
+unrevoked decision can clear a reviewable literal flag at qualification.
+The serving-alias comparison still checks identifiers, ordering, repeated
+words and table values. Verification cannot add text or mask a regression.
+
 The optional `ANTFLY_TEST_GROUNDED_REVIEW` fixture is a JSON array of
 `primary` and `alternate` model references, a native `unit` and an
 `expected` decision (`plain`, `retry_crop` or `retain`). Replay exercises route

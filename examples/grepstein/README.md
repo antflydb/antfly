@@ -1486,10 +1486,10 @@ chunk and unit producers. The report includes `compared_pages`,
 Even with `--coverage available`, a new failed page, missing stamp, lost or
 reordered words, changed table cells or a moving generation blocks the
 switch. On pages with attempted OCR, the candidate must also show a
-completed OCR task unless the page is an explicitly retained terminal
-failure. A completed caption cannot resolve a partial transcript. Older
+completed OCR task, an eligible whole-page verification, or an explicitly
+retained terminal failure. A completed caption cannot resolve a partial transcript. Older
 readers may report complete OCR alongside a footer-only, garbled or
-fragmentary transcript. These warnings also block qualification. A
+fragmentary transcript. These warnings require verification. A
 historical baseline can still supply literal text for comparison.
 The comparison treats repeated words separately and can flag valid
 corrections. Inspect the original, verified transcript and citations before
@@ -1658,6 +1658,34 @@ The same bearer-authenticated endpoint accepts GET and POST at
 `[]` otherwise. Use GET with `event` for history or `queue=1` with the
 returned `cursor` for up to 50 queued pages. Reload after a conflict.
 A pending commit requires observation before any retry.
+
+#### Verify the complete indexed page
+
+Use **Review full v2 transcript** or **Review full v3 transcript** on a
+flagged page. Compare every line, identifier and table cell with the
+original. If the entire published transcript is accurate, choose **I
+verified the entire transcript**. **Revoke verification** retracts that
+decision. Leave omissions unverified. Correct the candidate and review its
+new generation. A caption or a separately published fragment cannot supply
+missing indexed text.
+
+For the private API, append `&pipeline=v3` or `&pipeline=v2` to the review
+URL. GET returns the literal `text` and a `verification` object. Echo the
+object unchanged with `action` set to `verify` or `revoke` and the usual
+source and previous-decision guards. Do not submit fragments. The server
+rechecks the published window, generation and transcript. Verification
+has its own history and never rewrites a PDF row or machine task status.
+A changed source, generation, manifest, transcript or fragment decision
+requires a new verification. The admin service uses `GREPSTEIN_OPERATOR_KEY`
+for raw manifests when configured. Ordinary page queries use read access.
+
+Set `GREPSTEIN_REVIEW_TABLE` to the same private journal on the qualification
+runner. Its existing CLI credential needs read access to that table. Freeze
+review edits and reprocessing during final validation and alias promotion.
+`verified_literal_pages` counts explicit decisions applied to quality flags
+or partial OCR. Machine quality counts remain visible. A missing journal,
+stale or revoked decision cannot clear a flag. The decision never waives
+failed or missing tasks, evidence loss, page identity or table checks.
 
 Publication uses the same revision-specific `ocr_reviews` field as the
 reviewed grep binding above. It does not replace machine text or add a
