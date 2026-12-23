@@ -272,6 +272,20 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
     with pytest.raises(ValueError, match="not rewrapped"):
         runner.rotation_summary(before, after)
     journal["sha256"] = "rewrapped"
+    for changes in (
+        {},
+        {"store_id": "second", "cluster": "two"},
+        {"store_id": "second", "rollout": "other"},
+    ):
+        extra = deepcopy(live)
+        extra["resource"]["ref"] = "second"
+        extra["voter_recovery"].update(changes)
+        for manifest in (before, after):
+            manifest["scopes"][0]["resources"].append(deepcopy(extra))
+        with pytest.raises(ValueError, match="mixed rotation or repeated live store"):
+            runner.rotation_summary(before, after)
+        for manifest in (before, after):
+            manifest["scopes"][0]["resources"].pop()
     voter["voter_recovery"]["store_id"] = "substituted"
     with pytest.raises(ValueError, match="live store changed"):
         runner.rotation_summary(before, after)
@@ -294,3 +308,26 @@ def test_voter_rejects_primary_only_table_receipt(tmp_path, monkeypatch, suffix)
         hosted.verify_directories(
             "antfly", [(path, "owner", "PRIMARY")], {"PRIMARY": tmp_path / "ring"}
         )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "members", "stores", "retained", "archives"),
+    [
+        ("five-drain", 5, 6, 10, 5),
+        ("five-outage", 5, 6, 10, 4),
+        ("split", 3, 10, 8, 2),
+    ],
+)
+def test_rotation_roster_requires_every_voter_and_predecessor(
+    scenario, members, stores, retained, archives
+):
+    roster = dict.fromkeys(range(members), stores)
+    runner.require_roster(scenario, roster, retained, archives)
+    for total, history in ((retained - 1, archives), (retained, archives - 1)):
+        with pytest.raises(ValueError, match="coverage"):
+            runner.require_roster(scenario, roster, total, history)
+    # Equal aggregate numbers do not establish equal per-voter coverage.
+    roster[0] -= 1
+    roster[1] += 1
+    with pytest.raises(ValueError, match="coverage"):
+        runner.require_roster(scenario, roster, retained, archives)

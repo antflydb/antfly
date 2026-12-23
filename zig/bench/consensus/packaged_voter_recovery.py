@@ -2,6 +2,7 @@
 """Exercise encrypted QuePaxa voter replacement using one packaged Antfly executable."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -10,6 +11,10 @@ import secrets
 import subprocess
 import sys
 import tempfile
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from recovery.quepaxa import data_store_count  # noqa: E402
 
 
 SCENARIOS = {
@@ -28,7 +33,24 @@ def digest(binary):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def rotation_summary(before, after):
+def require_roster(scenario, stores, retained, journals):
+    # The retired disk keeps every non-WAL store. A drain moves its WAL
+    # into history, while an outage keeps the original WAL on disk.
+    members, shards, archives = {
+        "five-outage": (5, 1, 4),
+        "five-drain": (5, 1, 5),
+        "split": (3, 2, 2),
+    }[scenario]
+    if (
+        len(stores) != members
+        or any(count != data_store_count(shards) for count in stores.values())
+        or journals != archives
+        or retained != data_store_count(1) + members - 1
+    ):
+        raise ValueError("incomplete replacement voter or history coverage")
+
+
+def rotation_summary(before, after, *, scenario=None):
     """Compare both audited phases before discarding the temporary keyrings."""
 
     def inventory(manifest):
@@ -48,7 +70,9 @@ def rotation_summary(before, after):
     original, current = inventory(before), inventory(after)
     if original.keys() != current.keys():
         raise ValueError("rotation inventory changed")
-    voters = set()
+    voters = Counter()
+    store_ids = set()
+    cohort = None
     retained = journals = 0
     for ref, first in original.items():
         last = current[ref]
@@ -84,7 +108,14 @@ def rotation_summary(before, after):
                 )
             ):
                 raise ValueError("live store changed during retained rotation")
-            voters.add(first["voter_recovery"]["voter"])
+            proof = first["voter_recovery"]
+            identity = (proof["cluster"], proof["rollout"])
+            if cohort is None:
+                cohort = identity
+            if cohort != identity or proof["store_id"] in store_ids:
+                raise ValueError("mixed rotation or repeated live store")
+            store_ids.add(proof["store_id"])
+            voters[proof["voter"]] += 1
         elif first["directory_use"] == "retained":
             if (
                 old["matched_retiring_keys"] != [old["key_reference"]]
@@ -98,6 +129,8 @@ def rotation_summary(before, after):
             raise ValueError("unknown directory use")
     if not voters or not journals:
         raise ValueError("missing voter or archive evidence")
+    if scenario is not None:
+        require_roster(scenario, voters, retained, journals)
     return dict(
         voters=len(voters),
         live_directories=len(current) - retained,
@@ -162,7 +195,8 @@ def exercise(binary, mode, scenario):
             *(
                 json.loads((work / phase / "dependency-manifest.json").read_bytes())
                 for phase in ("rotation-evidence", "retained-rotation-evidence")
-            )
+            ),
+            scenario=scenario,
         )
 
 

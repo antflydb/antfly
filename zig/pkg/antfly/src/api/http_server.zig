@@ -21328,7 +21328,7 @@ pub const ApiHttpServer = struct {
         const start_ns = retryMonotonicNs(retry_io);
         const retry_deadline_ns = retryDeadlineFromNative(retry_io, req.execution_deadline_ns);
         var attempts: u32 = 0;
-        var index_generation_retries: u8 = 0;
+        var snapshot_retries: u8 = 0;
         while (true) : (attempts += 1) {
             try ensureRequestActive(req.cancellation);
             if (retryDeadlineExpired(retry_deadline_ns, retryMonotonicNs(retry_io))) return error.Timeout;
@@ -21345,7 +21345,11 @@ pub const ApiHttpServer = struct {
                     req.defer_stored_projection = false;
                     continue;
                 },
-                error.IndexGenerationMismatch => {
+                error.IndexGenerationMismatch, error.IntegrityTopologyBusy => {
+                    // Redirects can temporarily close graph admission on a
+                    // recovering voter. Preserve the topology fence and report
+                    // storage readiness if the second snapshot is still busy.
+                    const unavailable = if (err == error.IntegrityTopologyBusy) error.StorageReadTemporarilyUnavailable else error.IndexRebuilding;
                     // Release the failed query's entire snapshot before one
                     // fresh attempt. Never retry just a reverse-edge probe:
                     // its base scan and cached negative routes share identity.
@@ -21355,9 +21359,9 @@ pub const ApiHttpServer = struct {
                     try ensureRequestActive(req.cancellation);
                     const now_ns = retryMonotonicNs(retry_io);
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.Timeout;
-                    if (index_generation_retries != 0) return error.IndexRebuilding;
-                    index_generation_retries += 1;
-                    const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return error.IndexRebuilding;
+                    if (snapshot_retries != 0) return unavailable;
+                    snapshot_retries += 1;
+                    const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return unavailable;
                     if (sleep_ns == 0) return error.Timeout;
                     try sleepNsCancellable(retry_io, sleep_ns, req.cancellation);
                     continue;
@@ -42410,6 +42414,7 @@ test "api http index generation retry refreshes once and preserves readiness can
     const FakeReads = struct {
         attempts: usize = 0,
         fail_count: usize = 1,
+        failure: anyerror = error.IndexGenerationMismatch,
         cancel: ?*std.atomic.Value(bool) = null,
         cancel_at: usize = 1,
 
@@ -42426,7 +42431,7 @@ test "api http index generation retry refreshes once and preserves readiness can
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.attempts += 1;
             if (self.cancel) |cancel| if (self.attempts == self.cancel_at) cancel.store(true, .release);
-            if (self.attempts <= self.fail_count) return error.IndexGenerationMismatch;
+            if (self.attempts <= self.fail_count) return self.failure;
             return .{ .json = try alloc.dupe(u8, "{\"responses\":[]}") };
         }
     };
@@ -42438,6 +42443,14 @@ test "api http index generation retry refreshes once and preserves readiness can
 
     reads = .{ .fail_count = 100 };
     try std.testing.expectError(error.IndexRebuilding, ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none));
+    try std.testing.expectEqual(@as(usize, 2), reads.attempts);
+
+    reads = .{ .failure = error.IntegrityTopologyBusy };
+    var after_redirect = (try ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none)).?;
+    defer after_redirect.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), reads.attempts);
+    reads = .{ .failure = error.IntegrityTopologyBusy, .fail_count = 100 };
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none));
     try std.testing.expectEqual(@as(usize, 2), reads.attempts);
 
     for ([_]usize{ 1, 2 }) |cancel_at| {
