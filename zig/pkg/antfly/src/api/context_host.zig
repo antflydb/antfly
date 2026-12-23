@@ -856,6 +856,54 @@ test "context host does not retain declarations without cross-table readers" {
     try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
 }
 
+test "context host retains inbound routes on a failed filter refresh and retries the same catalog" {
+    const alloc = std.testing.allocator;
+    const old =
+        \\{"sources":{"q":{"document":{"table_id":"srv:7","key_from":"/org"},"fields":["name"]}}}
+    ;
+    // A large disjunction exercises allocations inside the filter tree,
+    // after decoding the enclosing declaration has already succeeded.
+    var public = std.ArrayList(u8).empty;
+    defer public.deinit(alloc);
+    try public.appendSlice(alloc, "{\"q\":{\"query\":{\"filter_query\":{\"disjuncts\":[");
+    for (0..36) |i| {
+        if (i != 0) try public.append(alloc, ',');
+        try public.print(alloc, "{{\"field\":\"code\",\"term\":{d}}}", .{i});
+    }
+    try public.appendSlice(alloc, "]}},\"fields\":[\"name\"]}}");
+    var config = try ctx.parsePublicJson(alloc, public.items, "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:8";
+    const stored = try config.canonicalJsonAlloc(alloc);
+    defer alloc.free(stored);
+    const format = "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}";
+    const before = try std.fmt.allocPrint(alloc, format, .{std.json.fmt(old, .{})});
+    defer alloc.free(before);
+    const after = try std.fmt.allocPrint(alloc, format, .{std.json.fmt(stored, .{})});
+    defer alloc.free(after);
+    const Case = struct {
+        fn run(a: Allocator, first: []const u8, next: []const u8) !void {
+            const collect = CollectEnrichments{ .collect_fn = testCollect };
+            var cache = Host.DeclarationCache{};
+            defer if (cache.arena) |*arena| arena.deinit();
+            var tables = [_]TableInfo{.{ .table_id = 9, .name = "docs", .indexes_json = first }};
+            try cache.refreshLocked(std.testing.allocator, &tables, collect);
+            const previous = cache.digest;
+            tables[0].indexes_json = next;
+            cache.refreshLocked(a, &tables, collect) catch |err| {
+                try std.testing.expectEqual(previous, cache.digest);
+                try std.testing.expectEqual(1, cache.inbound.get("srv:7").len);
+                try cache.refreshLocked(std.testing.allocator, &tables, collect);
+                try std.testing.expectEqual(1, cache.inbound.get("srv:8").len);
+                return err;
+            };
+            try std.testing.expectEqual(0, cache.inbound.get("srv:7").len);
+            try std.testing.expectEqual(1, cache.inbound.get("srv:8").len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Case.run, .{ before, after });
+}
+
 test "context host caches catalog declarations until the catalog changes" {
     const alloc = std.testing.allocator;
     const Fake = struct {

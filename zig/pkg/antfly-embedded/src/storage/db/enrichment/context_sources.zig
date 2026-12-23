@@ -1120,6 +1120,7 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     if (value != .object) return error.InvalidContextSourcesConfig;
     var source = Source{ .name = try a.dupe(u8, name), .kind = .document };
     var seen_target = false;
+    var tree_fields: []const []const u8 = &.{};
     var seen_required = false;
     var seen_max_documents = false;
     var seen_max_candidates = false;
@@ -1142,16 +1143,16 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
                 .search, .graph => return error.InvalidContextSourcesConfig,
                 .query => if (rankingClause(field.object) != null) {
                     source.kind = .search;
-                    try parseTarget(a, &source, try rankedTargetAlloc(a, field.object), opts);
+                    tree_fields = try parseTarget(a, &source, try rankedTargetAlloc(a, field.object), opts);
                     continue;
                 } else if (isLiveTraversal(field.object)) {
                     source.kind = .graph;
-                    try parseTarget(a, &source, try traversalTargetAlloc(a, field.object), opts);
+                    tree_fields = try parseTarget(a, &source, try traversalTargetAlloc(a, field.object), opts);
                     continue;
                 },
                 else => {},
             };
-            try parseTarget(a, &source, field.object, opts);
+            tree_fields = try parseTarget(a, &source, field.object, opts);
         } else if (std.mem.eql(u8, key, "fields")) {
             if (field != .array or field.array.items.len == 0 or field.array.items.len > max_fields)
                 return error.InvalidContextSourcesConfig;
@@ -1208,7 +1209,6 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
         if (std.mem.eql(u8, field, fields.items[idx - 1])) return error.InvalidContextSourcesConfig;
     }
     source.fields = fields.items;
-    const tree_fields = try treeFieldsAlloc(a, source.tree);
     var relevant = std.ArrayListUnmanaged([]const u8).empty;
     try relevant.appendSlice(a, fields.items);
     try relevant.appendSlice(a, tree_fields);
@@ -1236,7 +1236,10 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     return source;
 }
 
-fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: ParseOptions) Error!void {
+/// Collect paths while the decoded filter is live. Retain only owned
+/// field names and the canonical bytes in the declaration.
+fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: ParseOptions) Error![]const []const u8 {
+    var tree: std.json.Value = .null;
     const allow_identity = opts.allow_identity;
     var it = object.iterator();
     var seen_filter = false;
@@ -1254,44 +1257,30 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
                 if (field != .string or !validPointer(field.string)) return error.InvalidContextSourcesConfig;
                 source.key_from = try a.dupe(u8, field.string);
             } else return error.InvalidContextSourcesConfig,
-            // `query` is the structured spelling of the membership filter;
-            // `filter_query` is its v0.4 alias.
-            .query => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
+            // Queries and filtered traversals share the same predicate.
+            .query, .graph => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
                 if (seen_filter) return error.InvalidContextSourcesConfig;
                 seen_filter = true;
                 const parsed = try parseFilter(a, field, opts);
                 source.conjuncts = parsed.conjuncts;
-                if (parsed.tree.len != 0) {
-                    source.tree = parsed.tree;
+                if (parsed.tree != .null) {
+                    tree = parsed.tree;
                     source.public_filter = try stringifyAlloc(a, field);
                 }
             } else if (allow_identity and std.mem.eql(u8, key, "filter_tree")) {
                 if (field != .array) return error.InvalidContextSourcesConfig;
-                source.tree = if (field.array.items.len == 0) "" else try stringifyAlloc(a, field);
+                tree = if (field.array.items.len == 0) .null else field;
             } else if (allow_identity and std.mem.eql(u8, key, "public_filter")) {
                 source.public_filter = try stringifyAlloc(a, field);
+            } else if (source.kind == .graph) {
+                try parseGraphField(a, &source.graph, key, field);
             } else if (std.mem.eql(u8, key, "order_by")) {
                 source.order_by = try parseOrderBy(a, field);
             } else return error.InvalidContextSourcesConfig,
-            .graph => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
-                if (seen_filter) return error.InvalidContextSourcesConfig;
-                seen_filter = true;
-                // Narrows the reached rows; evaluated per reached row.
-                const parsed = try parseFilter(a, field, opts);
-                source.conjuncts = parsed.conjuncts;
-                if (parsed.tree.len != 0) {
-                    source.tree = parsed.tree;
-                    source.public_filter = try stringifyAlloc(a, field);
-                }
-            } else if (allow_identity and std.mem.eql(u8, key, "filter_tree")) {
-                if (field != .array) return error.InvalidContextSourcesConfig;
-                source.tree = if (field.array.items.len == 0) "" else try stringifyAlloc(a, field);
-            } else if (allow_identity and std.mem.eql(u8, key, "public_filter")) {
-                source.public_filter = try stringifyAlloc(a, field);
-            } else try parseGraphField(a, &source.graph, key, field),
             .search => try parseSearchField(a, &source.search, key, field),
         }
     }
+    if (tree != .null) source.tree = try stringifyAlloc(a, tree);
     switch (source.kind) {
         .document => if (source.key_from.len == 0) return error.InvalidContextSourcesConfig,
         .query => {
@@ -1319,7 +1308,7 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             const has_vector = s.vector_from.len != 0;
             if (s.request.len != 0) {
                 if (has_text or has_vector) return error.InvalidContextSourcesConfig;
-                return;
+                return &.{};
             }
             if (has_text == has_vector) return error.InvalidContextSourcesConfig;
             // A bare `text` searches every text field, as `/query`'s shorthand does.
@@ -1327,6 +1316,11 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             if (has_vector and s.vector_index.len == 0) return error.InvalidContextSourcesConfig;
         },
     }
+    if (tree == .null) return &.{};
+    var fields = std.ArrayListUnmanaged([]const u8).empty;
+    try collectTreeFields(a, tree, false, &fields);
+    sortUniqueStrings(&fields);
+    return fields.items;
 }
 
 fn parseOrderBy(a: Allocator, value: std.json.Value) Error!OrderBy {
@@ -1425,7 +1419,7 @@ fn parseOperand(a: Allocator, value: std.json.Value, allow_literal: bool) Error!
 
 const ParsedFilter = struct {
     conjuncts: []const Conjunct,
-    tree: []const u8,
+    tree: std.json.Value,
 };
 
 pub const max_tree_nodes: usize = 128;
@@ -1469,12 +1463,10 @@ fn parseFilter(a: Allocator, value: std.json.Value, opts: ParseOptions) Error!Pa
         try rest.append(a, if (rest.items.len == 0) '[' else ',');
         try appendTreeNode(a, &rest, item, opts, 0, &nodes);
     }
-    var tree: []const u8 = "";
+    var tree: std.json.Value = .null;
     if (rest.items.len != 0) {
         try rest.append(a, ']');
-        // One canonical encoding, identical to the stored form's re-parse.
-        const value_tree = std.json.parseFromSliceLeaky(std.json.Value, a, rest.items, .{}) catch return error.InvalidContextSourcesConfig;
-        tree = try stringifyAlloc(a, value_tree);
+        tree = try parseContextValue(a, rest.items);
     }
     // Canonical member order: conjunction is commutative, so sort by field
     // then operator so equivalent declarations share one identity.
@@ -1677,7 +1669,10 @@ fn appendRowNode(a: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.UnsupportedContextPredicate,
     };
-    const row = std.json.parseFromSliceLeaky(std.json.Value, a, lowered, .{}) catch return error.UnsupportedContextPredicate;
+    const row = parseContextValue(a, lowered) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedContextPredicate,
+    };
     if (row != .object) return error.UnsupportedContextPredicate;
     var found = std.ArrayListUnmanaged([]const u8).empty;
     try collectRowBindings(a, row, &found);
@@ -1737,16 +1732,17 @@ fn stringifyAlloc(a: Allocator, value: std.json.Value) ![]const u8 {
     return out.items;
 }
 
-/// Field paths a canonical tree reads (native leaves and row filters).
-fn treeFieldsAlloc(a: Allocator, tree: []const u8) ![]const []const u8 {
-    if (tree.len == 0) return &.{};
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, tree, .{}) catch return error.InvalidContextSourcesConfig;
-    var out = std.ArrayListUnmanaged([]const u8).empty;
-    try collectTreeFields(a, value, false, &out);
-    sortUniqueStrings(&out);
-    return out.items;
+/// Malformed declarations can be ignored by topology discovery. A
+/// transient allocation failure must abort the refresh so a missing
+/// dependency cannot become part of a cached or committed catalog.
+fn parseContextValue(a: Allocator, raw: []const u8) Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidContextSourcesConfig,
+    };
 }
 
+/// Field paths a canonical tree reads (native leaves and row filters).
 fn collectTreeFields(a: Allocator, value: std.json.Value, in_row: bool, out: *std.ArrayListUnmanaged([]const u8)) !void {
     switch (value) {
         .object => |o| {
@@ -3169,7 +3165,10 @@ fn bindKey(a: Allocator, doc: std.json.Value, pointer: []const u8) !?[]const u8 
 }
 
 fn literalString(a: Allocator, canonical: []const u8) ![]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, canonical, .{}) catch return "";
+    const parsed = parseContextValue(a, canonical) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return "",
+    };
     return if (parsed == .string) parsed.string else "";
 }
 
@@ -3446,7 +3445,7 @@ pub const RowFilter = struct {
 /// Substitute a dependent's `$source` values into a canonical tree. A clause
 /// whose binding is missing can never match and becomes `{"none":true}`.
 fn bindTreeAlloc(a: Allocator, tree: []const u8, source_doc: std.json.Value) ![]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, tree, .{}) catch return error.InvalidContextSourcesConfig;
+    const value = try parseContextValue(a, tree);
     const bound = try bindTreeNode(a, value, source_doc);
     return stringifyAlloc(a, bound);
 }
@@ -3499,10 +3498,7 @@ fn bindingValue(source_doc: std.json.Value, pointer: []const u8, missing: *bool)
 fn bindRequest(a: Allocator, search: SearchSpec, doc: std.json.Value, missing: *bool) Error![]const u8 {
     const bindings = search.bindings orelse {
         // Also support callers that construct a SearchSpec directly.
-        const template = std.json.parseFromSliceLeaky(std.json.Value, a, search.request, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidContextSourcesConfig,
-        };
+        const template = try parseContextValue(a, search.request);
         return stringifyAlloc(a, try substituteBindings(a, template, doc, missing));
     };
     // The bound source already pins the declaration. Constant requests
