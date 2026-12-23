@@ -1177,7 +1177,8 @@ fn reclamationRestoreWorkspaceBoundsStagingAndReleasesAdmissionImpl(a: Allocator
     try std.testing.expectError(error.FileBusy, live.reserveGenerationWorkspace());
     try std.testing.expectError(error.FileBusy, live.vacuum());
     var staged = try Store.createWithOptions(a, staged_path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = use_redo_log, .reclamation = workspace.options });
-    defer staged.close();
+    var staged_live = true;
+    defer if (staged_live) staged.close();
     staged.maintenance_start_suppressed = true;
     const value = try a.alloc(u8, limit);
     defer a.free(value);
@@ -1201,6 +1202,16 @@ fn reclamationRestoreWorkspaceBoundsStagingAndReleasesAdmissionImpl(a: Allocator
     var pinned = try live.beginRead();
     defer pinned.abort();
     _ = try live.replaceWithPreparedGeneration(&staged);
+    staged.close();
+    staged_live = false;
+    workspace.finishStaging();
+    // The caller reopens indexes before releasing the workspace. The old
+    // inode is already charged to the pinned read generation.
+    const activating = try live.reclamationStatus();
+    try std.testing.expectEqual(@as(u64, 0), activating.temporary_bytes);
+    try std.testing.expectEqual(live_baseline_size, activating.retired_file_bytes);
+    try std.testing.expectError(error.FileBusy, live.reserveGenerationWorkspace());
+    try live.putCatalogRecord("activation", "ready");
     workspace.deinit();
     reserved = false;
     const status = try live.reclamationStatus();
@@ -1324,13 +1335,25 @@ test "lite reclamation restore rechecks disk capacity at publication" {
     var workspace = try live.reserveGenerationWorkspace();
     defer workspace.deinit();
     var staged = try Store.createWithOptions(a, staged_path, .{ .io = std.testing.io, .no_sync = true, .reclamation = workspace.options });
-    defer staged.close();
+    var staged_live = true;
+    defer if (staged_live) staged.close();
     staged.maintenance_start_suppressed = true;
     try staged.putCatalogRecord("small", "value");
+    const reservation = (try live.reclamationStatus()).temporary_bytes;
     available = 4095;
     const before = live.file.activeCheckpoint();
     try std.testing.expectError(error.LiteInsufficientDiskSpace, live.replaceWithPreparedGeneration(&staged));
     try std.testing.expectEqualDeep(before, live.file.activeCheckpoint());
+    try std.testing.expectEqual(reservation, (try live.reclamationStatus()).temporary_bytes);
+    available = 1024 * 1024;
+    _ = try live.replaceWithPreparedGeneration(&staged);
+    staged.close();
+    staged_live = false;
+    workspace.finishStaging();
+    const activating = try live.reclamationStatus();
+    try std.testing.expectEqual(@as(u64, 0), activating.temporary_bytes);
+    try std.testing.expectEqual(@as(u64, 0), activating.retired_file_bytes);
+    try live.putCatalogRecord("activation", "ready");
 }
 
 fn reclamationShrinkingObservesDeletionsWithoutGrowthImpl(a: Allocator, use_redo_log: bool) !void {
@@ -6032,6 +6055,19 @@ pub const Store = struct {
     pub const GenerationWorkspace = struct {
         owner: *Store,
         options: reclamation.Options,
+
+        /// After adoption and staging-owner close, the new image is live
+        /// and only actual readers can retain the previous generation.
+        /// Allow index activation to allocate while keeping maintenance out
+        /// until the importer releases the workspace.
+        pub fn finishStaging(self: *GenerationWorkspace) void {
+            const owner = self.owner;
+            lockStore(owner);
+            defer owner.mutex.unlock();
+            std.debug.assert(owner.generation_workspace_active);
+            owner.maintenance_policy.status.temporary_bytes = 0;
+            owner.admission_refresh_size = 0;
+        }
 
         pub fn deinit(self: *GenerationWorkspace) void {
             const owner = self.owner;
