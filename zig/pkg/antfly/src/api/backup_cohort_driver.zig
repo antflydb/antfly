@@ -197,11 +197,9 @@ pub fn Session(comptime Source: type) type {
             (writeCheckpoint(self.source, self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 switch (zig017_err) {
-                    error.BackupCohortChanged => {
-                        if (try self.adoptCancellationProgress(replacement)) return;
-                        if (try self.adoptExactCheckpoint(replacement, receipt)) return;
+                    error.BackupCohortChanged, error.MetadataMutationOutcomeUnknown => {
+                        if (try self.adoptCheckpoint(replacement, receipt)) return;
                     },
-                    error.MetadataMutationOutcomeUnknown => if (try self.adoptExactCheckpoint(replacement, receipt)) return,
                     else => {},
                 }
                 return zig017_err;
@@ -227,32 +225,24 @@ pub fn Session(comptime Source: type) type {
             };
         }
 
-        fn adoptExactCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt) !bool {
+        fn adoptCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt) !bool {
             var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
             var adopted = false;
             defer if (!adopted) current.deinit();
             const job = current.parsed.value;
-            if (!std.mem.eql(u8, &current.plan_digest, &expected.plan_digest) or
-                job.revision != expected.revision or job.state.phase != expected.phase or
-                job.state.cursor != expected.cursor or !std.meta.eql(job.manifest_sha256, expected.manifest_sha256)) return false;
+            if (job.id != self.parsed.value.id or !std.mem.eql(u8, &current.plan_digest, &expected.plan_digest) or
+                !std.meta.eql(job.manifest_sha256, expected.manifest_sha256)) return false;
+            // Once publication is fenced, concurrent cleanup may pass our
+            // checkpoint before either a conflict or a lost reply reaches us.
+            // Only cancellation can follow a later durable cursor. Capture
+            // and publication still require the exact revision and seal.
+            const advanced = receipt == null and isCancellation(expected.phase) and
+                isCancellation(job.state.phase) and job.revision > expected.revision;
+            if (!advanced and (job.revision != expected.revision or job.state.phase != expected.phase or
+                job.state.cursor != expected.cursor)) return false;
             const previous = self.parsed.value.seals.len;
             if (job.seals.len != previous + @intFromBool(receipt != null)) return false;
             if (receipt) |sealed| if (!std.meta.eql(job.seals[previous], sealed)) return false;
-            self.deinit();
-            self.* = current;
-            adopted = true;
-            return true;
-        }
-
-        fn adoptCancellationProgress(self: *Self, expected: cohort.Progress) !bool {
-            if (!isCancellation(expected.phase)) return false;
-            // Request cleanup and recovery can both resume a fenced attempt.
-            // Follow their shared durable cursor once it includes our step.
-            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
-            var adopted = false;
-            defer if (!adopted) current.deinit();
-            if (!std.mem.eql(u8, &current.plan_digest, &self.plan_digest) or
-                !isCancellation(current.parsed.value.state.phase) or current.parsed.value.revision < expected.revision) return false;
             self.deinit();
             self.* = current;
             adopted = true;
@@ -561,15 +551,25 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
     try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
 
-    session.parsed.value.revision = 6;
-    session.parsed.value.state.phase = .cancelling;
-    var completed = job;
-    completed.revision = 8;
-    completed.state.phase = .cancelled;
-    fake.expected_revision = 6;
-    fake.checkpoint_failure = error.BackupCohortChanged;
-    fake.recovered = completed;
-    try session.checkpoint(.cancel_reclaiming, 0, null, null);
-    try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
-    try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
+    for ([_]anyerror{ error.BackupCohortChanged, error.MetadataMutationOutcomeUnknown }) |failure| {
+        session.parsed.value.revision = 6;
+        session.parsed.value.state.phase = .cancelling;
+        fake.expected_revision = 6;
+        fake.checkpoint_failure = failure;
+        var recovered_cancel = job;
+        recovered_cancel.revision = 6;
+        recovered_cancel.state.phase = .cancelling;
+        fake.recovered = recovered_cancel;
+        try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
+        recovered_cancel.revision = 8;
+        recovered_cancel.state.phase = .cancelled;
+        recovered_cancel.location = "file:///other";
+        fake.recovered = recovered_cancel;
+        try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
+        recovered_cancel.location = job.location;
+        fake.recovered = recovered_cancel;
+        try session.checkpoint(.cancel_reclaiming, 0, null, null);
+        try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
+        try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
+    }
 }
