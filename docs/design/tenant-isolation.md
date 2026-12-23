@@ -1007,11 +1007,13 @@ The [tenant tool endpoint](../reference/auth.md#tenant-mcp-tools) terminates
 dispatch before the general MCP handler. Each JSON-RPC request authenticates
 independently. The API acquires a local tenant slot before reading the grant
 or parsing JSON. Authorized calls, including discovery, also reserve the
-configured cluster quota. A nested document operation borrows the request
-leases and their deadline and carries the exact live grant into admission.
-The dispatcher checks that observation before execution, includes the
-grant predicate in a batch commit and revalidates before delivering results.
-Discovery conveys no durable authority. The server retains no agent state,
+configured cluster quota. A nested document operation shares those leases
+and their deadline. It checks the original grant at admission and includes
+the grant predicate in a batch commit. It releases the cluster quota before
+the final ownership, policy and grant checks. This keeps a revocation during
+a slow quota write from delivering a buffered document. Discovery releases
+its own reservation and checks the grant again. Discovery conveys no durable
+authority. The server retains no agent state,
 model context, prompts or resumable tool sessions.
 
 The Worker adapter forwards the caller credential over a fixed service

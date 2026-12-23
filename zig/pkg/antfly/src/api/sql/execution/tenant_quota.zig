@@ -59,6 +59,17 @@ pub const Lease = struct {
     pub fn release(self: Lease) !void {
         // A disconnect must not cancel cleanup. Missing/expired ownership
         // also blocks a successful result from outliving the lease.
+        if (@import("builtin").is_test) {
+            const gate = &self.server.tenant_release_test;
+            if (gate.cmpxchgStrong(1, 2, .acq_rel, .acquire) == null) {
+                const io = self.server.sharedApiIo() orelse return error.MissingTestIo;
+                const start = time.monotonicNs();
+                while (gate.load(.acquire) == 2) {
+                    if (time.monotonicNs() - start > 15 * std.time.ns_per_s) return error.TestReleaseTimeout;
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
         try self.change(false, .{});
         if (time.monotonicNs() >= self.deadline) return error.TenantQuotaUnavailable;
     }

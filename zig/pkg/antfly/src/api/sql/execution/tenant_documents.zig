@@ -48,7 +48,9 @@ pub const Route = struct {
     params: []const Json = &.{},
     attempt: ?jobs.Attempt = null,
     admission: ?*?Server.TenantLease = null,
-    borrowed_quota: ?*const quota.Lease = null,
+    // Nested tool calls consume the enclosing lease before revalidating
+    // the result. Until then the caller owns cleanup on any early return.
+    quota_lease: ?*?quota.Lease = null,
     source_streams: []const Stream = &.{},
     pub fn maintenance(self: Route) bool {
         return switch (self.op) {
@@ -234,10 +236,11 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
             else => return error.Forbidden,
         }
     }
-    var held = if (req.borrowed_quota == null) try quota.Lease.acquire(a, server, caller.*, active) else null;
-    defer if (held) |q| q.release() catch {};
-    const live_quota = req.borrowed_quota orelse if (held) |*q| q else null;
-    if (live_quota) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
+    var local_quota: ?quota.Lease = null;
+    defer if (local_quota) |q| q.release() catch {};
+    const held = req.quota_lease orelse &local_quota;
+    if (held.* == null) held.* = try quota.Lease.acquire(a, server, caller.*, active);
+    if (held.*) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
     var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
     var adapter: sql.Adapter = .{ .server = server, .identity = identity, .context = active, .tenant_policies = &cuts };
     const access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
@@ -291,9 +294,9 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         work.service_us = (@import("antfly_platform").time.monotonicNs() -| start) / std.time.ns_per_us;
         @import("tenant_controller.zig").record(access, work) catch {};
     };
-    if (held) |q| {
-        held = null;
-        try q.release();
+    if (held.*) |q| {
+        held.* = null;
+        q.release() catch |err| return if (req.quota_lease != null) error.TenantQuotaUnavailable else err;
     }
     try adapter.verify(a, table);
     try cuts.validate(&adapter);

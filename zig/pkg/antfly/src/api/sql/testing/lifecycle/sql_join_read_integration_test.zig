@@ -1051,6 +1051,7 @@ const DocumentsCampaign = struct {
     pub const configureAuth = GrantCampaign.configureAuth;
     config: *local.common_config.Config,
     adaptive: bool = false,
+    tools_only: bool = false,
     base: Campaign = .{ .tenant_keys = true },
     grants_id: u64 = 0,
     pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
@@ -1071,6 +1072,10 @@ const DocumentsCampaign = struct {
             .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-writer"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        if (self.tools_only) {
+            try self.base.publishTenantPolicy(ctx);
+            return;
+        }
         try Campaign.seed(ctx, "legacy_docs", schema, &.{.{ .key = "one", .value = grant }});
         const legacy = (try fixture.waitServingSchema(ctx, "legacy_docs", 0)).table_id;
         const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
@@ -1133,7 +1138,8 @@ const DocumentsCampaign = struct {
             .{ .overrides = &.{.{ .tenant_id = "alpha", .limits = .{ .maintenance_concurrency = 1 } }} }
         else
             .{};
-        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .placement = placement, .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        const quota: ?local.common_config.TenantProfile.Quota = if (self.tools_only) .{ .concurrent = 1 } else null;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .placement = placement, .pgwire_reads = true, .tenant_tools = self.tools_only, .cluster_quota = quota, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
         defer a.free(raw);
         const config = try local.common_config.Config.parseFromSlice(a, raw);
         self.config.deinit();
@@ -1146,6 +1152,58 @@ const DocumentsCampaign = struct {
         try std.testing.expectEqual(status, result.status);
         if (contains) |value| try std.testing.expect(std.mem.indexOf(u8, result.body, value) != null);
         try std.testing.expect(std.mem.indexOf(u8, result.body, "hidden") == null);
+    }
+    fn checkToolRevocation(ctx: *fixture.Context, reader: *fixture.Context, a: std.mem.Allocator) !void {
+        const Pending = struct {
+            const path = "/mcp/v1/tenant";
+            const lookup =
+                \\{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"tenant_lookup","arguments":{"table":"tenant_docs","key":"t/YWxwaGE/YQ"}}}
+            ;
+            const list =
+                \\{"jsonrpc":"2.0","method":"tools/list","id":2}
+            ;
+            fn run(r: *fixture.Context, discovery: bool) !void {
+                var response = try fixture.request(r.alloc, r.transport, r.reader_headers, r.base, path, .POST, if (discovery) list else lookup);
+                defer response.deinit(r.alloc);
+                if (discovery) {
+                    try std.testing.expectEqual(@as(u16, 403), response.status);
+                    try std.testing.expect(std.mem.indexOf(u8, response.body, "tenant_lookup") == null);
+                    return;
+                }
+                try std.testing.expectEqual(@as(u16, 200), response.status);
+                try std.testing.expect(std.mem.indexOf(u8, response.body, "visible") == null);
+                try std.testing.expect(std.mem.indexOf(u8, response.body, "\"isError\":true") != null);
+            }
+        };
+        const key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        const enable = try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","tenant_tools":true}}}},"sync_level":"write"}}
+        , .{key});
+        try GrantCampaign.write(ctx, "tenant_grants", enable);
+        try check(reader, Pending.path, Pending.lookup, 200, "visible");
+        try check(reader, Pending.path, Pending.list, 200, "tenant_lookup");
+        const gate = &ctx.data.http_server.?.tenant_release_test;
+        for ([_]bool{ false, true }) |discovery| {
+            gate.store(1, .release);
+            defer gate.store(0, .release);
+            var request = try ctx.io.concurrent(Pending.run, .{ reader, discovery });
+            defer request.cancel(ctx.io) catch {};
+            const time = @import("antfly_platform").time;
+            const start = time.monotonicNs();
+            while (gate.load(.acquire) != 2) {
+                if (time.monotonicNs() - start > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
+                try ctx.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            // The result is buffered. Withdraw the grant while the final
+            // quota transaction is still in flight and verify no data escapes.
+            try GrantCampaign.write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+                \\{{"deletes":["{s}"],"sync_level":"write"}}
+            , .{key}));
+            gate.store(0, .release);
+            try request.await(ctx.io);
+            try GrantCampaign.write(ctx, "tenant_grants", enable);
+            try check(reader, Pending.path, Pending.lookup, 200, "visible");
+        }
     }
     const docs = "/db/v1/tables/tenant_docs/documents";
     const batch = "/db/v1/tables/tenant_docs/batch";
@@ -1164,6 +1222,7 @@ const DocumentsCampaign = struct {
         var writer = ctx.*;
         reader.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
         writer.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-writer", "test-only-password") }};
+        if (self.tools_only) return checkToolRevocation(ctx, &reader, a);
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYQ", null, 200, "visible");
         try check(&reader, docs ++ "/t%2FYmV0YQ%2FYg", null, 403, null);
         try check(&reader, docs, "{\"fields\":[\"label\"]}", 200, "visible");
@@ -1389,6 +1448,12 @@ const DocumentsCampaign = struct {
         try std.testing.expect(std.mem.indexOf(u8, denied.body, "visible") == null);
     }
 };
+
+test "mounted SQL original joins tenant tools recheck access after quota release" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(DocumentsCampaign, .{ .config = &config, .tools_only = true });
+}
 
 test "mounted SQL original joins document profile adaptive tenant indexes verify coverage and authorization" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");

@@ -9539,18 +9539,6 @@ pub const AntflyApiHandler = struct {
                 self.result = processed;
             }
             if (grant) |before| {
-                if (@import("builtin").is_test) {
-                    const gate = &self.adapter.server.tenant_release_test;
-                    if (gate.cmpxchgStrong(1, 2, .acq_rel, .acquire) == null) {
-                        const io = self.adapter.server.sharedApiIo() orelse return error.MissingTestIo;
-                        const start = platform_time.monotonicNs();
-                        while (gate.load(.acquire) == 2) {
-                            try self.adapter.context.ensureActive();
-                            if (platform_time.monotonicNs() - start > 15 * std.time.ns_per_s) return error.TestReleaseTimeout;
-                            try io.sleep(.fromMilliseconds(2), .awake);
-                        }
-                    }
-                }
                 // Recheck the grant after any slow release transaction.
                 // No remote work should separate this check from delivery.
                 if (quota_lease) |held| {
