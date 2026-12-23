@@ -1533,6 +1533,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client maps remote repair cancel unavailable",
             "api http client encodes table name for repair cancel callback",
             "public api routes compile",
+            "operation names are ordinary table names until a separate suffix follows",
             "table repair job records bounded pass and continuation",
             "table repair job continues bounded passes across restart",
             "table repair job verifies earlier pending shards before success",
@@ -4295,6 +4296,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const antfly_test_step = b.step("antfly-test", "Run default Antfly unit, VOPR, integration, chaos, and recall checks");
 
     const unit_test_step = b.step("antfly-unit-test", "Run hermetic unit and focused integration test buckets without metadata chaos simulations");
+    // These dependency-free contracts span server and embedded modules.
+    // Zig does not discover tests through their production module aliases.
+    const tenant_step = b.step("antfly-tenant-placement-test", "Run tenant admission, partition, pool and search activity contracts");
+    {
+        const support = @import("../../../build_support/antfly/test_support.zig");
+        const roots = [_][]const u8{
+            "pkg/antfly-embedded/src/common/tenant_profile.zig",
+            "pkg/antfly-embedded/src/sql/tenant_partitions_scale_test.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_pool.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_search_activity.zig",
+        };
+        var shards: [roots.len]support.OwnerTests = undefined;
+        for (roots, &shards) |root, *shard| {
+            shard.* = .{
+                .artifact = b.addTest(.{
+                    .root_module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize }),
+                    .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+                }),
+                .filters = &.{},
+            };
+        }
+        support.addOwnerTestRuns(b, tenant_step, &shards, &.{});
+    }
+    unit_test_step.dependOn(tenant_step);
     unit_test_step.dependOn(&schema_submission_run.step);
     unit_test_step.dependOn(&index_candidate_run.step);
     unit_test_step.dependOn(&lifecycle_lock_run.step);
