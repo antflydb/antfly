@@ -47,6 +47,11 @@ def replica(tmp_path, node, root_id=ROOT):
         store = disk / path
         store.mkdir(parents=True)
         (store / "directory.key").write_bytes(path.encode())
+        if store.name == "change_journal":
+            (store / "wal").mkdir()
+            (store / "wal.protection").write_bytes(bytes(64))
+            (store / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
+            (store / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
     (disk / "root_identity.checkpoint").write_bytes(
         raw + zlib.crc32(raw).to_bytes(4, "little")
@@ -86,7 +91,9 @@ def test_data_inventory_cli_retained_and_active(tmp_path, monkeypatch, capsys):
     raw = capsys.readouterr().out
     inventory(raw)
     rows = json.loads(raw)["copies"]
-    assert len(rows) == len({row["ref"] for row in rows}) == 20
+    assert len(rows) == len({row["ref"] for row in rows}) == 32
+    rows = [r for r in rows if r["format"] == "directory_key"]
+    assert len(rows) == 20
     assert len({row["owner"] for row in rows}) == 10
     for offset, wal in [(0, "journal"), (10, "previous")]:
         assert [row["recovery_profile"] for row in rows[offset : offset + 10]] == [
@@ -204,7 +211,7 @@ def test_old_roster_epoch_and_live_placement(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", args)
     collector.main()
     rows = json.loads(capsys.readouterr().out)["copies"]
-    assert len(rows) == 16
+    assert len(rows) == 25
     assert {
         r["owner"].split("/", 2)[2]
         for r in rows
@@ -300,6 +307,8 @@ def test_history_candidate_requires_independent_pin(tmp_path, monkeypatch, capsy
     args.extend(["--history", str(live[1]), "91", "previous", str(path)])
     collector.main()
     rows = json.loads(capsys.readouterr().out)["copies"]
+    assert len(rows) == 17
+    rows = [r for r in rows if r["format"] == "directory_key"]
     assert len(rows) == 11 and rows[-1]["quepaxa_history"] == pin
     assert rows[-1]["recovery_profile"] == "previous"
     assert rows[-1]["owner"] == Shard(12, 91).history_owner(4, SCOPE.encode().hex())
@@ -363,7 +372,7 @@ def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
             collect()
         return
     rows = collect()["copies"]
-    assert len(rows) == 20
+    assert len(rows) == 32
     sealed = [row for row in rows if "quepaxa_history" in row]
     assert len(sealed) == 1 and sealed[0]["quepaxa_history"] == pin
     assert sealed[0]["recovery_profile"] == "archive"

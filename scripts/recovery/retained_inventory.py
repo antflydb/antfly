@@ -74,6 +74,7 @@ INDEX_ARTIFACT_KINDS = (
     "source_vector_block",
     "hbc_posting_segment",
     "lsm_run",
+    "directory_run",
 )
 INDEX_LSM_SCOPES = (
     "text_catalog",
@@ -466,7 +467,6 @@ def inventory(raw):
             or (copy["manifest_id"] == 0)
             != (copy["kind"] == "sealed" or copy["kind"] in WAL_RECEIPTS)
             or (copy["manifest_id"] == 0 and copy.get("sequence") != 0)
-            or (copy["kind"] in WAL_RECEIPTS and "lsm_scope" not in copy)
             or type(copy.get("sequence")) is not int
             or not 0 <= copy["sequence"] < 2**64
             or (copy["kind"] == "next" and copy["sequence"] <= copy["manifest_id"])
@@ -491,7 +491,10 @@ def inventory(raw):
                 raise ValueError(
                     f"invalid index artifact identity or envelope digest at index {i}"
                 )
-            if copy["kind"] in ("exact_vector_block", "source_vector_block"):
+            if copy["kind"] == "directory_run":
+                if "index_name" in copy or "shard" in copy:
+                    raise ValueError(f"unexpected directory run selector at index {i}")
+            elif copy["kind"] in ("exact_vector_block", "source_vector_block"):
                 if (
                     "index_name" in copy
                     or type(copy.get("shard")) is not int

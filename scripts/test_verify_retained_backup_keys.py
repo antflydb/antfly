@@ -480,7 +480,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         owner="table",
         sha256="ab" * 32,
         format="directory_key",
-        secondary_index_version=4,
+        secondary_index_version=5,
     )
     path = tmp_path / "inventory.json"
     path.write_text(json.dumps(dict(version=1, copies=[entry])))
@@ -489,7 +489,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
             retention.main([str(path), "--retiring-key", "old", *roots])
         assert error.value.code == 2
         assert "requires a covering directory root" in capsys.readouterr().err
-    for version in (True, None, 1, 2, 3, 5, "4"):
+    for version in (True, None, 1, 2, 3, 4, 6, "5"):
         entry["secondary_index_version"] = version
         with pytest.raises(ValueError, match="secondary index inventory version"):
             retention.inventory(json.dumps(dict(version=1, copies=[entry])))
@@ -508,7 +508,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("orphan_repair_graph", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
-        ("nested_wal", 2, "incomplete_secondary_inventory"),
+        ("nested_wal", 2, "incomplete_directory_envelopes"),
         ("unknown_artifact", 2, "incomplete_secondary_inventory"),
         ("unmarked_secondary", 2, "incomplete_secondary_inventory"),
         ("omitted_vector", 2, "incomplete_vector_inventory"),
@@ -623,7 +623,7 @@ def test_directory_envelope_coverage(
         (index_wal / "wal.protection").write_bytes(bytes(64))
     if scenario in ("omitted_secondary", "unmarked_secondary"):
         if scenario == "omitted_secondary":
-            entries[0]["secondary_index_version"] = 4
+            entries[0]["secondary_index_version"] = 5
         (index_wal / "wal").mkdir()
         (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
     if scenario == "nested_wal":
@@ -681,7 +681,7 @@ def test_directory_envelope_coverage(
         (alternate / "directory.key").write_bytes(second.read_bytes())
 
     if scenario not in ("empty", "unmarked_secondary", "symlink"):
-        entries[0]["secondary_index_version"] = 4
+        entries[0]["secondary_index_version"] = 5
         for marker in primary.glob("**/indexes/*/wal/wal.protection"):
             name = marker.parent.parent.name
             marker.write_bytes(hashlib.sha512(name.encode()).digest())
@@ -702,9 +702,48 @@ def test_directory_envelope_coverage(
                 )
             )
 
+    journal_receipts = {}
+    if second.exists() and scenario not in ("empty", "omitted", "aliased_entry"):
+        (journal / "wal").mkdir()
+        for name, kind, contents in (
+            ("wal.protection", "wal_protection", bytes(64)),
+            ("wal/index", "wal_current", bytes(16) + bytes([1]) + bytes(51)),
+            ("manifest.bin", "sealed", b"AFDMCK03" + bytes(80)),
+        ):
+            path = journal / name
+            path.write_bytes(contents)
+            fields = dict(
+                format="directory_manifest_artifact",
+                kind=kind,
+                manifest_id=0,
+                sequence=0,
+                envelope_sha256=entries[1]["sha256"],
+                sha256=hashlib.sha256(contents).hexdigest(),
+            )
+            entries.append(
+                dict(
+                    fields,
+                    ref=str(path),
+                    path=str(path),
+                    owner="journal",
+                    envelope=str(second),
+                )
+            )
+            journal_receipts[path] = dict(
+                fields,
+                size_bytes=len(contents),
+                aes256_gcm_frames=int(kind == "sealed"),
+                store_id=entries[1]["sha256"][:32],
+                wrapping_key_id="old",
+            )
+
     def verify_envelope(command, **_):
         requested = Path(command[3])
         digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+        if requested in journal_receipts:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps(journal_receipts[requested])
+            )
         if command[2] == "verify-directory-manifest":
             report = dict(
                 format="directory_manifest_artifact",

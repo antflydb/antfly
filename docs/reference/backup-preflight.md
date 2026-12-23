@@ -1034,7 +1034,7 @@ For each retained manifest or WAL control, run
 `antfly storage verify-directory-manifest <file> <directory.key> <owner-id> <keyring> <kind> <id> <sequence-or-next-id>`.
 For secondary stores, append `--lsm-scope S --index-name N` with the
 enrolled role and index name. Regenerate secondary inventories and audit
-pins from earlier PR builds using `secondary_index_version: 4`.
+pins from earlier PR builds using `secondary_index_version: 5`.
 
 Use `0 0` for `sealed`, `wal_protection`, `wal_current`, `wal_checkpoint`
 and `wal_replay`. These controls authenticate without data frames, so
@@ -1114,7 +1114,18 @@ For a run, pass `lsm_run <run-id> change_journal --lsm-scope change_journal`.
 In all four inventory formats, set both `lsm_scope` and `index_name` to
 `change_journal`. The name is fixed by the key derivation. If a replica
 wraps its journal independently, verify its WAL and manifests using the
-journal's own envelope and owner and omit both selectors.
+journal's own envelope and owner and omit both selectors. Include its
+own recovery profile and envelope digest on every member. Version 5
+requires the independent envelope, protection marker, live manifest and
+current WAL control, plus every retained generation and segment. For
+`wal.protection` and `wal/index`, use `verify-directory-manifest` with
+`wal_protection 0 0` and `wal_current 0 0` respectively. For each sorted run
+use `antfly storage verify-directory-index-artifact <file> <journal/directory.key> <owner> <keyring> directory_run <run-id>`.
+For standalone collection with `collect_vector_inventory.py`, pass
+`--journal-owner` for an independent journal. Add
+`--journal-recovery-profile` if it differs from the primary profile.
+Omit both options for inherited journals and sealed native snapshots.
+Regenerate the inventory, its verification report and trusted report pins together.
 
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.

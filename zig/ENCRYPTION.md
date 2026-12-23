@@ -5214,6 +5214,34 @@ lanes. The offline verifier requires the live manifest and current WAL
 control under the same primary. Regenerate standalone reports that pin
 only the inherited marker. Fleet retirement also needs every retained
 copy of the primary.
+
+For independent Raft and QuePaxa journals, version 5 of the secondary
+inventory binds the journal envelope to its exact table generation.
+The collector uses the journal owner and recovery profile for its WAL
+controls, segments, manifests and sorted runs. Direct runs use
+`directory_run` with no derived index selector. A sealed checkpoint uses
+`AFDMCK03` for the journal's own managed directory key and `AFDMCK04`
+for a parent-derived key. The collector checks the expected header and
+the CLI authenticates the checkpoint with that scope. Recollect older reports
+that covered only the independent envelope and refresh their trusted pins.
+
+On encrypted APFS, stripped Debug CLI `38f5fb166716` passed four graph
+cold restarts (initial and backfilled indexes on Raft and QuePaxa) and
+both resident vector cold restarts. The stopped audits compared the
+physical journals with the inventory, verified the native receipts and
+checked the fleet dependency manifest. Separate CLI tests rejected a
+sibling directory's envelope for WAL controls and sorted runs even when
+both directories used the same owner and wrapping key.
+
+The same CLI passed the encrypted QuePaxa document data-key replacement
+drill and Raft outage replacement with one and two shards. On rejoining,
+the outgoing voter had to publish a fresh process incarnation and status
+on every metadata replica before shutdown finalization. The two-shard
+drill checked that retained disk dependencies still blocked retirement
+after the active voters rotated. It repeated cold recovery and reconciled
+the inventory after rewrapping that disk. These checks cover local fixture
+keys and disks only.
+
 The embedded C API test checked the journal protection markers against
 each root and named table's primary key before and after archive import.
 
@@ -5258,7 +5286,7 @@ archives the verifier starts that worker with the remaining recovery time
 budget. It reopens the restored database read-only, checks the table list
 and reports key dependencies and any requested probe results.
 
-Each collected primary carries `secondary_index_version: 4`. Regenerate
+Each collected primary carries `secondary_index_version: 5`. Regenerate
 earlier PR inventories and audit pins. For each live secondary LSM store,
 the native verifier uses the same control decoders and authentication
 checks as the engine. Each receipt binds the physical envelope, index
@@ -9374,6 +9402,9 @@ request reached the configured retry and fallback. The [query builder
 test](e2e/antfly/test_query_builder_revocation.py) changed the grant during
 each of two tool turns. Each stale request returned HTTP 403 without a
 plan or another model call. Fresh requests completed both turns.
+With only the API key withdrawn during either turn, encrypted Raft and
+encrypted APFS also withheld the plan. Retrying with that key returned
+HTTP 401 before any model call. The account retained its table grant.
 
 The six-process [managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 revokes read and write roles at the issuing node while another voter
@@ -13409,6 +13440,13 @@ on each call. Include each `directory.key` file in the same scope's local
 inventory. Reconciliation matches those envelope bytes to the audit before
 counting the named table generations.
 
+The managed lifecycle runner snapshots the plan, including the migration
+schema, before opening a table. It validates the plan digest, store,
+operation and phase before replacing a checkpoint and again on resume.
+A staged migration must preserve the file identity and row count. A rotation
+cannot move its copy cursor backwards. Invalid progress leaves the previous
+checkpoint available for retry.
+
 ```sh
 python scripts/managed_lifecycle.py --directory data --options keys/options.json \
   --operator-secret-file keys/operator advance --plan rotate.json \
@@ -16180,7 +16218,9 @@ families. The registry links index ownership, managed-file installation and
 native restore to their respective decoder policies. The subscription
 stage and physical acknowledgment receipts share a metadata-group
 minimum. Every registered store-root family now declares exactly one
-activation policy. Other signature protocols and historical key archives
+activation policy. The [architecture checks](../scripts/ci/test_zig_scratch_policy.py)
+pin all 18 family mappings and the 15 historical policy and group version
+thresholds. Other signature protocols and historical key archives
 still require independent qualification.
 
 The metadata proof suite checks recovery of an index owner acknowledgment

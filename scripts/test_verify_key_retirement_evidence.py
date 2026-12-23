@@ -12708,7 +12708,7 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
     inventory_path = tmp_path / scope["inventory"]
     doc = json.loads(inventory_path.read_bytes())
     (primary,) = doc["copies"]
-    primary.update(path="replica/table-db/directory.key", secondary_index_version=4)
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=5)
     raw = json.dumps(doc).encode()
     inventory_path.write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -12900,6 +12900,8 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "apply_group",
         "session",
         "missing_journal",
+        "envelope_only",
+        "misbound_journal",
         "root_pin",
         "wal_path",
         "wal_backend_path",
@@ -13020,6 +13022,46 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
             )
         )
         coverage["envelope_count"] += 1
+        if name == primary or name.endswith("table-db.restore-stage-a-b"):
+            documents["copies"][-1]["secondary_index_version"] = 5
+        if name.endswith("/change_journal"):
+            import struct
+
+            envelope = documents["copies"][-1]["path"]
+            for filename, kind, data in (
+                ("wal/index", "wal_current", struct.pack("<16xQQ36x", 1, 0)),
+                ("manifest.bin", "sealed", b"AFDMCK03" + bytes(80)),
+                ("wal.protection", "wal_protection", bytes(64)),
+            ):
+                shared = dict(
+                    ref=f"journal-{kind}",
+                    format="directory_manifest_artifact",
+                    kind=kind,
+                    manifest_id=0,
+                    sequence=0,
+                    envelope_sha256=digest,
+                )
+                checksum = hashlib.sha256(data).hexdigest()
+                documents["copies"].append(
+                    dict(
+                        shared,
+                        path=str(Path(envelope).parent / filename),
+                        owner=owner,
+                        envelope=envelope,
+                        sha256=checksum,
+                    )
+                )
+                row = dict(
+                    shared,
+                    expected_sha256=checksum,
+                    object_id=store,
+                    wrapping_key_id="new",
+                    status="verified_other_key",
+                    manifest_cipher_counts={"aes256-gcm": int(kind == "sealed")},
+                )
+                if kind == "wal_current":
+                    row["wal_control_hex"] = data.hex()
+                report["copies"].append(row)
         if name in archived:
             plan["voter_recovery"]["retained_directories"]["local"].append(ref)
             continue
@@ -13031,8 +13073,27 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
     _bind_live_owners(voter_plan, {})
 
     coverage["secondary_index_sha256"] = evidence.secondary_commitment(
-        Path(coverage["path"]), path.parent, documents["copies"], {}
+        Path(coverage["path"]),
+        path.parent,
+        documents["copies"],
+        {row["ref"]: row for row in report["copies"]},
     )
+    if change == "envelope_only":
+        # Re-pin the reduced inventory and matching report. Every directory
+        # envelope still has its own voter read, but the journal evidence is gone.
+        for document in (documents, report):
+            document["copies"] = [
+                row
+                for row in document["copies"]
+                if not row["ref"].startswith("journal-")
+            ]
+        inventory.write_text(json.dumps(documents))
+        _bind_live_owners(voter_plan, {})
+    elif change == "misbound_journal":
+        control = next(
+            row for row in report["copies"] if row["ref"] == "journal-wal_current"
+        )
+        control["object_id"] = "ff" * 16
     plan["require_audit_pins"] = True
     publish()
     for entry in plan["scopes"]:

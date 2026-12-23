@@ -4340,6 +4340,68 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
+def _assert_independent_journals(copies, receipts=None):
+    """Compare stopped replica journals with their own physical keys and files."""
+    keys = {
+        Path(row["path"]).parent: row
+        for row in copies
+        if row["format"] == "directory_key"
+    }
+    primaries = {root for root in keys if root.name == "table-db"}
+    assert primaries
+    for primary in primaries:
+        root = primary / "change_journal"
+        journal = keys[root]
+        assert journal["owner"] != keys[primary]["owner"]
+        assert "inherited_journal_marker_sha256" not in keys[primary]
+        expected = {
+            path
+            for path in root.rglob("*")
+            if path.is_file()
+            and path.name not in ("directory.key", "writer.lock", "wal.lock")
+        }
+        assert {
+            root / "wal.protection",
+            root / "manifest.bin",
+            root / "wal/index",
+        } <= expected
+        members = [
+            row
+            for row in copies
+            if row["format"] != "directory_key"
+            and Path(row["path"]).is_relative_to(root)
+        ]
+        assert len(members) == len(expected)
+        assert {Path(row["path"]) for row in members} == expected
+        for row in members:
+            path = Path(row["path"])
+            assert row["envelope"] == journal["path"]
+            assert row["envelope_sha256"] == journal["sha256"]
+            assert row["owner"] == journal["owner"]
+            assert row["recovery_profile"] == journal["recovery_profile"]
+            assert "lsm_scope" not in row and "index_name" not in row
+            if path.suffix == ".log":
+                assert row["format"] == "directory_wal_segment"
+                assert row["lane"] == (
+                    "changefeed" if path.parent.name == "replay" else "main"
+                )
+                assert row["segment"] == int(path.stem)
+            elif path.suffix == ".tbl":
+                assert row["kind"] == "directory_run" and row["artifact_id"] == int(
+                    path.stem
+                )
+            else:
+                assert row["format"] == "directory_manifest_artifact"
+            if receipts is not None:
+                receipt = receipts[row["ref"]]
+                assert receipt["object_id"] == receipts[journal["ref"]]["object_id"]
+                assert (
+                    receipt["object_id"] != receipts[keys[primary]["ref"]]["object_id"]
+                )
+                assert receipt["envelope_sha256"] == journal["sha256"]
+                assert receipt["status"] == receipts[journal["ref"]]["status"]
+
+
 def _audit_index_inventory(
     cluster, group, unbound, *, graph=False, sparse=False, interrupted=False
 ):
@@ -4459,7 +4521,7 @@ def _audit_index_inventory(
         assert len(paths) == (3 if raft else 6)
         assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
-        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 4
+        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 5
     } == primaries
     assert {
         Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
@@ -4501,7 +4563,10 @@ def _audit_index_inventory(
         path
         for envelope in primaries
         for path in envelope.parent.rglob("manifest*")
-        if "indexes" in path.relative_to(envelope.parent).parts
+        if (
+            "indexes" in path.relative_to(envelope.parent).parts
+            or path.parent == envelope.parent / "change_journal"
+        )
         and path.is_file()
         and (path.name == "manifest.bin" or path.name.startswith("manifest-"))
     }
@@ -4510,6 +4575,7 @@ def _audit_index_inventory(
         for envelope in primaries
         for path in envelope.parent.rglob("wal.protection")
         if "indexes" in path.relative_to(envelope.parent).parts
+        or path.parent == envelope.parent / "change_journal"
     }
     assert markers == {
         Path(item["path"]) for item in copies if item.get("kind") == "wal_protection"
@@ -4556,6 +4622,7 @@ def _audit_index_inventory(
     report = json.loads(verify.stdout)
     receipts = {row["ref"]: row for row in report["copies"]}
     assert len(receipts) == len(copies)
+    _assert_independent_journals(copies, receipts)
     manifest = _check_voter_fleet(
         inventory,
         roots,
@@ -7016,6 +7083,7 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
     assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
         (row["ref"] for row in copies), "requires_key"
     )
+    _assert_independent_journals(copies, {row["ref"]: row for row in report["copies"]})
     dependencies = _check_voter_fleet(
         manifest, roots, report, ["replacement"], 1, lost_scope=lost_scope
     )
@@ -7604,6 +7672,7 @@ def _exercise_raft_replacement(
                 if rotate:
                     # Keep the old disk offline throughout rollover and audit.
                     monkeypatch.syspath_prepend(str(REPO_ROOT / "bench" / "consensus"))
+                    monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
                     from rotation_evidence import audit_rotation
 
                     roles = ("PRIMARY", "DATA", "WAL")
@@ -7684,6 +7753,7 @@ def _exercise_raft_replacement(
                                 for path, owner, role in inventory[outgoing]
                             ],
                             {},
+                            credentials={},
                             evidence_name=name,
                             replica_roots={
                                 node: cluster.root / f"data-{node}-replicas"
@@ -7730,7 +7800,46 @@ def _exercise_raft_replacement(
                 if transfer:
                     # The retired voter still owns historical material.
                     cluster.process_env[transfer_setting] = str(rings["DATA_SNAPSHOT"])
+                # The previous process can already appear drained. Wait for
+                # every metadata replica to observe the restarted store's
+                # own status before trusting a complete shutdown response.
+                previous = {
+                    int(store["reporter_incarnation"])
+                    for store in cluster.metadata_snapshot()["stores"]
+                    if store["node_id"] == outgoing
+                }
                 cluster._start_data_node(nodes[outgoing])
+
+                def fresh_drain():
+                    views = _all_metadata_snapshots(cluster)
+                    if not views:
+                        return False
+                    reporters = set()
+                    for view in views:
+                        stores = [
+                            store
+                            for store in view["stores"]
+                            if store["node_id"] == outgoing
+                        ]
+                        if len(stores) != 1:
+                            return False
+                        store = stores[0]
+                        reporter = int(store["reporter_incarnation"])
+                        if (
+                            not reporter
+                            or reporter in previous
+                            or not int(store["status_generation"])
+                            or store.get("group_statuses")
+                            or any(
+                                intent["record"]["local_node_id"] == outgoing
+                                for intent in view["placement_intents"]
+                            )
+                        ):
+                            return False
+                        reporters.add(reporter)
+                    return len(reporters) == 1
+
+                assert wait_until(fresh_drain, timeout_s=90), cluster.debug_logs()
                 finalize_shutdown()
                 assert wait_until(lambda: roster() == expected, timeout_s=60), (
                     cluster.debug_logs()
@@ -10049,6 +10158,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 item for item in manifest["copies"] if item["format"] == "directory_key"
             ]
             assert len(envelopes) == len(receipts) == 18
+            _assert_independent_journals(manifest["copies"])
             if storage_mode == "document":
                 assert {
                     Path(row["envelope"])
@@ -10695,6 +10805,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     return json.loads(result.stdout)
 
                 full_report = report = audit(retirement_copies, 1)
+                _assert_independent_journals(
+                    retirement_copies, {row["ref"]: row for row in report["copies"]}
+                )
                 assert {
                     entry["ref"]
                     for entry in report["copies"]
@@ -11244,12 +11357,14 @@ def _check_restored_data_inventory(target, rosters, markers):
         path / "directory.key": (owner, ring, receipt)
         for path, owner, ring, receipt in receipts
     }
+    _assert_independent_journals(candidate["copies"])
+    envelopes = [row for row in candidate["copies"] if row["format"] == "directory_key"]
     assert (
-        len(candidate["copies"])
+        len(envelopes)
         == len(expected)
         == 2 * len(target.data_node_ids) + 4 * sum(map(len, rosters.values()))
     )
-    for row in candidate["copies"]:
+    for row in envelopes:
         owner, ring, receipt = expected.pop(Path(row["path"]))
         assert row["sha256"] == receipt["sha256"]
         assert row["owner"] == owner == receipt["key_dependency"]["member"]
@@ -13858,7 +13973,10 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
         assert coverage["path"] == str(replica)
         return coverage, report
 
-    coverage, _ = audit(1, "retirement_dependency", "requires_key")
+    coverage, verified = audit(1, "retirement_dependency", "requires_key")
+    _assert_independent_journals(
+        copies, {row["ref"]: row for row in verified["copies"]}
+    )
     assert coverage["status"] == "verified" and coverage["envelope_count"] == len(
         stores
     )

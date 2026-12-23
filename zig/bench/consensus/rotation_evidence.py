@@ -28,14 +28,30 @@ def check_directory_manifest(
     }
     assert len(expected) == len(copies)
     assert live.keys().isdisjoint(retained)
-    assert live.keys() | retained.keys() == expected.keys()
+    envelopes = {
+        item["path"]: item["ref"]
+        for item in copies
+        if item["format"] == "directory_key"
+    }
+    owners = {ref: expected[ref] for ref in envelopes.values()}
+    assert live.keys() | retained.keys() == owners.keys()
     uses = {}
     for index, row in enumerate(scope["resources"]):
         ref = row["resource"]["ref"]
         copy = expected.pop(ref)
         assert row["sha256"] == copy["sha256"]
-        assert row["resource"]["format"] == "directory_key"
-        if ref in live:
+        assert row["resource"]["format"] == copy["format"]
+        if copy["format"] != "directory_key":
+            parent = envelopes[copy["envelope"]]
+            assert copy["owner"] == owners[parent]["owner"]
+            assert copy["envelope_sha256"] == owners[parent]["sha256"]
+            key = (
+                live[parent][1]["wrapping_key_id"]
+                if parent in live
+                else retained[parent]
+            )
+            assert "voter_recovery" not in row and "directory_use" not in row
+        elif ref in live:
             voter, store = live[ref]
             assert row["directory_use"] == "live_voter"
             proof = row["voter_recovery"]
@@ -76,6 +92,21 @@ def check_directory_manifest(
         dict(key_reference=key, key_version=None, resources=uses[key])
         for key in sorted(uses)
     ]
+
+
+def bind_collected(copies, collected):
+    # Preserve drill-specific profile and roster names while feeding the
+    # collector's physical identities and pins to native replay.
+    observed = {row["path"]: row for row in collected}
+    assert len(observed) == len(collected) == len(copies)
+    for index, expected in enumerate(copies):
+        row = observed.pop(expected["path"])
+        bound = dict(
+            row, ref=expected["ref"], recovery_profile=expected["recovery_profile"]
+        )
+        assert bound == expected, expected["path"]
+        copies[index] = bound
+    assert not observed
 
 
 def audit_rotation(
@@ -147,23 +178,34 @@ def audit_rotation(
     for path, owner, ring in retained:
         retained_keys[include(path, owner, ring)] = key_id(ring)
 
-    if collected is not None:
-        # Preserve drill-specific profile and roster names while feeding the
-        # collector's physical identities and pins to native replay.
-        observed = {row["path"]: row for row in collected}
-        assert len(observed) == len(collected) == len(copies)
-        for index, expected in enumerate(copies):
-            row = observed.pop(expected["path"])
-            bound = dict(
-                row, ref=expected["ref"], recovery_profile=expected["recovery_profile"]
-            )
-            assert bound == expected, expected["path"]
-            copies[index] = bound
-        assert not observed
-    inventory = directory / "inventory.json"
-    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     rings = directory / "profiles.json"
     rings.write_text(json.dumps(profiles))
+    tables = {
+        Path(row["path"]).parent: row
+        for row in copies
+        if Path(row["path"]).parent.name == "table-db"
+    }
+    if tables:
+        from collect_vector_inventory import ReplicaIndexes
+        from recovery.retained_inventory import directory_envelope_members
+
+        indexes = ReplicaIndexes(Path(cli), rings)
+        by_path = {Path(row["path"]): row for row in copies}
+        for table, row in tables.items():
+            before = directory_envelope_members(table, track_payloads=True)
+            indexes.extend(
+                copies,
+                before[2],
+                {table: row},
+                envelopes=[by_path[key] for key in before[0]],
+            )
+            if before != directory_envelope_members(table, track_payloads=True):
+                raise ValueError("rotation inventory changed during collection")
+        indexes.finish()
+    if collected is not None:
+        bind_collected(copies, collected)
+    inventory = directory / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     if replica_roots is None:
         replica_roots = {v: root / f"data-{v}" for v in previous}
     assert set(replica_roots) == set(previous)
@@ -177,6 +219,7 @@ def audit_rotation(
         cli,
         "--keyring-profiles",
         rings,
+        "--require-key-descriptors",
     ]
     for target in targets:
         command.extend(["--retiring-key", target])
@@ -189,6 +232,12 @@ def audit_rotation(
     report.write_bytes(audit.stdout)
     retiring = set(targets)
     dependencies = {ref: key for ref, key in retained_keys.items() if key in retiring}
+    for item in copies:
+        if (
+            item["format"] != "directory_key"
+            and item["recovery_profile"] in dependencies
+        ):
+            dependencies[item["ref"]] = dependencies[item["recovery_profile"]]
     expected_exit = int(bool(dependencies))
     if audit.returncode != expected_exit:
         if not audit.stdout:
@@ -214,6 +263,7 @@ def audit_rotation(
         inventory=inventory.name,
         inventory_sha256=digest,
         report=report.name,
+        report_sha256=hashlib.sha256(audit.stdout).hexdigest(),
         retiring_keys=targets,
         retiring_archive_ciphers=[],
     )
@@ -250,6 +300,7 @@ def audit_rotation(
             json.dumps(
                 dict(
                     version=4,
+                    require_audit_pins=True,
                     scopes=[scope],
                     fleet_retiring_keys=targets,
                     not_before=audited["started_at"],

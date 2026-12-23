@@ -194,6 +194,7 @@ def primary_inventory(args, root, selected, entries, snapshots):
     )
     copies = []
     primaries = {}
+    journals = {}
     for directory, owner in selected.items():
         name = str(directory.relative_to(root))
         row = dict(
@@ -207,11 +208,16 @@ def primary_inventory(args, root, selected, entries, snapshots):
         copies.append(row)
         if directory.name == "table-db":
             primaries[directory] = row
+        elif directory.name == "change_journal":
+            journals[directory.parent] = row
     for directory, (_, _, generations, _) in snapshots.items():
         # Each scan already covers one table and all its repair generations.
         # Still reject stray vector files in the independent session store.
         owners = {directory: primaries[directory]} if directory in primaries else {}
-        indexes.extend(copies, generations, owners)
+        journal = journals.get(directory)
+        indexes.extend(
+            copies, generations, owners, envelopes=() if journal is None else (journal,)
+        )
     indexes.finish()
     manifest = dict(version=1, copies=copies)
     inventory(json.dumps(manifest))

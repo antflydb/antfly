@@ -424,7 +424,12 @@ def verify_directory_artifact(
             or not re.fullmatch("[0-9a-f]{32}", object_id)
             or report.get("lsm_scope") != lsm_scope
             or (
-                (is_index_wal or is_index_control)
+                (
+                    is_index_control
+                    or is_index
+                    or is_wal
+                    or copy["format"] == "directory_manifest_artifact"
+                )
                 and report.get("index_name") != copy.get("index_name")
             )
             or any(
@@ -1669,40 +1674,6 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
         except (ValueError, OSError, RuntimeError):
             report.update(status="unverified", reason="incomplete_vector_inventory")
             continue
-        try:
-            check_secondary_coverage(
-                root, generations, members, receipts, inventory_dir
-            )
-            digest = secondary_commitment(root, inventory_dir, members, by_ref)
-            if digest is not None:
-                report["secondary_index_sha256"] = digest
-        except (ValueError, OSError, RuntimeError):
-            report.update(status="unverified", reason="incomplete_secondary_inventory")
-            continue
-        try:
-            voters, payloads = raft_snapshot_members(root, members, inventory_dir)
-            # Each retained name needs its own receipt even if it is still
-            # hard-linked to the current file. Rewrap can split those links.
-            required_files = {
-                p
-                for p in snapshot_files
-                if p.parent in voters or p.parent.parent in voters
-            }
-            if not required_files <= payloads.keys() or any(
-                p.resolve(strict=True) != p for p in payloads
-            ):
-                raise ValueError("missing Raft snapshot receipt")
-        except (ValueError, OSError, RuntimeError):
-            report.update(status="unverified", reason="incomplete_raft_snapshots")
-            continue
-        if voters or payloads:
-            refs = {item["ref"] for item in payloads.values()}
-            report["raft_snapshot_refs"] = sorted(refs)
-            if any(
-                row["status"] == "unverified" and row["ref"] in refs for row in receipts
-            ):
-                report.update(status="unverified", reason="unverified_raft_snapshot")
-                continue
         report["envelope_count"] = len(envelopes)
         listed = {
             Path(os.path.abspath(inventory_dir / item["path"]))
@@ -1737,7 +1708,8 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
                 for field, paths in differences.items()
                 if paths
             )
-        elif not envelopes:
+            continue
+        if not envelopes:
             report.update(status="unverified", reason="empty_directory_envelope_root")
         elif any(declared[path][0][1]["status"] == "unverified" for path in envelopes):
             report.update(status="unverified", reason="unverified_directory_envelope")
@@ -1749,12 +1721,47 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
                 )
             except (OSError, ValueError, RuntimeError):
                 exact_paths = False
-            if exact_paths:
-                report["status"] = "verified"
-            else:
+            if not exact_paths:
                 report.update(
                     status="unverified", reason="unexpected_directory_envelope_path"
                 )
+        if report.get("status") == "unverified":
+            continue
+        try:
+            check_secondary_coverage(
+                root, generations, members, receipts, inventory_dir
+            )
+            digest = secondary_commitment(root, inventory_dir, members, by_ref)
+            if digest is not None:
+                report["secondary_index_sha256"] = digest
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_secondary_inventory")
+            continue
+        try:
+            voters, payloads = raft_snapshot_members(root, members, inventory_dir)
+            # Each retained name needs its own receipt even if it is still
+            # hard-linked to the current file. Rewrap can split those links.
+            required_files = {
+                p
+                for p in snapshot_files
+                if p.parent in voters or p.parent.parent in voters
+            }
+            if not required_files <= payloads.keys() or any(
+                p.resolve(strict=True) != p for p in payloads
+            ):
+                raise ValueError("missing Raft snapshot receipt")
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_raft_snapshots")
+            continue
+        if voters or payloads:
+            refs = {item["ref"] for item in payloads.values()}
+            report["raft_snapshot_refs"] = sorted(refs)
+            if any(
+                row["status"] == "unverified" and row["ref"] in refs for row in receipts
+            ):
+                report.update(status="unverified", reason="unverified_raft_snapshot")
+                continue
+        report["status"] = "verified"
     return coverage
 
 

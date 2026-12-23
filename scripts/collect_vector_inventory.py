@@ -36,6 +36,7 @@ from recovery.index_controls import (
     check_detached_indexes,
     checkpoint_members,
     native_member,
+    journal_envelopes,
     secondary_members,
 )
 from recovery.evidence import inherited_journal_marker, pin_inventory_file
@@ -176,7 +177,7 @@ class ReplicaIndexes:
         result.inputs.update([recovery_generation(binary), recovery_generation(ring)])
         return result
 
-    def extend(self, copies, generations, primaries):
+    def extend(self, copies, generations, primaries, *, envelopes=None):
         selected = set()
         for path, generation in generations.items():
             member = native_member(path)
@@ -216,19 +217,30 @@ class ReplicaIndexes:
                 raise ValueError("vector primary differs from replica enrollment")
             copies.extend(members)
 
-        self.extend_secondary(copies, generations, primaries)
+        self.extend_secondary(copies, generations, primaries, envelopes=envelopes)
 
-    def extend_secondary(self, copies, generations, primaries):
+    def extend_secondary(self, copies, generations, primaries, *, envelopes=None):
         # Bind every secondary member to the same approved primary as its
         # vector siblings. The independent retention audit authenticates the
         # payloads and checks the complete mounted set against this export.
         for primary, row in primaries.items():
             if primary in generations:
                 row["secondary_index_version"] = SECONDARY_INDEX_VERSION
+        # Fleet collectors already know the envelopes for this scan. Avoid
+        # revisiting every file from every previously collected voter.
+        independent = journal_envelopes(
+            Path(), copies if envelopes is None else envelopes, primaries
+        )
+        for primary in primaries:
+            store = primary / "change_journal"
+            if store / "directory.key" in generations and store not in independent:
+                raise ValueError("missing independent journal envelope and owner")
         for primary, path, identity in sorted(
-            secondary_members(generations, primaries)
+            secondary_members(generations, primaries, independent)
         ):
-            parent = primaries[primary]
+            parent = (
+                independent[primary] if primary in independent else primaries[primary]
+            )
             if identity["format"] == "directory_index_checkpoint":
                 digest = self.sealed_digest(path, parent, identity)
             else:
@@ -358,6 +370,8 @@ def collect(
     ref_prefix="",
     retained=None,
     retained_checkpoints=(),
+    journal_owner=None,
+    journal_profile=None,
 ):
     """A standalone vector audit carries the same secondary cut as a voter."""
     indexes = ReplicaIndexes(None, None, retained_checkpoints=retained_checkpoints)
@@ -372,6 +386,8 @@ def collect(
         ref_prefix=ref_prefix,
         retained=retained,
         standalone=indexes,
+        journal_owner=journal_owner,
+        journal_profile=journal_profile,
     )
 
 
@@ -387,6 +403,8 @@ def _collect_vectors(
     retained=None,
     sealed=False,
     standalone=None,
+    journal_owner=None,
+    journal_profile=None,
 ):
     if not primary.is_absolute() or primary.resolve(strict=True) != primary:
         raise ValueError("expected a physical absolute primary path")
@@ -506,6 +524,23 @@ def _collect_vectors(
         copies.append(item)
     if standalone is not None:
         generations = directory_envelope_members(primary)[2]
+        if journal_owner is not None:
+            key = marker.with_name("directory.key")
+            if not journal_owner.strip() or key not in generations:
+                raise ValueError("expected independent journal envelope and owner")
+            journal = dict(
+                common,
+                ref=ref_prefix + "change_journal/directory.key",
+                format="directory_key",
+                owner=journal_owner,
+                path=str(key),
+                sha256=file_sha256(key).hex(),
+            )
+            if journal_profile is not None:
+                journal["recovery_profile"] = journal_profile
+            copies.append(journal)
+        elif journal_profile is not None:
+            raise ValueError("journal profile requires an independent journal owner")
         standalone.extend_secondary(copies, generations, {primary: copies[0]})
         standalone.finish()
     if len(copies) == 1:
@@ -598,6 +633,12 @@ def main():
     parser.add_argument("--owner", required=True)
     parser.add_argument("--keyring", type=Path, required=True)
     parser.add_argument("--recovery-profile")
+    parser.add_argument(
+        "--journal-owner", help="owner of an independently wrapped live change journal"
+    )
+    parser.add_argument(
+        "--journal-recovery-profile", help="defaults to the primary recovery profile"
+    )
     parser.add_argument("--ref-prefix", default="")
     parser.add_argument(
         "--sealed-indexes",
@@ -611,10 +652,12 @@ def main():
             if (
                 args.retained_vector_wal
                 or args.retained_index_checkpoint
+                or args.journal_owner is not None
+                or args.journal_recovery_profile is not None
                 or not args.recovery_profile
             ):
                 parser.error(
-                    "sealed indexes require a named profile and no live WAL or checkpoint pins"
+                    "sealed indexes require a named profile and no live WAL, checkpoint or journal options"
                 )
             result = collect_sealed_indexes(
                 args.antfly,
@@ -636,6 +679,8 @@ def main():
             ref_prefix=args.ref_prefix,
             retained=retained,
             retained_checkpoints=args.retained_index_checkpoint,
+            journal_owner=args.journal_owner,
+            journal_profile=args.journal_recovery_profile,
         )
         retained.finish()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

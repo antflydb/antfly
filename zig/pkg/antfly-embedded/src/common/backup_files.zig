@@ -540,7 +540,7 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     const size = artifact.file_stat.size;
     const evidence: manifest_set.CipherVerification = switch (request.kind) {
         inline .wal_current, .wal_checkpoint, .wal_replay => |kind| block: {
-            if (request.lsm_scope == null or request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
+            if (request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
             const control = @field(directory_wal.RetainedControl, @tagName(kind));
             if (size != control.size()) return error.CorruptLsmWalIndex;
             const raw = buffer[0..control.size()];
@@ -551,7 +551,7 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
             break :block .{ .sha256 = digest };
         },
         .wal_protection => block: {
-            if (request.lsm_scope == null or request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
+            if (request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
             var marker: [64]u8 = undefined;
             if (size != marker.len) return error.LsmProtectionModeMismatch;
             if (try artifact.file.readPositionalAll(io, &marker, 0) != marker.len) return error.SourceFileChanged;
@@ -625,6 +625,7 @@ pub const DirectoryIndexArtifact = struct {
         source_vector_block,
         hbc_posting_segment,
         lsm_run,
+        directory_run,
 
         pub fn usesShard(self: Kind) bool {
             return self == .exact_vector_block or self == .source_vector_block;
@@ -642,6 +643,11 @@ pub const DirectoryIndexArtifact = struct {
 };
 
 fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal.Protection) !@import("../storage/lsm_backend/run_cipher.zig").Protection {
+    if (request.kind == .directory_run) {
+        // Independent stores use their own envelope and have no index selector.
+        if (request.shard != null or request.index_name != null or request.lsm_scope != null) return error.InvalidArgument;
+        return parent.runs orelse error.LsmProtectionModeMismatch;
+    }
     if (request.kind == .lsm_run) {
         if (request.shard != null) return error.InvalidArgument;
         var derived = try retainedIndexLsm(parent, request.lsm_scope orelse return error.InvalidArgument, request.index_name);
@@ -673,7 +679,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
-        .exact_vector_block, .source_vector_block, .lsm_run, .active_index_root, .index_generation => unreachable,
+        .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation => unreachable,
     };
 }
 

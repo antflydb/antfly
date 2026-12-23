@@ -75,6 +75,7 @@ def collect_replicas(
                     "expected exactly the declared QuePaxa directory envelopes"
                 )
             primaries = {}
+            start = len(copies)
             roots[root] = snapshot
             for label, target, profile in targets:
                 envelope = root / target.path / "directory.key"
@@ -94,7 +95,7 @@ def collect_replicas(
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
             if indexes is not None:
-                indexes.extend(copies, generations, primaries)
+                indexes.extend(copies, generations, primaries, envelopes=copies[start:])
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))

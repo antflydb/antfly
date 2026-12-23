@@ -148,6 +148,11 @@ def enrolled_voter(disk, root_id="af" * 16):
     (primary / "change_journal").mkdir(parents=True)
     for directory in (primary, primary / "change_journal"):
         (directory / "directory.key").write_bytes(b"fixture")
+    journal = primary / "change_journal"
+    (journal / "wal").mkdir()
+    (journal / "wal.protection").write_bytes(bytes(64))
+    (journal / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
+    (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     return target
 
 
@@ -156,7 +161,8 @@ def test_raft_table_recovery_scope(tmp_path):
     previous = enrolled_voter(tmp_path / "previous")
     tables = [(live[0], "current"), (previous[0], "old")]
     rows = collector.collect([live, previous], tables=tables)["copies"]
-    assert len(rows) == 10
+    assert len(rows) == 16
+    rows = [r for r in rows if r["format"] == "directory_key"]
     primary = hashlib.sha256(
         b"antfly/embedded/directory-table-owner/v1\0antfly/raft/table-root/v1/"
         + b"af" * 16

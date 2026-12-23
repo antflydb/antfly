@@ -17,6 +17,8 @@
 
 import hashlib
 import json
+from pathlib import Path
+import struct
 import subprocess
 import zlib
 from types import SimpleNamespace
@@ -38,10 +40,18 @@ def voter(tmp_path, monkeypatch, request):
     for group in [51, 57]:
         table = root / f"group-{group}" / "table-db"
         paths.extend([table, table / "change_journal"])
+    journal_controls = set()
     for i, path in enumerate(paths):
         path.mkdir(parents=True)
         (path / "wal.protection").write_bytes(bytes(64))
         (path / "directory.key").write_bytes(bytes([i, 0]))
+        if path.name == "change_journal":
+            (path / "wal").mkdir()
+            (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+            (path / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
+            journal_controls.update(
+                path / name for name in ("wal.protection", "wal/index", "manifest.bin")
+            )
         if path.name == "table-db":
             (path.parent / "table-directory-key.enrolled").touch()
             (path.parent / "table-db.antfly-generation.lock").touch()
@@ -129,7 +139,13 @@ def voter(tmp_path, monkeypatch, request):
         hashlib.sha256(plan.read_bytes()).hexdigest(),
     ]
     return SimpleNamespace(
-        paths=paths, plan=plan, rings=rings, writes=writes, command=command, root=root
+        paths=paths,
+        plan=plan,
+        rings=rings,
+        writes=writes,
+        command=command,
+        root=root,
+        journal_controls=journal_controls,
     )
 
 
@@ -396,9 +412,16 @@ def test_inventory_requires_verified_successor_and_no_writes(voter):
     assert len(voter.writes) == 2
     rotate.run([*voter.command, "--max-envelopes", "3"])
     manifest = rotate.run(command)
-    assert len(manifest["copies"]) == 5
+    keys = [row for row in manifest["copies"] if row["format"] == "directory_key"]
+    controls = [
+        row
+        for row in manifest["copies"]
+        if row["format"] == "directory_manifest_artifact"
+    ]
+    assert len(manifest["copies"]) == 5 + len(voter.journal_controls)
+    assert {Path(row["path"]) for row in controls} == voter.journal_controls
     assert len(voter.writes) == 5
-    for item, path in zip(manifest["copies"], voter.paths, strict=True):
+    for item, path in zip(keys, voter.paths, strict=True):
         assert item["path"] == str(path / "directory.key")
         assert (
             item["ref"]
@@ -469,7 +492,7 @@ def test_inventory_binds_vectors_to_rewrapped_table(voter, monkeypatch, fault):
             rotate.run(command)
         return
     copies = rotate.run(command)["copies"]
-    assert len(copies) == 8
+    assert len(copies) == 8 + len(voter.journal_controls)
     by_path = {row["path"]: row for row in copies}
     parent = by_path[str(primary / "directory.key")]
     control = by_path[str(vectors / "CURRENT")]
@@ -564,12 +587,16 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
 
     monkeypatch.setattr(collector, "pin_inventory_file", pin)
     copies = rotate.run(command)["copies"]
-    assert len(misses) == len(expected) - 1
+    assert (
+        len([path for path in misses if path not in voter.journal_controls])
+        == len(expected) - 1
+    )
     assert sum(path.suffix == ".seg" for path in misses) == 1
     assert {
         item["path"]: item.get("lsm_scope", item.get("kind"))
         for item in copies
         if item["format"] != "directory_key"
+        and Path(item["path"]) not in voter.journal_controls
     } == expected
     row = next(item for item in copies if item.get("lsm_scope") == "graph_reverse")
     if fault == "missing":
@@ -607,6 +634,160 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         check_secondary_coverage(*args)
 
 
+def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
+    import sys
+    from recovery.index_controls import secondary_commitment
+    from recovery.snapshots import SnapshotPaths, verify_mounted_files
+    from verify_retained_backup_keys import (
+        check_secondary_coverage,
+        reconcile_directory_envelopes,
+    )
+
+    # Two groups repeat the same file names. Rotation must preserve the
+    # independent journal envelope for every member of each group.
+    journals = voter.paths[2::2]
+    main = "wal/00000000000000000001.log"
+    replay = "wal/replay/00000000000000000001.log"
+    files = {
+        "manifest.bin": (b"AFDMCK03" + bytes(80), "sealed"),
+        "wal/index": (struct.pack("<16xQQ36x", 2, 0), "wal_current"),
+        "wal/checkpoint.index": (struct.pack("<16xQQ36x", 1, 0), "wal_checkpoint"),
+        "wal/replay.index": (struct.pack("<16xQQQQ36x", 1, 2, 0, 8), "wal_replay"),
+        main: (b"main wal", "main"),
+        replay: (b"replayed", "changefeed"),
+        "runs/5.tbl": (b"sorted run", "directory_run"),
+        "wal.protection": (bytes(64), "wal_protection"),
+    }
+    for journal in journals:
+        for name, (data, _) in files.items():
+            path = journal / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
+    copies = rotate.run(command)["copies"]
+    by_path = {Path(row["path"]): row for row in copies}
+    assert len(by_path) == len(copies) == len({row["ref"] for row in copies})
+    for journal in journals:
+        key = by_path[journal / "directory.key"]
+        table = by_path[journal.parent / "directory.key"]
+        assert table["secondary_index_version"] == 5
+        assert key["owner"] != table["owner"]
+        assert "inherited_journal_marker_sha256" not in table
+        for name, (data, kind) in files.items():
+            member = by_path[journal / name]
+            assert member["owner"] == key["owner"]
+            assert member["recovery_profile"] == key["recovery_profile"] == "new"
+            assert member["envelope"] == key["path"]
+            assert member["envelope_sha256"] == key["sha256"]
+            assert member["sha256"] == hashlib.sha256(data).hexdigest()
+            assert "lsm_scope" not in member and "index_name" not in member
+            if name in (main, replay):
+                assert member["format"] == "directory_wal_segment"
+                assert member["lane"] == kind and member["segment"] == 1
+            elif name == "runs/5.tbl":
+                assert member["format"] == "directory_index_artifact"
+                assert member["kind"] == kind and member["artifact_id"] == 5
+            else:
+                assert member["format"] == "directory_manifest_artifact"
+                assert member["kind"] == kind
+
+    snapshot = rotate.directory_envelope_members(voter.root)
+
+    def audit(rows):
+        receipts = {}
+        for row in rows:
+            receipt = receipts[row["ref"]] = dict(status="requires_key")
+            if row["format"] == "directory_wal_segment":
+                receipt["wal_cipher_counts"] = {"aes256-gcm": 1}
+            if row["format"] == "directory_manifest_artifact":
+                receipt["manifest_cipher_counts"] = {
+                    "aes256-gcm": int(row["kind"] == "sealed")
+                }
+        check_secondary_coverage(
+            voter.root, snapshot[2], rows, list(receipts.values()), voter.root
+        )
+        return receipts
+
+    receipts = audit(copies)
+
+    def commitment(rows, reports):
+        return secondary_commitment(voter.root, voter.root, rows, reports)
+
+    def coverage(rows):
+        (report,) = reconcile_directory_envelopes(
+            {voter.root: snapshot},
+            rows,
+            [receipts[row["ref"]] for row in rows],
+            voter.root,
+        )
+        return report["status"]
+
+    assert commitment(copies, receipts)
+    assert coverage(copies) == "verified"
+    mounted = SnapshotPaths()
+    for row in copies:
+        mounted.register(voter.root, row, receipts[row["ref"]])
+    verified = verify_mounted_files(
+        {voter.root: "restored"}, {"restored"}, mounted.envelopes, inventory=mounted
+    )
+    assert verified["verified_payloads"] == len(journals) * len(files)
+
+    # A missing journal envelope must not cause replay to silently skip
+    # its orphaned payloads after the volume is detached.
+    omitted = by_path[journals[0] / "directory.key"]
+    orphaned = [row for row in copies if row is not omitted]
+    assert coverage(orphaned) == "unverified"
+    with pytest.raises(ValueError):
+        commitment(orphaned, {row["ref"]: receipts[row["ref"]] for row in orphaned})
+
+    key = by_path[journals[0] / "directory.key"]
+    run = by_path[journals[0] / "runs/5.tbl"]
+    table = by_path[journals[0].parent / "directory.key"]
+    for original, altered in (
+        (key, dict(key, secondary_index_version=5)),
+        (run, dict(run, artifact_id=7)),
+        (run, dict(run, index_name="change_journal", lsm_scope="change_journal")),
+        (table, {k: v for k, v in table.items() if k != "secondary_index_version"}),
+    ):
+        invalid = [altered if row is original else row for row in copies]
+        with pytest.raises(ValueError):
+            audit(invalid)
+        with pytest.raises(ValueError):
+            commitment(invalid, receipts)
+
+    for name in files:
+        omitted = by_path[journals[0] / name]
+        remaining = [row for row in copies if row is not omitted]
+        with pytest.raises(ValueError):
+            audit(remaining)
+        if name in (main, replay, "wal.protection", "wal/index", "manifest.bin"):
+            # Both groups contain this member. An intact sibling cannot fill
+            # the gap when the first group's copy and receipt disappear.
+            partial = receipts.copy()
+            del partial[omitted["ref"]]
+            with pytest.raises(ValueError):
+                commitment(remaining, partial)
+    segment = by_path[journals[0] / replay]
+    changed = receipts.copy()
+    changed[segment["ref"]] = dict(receipts[segment["ref"]], size_bytes=7)
+    with pytest.raises(ValueError):
+        commitment(copies, changed)
+    for wrong in (journals[0].parent, journals[1]):
+        other = by_path[wrong / "directory.key"]
+        shifted = dict(
+            segment,
+            owner=other["owner"],
+            envelope=other["path"],
+            envelope_sha256=other["sha256"],
+        )
+        mismatched = [shifted if row is segment else row for row in copies]
+        with pytest.raises(ValueError):
+            audit(mismatched)
+        with pytest.raises(ValueError):
+            commitment(mismatched, receipts)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -624,7 +805,6 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
     ],
 )
 def test_replica_manifest_inventory(voter, fault):
-    import struct
     import sys
     from verify_retained_backup_keys import check_secondary_coverage
 
@@ -682,6 +862,7 @@ def test_replica_manifest_inventory(voter, fault):
         item["path"]: item
         for item in copies
         if item["format"] == "directory_manifest_artifact"
+        and Path(item["path"]).parent == store
     }
     assert set(rows) == {str(store / name) for name in [*files, "wal.protection"]}
     assert rows[str(store / "wal.protection")]["kind"] == "wal_protection"
@@ -754,10 +935,22 @@ def test_sealed_index_manifest_inherits_primary(voter, monkeypatch, fault):
     monkeypatch.setattr(collector, "native_report", probe)
     generations = rotate.directory_envelope_members(primary)[2]
     if fault == "no_profile":
-        with pytest.raises(ValueError, match="recovery profile"):
-            collector.ReplicaIndexes(None, None).extend(
-                [], generations, {primary: dict(recovery_profile="current")}
+        parents = {primary: dict(recovery_profile="current")}
+        with pytest.raises(ValueError, match="independent journal envelope"):
+            collector.ReplicaIndexes(None, None).extend([], generations, parents)
+        journal = primary / "change_journal/directory.key"
+        copies = [
+            dict(
+                format="directory_key",
+                path=str(journal),
+                ref="journal",
+                sha256=hashlib.sha256(journal.read_bytes()).hexdigest(),
+                owner="journal",
+                recovery_profile="current",
             )
+        ]
+        with pytest.raises(ValueError, match="recovery profile"):
+            collector.ReplicaIndexes(None, None).extend(copies, generations, parents)
         return
     cmd = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "current"]
     if fault:
@@ -765,13 +958,13 @@ def test_sealed_index_manifest_inherits_primary(voter, monkeypatch, fault):
             rotate.run(cmd)
         return
     copies = rotate.run(cmd)["copies"]
-    (row,) = [item for item in copies if item["format"] != "directory_key"]
+    (row,) = [item for item in copies if item["format"] == "directory_index_checkpoint"]
     assert row["path"] == str(store) and row["sha256"] == "31" * 32
     check_secondary_coverage(
         primary,
         generations,
         copies,
-        [dict(status="requires_key")] * len(copies),
+        [dict(status="requires_key") for _ in copies],
         voter.root,
     )
 
@@ -798,7 +991,10 @@ def test_remounted_secondary_coverage_requires_same_generation(voter, late):
     def snapshot(items):
         pins = SnapshotPaths()
         for row in items:
-            pins.register(voter.root, row, {"status": "requires_key"})
+            receipt = {"status": "requires_key"}
+            if row.get("kind") == "wal_current":
+                receipt["wal_control_hex"] = Path(row["path"]).read_bytes().hex()
+            pins.register(voter.root, row, receipt)
         return pins
 
     mounted = SnapshotPaths()
@@ -809,7 +1005,7 @@ def test_remounted_secondary_coverage_requires_same_generation(voter, late):
             {voter.root: "restored"}, {"restored"}, mounted.envelopes, inventory=mounted
         )
 
-    assert check()["verified_payloads"] == 1
+    assert check()["verified_payloads"] == 1 + len(voter.journal_controls)
     if late == "segment":
         (segments / "2.seg").write_bytes(b"unlisted")
     elif late == "manifest":
@@ -818,7 +1014,7 @@ def test_remounted_secondary_coverage_requires_same_generation(voter, late):
         (segments / "1.seg.tmp-3").touch()
     else:
         mounted.include(
-            snapshot([row for row in copies if row["format"] == "directory_key"])
+            snapshot([row for row in copies if row.get("kind") != "text_segment"])
         )
     with pytest.raises(ValueError, match="index member|secondary index"):
         check()

@@ -412,9 +412,9 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             }
             if (verify_index) {
                 const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
-                const selector = iterator.next() orelse return error.InvalidArguments;
+                const selector = if (artifact_kind == .directory_run) null else iterator.next() orelse return error.InvalidArguments;
                 const shard = if (artifact_kind.usesShard())
-                    std.fmt.parseInt(u32, selector, 10) catch return error.InvalidArguments
+                    std.fmt.parseInt(u32, selector.?, 10) catch return error.InvalidArguments
                 else
                     null;
                 const options = try parseArtifactOptions(iterator);
@@ -937,7 +937,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-source-control <control-file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint|descriptor|next|sealed|wal_protection|wal_current|wal_checkpoint|wal_replay> <id> <sequence-or-next-id> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> [index-name-or-shard] [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});

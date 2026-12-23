@@ -158,12 +158,58 @@ def test_rewrap_preflights_all_successors(tmp_path, monkeypatch, recipient):
         hosted.rewrap_directories("antfly", stores, {}, fresh, expected)
 
 
+def test_rotation_collector_agrees_on_members_and_envelopes():
+    from rotation_evidence import bind_collected
+
+    key = dict(
+        ref="key",
+        format="directory_key",
+        path="change_journal/directory.key",
+        sha256="a",
+        recovery_profile="new",
+    )
+    control = dict(
+        ref="wal",
+        format="directory_manifest_artifact",
+        path="change_journal/wal/index",
+        envelope=key["path"],
+        envelope_sha256="a",
+        sha256="b",
+        recovery_profile="new",
+    )
+    observed = [
+        dict(control, ref="node/wal", recovery_profile="PRIMARY"),
+        dict(key, ref="node/key", recovery_profile="PRIMARY"),
+    ]
+    copies = [key, control]
+    bind_collected(copies, observed)
+    assert copies == [key, control]
+    for invalid in (
+        observed[1:],
+        [dict(observed[0], envelope_sha256="other"), observed[1]],
+    ):
+        with pytest.raises(AssertionError):
+            bind_collected(copies, invalid)
+
+
 def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
     from rotation_evidence import check_directory_manifest
 
     copies = [
-        dict(ref="online", sha256="a", owner="root-a"),
-        dict(ref="offline", sha256="b", owner="root-b"),
+        dict(
+            ref="online",
+            sha256="a",
+            owner="root-a",
+            format="directory_key",
+            path="live/directory.key",
+        ),
+        dict(
+            ref="offline",
+            sha256="b",
+            owner="root-b",
+            format="directory_key",
+            path="retained/directory.key",
+        ),
     ]
     voters = [
         dict(
@@ -207,6 +253,29 @@ def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
     with pytest.raises(AssertionError):
         check()
     del resources[1]["voter_recovery"]
+    copies.append(
+        dict(
+            ref="control",
+            sha256="c",
+            owner="root-b",
+            format="directory_manifest_artifact",
+            envelope="retained/directory.key",
+            envelope_sha256="b",
+        )
+    )
+    resources.append(
+        dict(
+            resource=dict(ref="control", format="directory_manifest_artifact"),
+            sha256="c",
+            components=resources[1]["components"],
+        )
+    )
+    uses.append(dict(scope_id="data", resource_index=2, component_indices=[0]))
+    check()
+    resources[2]["voter_recovery"] = proof
+    with pytest.raises(AssertionError):
+        check()
+    del resources[2]["voter_recovery"]
     uses.pop()
     with pytest.raises(AssertionError):
         check()

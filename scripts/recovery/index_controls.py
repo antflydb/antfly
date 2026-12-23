@@ -55,7 +55,7 @@ WAL_RECEIPTS = {spec[0]: (name, spec[1]) for name, spec in WAL_CONTROLS.items() 
 WAL_RECEIPTS["wal_protection"] = ("wal.protection", 64)
 
 
-SECONDARY_INDEX_VERSION = 4
+SECONDARY_INDEX_VERSION = 5
 ROOT_POINTER = ".antfly-active-index-root"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
@@ -140,7 +140,7 @@ def _lsm_identity(store, parts, generations):
     return dict(lsm_scope=scope, index_name=parts[0])
 
 
-def _manifest_members(store, members, generations):
+def _manifest_members(store, members, generations, *, direct=False):
     descriptor = store / "manifest.bin"
     if descriptor not in members:
         # A native dense generation drops its compatibility LSM descriptor
@@ -173,7 +173,9 @@ def _manifest_members(store, members, generations):
         yield journal, dict(identity, kind="journal", sequence=first)
         return
     header = _control_prefix(descriptor, generations)
-    if header[:8] == b"AFDMCK04":
+    # The current writer uses different authenticated checkpoints for an
+    # independently wrapped directory and a parent-derived child store.
+    if header[:8] == (b"AFDMCK03" if direct else b"AFDMCK04"):
         if len(members) != 1:
             raise ValueError("mixed sealed and segmented secondary index")
         if store / "wal.protection" in generations:
@@ -263,7 +265,34 @@ def wal_store(path, kind):
 JOURNAL_SCOPE = ("change_journal", "change_journal")
 
 
-def secondary_members(generations, primaries):
+def journal_envelopes(base, copies, primaries):
+    """Resolve each independent journal under its exact table generation."""
+    journals = {}
+    for item in copies:
+        if item["format"] != "directory_key" or "disposition" in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        if path.name != "directory.key" or path.parent.name != "change_journal":
+            continue
+        primary = path.parent.parent
+        if primary not in primaries:
+            continue
+        if (
+            "secondary_index_version" in item
+            or "inherited_journal_marker_sha256" in item
+        ):
+            raise ValueError("independent journal cannot be a secondary root")
+        if primaries[primary].get("secondary_index_version") != SECONDARY_INDEX_VERSION:
+            raise ValueError("missing independent journal coverage declaration")
+        if "inherited_journal_marker_sha256" in primaries[primary]:
+            raise ValueError("conflicting journal enrollment")
+        if path.parent in journals:
+            raise ValueError("duplicate independent journal envelope")
+        journals[path.parent] = item
+    return journals
+
+
+def secondary_members(generations, primaries, independent=()):
     """Identify mounted secondary files, including retained repair generations."""
     manifests = {}
     payloads = []
@@ -274,27 +303,33 @@ def secondary_members(generations, primaries):
             store = root / "change_journal"
             if "inherited_journal_marker_sha256" in parent:
                 inherited.add(store)
-            elif store in generations and store / "directory.key" not in generations:
+            elif store / "directory.key" in generations:
+                if store not in independent:
+                    raise ValueError("missing independent journal envelope")
+            elif store in generations:
                 # An empty directory has no retained payload. Enrollment
                 # markers independently require a replica's own envelope.
                 unowned.add(store)
-    for store in inherited:
+    for store in inherited.union(independent):
         if (
-            store / "directory.key" in generations
+            (store / "directory.key" in generations) != (store in independent)
             or store / "wal.protection" not in generations
             or store / "manifest.bin" not in generations
             or store / "wal/index" not in generations
         ):
-            raise ValueError("incomplete inherited journal enrollment")
+            kind = "independent" if store in independent else "inherited"
+            raise ValueError(f"incomplete {kind} journal enrollment")
 
     def identity_for(store, parts):
+        if store in independent:
+            return {}
         if store in inherited:
             return dict(lsm_scope="change_journal", index_name="change_journal")
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
         if "indexes" not in path.parts and not (
-            (inherited or unowned) and "change_journal" in path.parts
+            (inherited or independent or unowned) and "change_journal" in path.parts
         ):
             continue
         primary = next((p for p in path.parents if p in primaries), None)
@@ -305,15 +340,19 @@ def secondary_members(generations, primaries):
             store = primary / "change_journal"
             if store in unowned and path != store:
                 raise ValueError("missing inherited journal enrollment")
-            if store not in inherited or path == store:
+            if (store not in inherited and store not in independent) or path == store:
                 continue
             # The primary receipt already authenticates the journal marker.
             # Never classify a similarly named index as an inherited journal.
-            if path == store / "wal.protection":
+            if store in independent:
+                primary = store
+            if path == store / (
+                "directory.key" if store in independent else "wal.protection"
+            ):
                 continue
             if path.is_dir():
                 if relative[1:] not in (("runs",), ("wal",), ("wal", "replay")):
-                    raise ValueError("unexpected inherited journal directory")
+                    raise ValueError("unexpected change journal directory")
                 continue
             if (
                 len(relative) == 2
@@ -322,7 +361,8 @@ def secondary_members(generations, primaries):
             ):
                 continue
             if not (
-                (
+                (store in independent and path == store / "wal.protection")
+                or (
                     len(relative) == 2
                     and (
                         path.name == "manifest.bin" or path.name.startswith("manifest-")
@@ -335,7 +375,7 @@ def secondary_members(generations, primaries):
                 )
                 or (relative[1:-1] == ("wal", "replay") and path.suffix == ".log")
             ):
-                raise ValueError(f"unexpected inherited journal member: {path}")
+                raise ValueError(f"unexpected change journal member: {path}")
             parts = relative
         elif "indexes" in relative:
             parts = relative[relative.index("indexes") + 1 :]
@@ -465,7 +505,9 @@ def secondary_members(generations, primaries):
     sealed = set()
     for (primary, store), (parts, members) in manifests.items():
         scope = identity_for(store, parts)
-        for path, identity in _manifest_members(store, members, generations):
+        for path, identity in _manifest_members(
+            store, members, generations, direct=store in independent
+        ):
             if path == store:
                 sealed.add(store)
             elif store / "wal.protection" not in generations:
@@ -491,10 +533,14 @@ def secondary_members(generations, primaries):
                 segment=number,
             )
         elif lane == "runs" and path.suffix == ".tbl":
+            if store in independent and path.name != f"{number}.tbl":
+                raise ValueError("noncanonical journal run")
             if (primary, store) not in manifests:
                 raise ValueError("missing secondary index run manifest")
             identity = dict(
-                format="directory_index_artifact", kind="lsm_run", artifact_id=number
+                format="directory_index_artifact",
+                kind="directory_run" if store in independent else "lsm_run",
+                artifact_id=number,
             )
         else:
             raise ValueError("unexpected secondary index lane")
@@ -735,9 +781,15 @@ def secondary_commitment(root, base, copies, results):
         for primary, parent in primaries.items()
         if "inherited_journal_marker_sha256" in parent
     }
+    independent = journal_envelopes(base, copies, primaries)
     journal_manifests = set()
     for store, scope, _ in controls:
         required_controls.add((store, scope, "wal_current"))
+        journal_manifests.add(store / "manifest.bin")
+    for store, envelope in independent.items():
+        entries[str(store.relative_to(root))] = envelope
+        required_controls.add((store, None, "wal_current"))
+        required_controls.add((store, None, "wal_protection"))
         journal_manifests.add(store / "manifest.bin")
     published = PublishedRoots()
     for item in copies:
@@ -748,10 +800,16 @@ def secondary_commitment(root, base, copies, results):
         if primary is None:
             continue
         relative = path.relative_to(primary).parts
-        journal = (
+        child = primary / "change_journal"
+        direct = relative[:1] == ("change_journal",) and child in independent
+        if direct and path == child / "directory.key":
+            continue
+        journal = direct or (
             relative[:1] == ("change_journal",)
             and "inherited_journal_marker_sha256" in primaries[primary]
         )
+        if not journal and relative[:1] == ("change_journal",):
+            raise ValueError("missing independent journal envelope")
         if (
             not journal
             and "indexes" not in relative
@@ -762,7 +820,7 @@ def secondary_commitment(root, base, copies, results):
             )
         ):
             continue
-        parent = primaries[primary]
+        parent = independent[child] if direct else primaries[primary]
         _verify_index_parent(base, parent, item)
         if Path(parent["path"]).parent.name == "primary-lsm":
             identity = native_member(path)
@@ -781,7 +839,13 @@ def secondary_commitment(root, base, copies, results):
                     raise ValueError("missing sealed posting authority")
         result = results[item["ref"]]
         receipt = result.get("manifest_cipher_counts")
-        if journal and (item.get("lsm_scope"), item.get("index_name")) != JOURNAL_SCOPE:
+        if direct and ("lsm_scope" in item or "index_name" in item):
+            raise ValueError("independent journal cannot use an index key")
+        if (
+            journal
+            and not direct
+            and (item.get("lsm_scope"), item.get("index_name")) != JOURNAL_SCOPE
+        ):
             raise ValueError("wrong inherited journal scope")
         if (
             "indexes" in relative
@@ -794,8 +858,8 @@ def secondary_commitment(root, base, copies, results):
             and "lsm_scope" not in item
         ):
             raise ValueError("missing secondary index store scope")
-        if (journal or "indexes" in relative) and "lsm_scope" in item:
-            scope = (item["lsm_scope"], item["index_name"])
+        if journal or ("indexes" in relative and "lsm_scope" in item):
+            scope = None if direct else (item["lsm_scope"], item["index_name"])
             if item["format"] == "directory_manifest_artifact":
                 kind = item["kind"]
                 if kind in WAL_RECEIPTS:
@@ -836,14 +900,21 @@ def secondary_commitment(root, base, copies, results):
                 required_controls.add(
                     (store, scope, "wal_replay" if changefeed else "wal_current")
                 )
-            elif item.get("kind") == "lsm_run":
+            elif item.get("kind") == ("directory_run" if direct else "lsm_run"):
                 store = path.parent.parent
+                if direct and (
+                    item["format"] != "directory_index_artifact"
+                    or path.parent.name != "runs"
+                    or not valid_cipher_count(item.get("artifact_id"))
+                    or path.name != f"{item['artifact_id']}.tbl"
+                ):
+                    raise ValueError("misplaced independent journal run")
             else:
                 store = None
             physical = path if item["format"] == "directory_index_checkpoint" else store
             if journal:
                 if physical != primary / "change_journal":
-                    raise ValueError("wrong inherited journal location")
+                    raise ValueError("wrong change journal location")
             elif physical is not None:
                 parts = physical.relative_to(primary).parts
                 _require_store_scope(parts[relative.index("indexes") + 1 :], *scope)
@@ -858,7 +929,7 @@ def secondary_commitment(root, base, copies, results):
         members[name] = (item, receipt)
     published.verify()
     if journal_manifests:
-        raise ValueError("missing inherited journal manifest")
+        raise ValueError("missing change journal manifest")
     if required_controls - controls:
         raise ValueError("missing secondary index protection marker or WAL control")
     for wal in wals.values():
@@ -1043,6 +1114,7 @@ class SecondaryInventory:
         self.primaries = {}
         self.declared = {}
         self.postings = []
+        self.journal_keys = []
 
     def register(self, base, item, result):
         source = base / item["path"]
@@ -1060,6 +1132,8 @@ class SecondaryInventory:
                     return  # Duplicate envelopes are checked by the directory audit.
                 raise ValueError("duplicate index owner")
             self.primaries[owner_root] = dict(item, path=path)
+        elif item["format"] == "directory_key" and path.parent.name == "change_journal":
+            self.journal_keys.append(dict(item, path=path))
         elif (
             item["format"] == "directory_index_control"
             and item.get("kind") == "hbc_posting"
@@ -1099,9 +1173,15 @@ class SecondaryInventory:
             if primary is not None and path in generations and path.name == "CURRENT":
                 _verify_index_parent(base, primaries[primary], item)
                 published.record(primary, path, item, result)
-        for primary, path, identity in secondary_members(generations, primaries):
-            parent = primaries[primary]
-            if "secondary_index_version" not in parent:
+        independent = journal_envelopes(Path(), self.journal_keys, primaries)
+        for primary, path, identity in secondary_members(
+            generations, primaries, independent
+        ):
+            parent = (
+                independent[primary] if primary in independent else primaries[primary]
+            )
+            table = primary.parent if primary in independent else primary
+            if "secondary_index_version" not in primaries[table]:
                 raise ValueError("missing physical index coverage declaration")
             expected = dict(
                 identity,
@@ -1135,6 +1215,10 @@ class SecondaryInventory:
                         raise ValueError("discontinuous secondary index journal")
             if (
                 result["status"] == "unverified"
+                or (
+                    primary in independent
+                    and ("lsm_scope" in item or "index_name" in item)
+                )
                 or any(item.get(k) != v for k, v in expected.items())
                 or source.resolve(strict=True) != path
                 or item["envelope"].resolve(strict=True)

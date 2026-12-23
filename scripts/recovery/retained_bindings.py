@@ -124,6 +124,11 @@ def directory_artifact_identity(copy):
             "verify-directory-wal-segment",
             ("lane", "segment"),
         )
+    elif is_index and copy["kind"] == "directory_run":
+        command_name, position_fields = (
+            "verify-directory-index-artifact",
+            ("kind", "artifact_id"),
+        )
     elif is_index:
         selector = (
             "shard"

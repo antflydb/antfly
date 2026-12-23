@@ -146,7 +146,9 @@ def test_standalone_inherited_journal_covers_every_lane_without_vectors(
         ]
 
     if fault not in (None, "unlisted"):
-        with pytest.raises(ValueError, match="inherited journal|unfinished secondary"):
+        with pytest.raises(
+            ValueError, match="change journal|inherited journal|unfinished secondary"
+        ):
             collect()
         return
     copies = collect()
@@ -173,6 +175,45 @@ def test_standalone_inherited_journal_covers_every_lane_without_vectors(
             retention.check_secondary_coverage(*args)
     else:
         retention.check_secondary_coverage(*args)
+
+
+def test_standalone_journal_needs_explicit_owner(tmp_path):
+    root = tmp_path.resolve()
+    primary = root / "primary"
+    journal = primary / "change_journal"
+    (journal / "wal").mkdir(parents=True)
+    binary, ring = root / "cli", root / "ring"
+    binary.touch()
+    ring.touch()
+    (primary / "directory.key").write_bytes(b"primary")
+    (journal / "wal.protection").write_bytes(bytes(64))
+    (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
+    (journal / "wal/index").write_bytes(bytes(68))
+    args = binary, primary, "primary", ring
+    with pytest.raises(ValueError, match="independent journal"):
+        collector.collect(*args, journal_owner="journal")
+    # An inherited journal cannot present an independently keyed checkpoint.
+    with pytest.raises(ValueError, match="invalid secondary index descriptor"):
+        collector.collect(*args)
+    (journal / "directory.key").write_bytes(b"secondary")
+    with pytest.raises(ValueError, match="independent journal"):
+        collector.collect(*args)
+    with pytest.raises(ValueError, match="journal profile"):
+        collector.collect(*args, journal_profile="other")
+    for override in (None, "other"):
+        rows = collector.collect(
+            *args, profile="default", journal_owner="journal", journal_profile=override
+        )["copies"]
+        assert len(rows) == 5
+        assert all(
+            row["owner"] == "journal"
+            and row["recovery_profile"] == (override or "default")
+            for row in rows[1:]
+        )
+        assert all(row["envelope"] == rows[1]["path"] for row in rows[2:])
+    (journal / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(80))
+    with pytest.raises(ValueError, match="invalid secondary index descriptor"):
+        collector.collect(*args, journal_owner="journal")
 
 
 def test_native_journal_only_inventory_rejects_primary_controls(tmp_path, capsys):
@@ -245,6 +286,34 @@ def test_native_journal_only_inventory_rejects_primary_controls(tmp_path, capsys
     primary.rename(offline)
     fleet.match_local_inventory(inventory.read_bytes(), report, inventory_dir=root)
     offline.rename(primary)
+    # Independent journals use the same direct directory keys as a primary.
+    # The owner and wrapping key match across siblings, but their DEKs differ.
+    run = next((primary / "runs").glob("*.tbl"))
+    for command, source, selectors in (
+        ("verify-directory-manifest", primary / "wal/index", ["wal_current", "0", "0"]),
+        (
+            "verify-directory-manifest",
+            primary / "wal.protection",
+            ["wal_protection", "0", "0"],
+        ),
+        ("verify-directory-index-artifact", run, ["directory_run", str(int(run.stem))]),
+    ):
+        for directory in (primary, sibling):
+            result = subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    command,
+                    source,
+                    directory / "directory.key",
+                    "primary",
+                    ring,
+                    *selectors,
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            assert (result.returncode == 0) == (directory == primary), result.stderr
     # Regenerate every digest after substitution. The manifest must bind
     # the specific primary, and the WAL must bind the journal role.
     for source, relative in (
@@ -447,7 +516,7 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
     (journal / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(80))
     item = dict(
         ref="primary",
-        secondary_index_version=4,
+        secondary_index_version=5,
         path=str(envelope.relative_to(root)),
         format="directory_key",
         owner="primary",
@@ -1023,7 +1092,7 @@ def test_secondary_wal_requires_its_own_control(tmp_path, lane, store_path):
             path=str(key),
             owner="table",
             sha256="aa" * 32,
-            secondary_index_version=4,
+            secondary_index_version=5,
         )
     ]
     results = {}
@@ -1100,7 +1169,7 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
             path=str(key),
             owner="table",
             sha256="aa" * 32,
-            secondary_index_version=4,
+            secondary_index_version=5,
         ),
         {},
     )
@@ -1306,7 +1375,7 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         table.mkdir(parents=True, exist_ok=True)
         key = table / "directory.key"
         key.touch()
-        add(key, format="directory_key", secondary_index_version=4)
+        add(key, format="directory_key", secondary_index_version=5)
     add(
         pointer,
         {}
@@ -1467,7 +1536,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         copies.append(item)
         mounted.register(root, item, receipt)
 
-    register(key, "directory_key", secondary_index_version=4)
+    register(key, "directory_key", secondary_index_version=5)
     for path, kind in (
         (parent / ".antfly-active-index-root", "active_index_root"),
         (shadow / ".antfly-index-generation", "index_generation"),
@@ -1582,7 +1651,7 @@ def test_posting_current_bound_to_physical_primary(tmp_path, fault):
         path="table-db/directory.key",
         owner="table",
         sha256="aa" * 32,
-        secondary_index_version=4,
+        secondary_index_version=5,
         recovery_profile="local",
     )
     item = dict(

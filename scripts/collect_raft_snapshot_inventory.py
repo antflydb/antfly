@@ -72,7 +72,7 @@ def _table(root, owner, profile, position, cache, tables, inputs, indexes, copie
                 recovery_profile=profile,
             )
         )
-    indexes.extend(copies, generations, {primary: copies[-2]})
+    indexes.extend(copies, generations, {primary: copies[-2]}, envelopes=copies[-2:])
 
 
 def _profiles(entries, roots, label):
