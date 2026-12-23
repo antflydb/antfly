@@ -27,11 +27,18 @@ pub const Eligibility = enum {
 };
 
 pub fn directEligibility(request: anytype) Eligibility {
+    return classify(request, .admission);
+}
+
+const Check = enum { admission, replay_v1 };
+
+fn classify(request: anytype, check: Check) Eligibility {
     for ([_][]const u8{ request.artifact_name, request.embedding_name, request.upstream_artifact_name }) |name| {
         if (std.mem.startsWith(u8, name, "_privacy_")) return .protected_producer;
     }
     if (request.group_source_json.len != 0 or request.group_artifact_name.len != 0) return .grouped_source;
-    if (request.requires_committed_graph or request.neighbor_context_json.len != 0 or request.prior_context_json.len != 0) return .committed_context;
+    if (request.requires_committed_graph or request.neighbor_context_json.len != 0 or request.prior_context_json.len != 0 or
+        (check == .admission and request.context_sources_json.len != 0)) return .committed_context;
     if (request.upstream_artifact_name.len != 0 or request.input_kind == .materialized_chunks) return .artifact_source;
     if (request.embedding_input == .pdf_page_images) return .page_images;
     return .eligible;
@@ -41,7 +48,14 @@ pub fn directEligibility(request: anytype) Eligibility {
 /// vector removes provider work from the row plan. Group-only catalogs have no
 /// eligible document-local producer and must not turn a gate into a no-op.
 pub fn catalogSupported(plan: anytype) bool {
-    for (plan.generated_templates) |request| if (directEligibility(request) == .eligible) return true;
+    return catalogSupportedFor(plan, .admission);
+}
+
+/// A v1 leader could admit a context-only catalog with an empty producer
+/// set. Preserve that catalog check for replay. The receiver still checks
+/// each producer against the exact set eligible for precomputation.
+pub fn catalogSupportedFor(plan: anytype, check: Check) bool {
+    for (plan.generated_templates) |request| if (classify(request, check) == .eligible) return true;
     if (plan.generated_templates.len != 0) return false;
     if (plan.group_sources) |groups| if (groups.entries.len != 0) return false;
     return true;
@@ -163,6 +177,7 @@ const TestRequest = struct {
     group_artifact_name: []const u8 = "",
     requires_committed_graph: bool = false,
     neighbor_context_json: []const u8 = "",
+    context_sources_json: []const u8 = "",
     prior_context_json: []const u8 = "",
     input_kind: enum { document, inline_chunks, materialized_chunks } = .document,
     embedding_input: enum { text, pdf_page_images } = .text,
@@ -177,6 +192,9 @@ test "commit requirements direct admission excludes committed and artifact depen
     request.requires_committed_graph = true;
     try std.testing.expectEqual(Eligibility.committed_context, directEligibility(request));
     request.requires_committed_graph = false;
+    request.context_sources_json = "{}";
+    try std.testing.expectEqual(Eligibility.committed_context, directEligibility(request));
+    request.context_sources_json = "";
     request.embedding_input = .pdf_page_images;
     try std.testing.expectEqual(Eligibility.page_images, directEligibility(request));
     request.embedding_input = .text;
@@ -192,6 +210,9 @@ test "commit requirements catalog capability includes grouped-only and empty cat
     const Plan = struct { generated_templates: []const TestRequest = &.{}, group_sources: ?Group = null };
     try std.testing.expect(catalogSupported(Plan{}));
     try std.testing.expect(!catalogSupported(Plan{ .group_sources = .{ .entries = &.{1} } }));
+    const contextual = Plan{ .generated_templates = &.{.{ .context_sources_json = "{}" }} };
+    try std.testing.expect(!catalogSupported(contextual));
+    try std.testing.expect(catalogSupportedFor(contextual, .replay_v1));
     const excluded: TestRequest = .{ .upstream_artifact_name = "extraction" };
     try std.testing.expect(!catalogSupported(Plan{ .generated_templates = &.{excluded} }));
     var eligible = excluded;

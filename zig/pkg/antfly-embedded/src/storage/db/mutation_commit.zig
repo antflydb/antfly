@@ -2800,7 +2800,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // the source like any prepared producer result.
             // A durable vote can carry mapped effects even after the last
             // mapping is removed. Its source rows have no explicit seeds.
-            const carries_artifact_seeds = (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds) or
+            // Preserve the original catalog check when replaying a v1
+            // ordered vote. A peer may already have applied that log entry.
+            const retain_vote = if (decoded_prepared) |packet|
+                packet.value.mode == .seeds and (opts.ordered_apply_receipt == null or opts.transaction_resolution == null or
+                    packet.value.version == @import("artifact_seeds.zig").seed_effects_packet_version)
+            else
+                false;
+            const carries_artifact_seeds = retain_vote or
                 S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
             {
                 if (row.artifact_seeds_json != null) break true;

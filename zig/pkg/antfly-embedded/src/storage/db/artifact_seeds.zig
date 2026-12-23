@@ -1979,6 +1979,10 @@ test "artifact seed extraction units carry pages and transcript phrases" {
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[3]));
 }
 
+/// Version 2 needs a replica that preserves mapped seed votes, recognizes
+/// bound asset origins and validates seed metadata in direct packets.
+pub const seed_effects_packet_version: u16 = 2;
+
 /// Whether a persisted preparation packet is a leader's seed preparation
 /// (`PreparedEnrichments.mode == .seeds`) rather than a direct packet.
 pub fn seedsPacket(json: []const u8) bool {

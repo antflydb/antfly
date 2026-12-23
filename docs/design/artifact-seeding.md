@@ -498,13 +498,34 @@ acknowledged before the guards are checked, so a lost race would drop them.
 Writes with trigger receipts are not prepared either: the trigger proof signs
 the encoded body.
 
-Writes carrying explicit seed fields or a seed preparation packet require
-Raft batch protocol 77 on every applying peer. This also covers unprepared
-proposals so an older decoder cannot persist a seed as ordinary source JSON.
-`direct_enrichments` writes are
-leader-prepared already: their packet carries the seeded output beside the
-generated one, and a seeded output is never embedded (window prewarming skips
-it).
+Explicit seed fields, field-mapping declarations and version 1 seed
+preparations require data Raft protocol 77 on every applying peer. This
+includes unprepared proposals so an older decoder cannot persist a seed as
+ordinary source JSON. A direct enrichment packet can carry seeded and
+generated output together. Window prewarming skips seeded output.
+
+A direct write must satisfy every eligible producer before admission.
+A mapping waiting for a missing seed, a deletion requiring asynchronous
+regeneration, or a collection too large to publish inline can leave such a
+producer pending. The leader then rejects the direct write before proposal.
+Use an ordinary write to allow deferred work. Producers that read committed
+context remain asynchronous and cannot by themselves satisfy a direct
+requirement.
+
+Data Raft protocol 87 adds version 2 preparations. The leader uses this
+version for transaction votes with mapped effects, asset origins bound to
+the original recipe and content, and direct packets with seed metadata or
+external assets. Direct vector-only writes and ordinary mapped writes
+without a bound origin keep their existing formats. Native restore pages
+that carry a bound origin also require protocol 87.
+
+The leader checks the actual effects after preparation and before append.
+If they require a newer protocol it retains the packet during negotiation,
+so the upgrade runs no additional inference. The proposal fails before
+append if an applying peer lacks the required decoder. Existing version 1
+ordered votes keep their replay semantics. When upgrading an older
+development build, finish those votes before removing the last field
+mapping. Version 2 keeps the accepted output even across that catalog change.
 
 The leader prepares seeds in three further shapes:
 

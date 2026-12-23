@@ -1296,6 +1296,7 @@ pub const PreparedCommitDisposition = struct {
 
 pub const PreparationCapture = struct {
     request_digest: [32]u8 = @splat(0),
+    transaction_vote: bool = false,
     alloc: Allocator,
     json: ?[]u8 = null,
 };
@@ -2563,6 +2564,10 @@ pub const PreparedEnrichments = struct {
     seed_only_documents: []const []const u8 = &.{},
 
     pub const Mode = enum { direct, seeds };
+
+    pub fn supportedVersion(self: *const PreparedEnrichments) bool {
+        return self.version == 1 or self.version == @import("artifact_seeds.zig").seed_effects_packet_version;
+    }
 
     /// `direct` packets keep their original encoding (older decoders reject
     /// unknown members).

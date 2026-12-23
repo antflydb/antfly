@@ -622,6 +622,10 @@ pub fn assetMarkerName(key: []const u8) ?[]const u8 {
     return seedSuffix(seedName(key) orelse return null, asset_record_name_prefix);
 }
 
+pub fn isBoundAssetMarker(key: []const u8, marker: []const u8) bool {
+    return marker.len == 64 and assetMarkerName(key) != null;
+}
+
 /// A portable marker may also bind the original recipe, input and output.
 /// It is inert until the destination recomputes and verifies all three.
 pub fn matchesAssetState(marker: []const u8, state: []const u8) bool {

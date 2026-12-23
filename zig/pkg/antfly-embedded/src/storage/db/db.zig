@@ -9346,7 +9346,7 @@ pub const DB = struct {
             .enrichments, .full_index => prepared_req.sync_level = .write,
             .propose, .write, .full_text => {},
         }
-        var output = execution_resources.PreparationCapture{ .alloc = alloc, .request_digest = digest };
+        var output = execution_resources.PreparationCapture{ .alloc = alloc, .request_digest = digest, .transaction_vote = req.transaction != null };
         errdefer if (output.json) |json| alloc.free(json);
         // Capture has no committed write to finish. In particular it must
         // not run a page of standalone graph cleanup as a side effect.
@@ -89290,6 +89290,7 @@ test "db portable restore retains caller-supplied asset from ordered seed prepar
         var req = types.BatchRequest{ .writes = &.{ .{ .key = "doc:a", .value = value }, .{ .key = "doc:b", .value = value } }, .sync_level = .write };
         const packet = try db.prepareSeedEnrichments(a, req);
         defer a.free(packet);
+        try std.testing.expectEqualStrings("2", (try ant_json.rawAtPath(packet, "version", '.')).?);
         req.prepared_enrichments_json = packet;
         try db.applyOrderedCommittedMutation(req, .{ .term = 1, .index = 2 }, true);
         try expectStoredAssetForTest(a, &db, "doc:a", "summary", "accepted summary");
@@ -114940,6 +114941,111 @@ test "db artifact seeds bind through transforms and reject unusable seeds" {
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 }
 
+test "db commit requirements decline direct seeds that would leave a required producer pending" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("direct-pending-seed");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .seed_json = "{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":\"pending\"}" });
+    for ([_][]const u8{
+        \\{"body":"memo"}
+        ,
+        \\{"body":"memo","_artifacts":{"summary":null}}
+        ,
+    }) |value| {
+        const req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = value }}, .sync_level = .propose, .commit_requires = .direct_enrichments };
+        if (db.prepareDirectEnrichments(a, req)) |packet| {
+            defer a.free(packet);
+            return error.UnsatisfiedPacket;
+        } else |err| try std.testing.expectEqual(error.CommitRequirementFailed, err);
+        try std.testing.expectError(error.CommitRequirementFailed, db.batch(req));
+        try std.testing.expect(try db.get(a, "doc") == null);
+    }
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"memo\",\"legacy\":\"supplied\"}" }}, .commit_requires = .direct_enrichments });
+    try expectStoredAssetForTest(a, &db, "doc", "summary", "supplied");
+}
+
+test "db commit requirements exclude committed context from direct producer selection" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("direct-context-source");
+    defer dir.cleanup();
+    var producer = TestAssetProducer{};
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "worker", .asset_producer = producer.producer() } });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(a,
+        \\{"organization":{"document":{"key_from":"/org"},"fields":["voice"]}}
+    );
+    defer a.free(declaration);
+    const generator = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}";
+    try db.addEnrichment(.{ .name = "contextual", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = declaration });
+    var req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"memo\",\"org\":\"team\"}" }}, .sync_level = .write, .commit_requires = .direct_enrichments };
+    try std.testing.expectError(error.UnsupportedCommitRequirement, db.batch(req));
+    try std.testing.expect(try db.get(a, "doc") == null);
+    try std.testing.expectEqual(0, producer.calls);
+
+    try db.addEnrichment(.{ .name = "local", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = generator });
+    const packet = try db.prepareDirectEnrichments(a, req);
+    defer a.free(packet);
+    req.prepared_enrichments_json = packet;
+    try db.batch(req);
+    try std.testing.expectEqual(1, producer.calls);
+    const local = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "local");
+    defer a.free(local);
+    const bytes = try db.core.store.get(a, local);
+    defer a.free(bytes);
+    const contextual = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "contextual");
+    defer a.free(contextual);
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, contextual));
+}
+
+test "db artifact seeds in direct packets retain asset metadata only for the prepared document" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("direct-asset-seed");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain", .seed_json = "{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":\"generate\"}" });
+    const value =
+        \\{"body":"memo","legacy":"external","_artifacts":{"summary":{"value":"accepted summary"}}}
+    ;
+    var req = types.BatchRequest{ .writes = &.{.{ .key = "doc:a", .value = value }}, .sync_level = .write, .commit_requires = .direct_enrichments };
+    const packet = try db.prepareDirectEnrichments(a, req);
+    defer a.free(packet);
+    const records = @import("artifact_seed_chunks.zig");
+    const marker = try records.assetKeyAlloc(a, "doc:a", "summary");
+    defer a.free(marker);
+    {
+        var parsed = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, a, packet, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@import("artifact_seeds.zig").seed_effects_packet_version, parsed.value.version);
+        const writes = try a.dupe(types.BatchWrite, parsed.value.artifact_writes);
+        defer a.free(writes);
+        parsed.value.artifact_writes = writes;
+        const foreign = try records.assetKeyAlloc(a, "doc:b", "summary");
+        defer a.free(foreign);
+        for (writes) |*write| {
+            if (!std.mem.eql(u8, write.key, marker)) continue;
+            write.key = foreign;
+            break;
+        } else return error.MissingSeedMarker;
+        const invalid = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(invalid);
+        req.prepared_enrichments_json = invalid;
+        try std.testing.expectError(error.InvalidBatchRequest, db.batch(req));
+        try std.testing.expect(try db.get(a, "doc:a") == null);
+    }
+
+    req.prepared_enrichments_json = packet;
+    try db.applyOrderedCommittedMutation(req, .{ .term = 1, .index = 1 }, true);
+    try expectStoredAssetForTest(a, &db, "doc:a", "summary", "accepted summary");
+    try expectStoredAssetForTest(a, &db, "doc:a", "notes", "external");
+    const origin = try db.core.store.get(a, marker);
+    defer a.free(origin);
+    try std.testing.expectEqual(32, origin.len);
+}
+
 test "db artifact seeds ride a direct enrichment packet" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -114957,6 +115063,7 @@ test "db artifact seeds ride a direct enrichment packet" {
     }, .sync_level = .write, .commit_requires = .direct_enrichments };
     const packet = try db.prepareDirectEnrichments(alloc, req);
     defer alloc.free(packet);
+    try std.testing.expectEqualStrings("1", (try ant_json.rawAtPath(packet, "version", '.')).?);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
     var prepared = req;
     prepared.prepared_enrichments_json = packet;
@@ -115313,6 +115420,12 @@ test "db artifact seed preparation travels with a transaction's prepared intents
 }
 
 test "db artifact seed preparation retains a mapped vote after catalog change and restart" {
+    try checkMappedVoteAfterRestart(.local);
+    try checkMappedVoteAfterRestart(.ordered);
+    try checkMappedVoteAfterRestart(.legacy_ordered);
+}
+
+fn checkMappedVoteAfterRestart(mode: enum { local, ordered, legacy_ordered }) !void {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("seed-resolution-mapping");
     defer dir.cleanup();
@@ -115328,6 +115441,11 @@ test "db artifact seed preparation retains a mapped vote after catalog change an
             .seed_json = "{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":\"generate\"}",
         };
         try db.addEnrichment(cfg);
+        // Ordinary mapped writes cannot outlive a catalog change and
+        // continue to use the existing packet format.
+        const ordinary = try db.prepareSeedEnrichments(a, .{ .writes = @ptrCast(writes) });
+        defer a.free(ordinary);
+        try std.testing.expectEqualStrings("1", (try ant_json.rawAtPath(ordinary, "version", '.')).?);
         const id = try db.beginTransaction(100);
         const packet = try db.prepareSeedEnrichments(a, .{
             .writes = @ptrCast(writes),
@@ -115336,7 +115454,11 @@ test "db artifact seed preparation retains a mapped vote after catalog change an
         });
         defer a.free(packet);
         try std.testing.expect(std.mem.indexOf(u8, packet, "\"via\":\"mapping\"") != null);
-        try db.writeTransaction(id, .{ .writes = writes, .prepared_enrichments_json = packet });
+        try std.testing.expectEqualStrings("2", (try ant_json.rawAtPath(packet, "version", '.')).?);
+        // A v1 ordered vote can already be in the log from before the
+        // upgrade. It must replay identically on a mixed-version group.
+        // The ordinary packet has the same rows, digest and catalog.
+        try db.writeTransaction(id, .{ .writes = writes, .prepared_enrichments_json = if (mode == .legacy_ordered) ordinary else packet });
 
         // Future writes no longer map legacy. The vote already accepted the
         // external asset, which has no producer that could recover it.
@@ -115349,11 +115471,18 @@ test "db artifact seed preparation retains a mapped vote after catalog change an
     defer db.close();
     try std.testing.expect(!db.core.index_manager.hasSeedMappings());
     try std.testing.expect(try db.get(a, "doc:a") == null);
-    try db.commitTransaction(txn, 200);
+    if (mode == .local)
+        try db.commitTransaction(txn, 200)
+    else
+        try db.resolveReplicatedTransactionAtOrderedReceipt(txn, .committed, 200, .write, .none, .{ .term = 1, .index = 1 }, null);
     const raw = (try db.get(a, "doc:a")) orelse return error.MissingAppliedDocument;
     defer a.free(raw);
     try std.testing.expectEqualStrings(writes[0].value, raw);
-    try expectStoredAssetForTest(a, &db, "doc:a", "notes", "supplied");
+    if (mode == .legacy_ordered) {
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc:a", "asset", "notes");
+        defer a.free(key);
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, key));
+    } else try expectStoredAssetForTest(a, &db, "doc:a", "notes", "supplied");
 }
 
 test "db artifact seed preparation serves enrichment sync levels without inference" {

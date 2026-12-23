@@ -67,6 +67,55 @@ test "data runtime commit requirements activate prepared effects before source a
     try std.testing.expectEqual(protocol.batch_prepared_enrichments_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, prepared));
 }
 
+test "data runtime commit requirements fence new seed effects even after leader preparation" {
+    const protocol = @import("common/data_raft_protocol.zig");
+    const Request = @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest;
+    const Server = runtime.DataServer;
+    const floor = protocol.batch_seed_effects_protocol_version;
+    var req: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"legacy\":\"body\"}" }} };
+    // Existing seeds and nested fields in a captured document stay at v77.
+    req.prepared_enrichments_json =
+        \\{"version":1,"mode":"seeds","writes":[{"version":2}]}
+    ;
+    try std.testing.expectEqual(protocol.batch_seed_preparation_protocol_version, try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, req));
+    _ = try Server.raftBatchRequestForActiveProtocol(req, protocol.batch_seed_preparation_protocol_version, 1);
+    for ([_][]const u8{
+        \\{"request_digest":[1,2],"version":2,"mode":"seeds"}
+        ,
+        \\{"request_digest":[1,2],"version":2,"mode":"direct"}
+        ,
+    }, 0..) |packet, i| {
+        req.commit_requires = if (i == 1) .direct_enrichments else null;
+        req.prepared_enrichments_json = packet;
+        try std.testing.expectEqual(floor, try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, req));
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, Server.raftBatchRequestForActiveProtocol(req, floor - 1, 1));
+        const admitted = try Server.raftBatchRequestForActiveProtocol(req, floor, 1);
+        try std.testing.expectEqualStrings(packet, admitted.prepared_enrichments_json.?);
+    }
+}
+
+test "data runtime commit requirements recognize bound seed markers in restore pages" {
+    const a = std.testing.allocator;
+    const protocol = @import("common/data_raft_protocol.zig");
+    const sources = @import("antfly_local_sources");
+    const key = try sources.storage_db_artifact_seed_chunks.assetKeyAlloc(a, "doc", "notes");
+    defer a.free(key);
+    const marker: [64]u8 = @splat(3);
+    const Request = sources.storage_db_selected_root.db.types.BatchRequest;
+    for ([_]usize{ 32, 64 }) |len| {
+        const req: Request = .{ .restore_staging = .{ .import_page = .{
+            .scope = @splat(1),
+            .expected = @splat(2),
+            .next = "",
+            .timestamps = &.{},
+            .artifact_page = true,
+            .artifacts = &.{.{ .key = key, .value = marker[0..len] }},
+        } } };
+        const floor = try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req);
+        try std.testing.expectEqual(len == 64, floor == protocol.batch_seed_effects_protocol_version);
+    }
+}
+
 test "document reader provenance catalog requires the v10 decoder on every replica" {
     const protocol = @import("common/data_raft_protocol.zig");
     const sources = @import("antfly_local_sources");

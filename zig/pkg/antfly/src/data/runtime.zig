@@ -19228,11 +19228,29 @@ pub const DataServer = struct {
         return owner_source.hasSeedMappings(group_id, table_name) catch false;
     }
 
-    /// Whether the proposal carries a leader's seed preparation. Packet
-    /// members are top-level JSON keys; document bytes inside it are escaped.
-    fn carriesSeedPreparation(req: antfly.db.types.BatchRequest) bool {
-        const json = req.prepared_enrichments_json orelse return false;
-        return @import("antfly_local_sources").storage_db_artifact_seeds.seedsPacket(json);
+    /// Preparation runs after the initial capability check. Read only the
+    /// packet header, before its potentially large captured rows and vectors.
+    /// Direct and seeds are the only modes, and apply checks the requirement
+    /// against that mode. A legacy packet can omit its default version.
+    fn preparedSeedProtocol(req: antfly.db.types.BatchRequest) !u16 {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        // A native restore can move the same marker without its packet.
+        if (req.restore_staging) |command| switch (command) {
+            .import_page, .rewrite_page => |page| for (page.artifacts) |record| {
+                if (@import("antfly_local_sources").storage_db_artifact_seed_chunks.isBoundAssetMarker(record.key, record.value))
+                    return protocol.batch_seed_effects_protocol_version;
+            },
+            else => {},
+        };
+        const json = req.prepared_enrichments_json orelse return 0;
+        const seeds = @import("antfly_local_sources").storage_db_artifact_seeds;
+        const version = ant_json.rawAtPath(json, "version", '.') catch return error.InvalidBatchRequest;
+        if (version) |raw| {
+            if (std.mem.eql(u8, raw, std.fmt.comptimePrint("{d}", .{seeds.seed_effects_packet_version})))
+                return protocol.batch_seed_effects_protocol_version;
+            if (!std.mem.eql(u8, raw, "1")) return error.InvalidBatchRequest;
+        }
+        return if (req.commit_requires == .direct_enrichments) 0 else protocol.batch_seed_preparation_protocol_version;
     }
 
     fn preferredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest, minimum: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
@@ -19285,6 +19303,9 @@ pub const DataServer = struct {
     }
 
     pub fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+        if (active_protocol_version < @import("../common/data_raft_protocol.zig").batch_seed_effects_protocol_version and
+            active_protocol_version < try preparedSeedProtocol(req))
+            return error.UnsupportedRaftBatchProtocolVersion;
         if (batchRequiresDagConstraintProtocol(req) and active_protocol_version < @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version)
             return error.Unavailable;
         if (req.transaction) |mutation| if (mutation == .prepare and mutation.prepare.completion_owner != null) {
@@ -19340,8 +19361,12 @@ pub const DataServer = struct {
         if (req.split_transition) |transition| if (transition.kind == .cancel) {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_split_cancel_protocol_version);
         };
-        if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
+        const seed_protocol = try preparedSeedProtocol(req);
+        if (seed_protocol != 0) {
+            required = @max(required, seed_protocol);
+        } else if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req)) {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
+        }
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.externalTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
@@ -21169,7 +21194,7 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
-        const minimum_protocol_version = protocol.withExactEnvelopeFloor(
+        var minimum_protocol_version = protocol.withExactEnvelopeFloor(
             try requiredRaftBatchProtocolVersion(alloc, req),
             @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
         ).?;
@@ -21481,6 +21506,16 @@ pub const DataServer = struct {
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                     }
                 };
+                // A mapping can first become visible in the pinned plan.
+                // Raise the mandatory floor before append. If the first probe
+                // was for a lower version, keep the prepared bytes and retry
+                // capability negotiation without running inference again.
+                if (prepared_json != null and minimum_protocol_version < protocol.batch_seed_effects_protocol_version) {
+                    minimum_protocol_version = @max(minimum_protocol_version, try preparedSeedProtocol(req));
+                    if (required_protocol_version < minimum_protocol_version and
+                        activation_entry.protocol_version.load(.acquire) < minimum_protocol_version) continue;
+                    required_protocol_version = @max(required_protocol_version, minimum_protocol_version);
+                }
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
                 if (req.restore_staging_scope) |scope| {
                     if (comptime linked_storage) {
@@ -21683,7 +21718,8 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
-                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version or
+                                minimum_protocol_version == protocol.batch_seed_effects_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (req.relational_index_owner_control != null) return error.UnsupportedNativeIndexOwner;
