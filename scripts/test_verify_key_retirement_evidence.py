@@ -9496,6 +9496,20 @@ def standby_cli(standby_files, tmp_path, monkeypatch):
     return binary, report
 
 
+@pytest.mark.parametrize(("enrollments", "verifiers"), [(1, 0), (2, 1)])
+def test_standby_retirement_requires_full_enrollment_even_when_cli_agrees(
+    standby_plan, standby_cli, enrollments, verifiers
+):
+    _, document, write, now, _, _ = standby_plan
+    binary, report = standby_cli
+    for row in (document["copies"][0], report):
+        row.update(enrollments=enrollments, pq_verifiers=verifiers)
+    path = write(binary)
+    _assert_standby_blocks_retirement(
+        evidence.reconcile(path, lambda: now, antfly=binary, dependency_manifest=True)
+    )
+
+
 @pytest.mark.parametrize("version", [7, 8])
 def test_standby_recovery_requires_pinned_evidence(standby_plan, standby_cli, version):
     plan, _, write, now, _, _ = standby_plan
@@ -9577,7 +9591,7 @@ def test_standby_recovery_rejects_replaced_binary(standby_plan, standby_cli):
     _assert_standby_blocks_retirement(result)
 
 
-def _hybrid_standby_pair(binary, document, checkpoint, archive):
+def _packaged_standby_pair(binary, document, checkpoint, archive, *, historical=False):
     import struct
     import subprocess
 
@@ -9597,15 +9611,14 @@ def _hybrid_standby_pair(binary, document, checkpoint, archive):
         ),
     )
     key = f"metadata:{21:016x}:store-root-enrollment:{8:016x}:{100:032x}".encode()
+    if historical:
+        del identity["pq_key_id"]
+    rows = [(key, json.dumps(identity).encode())]
+    if not historical:
+        rows.append((key + b":mldsa87", public))
     checkpoint.write_bytes(
         b"AFMCHK01"
-        + b"".join(
-            struct.pack("<IQ", len(k), len(v)) + k + v
-            for k, v in [
-                (key, json.dumps(identity).encode()),
-                (key + b":mldsa87", public),
-            ]
-        )
+        + b"".join(struct.pack("<IQ", len(k), len(v)) + k + v for k, v in rows)
     )
     digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     archive.unlink()
@@ -9622,8 +9635,44 @@ def _hybrid_standby_pair(binary, document, checkpoint, archive):
     )
     copy = document["copies"][0]
     copy.update(
+        pq_verifiers=0 if historical else 1,
         checkpoint_sha256=digest,
         archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_historical_standby_remains_recoverable_without_retirement_clearance(
+    standby_plan,
+):
+    import subprocess
+    from pathlib import Path
+
+    _, document, write, now, checkpoint, archive = standby_plan
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    _packaged_standby_pair(binary, document, checkpoint, archive, historical=True)
+    copy = document["copies"][0]
+    incomplete = checkpoint.with_name("incomplete.checkpoint")
+    incomplete.write_bytes(b"AFMCHK01")
+    recovered = checkpoint.with_name("recovered.checkpoint")
+    subprocess.check_output(
+        [
+            binary,
+            "storage",
+            "restore-checkpoint-verifiers",
+            incomplete,
+            archive,
+            recovered,
+            copy["checkpoint_sha256"],
+        ],
+        timeout=30,
+    )
+    assert recovered.read_bytes() == checkpoint.read_bytes()
+    path = write(binary)
+    _assert_standby_blocks_retirement(
+        evidence.reconcile(path, lambda: now, antfly=binary, dependency_manifest=True)
     )
 
 
@@ -9638,7 +9687,7 @@ def test_standby_recovery_checks_hybrid_archive_before_clearance(
     _, document, write, now, checkpoint, archive = standby_plan
     _, report, _, _ = artifact_plan
     binary = Path(os.environ["ANTFLY_BIN"]).resolve()
-    _hybrid_standby_pair(binary, document, checkpoint, archive)
+    _packaged_standby_pair(binary, document, checkpoint, archive)
 
     # Eliminate the independent artifact blocker to isolate the seed decision.
     for row in report["copies"]:
@@ -9679,7 +9728,7 @@ def mounted_standby(mounted_plan, compute_plan, standby_files, tmp_path):
     plan, _ = mounted_plan
     binary = Path(os.environ["ANTFLY_BIN"]).resolve()
     document, pin, checkpoint, archive = standby_files
-    _hybrid_standby_pair(binary, document, checkpoint, archive)
+    _packaged_standby_pair(binary, document, checkpoint, archive)
     pair = {"checkpoint": "restored-compute-4", "archive": "restored-ebs"}
     for role, path in (("checkpoint", checkpoint), ("archive", archive)):
         target = path.rename(tmp_path / pair[role] / path.name)

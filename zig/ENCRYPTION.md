@@ -15354,6 +15354,12 @@ archive. On an incomplete checkpoint, a successful verification proves
 that the reconstructed bytes match the independent digest. It does not
 test whether a standby can import that checkpoint.
 
+For retirement clearance, every enrollment in each listed standby seed
+must have an ML-DSA-87 verifier. A historical checkpoint with incomplete
+enrollment can still pass the read-only recovery drill. Keep its original
+archive for recovery and capture a fully enrolled successor before using
+the standby as retirement evidence.
+
 Recovery merges missing enrollment rows into a fresh file. Existing
 enrollments must agree byte for byte. The command publishes only if the
 result matches the trusted digest, leaves existing destinations alone

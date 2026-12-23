@@ -108,7 +108,9 @@ def _copies(pin, raw):
             or type(row["enrollments"]) is not int
             or type(row["pq_verifiers"]) is not int
             or row["enrollments"] < 1
-            or not 0 <= row["pq_verifiers"] <= row["enrollments"]
+            # The historical restore CLI can verify older enrollments. A
+            # retirement decision needs a fully enrolled successor seed.
+            or row["pq_verifiers"] != row["enrollments"]
         ):
             raise ValueError("invalid or duplicate standby checkpoint")
         copies[row["ref"]] = row
