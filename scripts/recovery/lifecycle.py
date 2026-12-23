@@ -114,6 +114,19 @@ def _check_directory(path, directory):
         raise ValueError("lifecycle checkpoint directory changed")
 
 
+def _private_checkpoint(fd):
+    info = os.fstat(fd)
+    _require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_mode & 0o077 == 0
+        and info.st_nlink == 1
+        and info.st_uid == os.geteuid()
+        and info.st_size <= 4096,
+        "invalid lifecycle checkpoint",
+    )
+    return info
+
+
 def _load(path, secret, initial, *, directory=None):
     if directory is not None:
         _check_directory(path, directory)
@@ -126,15 +139,7 @@ def _load(path, secret, initial, *, directory=None):
     except FileNotFoundError:
         return initial
     with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        _require(
-            stat.S_ISREG(info.st_mode)
-            and info.st_mode & 0o077 == 0
-            and info.st_nlink == 1
-            and info.st_uid == os.geteuid()
-            and info.st_size <= 4096,
-            "invalid lifecycle checkpoint",
-        )
+        info = _private_checkpoint(fd)
         state = json.loads(stream.read(4097), object_pairs_hook=unique_fields)
         tag = state.pop("tag", "")
         _require(
@@ -168,10 +173,15 @@ def _generation(path, directory):
     return file_generation(info)
 
 
-def _save(path, directory, state, secret, prior, before_publish=None):
+def _checkpoint_bytes(state, secret):
     expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
+    return expected
+
+
+def _save(path, directory, state, secret, prior, before_publish=None):
+    expected = _checkpoint_bytes(state, secret)
 
     def check_prior():
         if before_publish is not None:
@@ -226,6 +236,49 @@ class LockedCheckpoint:
             _generation(self.path, self.directory) == self.generation,
             "lifecycle checkpoint changed during operation",
         )
+
+    def check_initial_staging(self):
+        """Accept only interrupted writes of this first intent in a new state dir."""
+        self.check()
+        _require(self.generation is None, "existing lifecycle checkpoint")
+        expected = _checkpoint_bytes(self.initial, self.secret)
+        # Check the public prefix and syntax only for a torn tag. A partial
+        # authenticator must never be compared with a secret-derived prefix.
+        public = json.dumps(dict(self.initial, tag="")).encode()[:-2]
+
+        def initial_write(data):
+            if len(data) == len(expected):
+                return hmac.compare_digest(data, expected)
+            if len(data) <= len(public):
+                return public.startswith(data)
+            return data.startswith(public) and re.fullmatch(
+                rb'[0-9a-f]{1,64}|[0-9a-f]{64}"', data[len(public) :]
+            )
+
+        # A process can die before the first rename. Never promote, delete or
+        # use these uncommitted bytes as progress, even if fully written.
+        for name in os.listdir(self.directory):
+            _require(
+                re.fullmatch(r"[.]lifecycle-[0-9a-f]{32}", name),
+                "expected empty fleet state directory",
+            )
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.directory
+            )
+            with os.fdopen(fd, "rb") as stream:
+                info = _private_checkpoint(fd)
+                data = stream.read(4097)
+                _require(
+                    len(data) == info.st_size
+                    and initial_write(data)
+                    and file_generation(info)
+                    == file_generation(os.fstat(fd))
+                    == file_generation(
+                        os.stat(name, dir_fd=self.directory, follow_symlinks=False)
+                    ),
+                    "unexpected lifecycle staging file",
+                )
+        self.check()
 
     def save(self, progress, *, before_publish=None):
         _require(not self.dry_run, "cannot publish dry-run checkpoint")

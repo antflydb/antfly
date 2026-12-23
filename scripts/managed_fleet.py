@@ -241,8 +241,13 @@ def run(argv=None):
             control, fd, secret, initial, dry_run=args.dry_run
         )
         progress = checkpoint.state
-        if progress is initial and any(state.iterdir()):
-            raise ValueError("expected empty fleet state directory")
+
+        def check_initial():
+            check()
+            checkpoint.check_initial_staging()
+
+        if progress is initial:
+            check_initial()
         # Validate every source before staging the first member. Once the
         # rollout starts, native migration verifies each source as consumed.
         # Published members no longer depend on their plaintext originals.
@@ -282,7 +287,7 @@ def run(argv=None):
                 ],
             )
         if progress is initial:
-            checkpoint.save(progress, before_publish=check)
+            checkpoint.save(progress, before_publish=check_initial)
         if not child.exists() and progress["phase"] == "planned":
             child.mkdir(mode=0o700)
             os.fsync(fd)

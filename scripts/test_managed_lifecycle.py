@@ -1360,6 +1360,88 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
     step.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "length",
+    [0, 31, -8, -1, None],
+    ids=["empty", "partial", "partial-tag", "missing-brace", "synced"],
+)
+def test_fleet_restarts_interrupted_first_intent(tmp_path, monkeypatch, length):
+    import managed_fleet
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    (tmp_path / "db/embedded").mkdir(parents=True)
+    (tmp_path / "ring").write_text("{}")
+    (tmp_path / "options").write_text(
+        json.dumps(dict(file_keyring="ring", field_keyring="ring"))
+    )
+    (tmp_path / "rotate").write_text(json.dumps(rotation()))
+    member = dict(
+        directory="db", plan="rotate", operator_secret="secret", options="options"
+    )
+    plan = tmp_path / "fleet"
+    plan.write_text(json.dumps(dict(version=1, members=[member])))
+
+    def call(*flags):
+        return managed_fleet.run(
+            [
+                "--plan",
+                str(plan),
+                "--state-dir",
+                str(state),
+                "--operator-secret-file",
+                str(secret),
+                *flags,
+            ]
+        )
+
+    step = Mock(return_value=dict(phase="copying", rows=2))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    # Keep a copy of the actual private staging file as it would appear
+    # after process death. Normal exception cleanup removes the original.
+    orphan = state / (".lifecycle-" + secrets.token_hex(16))
+
+    def interrupt(source, target, **kwargs):
+        assert target == "fleet.json"
+        orphan.write_bytes((state / source).read_bytes()[:length])
+        orphan.chmod(0o600)
+        raise OSError("interrupted initial rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted initial rename"):
+            call()
+    step.assert_not_called()
+    original = orphan.read_bytes()
+    assert call("--dry-run")["phase"] == "planned"
+    assert list(state.iterdir()) == [orphan]
+    orphan.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="unexpected lifecycle staging"):
+        call()
+    if length is None:
+        contents = json.loads(original)
+        contents["tag"] = "0" * 64
+        orphan.write_bytes(json.dumps(contents).encode())
+        with pytest.raises(ValueError, match="unexpected lifecycle staging"):
+            call()
+    orphan.write_bytes(original)
+    orphan.chmod(0o644)
+    with pytest.raises(ValueError, match="invalid lifecycle checkpoint"):
+        call()
+    orphan.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="expected empty fleet"):
+        call()
+    (state / "members").rmdir()
+    step.assert_not_called()
+    assert call()["phase"] == "running"
+    assert orphan.read_bytes() == original
+    step.assert_called_once()
+
+
 def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch):
     from recovery import lifecycle
 

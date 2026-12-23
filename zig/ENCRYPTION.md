@@ -13391,7 +13391,13 @@ opens through fleet publication. Only a successful member checkpoint write
 can change that receipt. The runner compares the reopened cursor with
 the file identity captured on the synced descriptor before continuing.
 Preserve the state directory on an interrupted run. A retry
-reconciles the last durable cursor with the native operation. These checks
+reconciles the last durable cursor with the native operation. If the
+coordinator stopped before publishing the first cursor, it can start
+again if the private staging files match an interrupted write of the
+initial intent. A complete record must authenticate. A torn tag is only
+checked for valid syntax. The coordinator leaves these files untouched
+and repeats preflight.
+It never treats unpublished bytes as progress. These checks
 assume exclusive maintenance access and cannot detect a rollback of the
 entire state directory between runs.
 
