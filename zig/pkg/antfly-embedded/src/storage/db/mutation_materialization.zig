@@ -112,6 +112,78 @@ fn requestContext(writes: anytype) ?@import("antfly_inference_execution_context"
     return if (@hasField(@TypeOf(writes.*), "context")) writes.context else null;
 }
 
+/// Applies the policy to a comparison: identical output is kept as is,
+/// a differing one is kept (`keep`, reported as conflict) or replaced.
+fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
+    const found = existing orelse return .{ .outcome = .accepted };
+    if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
+    return found;
+}
+
+/// Preparation can race a delete before the document revision is checked.
+/// Copy the output we compared directly into the packet while its probe
+/// lease is valid. A second lookup could return a different value or none.
+fn stageAssetSeed(
+    alloc: std.mem.Allocator,
+    read: anytype,
+    writes: *execution_resources.PreparedArtifactWrites,
+    state: docstore_mod.KVPair,
+    seed: docstore_mod.KVPair,
+    policy: artifact_seeds.ConflictPolicy,
+) !struct { decision: artifact_seeds.Result, value: []const u8 } {
+    const stored: ?[]const u8 = existing: {
+        const current = read.get(state.key) catch |err| if (err == error.NotFound) break :existing null else return err;
+        if (!std.mem.eql(u8, current, state.value)) break :existing null;
+        break :existing read.get(seed.key) catch |err| if (err == error.NotFound) null else return err;
+    };
+    // Asset rows have no origin. A matching state means the producer
+    // or an earlier seed accepted this output for the same input.
+    const decision = seedDecision(if (stored) |value| .{
+        .outcome = if (std.mem.eql(u8, value, seed.value)) .unchanged else .conflict,
+        .existing_origin = .generated,
+    } else null, policy);
+    const selected = if (decision.outcome == .replaced) seed.value else stored orelse seed.value;
+    try result_collectors.appendArtifact(alloc, writes, seed.key, selected);
+    return .{ .decision = decision, .value = writes.list.getLast().value };
+}
+
+test "db artifact seed preparation keeps the compared output when the next probe would miss" {
+    const Probe = struct {
+        value: [3]u8 = "old".*,
+        reads: usize = 0,
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, key, "state")) return "current";
+            try std.testing.expectEqualStrings("asset", key);
+            self.reads += 1;
+            if (self.reads > 1) return error.NotFound;
+            return &self.value;
+        }
+    };
+    const a = std.testing.allocator;
+    const Case = struct { policy: artifact_seeds.ConflictPolicy, value: []const u8, outcome: artifact_seeds.Outcome };
+    for ([_]Case{
+        .{ .policy = .keep, .value = "old", .outcome = .unchanged },
+        .{ .policy = .keep, .value = "new", .outcome = .conflict },
+        .{ .policy = .replace, .value = "new", .outcome = .replaced },
+    }) |case| {
+        var probe = Probe{};
+        var writes = execution_resources.PreparedArtifactWrites{};
+        defer writes.deinit(a);
+        defer for (writes.items) |write| {
+            a.free(write.key);
+            a.free(write.value);
+        };
+        const result = try stageAssetSeed(a, &probe, &writes, .{ .key = "state", .value = "current" }, .{ .key = "asset", .value = case.value }, case.policy);
+        @memset(&probe.value, 0);
+        try std.testing.expectEqual(case.outcome, result.decision.outcome);
+        try std.testing.expectEqual(1, probe.reads);
+        try std.testing.expectEqual(1, writes.items.len);
+        try std.testing.expectEqualStrings(if (case.outcome == .replaced) "new" else "old", result.value);
+        try std.testing.expectEqualStrings(result.value, writes.items[0].value);
+    }
+}
+
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
     return struct {
         const Implementation = S;
@@ -7584,14 +7656,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return .{ .outcome = .conflict, .existing_origin = origin };
         }
 
-        /// Applies the policy to a comparison: identical output is kept as is,
-        /// a differing one is kept (`keep`, reported as conflict) or replaced.
-        fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
-            const found = existing orelse return .{ .outcome = .accepted };
-            if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
-            return found;
-        }
-
         /// Seeded document-level sparse vector, bound like generated output to
         /// the source text at the sparse contract's provider revision.
         pub fn computeSeededSparseRequestDerived(
@@ -8122,32 +8186,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
-            // Output accepted for this same input is recorded by its state.
-            const existing: ?artifact_seeds.Result = existing: {
-                const stored_state = (try S.ownerField(db, "core").*.getStoreValue(alloc, state_key)) orelse break :existing null;
-                defer alloc.free(stored_state);
-                if (!std.mem.eql(u8, stored_state, state_value)) break :existing null;
-                const stored = (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) orelse break :existing null;
-                defer alloc.free(stored);
-                // Asset rows carry no origin; a matching state means the
-                // producer (or an earlier seed) accepted output for it.
-                break :existing .{ .outcome = if (std.mem.eql(u8, stored, bytes)) .unchanged else .conflict, .existing_origin = .generated };
+            const decision, const value, const is_local = blk: {
+                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer read.abort();
+                const staged = try stageAssetSeed(
+                    alloc,
+                    &read,
+                    artifact_writes,
+                    .{ .key = state_key, .value = state_value },
+                    .{ .key = key, .value = bytes },
+                    policy,
+                );
+                break :blk .{ staged.decision, staged.value, try @import("../source_authority.zig").maintenanceMode(&read) == .local };
             };
-            const decision = seedDecision(existing, policy);
-            const value = if (decision.outcome == .unchanged or decision.outcome == .conflict) blk: {
-                break :blk (try S.ownerField(db, "core").*.getStoreValue(alloc, key)).?;
-            } else try alloc.dupe(u8, bytes);
-            defer alloc.free(value);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
             const accepted = decision.outcome == .accepted or decision.outcome == .replaced;
-            const is_local = local_mode: {
-                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
-                defer read.abort();
-                break :local_mode try @import("../source_authority.zig").maintenanceMode(&read) == .local;
-            };
             // An unprepared log entry has no format discriminator. It can
             // predate the upgrade or be applied by a v77 peer, so only a
             // versioned packet may bind the ordered marker to a receipt.
