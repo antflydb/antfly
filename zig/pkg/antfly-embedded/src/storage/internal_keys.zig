@@ -2271,31 +2271,21 @@ pub fn matchesDerivedEmbeddingArtifactName(key: []const u8, artifact_name: []con
 /// bytes so embedded NULs have the same identity as the caller's configured
 /// artifact name without allocating during a corpus scan.
 pub fn embeddingArtifactScopeHash(key: []const u8) ?u64 {
-    if (!isInternalUserKey(key)) return null;
-    const doc_term = findComponentTerminator(key, 1) orelse return null;
-    var pos = doc_term + 2;
-    if (pos >= key.len) return null;
+    return hashEncodedComponentBody(artifactNameBody(key, .embedding) orelse return null);
+}
 
-    if (key[pos] == artifact_kind) {
-        pos += 1;
-        const type_term = findComponentTerminator(key, pos) orelse return null;
-        if (componentEquals(key, pos, "embedding")) {
-            pos = type_term + 2;
-            const name_term = findComponentTerminator(key, pos) orelse return null;
-            if (name_term + 2 == key.len) return hashEncodedComponentBody(key[pos..name_term]);
-        }
-        pos = type_term + 2;
-        const name_term = findComponentTerminator(key, pos) orelse return null;
-        pos = name_term + 2;
-        if (pos == key.len) return null;
-        pos = skipDerivedEmbeddingBaseRecordSuffix(key, pos) orelse return null;
-    } else return null;
+pub fn isDirectOrDerivedEmbeddingKey(key: []const u8) bool {
+    return artifactNameBody(key, .embedding) != null;
+}
 
-    if (pos >= key.len or key[pos] != derived_embedding_kind) return null;
-    pos += 1;
-    const embedding_term = findComponentTerminator(key, pos) orelse return null;
-    if (embedding_term + 2 != key.len) return null;
-    return hashEncodedComponentBody(key[pos..embedding_term]);
+/// Borrow just the terminal stream, including for embeddings of unit chunks
+/// and media windows. Escaped names share the scan's decode buffer.
+pub fn decodeEmbeddingArtifactNameScratch(
+    scratch: *std.ArrayListUnmanaged(u8),
+    alloc: Allocator,
+    key: []const u8,
+) !?[]const u8 {
+    return decodeBodyScratch(scratch, alloc, artifactNameBody(key, .embedding) orelse return null);
 }
 
 pub fn embeddingArtifactScopeHashForName(artifact_name: []const u8) u64 {
@@ -2879,47 +2869,51 @@ pub fn parseEmbeddingArtifactKeyView(key: []const u8) !?struct { doc_key: []cons
 /// chunk/asset source name. Callers that accept arbitrary binary components
 /// must fall back to the allocating decoder when this returns null.
 pub fn artifactNameView(key: []const u8) !?[]const u8 {
-    const encoded = (try artifactNameEncodedView(key)) orelse return null;
-    return try decodeBodyView(encoded);
+    return decodeBodyView(artifactNameBody(key, .any) orelse return null);
 }
 
 /// Decode only the terminal stream name, including escaped binary names.
 pub fn artifactNameAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
-    const encoded = (try artifactNameEncodedView(key)) orelse return null;
-    return try decodeBodyAlloc(alloc, encoded);
+    return try decodeBodyAlloc(alloc, artifactNameBody(key, .any) orelse return null);
 }
 
-fn artifactNameEncodedView(key: []const u8) !?[]const u8 {
+/// The name borrows the key or, for escaped components, the scratch buffer
+/// until its next use. Neither path copies the parent document or unit.
+pub fn decodeArtifactNameScratch(
+    scratch: *std.ArrayListUnmanaged(u8),
+    alloc: Allocator,
+    key: []const u8,
+) !?[]const u8 {
+    return decodeBodyScratch(scratch, alloc, artifactNameBody(key, .any) orelse return null);
+}
+
+fn decodeBodyScratch(scratch: *std.ArrayListUnmanaged(u8), alloc: Allocator, body: []const u8) !?[]const u8 {
+    return (try decodeBodyView(body)) orelse try decodeBodyIntoList(scratch, alloc, body);
+}
+
+fn artifactNameBody(key: []const u8, comptime family: enum { any, embedding }) ?[]const u8 {
     if (!isInternalUserKey(key)) return null;
     const doc_term = findComponentTerminator(key, 1) orelse return null;
-    var pos = doc_term + 2;
-    if (pos >= key.len or key[pos] != artifact_kind) return null;
-    pos += 1;
-
-    const type_term = findComponentTerminator(key, pos) orelse return null;
-    const is_graph = componentEquals(key, pos, "graph") or componentEquals(key, pos, "resolution");
-    pos = type_term + 2;
-    const name_term = findComponentTerminator(key, pos) orelse return null;
-    const base_name = key[pos..name_term];
-    pos = name_term + 2;
-    if (pos == key.len) return base_name;
-
-    if (is_graph) return base_name;
-    if (pos < key.len and key[pos] == document_unit_record_kind) {
-        pos += 1;
-        const unit_term = findComponentTerminator(key, pos) orelse return null;
-        pos = unit_term + 2;
+    const kind = doc_term + 2;
+    if (kind >= key.len or key[kind] != artifact_kind) return null;
+    const type_term = findComponentTerminator(key, kind + 1) orelse return null;
+    const label = key[kind + 1 .. type_term];
+    const name = type_term + 2;
+    const name_term = findComponentTerminator(key, name) orelse return null;
+    const base = key[name..name_term];
+    if (name_term + 2 == key.len) {
+        if (family == .embedding and !std.mem.eql(u8, label, "embedding")) return null;
+        return base;
     }
-    if (pos < key.len and key[pos] == chunk_record_kind) {
-        if (pos + 1 + @sizeOf(u32) > key.len) return null;
-        pos += 1 + @sizeOf(u32);
-    }
-    if (pos == key.len) return base_name;
-    if (key[pos] != derived_embedding_kind) return null;
-    pos += 1;
-    const derived_term = findComponentTerminator(key, pos) orelse return null;
-    if (derived_term + 2 != key.len) return null;
-    return key[pos..derived_term];
+
+    // Graph and resolution records own their suffix grammar.
+    if (family == .any and (std.mem.eql(u8, label, "graph") or std.mem.eql(u8, label, "resolution"))) return base;
+    const derived = skipDerivedEmbeddingBaseRecordSuffix(key, name_term + 2) orelse return null;
+    if (derived == key.len) return if (family == .any) base else null;
+    if (key[derived] != derived_embedding_kind) return null;
+    const embedding_term = findComponentTerminator(key, derived + 1) orelse return null;
+    if (embedding_term + 2 != key.len) return null;
+    return key[derived + 1 .. embedding_term];
 }
 
 pub fn parseGraphEdgeArtifactKeyAlloc(
@@ -3343,6 +3337,14 @@ test "embedding artifact scope hash is shared by direct and derived keys" {
     try std.testing.expectEqual(expected, embeddingArtifactScopeHash(direct).?);
     try std.testing.expectEqual(expected, embeddingArtifactScopeHash(derived).?);
     try std.testing.expect(embeddingArtifactScopeHash(chunk) == null);
+
+    var scratch = std.ArrayListUnmanaged(u8).empty;
+    defer scratch.deinit(alloc);
+    for ([_][]const u8{ direct, derived }) |key| {
+        try std.testing.expectEqualStrings(artifact_name, (try decodeEmbeddingArtifactNameScratch(&scratch, alloc, key)).?);
+        try std.testing.expect((try decodeEmbeddingArtifactNameScratch(&scratch, alloc, key[0 .. key.len - 1])) == null);
+    }
+    try std.testing.expect((try decodeEmbeddingArtifactNameScratch(&scratch, alloc, chunk)) == null);
 }
 
 test "embedding artifact key round trip with zero bytes in doc key" {
@@ -3466,6 +3468,15 @@ test "artifact name view resolves direct and derived streams without allocation"
     const decoded = (try artifactNameAlloc(alloc, binary)).?;
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings("vectors\x00binary", decoded);
+
+    const window = try mediaWindowKeyAlloc(alloc, chunk, 3);
+    defer alloc.free(window);
+    const child = try derivedEmbeddingArtifactKeyAlloc(alloc, window, "model");
+    defer alloc.free(child);
+    try std.testing.expectEqualStrings("document_chunks", (try artifactNameView(window)) orelse return error.MissingWindowStream);
+    try std.testing.expectEqualStrings("model", (try artifactNameView(child)) orelse return error.MissingWindowVector);
+    try std.testing.expect((try artifactNameView(window[0 .. window.len - 1])) == null);
+    try std.testing.expect((try artifactNameView(child[0 .. child.len - 1])) == null);
 }
 
 test "graph edge artifact key round trip" {

@@ -91,15 +91,29 @@ pub fn collectArtifactEnrichmentArray(
     embedding_producer_json: ?[]const u8,
     out: *std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig),
 ) !void {
+    return collectEnrichmentArray(alloc, enrichments, embedding_producer_json, null, out);
+}
+
+fn collectEnrichmentArray(
+    alloc: std.mem.Allocator,
+    enrichments: std.json.Value,
+    embedding_producer_json: ?[]const u8,
+    resolver: ?context_sources.TableResolver,
+    out: *std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig),
+) !void {
     if (enrichments != .array) return error.InvalidEnrichmentConfig;
     for (enrichments.array.items) |item| {
-        var owned = try parseArtifactEnrichment(alloc, item, embedding_producer_json);
+        var owned = try parseArtifactEnrichmentWithResolver(alloc, item, embedding_producer_json, resolver);
         errdefer owned.deinit(alloc);
         try out.append(alloc, owned);
     }
 }
 
 pub fn parseArtifactEnrichment(alloc: std.mem.Allocator, item: std.json.Value, embedding_producer_json: ?[]const u8) !db_mod.types.EnrichmentConfig {
+    return parseArtifactEnrichmentWithResolver(alloc, item, embedding_producer_json, null);
+}
+
+pub fn parseArtifactEnrichmentWithResolver(alloc: std.mem.Allocator, item: std.json.Value, embedding_producer_json: ?[]const u8, resolver: ?context_sources.TableResolver) !db_mod.types.EnrichmentConfig {
     if (item != .object) return error.InvalidEnrichmentConfig;
     const parsed = std.json.parseFromValue(db_mod.types.EnrichmentConfig, alloc, item, .{
         .allocate = .alloc_always,
@@ -135,26 +149,30 @@ pub fn parseArtifactEnrichment(alloc: std.mem.Allocator, item: std.json.Value, e
         };
         if (owned.content_type.len == 0) owned.content_type = try alloc.dupe(u8, "application/json");
     }
-    if (item.object.get("context_sources")) |sources| {
-        if (sources != .null) {
-            // Public objects are canonicalized here; the raw
-            // stored form is never accepted alongside them.
-            if (owned.context_sources_json.len > 0) return error.InvalidEnrichmentConfig;
-            owned.context_sources_json = context_sources.canonicalFromPublicAlloc(alloc, sources, item.object.get("refresh"), null, contextFilterLowering()) catch |err| switch (err) {
+    const sources = item.object.get("context_sources") orelse .null;
+    const refresh = item.object.get("refresh") orelse .null;
+    if (sources != .null) {
+        if (owned.context_sources_json.len > 0) return error.InvalidEnrichmentConfig;
+        owned.context_sources_json = context_sources.canonicalFromPublicAlloc(alloc, sources, refresh, resolver, contextFilterLowering()) catch |err| switch (err) {
+            error.OutOfMemory, error.UnknownContextSourceTable => return err,
+            else => return error.InvalidEnrichmentConfig,
+        };
+    } else if (refresh != .null) {
+        return error.InvalidEnrichmentConfig;
+    } else if (owned.context_sources_json.len > 0) {
+        // An omitted or null public field leaves the stored declaration
+        // active. Restore against the destination's table identities.
+        if (resolver) |lookup| {
+            const resolved = try context_sources.reresolveStoredAlloc(alloc, owned.context_sources_json, lookup);
+            alloc.free(owned.context_sources_json);
+            owned.context_sources_json = resolved;
+        } else {
+            var stored = context_sources.parseStoredJson(alloc, owned.context_sources_json) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidEnrichmentConfig,
             };
+            stored.deinit();
         }
-    } else if (item.object.get("refresh")) |refresh| {
-        if (refresh != .null) return error.InvalidEnrichmentConfig;
-    } else if (owned.context_sources_json.len > 0) {
-        // Stored form (backup/restore): validate the grammar;
-        // hosts re-resolve table identities before admission.
-        var stored = context_sources.parseStoredJson(alloc, owned.context_sources_json) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidEnrichmentConfig,
-        };
-        stored.deinit();
     }
     if (item.object.get("seed")) |seed| {
         if (seed != .null) {
@@ -194,6 +212,18 @@ pub fn collectArtifactEnrichmentsFromValueWithOptions(
     embedding_options: managed_embedder.InitOptions,
     out: *std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig),
 ) !void {
+    return collectResolvedArtifactEnrichments(alloc, value, embedding_options, null, out);
+}
+
+/// Resolve identities while canonicalizing nested declarations. The resolver
+/// is optional for hosts that bind identities later during reconciliation.
+pub fn collectResolvedArtifactEnrichments(
+    alloc: std.mem.Allocator,
+    value: std.json.Value,
+    embedding_options: managed_embedder.InitOptions,
+    resolver: ?context_sources.TableResolver,
+    out: *std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig),
+) !void {
     switch (value) {
         .object => |object| {
             const embedding_producer_json = blk: {
@@ -206,15 +236,15 @@ pub fn collectArtifactEnrichmentsFromValueWithOptions(
                 };
             };
             defer if (embedding_producer_json) |raw| alloc.free(raw);
-            if (object.get("enrichments")) |enrichments| try collectArtifactEnrichmentArray(alloc, enrichments, embedding_producer_json, out);
+            if (object.get("enrichments")) |enrichments| try collectEnrichmentArray(alloc, enrichments, embedding_producer_json, resolver, out);
             var it = object.iterator();
             while (it.next()) |entry| {
                 if (std.mem.eql(u8, entry.key_ptr.*, "enrichments") or index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
-                try collectArtifactEnrichmentsFromValueWithOptions(alloc, entry.value_ptr.*, embedding_options, out);
+                try collectResolvedArtifactEnrichments(alloc, entry.value_ptr.*, embedding_options, resolver, out);
             }
         },
         .array => |array| {
-            for (array.items) |item| try collectArtifactEnrichmentsFromValueWithOptions(alloc, item, embedding_options, out);
+            for (array.items) |item| try collectResolvedArtifactEnrichments(alloc, item, embedding_options, resolver, out);
         },
         else => {},
     }

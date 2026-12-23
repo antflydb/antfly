@@ -32,10 +32,17 @@ var test_fail_published_file_directory_sync: std.atomic.Value(bool) = .init(fals
 const PreparedGenerationAdoption = struct {
     live: *@import("backend.zig").Handle,
     prepared: *@import("backend.zig").Handle,
+    workspace: *@import("docstore.zig").Store.GenerationWorkspace,
     target_path: []const u8,
 
     fn adopt(context: PreparedGenerationAdoption) !db_mod.DB.PortableGenerationPublication {
-        return switch (try context.live.native_docstore.?.replaceWithPreparedGenerationAt(context.prepared.native_docstore.?, context.target_path)) {
+        const publication = try context.live.native_docstore.?.replaceWithPreparedGenerationAt(context.prepared.native_docstore.?, context.target_path);
+        // The prepared owner now holds the retired descriptor. Close it
+        // before releasing its bytes, including on uncertain durability.
+        // The importer's unconditional deferred deinit is idempotent.
+        context.prepared.deinit();
+        context.workspace.finishStaging();
+        return switch (publication) {
             .complete => .complete,
             .durability_unknown => .durability_unknown,
         };
@@ -204,6 +211,7 @@ pub fn importPreparedIntoLiteDb(
         PreparedGenerationAdoption{
             .live = lite_backend,
             .prepared = &prepared_backend,
+            .workspace = &workspace,
             .target_path = target_path,
         },
         PreparedGenerationAdoption.adopt,
