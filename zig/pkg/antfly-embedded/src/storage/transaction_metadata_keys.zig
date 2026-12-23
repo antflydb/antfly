@@ -15,9 +15,14 @@
 
 //! Exact private metadata keys allowed in native transaction intents.
 const std = @import("std");
+const activation = @import("db/relational/integrity/activation_contract.zig");
 
 pub fn isRawMetadataKey(key: []const u8) bool {
-    return @import("source_admission.zig").isKey(key) or
+    // Validation advances the progress CAS and its immutable input under
+    // the same transaction. Other schema job keys remain owner-only.
+    return std.mem.eql(u8, key, activation.validation_key) or
+        std.mem.eql(u8, key, activation.validation_inputs_key) or
+        @import("source_admission.zig").isKey(key) or
         @import("source_checkpoint.zig").isKey(key) or
         @import("range_protection.zig").counterBucket(key) != null or
         @import("range_protection.zig").indexCounterDigest(key) != null or
