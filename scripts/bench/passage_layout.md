@@ -279,3 +279,59 @@ LSM charges, cgroup anonymous and file memory, major faults, physical
 reads and ordered results. The counter measures released cache charges.
 Use cgroup measurements to establish how much resident memory returns
 to the system and whether queries immediately refill it.
+
+### Constant-cardinality memory cycles
+
+Build the diagnostic in a worktree with the repository Zig toolchain.
+
+```sh
+cd zig
+zig build install-memory-cycle-bench
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 8 --idle-ms 3000 > .zig-cache/memory-cycles.jsonl
+```
+
+The standalone runner uses one fresh process per case. A small regression
+also runs with `zig build antfly-memory-cycle-test`. Its zero idle delay
+checks teardown only. Use the three-second interval above to exercise
+the ordinary two-second quiet period. Check `trim_pending` for deferred
+work at the end of that interval.
+
+Every cycle overwrites the same keys in 64-row batches. The dense variants
+use supplied 128-dimensional cosine vectors and four-bit HBC. Samples follow
+write acknowledgement, full-index synchronization, explicit text compaction
+and the database idle drain, a timed idle interval and resumed search.
+The test checks the primary row count and current document revision, the
+projected revision on every hit and the updated vector's cosine score.
+The unfiltered search records the self-match rank (zero for a top-ten miss).
+If it misses first place, an additional ID-constrained query must retrieve
+the updated vector at cosine one outside the latency measurement.
+The final samples separate closing the database from releasing the shared
+cache and resource manager.
+
+- `primary`, `text`, `dense` and `both` isolate the incremental effects of
+  the two indexes over the same primary keys.
+- `sync` also checkpoints the source-vector WAL through database sync.
+  `collect` requests full sync and advances deferred collection. Check
+  `source_wal`, `payloads`, `obsolete` and `collections` for actual progress.
+- Add `--cases both buckets collect buckets_collect` to repeat the two
+  comparisons with a private, page-backed Zig debug allocator that unmaps
+  empty buckets. `backing_bytes` tracks its outstanding page requests before
+  OS rounding. This diagnostic changes allocation costs. Use a separate
+  process for every case and avoid inferring production latency from it.
+- On Linux targeting glibc 2.33 or newer, add `--cases both purge` to
+  compare an explicit allocator purge after each idle sample. The purge
+  is a diagnostic and does not run in the server.
+
+The JSON records separate requested live bytes through the database
+allocator, resource charges, process allocator usage and reservation,
+Linux anonymous RSS or macOS physical footprint, and file-backed text
+segments. These measures overlap. Allocations through other allocators
+and direct mappings can bypass the counter. A reservation can include
+nonresident pages. The source-view counters include owner references.
+Retired views have been replaced and still await their last release.
+Shared segment catalogs can outlive these views through snapshot clones.
+All tracked allocations and references must return to the starting
+counts at teardown. A rising series before a checkpoint is insufficient
+to establish a leak. Compare samples across multiple checkpoints, check
+retained version counts and inspect the effects of collection and purge.

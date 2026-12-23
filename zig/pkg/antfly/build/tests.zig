@@ -5370,6 +5370,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, rabitq_tests, "install-passage-rabitq-bench", "Build the scoped HBC precision comparison", "passage-rabitq-bench");
+    const memory_cycle_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"fixed-size post-ingest memory cycles"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, memory_cycle_tests, "install-memory-cycle-bench", "Install the fixed-cardinality database retention benchmark", "memory-cycle-bench");
+    b.step("antfly-memory-cycle-test", "Check allocation and generation lifetimes through repeated updates")
+        .dependOn(&addFilteredTestRunArtifact(b, memory_cycle_tests).step);
     const passage_page_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{ "native dense constraints", "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },

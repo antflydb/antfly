@@ -2414,6 +2414,13 @@ pub const Opened = struct {
     /// Only immutable digest-keyed source stores may attach this hint index.
     source_directory: ?*@import("source_location_directory.zig").Directory = null,
 
+    // A source read view can release its ownership while a snapshot still
+    // pins the backing segment catalog. Track the two lifetimes separately.
+    pub const CatalogProbe = struct {
+        pub var catalogs = std.atomic.Value(usize).init(0);
+        pub var references = std.atomic.Value(usize).init(0);
+    };
+
     const SegmentCatalog = struct {
         membership: ?@import("vector_segment_membership.zig").Membership = null,
         refs: std.atomic.Value(usize) = .init(1),
@@ -2424,11 +2431,14 @@ pub const Opened = struct {
         shard_offsets: []usize,
 
         fn retain(self: *@This()) *@This() {
+            if (@import("builtin").is_test) _ = CatalogProbe.references.fetchAdd(1, .monotonic);
             _ = self.refs.fetchAdd(1, .monotonic);
             return self;
         }
         fn release(self: *@This()) void {
+            if (@import("builtin").is_test) _ = CatalogProbe.references.fetchSub(1, .monotonic);
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (@import("builtin").is_test) _ = CatalogProbe.catalogs.fetchSub(1, .monotonic);
             const alloc = self.alloc;
             for (self.blocks) |*block| block.deinit(alloc);
             if (self.membership) |*membership| membership.deinit(alloc);
@@ -2448,6 +2458,10 @@ pub const Opened = struct {
         errdefer self.store.alloc.destroy(catalog);
         try self.store.shareManifest();
         catalog.* = .{ .alloc = self.store.alloc, .blocks = self.blocks, .readers = self.readers, .reader_order = self.reader_order, .shard_offsets = self.shard_offsets };
+        if (@import("builtin").is_test) {
+            _ = CatalogProbe.catalogs.fetchAdd(1, .monotonic);
+            _ = CatalogProbe.references.fetchAdd(1, .monotonic);
+        }
         self.shared_catalog = catalog;
     }
 

@@ -322,17 +322,32 @@ pub const Store = struct {
         catalog_metadata_bytes_copied: @import("antfly_platform").atomic.Value(u64) = .init(0),
     };
 
+    // Sample only at quiescent boundaries in the isolated test process.
+    // References include one owner per published (or prepared) view.
+    pub const ViewProbe = struct {
+        pub var views = std.atomic.Value(usize).init(0);
+        pub var references = std.atomic.Value(usize).init(0);
+        pub var retired = std.atomic.Value(usize).init(0);
+    };
+
     const ReadView = struct {
+        retired: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
         refs: std.atomic.Value(usize) = .init(1),
         alloc: Allocator,
         opened: native.Opened,
 
         fn retain(self: *ReadView) *ReadView {
+            if (@import("builtin").is_test) _ = ViewProbe.references.fetchAdd(1, .monotonic);
             _ = self.refs.fetchAdd(1, .monotonic);
             return self;
         }
         fn release(self: *ReadView) void {
+            if (@import("builtin").is_test) _ = ViewProbe.references.fetchSub(1, .monotonic);
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (@import("builtin").is_test) {
+                _ = ViewProbe.views.fetchSub(1, .monotonic);
+                if (self.retired) _ = ViewProbe.retired.fetchSub(1, .monotonic);
+            }
             const alloc = self.alloc;
             self.opened.deinit();
             alloc.destroy(self);
@@ -355,6 +370,10 @@ pub const Store = struct {
         const view = try self.alloc.create(ReadView);
         errdefer self.alloc.destroy(view);
         view.* = .{ .alloc = self.alloc, .opened = try next.clone(self.alloc) };
+        if (@import("builtin").is_test) {
+            _ = ViewProbe.views.fetchAdd(1, .monotonic);
+            _ = ViewProbe.references.fetchAdd(1, .monotonic);
+        }
         view.opened.resource_manager = self.preparation_manager;
         view.opened.reference_location_cache = self.location_cache;
         return view;
@@ -364,6 +383,13 @@ pub const Store = struct {
         if (next == null) return null;
         self.lockPublication();
         const old = self.published;
+        if (@import("builtin").is_test) {
+            // Still hold the owner reference. The final release acquires it.
+            if (old) |view| {
+                view.retired = true;
+                _ = ViewProbe.retired.fetchAdd(1, .monotonic);
+            }
+        }
         self.published = next;
         self.publication_mutex.unlock();
         return old;
