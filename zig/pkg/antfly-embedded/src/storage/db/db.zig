@@ -54994,7 +54994,7 @@ pub const DB = struct {
     fn scanRelationalRowsVisit(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor) !void {
         const session = try self.openRelationalReadSession(alloc, from_key, to_key, opts);
         defer session.deinit();
-        const reader = &session.reader;
+        const schema_version = session.schemaVersion();
         const limit = if (opts.limit == 0) @as(u32, 128) else opts.limit;
         var delivered: usize = 0;
         var remaining_bytes: usize = 16 * 1024 * 1024;
@@ -55003,7 +55003,7 @@ pub const DB = struct {
             if (opts.cancellation) |cancellation| if (cancellation.isCancelled()) return error.Canceled;
             if (opts.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             if (remaining_bytes == 0) return error.RelationalRowResultTooLarge;
-            var page = try reader.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
+            var page = try session.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
             defer page.deinit();
             for (page.rows) |row| {
                 try session.checkpoint();
@@ -55012,7 +55012,7 @@ pub const DB = struct {
                     .id = row.key,
                     .hash = row.version,
                     .content_hash = if (opts.include_content_hashes) row.semantic_hash else null,
-                    .relational_schema_version = reader.active.version(),
+                    .relational_schema_version = schema_version,
                     .relational_cursor = row.cursor,
                     .json_null_fields = row.json_null_fields,
                     .document_json = if (opts.include_documents) row.json else null,
