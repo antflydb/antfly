@@ -2127,7 +2127,14 @@ def test_artifact_vector_search_requires_source_access(
 
     ordinary = ranked({"ancestors": {"source": {"fields": ["body"]}}})
     ordinary["highlight"] = {"fields": ["text"]}
+    # Only the reranker requests the protected producer. Neither the
+    # public text index nor the grouped response projects its output.
+    parent_rerank = {
+        **ranked({"group_by": {"level": "source", "matches": {"fields": ["text"]}}}),
+        "reranker": {**reranked["reranker"], "field": "_artifacts.brief.statement"},
+    }
     nested = (
+        parent_rerank,
         {**ordinary, "highlight": {"fields": ["_artifacts.brief.statement"]}},
         ranked({"ancestors": {"source": {"fields": ["body", "_chunks.chunks"]}}}),
         ranked({"ancestors": {"unit": {"fields": ["text", "_artifacts.brief"]}}}),
@@ -2194,6 +2201,12 @@ def test_artifact_vector_search_requires_source_access(
                 assert named == {"body": "public owner"}, named
 
     def assert_search_denied():
+        # The same caller can rerank the public parent using the same
+        # provider and grouped request. Only the input selector changes.
+        before = inference_reranker_server.requests_received
+        public_parent = {**parent_rerank, "reranker": reranked["reranker"]}
+        assert vector_ready(public_parent)
+        assert inference_reranker_server.requests_received > before
         before = inference_reranker_server.requests_received
         assert_projections(allowed=False)
         similar = {

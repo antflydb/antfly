@@ -2316,12 +2316,23 @@ pub fn proofKey(buf: []u8, group: u64, table: u64, ordinal: u16, action: progres
     return std.fmt.bufPrint(buf, "{s}proof:{d}:{x:0>16}:{x:0>4}:{d}", .{ prefix, group, table, ordinal, @backingInt(action) });
 }
 
-/// Retained historical proof, not a fresh ownership grant. All returned fields
-/// are fixed-size values; no parsed allocation or borrowed JSON escapes.
-pub fn storedReceipt(alloc: Allocator, bytes: []const u8, head: progress.Head, owner: progress.OwnerState, action: progress.Action) !SignedReceipt {
-    return (try storedProof(alloc, bytes, head, owner, action)).signed;
+/// Read accepted evidence under its original enrollment. The current
+/// reporter may already have changed, so a fresh signing grant cannot
+/// stand in for the historical verifier. Decode before subsequent reads
+/// invalidate the transaction's borrowed proof bytes.
+pub fn readRetainedProof(alloc: Allocator, reader: anytype, group: u64, head: progress.Head, owner: progress.OwnerState, action: progress.Action) !StoredProof.Decoded {
+    var buf: [192]u8 = undefined;
+    const bytes = (try optionalGet(reader, try proofKey(&buf, group, head.table_id, owner.owner.ordinal, action))) orelse return error.InvalidCatalogRecord;
+    const decoded = try storedProof(alloc, bytes, head, owner, action);
+    const signed = &decoded.signed;
+    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, signed.proof.identity, signed.mldsa87 != null);
+    signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
+    return decoded;
 }
-pub fn storedProof(alloc: Allocator, bytes: []const u8, head: progress.Head, owner: progress.OwnerState, action: progress.Action) !StoredProof.Decoded {
+
+/// Check the encoded proof against the owner record. Callers must also
+/// confirm the original enrollment, cached per owner in verifyOwned.
+fn storedProof(alloc: Allocator, bytes: []const u8, head: progress.Head, owner: progress.OwnerState, action: progress.Action) !StoredProof.Decoded {
     const decoded = try StoredProof.decode(alloc, bytes);
     const signed = decoded.signed;
     if (signed.receipt.action != action or !std.meta.eql(signed.receipt.owner, owner.owner) or

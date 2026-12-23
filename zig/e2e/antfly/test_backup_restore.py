@@ -6552,6 +6552,10 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         key: {"content": (word + " body ") * 5 + word + " tail"}
         for key, word in zip(keys, ("alpha", "beta"), strict=True)
     }
+    graph = bool(disks and chunked)
+    if graph:
+        _create_graph_index(session, writer, table, with_field=True)
+        docs[keys[0]]["parent_id"] = keys[1]
     probes = [
         ("generated", [1.0, 0.0, 0.0], keys[0]),
         ("generated", [0.0, 1.0, 0.0], keys[1]),
@@ -6567,6 +6571,17 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             expected,
         )
         _check_vector_probes(cluster, session, table, probes, apis=apis)
+        if graph:
+            target = expected[keys[0]]["parent_id"]
+            previous = () if target == keys[1] else (keys[1],)
+            _check_graph_edge(
+                session,
+                cluster,
+                apis,
+                table,
+                GraphEdge(keys[0], target, previous),
+                edge_type="parent",
+            )
         if chunked:
             return _generated_chunks(session, apis, table, keys, docs)
 
@@ -6588,6 +6603,13 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         primary, owner = _table_directory_stores(
             replica, group, identity, cluster.backend
         )[0]
+        if graph:
+            verify_graph_files(
+                cluster.cli_binary,
+                primary,
+                owner,
+                cluster.voter_primary_keyrings.get(node, ring),
+            )
         pending = verify_dense_postings(
             cluster.cli_binary,
             primary,
@@ -6669,7 +6691,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
                 inventory=directories,
             )
             lost_scope = _lose_voter_volume(
-                cluster, outgoing, disks[outgoing], stores, directories
+                cluster, outgoing, disks[outgoing], stores, directories, graph=graph
             )
     if not outage or cluster.backend == "raft":
         response = requests.put(
@@ -6743,7 +6765,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
     majority = {incoming, min(original)}
     cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in majority])
     offline = tuple(n - 4 for n in cluster.data_node_ids if n not in majority)
-    fresh = {"after": {"body": secrets.token_hex(24)}}
+    new_target = secrets.token_hex(24)
+    fresh = {new_target: {"body": secrets.token_hex(24)}}
+    markers.extend(_retained_row_markers({"destination": new_target}))
     _batch_cluster_docs_when_writable(
         cluster,
         session,
@@ -6763,6 +6787,10 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             key: {"content": (word + " revised ") * 5 + word + " end"}
             for key, word in zip(keys, ("beta", "alpha"), strict=True)
         }
+        if graph:
+            # Keep the old target readable to distinguish removal of its
+            # reverse edge from disappearance of the destination row.
+            docs[keys[0]]["parent_id"] = new_target
         probes = [
             ("generated", [1.0, 0.0, 0.0], keys[1]),
             ("generated", [0.0, 1.0, 0.0], keys[0]),
@@ -6787,7 +6815,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         assert cut["successful_requests"] > previous["successful_requests"]
         for row in docs.values():
             markers.extend(_retained_row_markers(row))
-        markers.extend(_retained_row_markers(fresh["after"]))
+        markers.extend(_retained_row_markers(fresh[new_target]))
         for node in majority:
             proc = cluster.data_procs[node - 4]
             proc.kill()
@@ -6835,7 +6863,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
                     == receipt["sha256"]
                 )
             inventories.append(json.loads(inspect("--inventory-profile", "rotated")))
-        _audit_replacement_primaries(cluster, inventories, successor, lost_scope)
+        _audit_replacement_primaries(
+            cluster, inventories, successor, lost_scope, graph=graph
+        )
         cluster.restart_crashed_nodes(
             metadata=False, indices=[n - 4 for n in successors]
         )
@@ -6909,7 +6939,17 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
     return final["stores"], invoke
 
 
-def _audit_replacement_primaries(cluster, inventories, successor, lost_scope):
+def _assert_graph_inventory(copies):
+    assert {
+        row["lsm_scope"]
+        for row in copies
+        if row.get("index_name") == "links"
+        and row["format"]
+        in ("directory_manifest_artifact", "directory_index_checkpoint")
+    } == {"graph_forward", "graph_reverse"}
+
+
+def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *, graph):
     """Reconcile all three new primary inventories, excluding the lost disk."""
     assert len(inventories) == 3
     copies = [row for inventory in inventories for row in inventory["copies"]]
@@ -6926,6 +6966,9 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope):
         for row in copies
         if row["format"] == "directory_index_control"
     } == {root for root in roots if root.name == "table-db"}
+    if graph:
+        for inventory in inventories:
+            _assert_graph_inventory(inventory["copies"])
     manifest = cluster.root / "rotated-primaries.json"
     manifest.write_text(json.dumps(dict(version=1, copies=copies)))
     profiles = cluster.root / "rotated-primary-profiles.json"
@@ -13664,7 +13707,7 @@ def _reopen_before_volume_loss(cluster, node):
     cluster.restart_crashed_nodes(metadata=False, indices=[index])
 
 
-def _lose_voter_volume(cluster, node, disk, stores, directories):
+def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False):
     """Pin the stopped disk inventory. Losing access never proves retirement."""
     home = cluster.data_volumes[node - 4]
     replica = home / f"data-{node}-replicas"
@@ -13704,6 +13747,8 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
     indexes = ReplicaIndexes(Path(cluster.cli_binary), rings)
     indexes.extend(copies, before[2], primaries)
     indexes.finish()
+    if graph:
+        _assert_graph_inventory(copies)
     assert directory_envelope_members(replica, track_payloads=True) == before
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 

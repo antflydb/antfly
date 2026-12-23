@@ -9263,6 +9263,18 @@ covering graph targets and ranked index source grants on one and three
 shards, revocation and regrant during generation, retry and fallback
 checks, and a lineage wait that lost its original admission.
 
+Reranking by field includes the field's producer in the source permission
+check even when the output omits that field. Grouped results may use
+the parent document if the best matching chunk lacks a usable value.
+The permission check covers both the match projection and the parent
+fallback before the shard read expands the projection.
+
+Stripped Debug CLI `301a5d921347` passed the [grouped search checks](e2e/antfly/test_context_sources_auth.py)
+on encrypted Raft with one and three shards. The same restricted user
+could rerank the public parent body. Selecting a protected enrichment
+as the reranker input returned HTTP 403 without another provider call,
+including after restart.
+
 The coordinator checks source and graph permissions before rendering
 custom reranker templates, before each remote media fetch, at model
 dispatch and before applying returned scores. Graph metric reads and
@@ -13692,6 +13704,16 @@ chunks and provider request counts. This exercises a single lost
 voter volume within one host. Hosted disk replacement and recovery
 using cloud identities remain separate qualifications.
 
+The chunked lost-volume cases on stripped Debug CLI `2b3fdfd8a599`
+also passed with a field-derived graph on the embedding source row.
+The quorum redirects the edge during the overwrite while the old target
+remains readable. On both Raft and QuePaxa, the returning voter and its
+peers served the new forward and reverse edges and no reverse edge at
+the former target. The stopped-disk checks authenticated graph data in
+both directions and required both stores in the outgoing inventory and
+each rotated successor inventory. The inaccessible disk continued to
+block retirement.
+
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
 [journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves
@@ -16065,6 +16087,13 @@ metadata import requires separate qualification.
 The [shared historical verifier](pkg/antfly/src/metadata/hybrid_proof.zig)
 resolves the original store ID and root incarnation for schema receipts,
 managed replica cohorts and managed file installation and rotation records.
+Relational index publication uses the same verifier for live receipt
+lookups, including acknowledgment status, replay and predecessor grants.
+The recovery scan caches the enrollment within its pinned transaction.
+The [owner acknowledgment test](pkg/antfly/src/metadata/storage/apply_store.zig)
+verified status and replay after cold reopen, then removed the original
+ML-DSA verifier on Raft or the enrollment on the native path. Both status
+and replay rejected the incomplete records.
 A retained classical receipt still needs its original enrollment. For
 hybrid evidence, the public ML-DSA-87 key must also match the enrolled
 fingerprint. Live admission separately checks the current reporter.

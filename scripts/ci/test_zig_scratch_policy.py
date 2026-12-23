@@ -992,6 +992,7 @@ class HybridProofPolicy(unittest.TestCase):
         direct = []
         fixtures = {
             "testIndexAckActivation",
+            "runOwnerAcks",  # Removes one historical verifier after cold reopen.
             "testTerminalReopen",
             "testRetainedCancellation",
             "testArchiveAcceptance",
@@ -1067,6 +1068,32 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertIn(".retainedRootVerifier(", flow)
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
+
+    def test_index_publication_reads_require_historical_enrollment(self):
+        root = ROOT / "antfly/src/metadata"
+        publication = (root / "relational_index/publication.zig").read_text()
+        point = function_flow(publication, "readRetainedProof")
+        self.assertLess(
+            point.index("storedProof("), point.index(".retainedRootVerifier(")
+        )
+        self.assertLess(
+            point.index(".retainedRootVerifier("), point.index(".requireVerifier(")
+        )
+        self.assertNotIn("pub fn storedProof(alloc:", publication)
+        store = (root / "storage/apply_store.zig").read_text()
+        for name in (
+            "prepareRelationalIndexOwnerAckTxn",
+            "verifyRelationalIndexCancellationReleaseTxn",
+            "verifyRelationalIndexCancellationTxn",
+            "verifyRelationalIndexInstallationTxn",
+            "verifyRelationalIndexReleaseTxn",
+            "relationalIndexOwnerAckStatusJson",
+            "relationalIndexOwnerDecisionJson",
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(store, name)
+                self.assertIn("index_publication.readRetainedProof(", flow)
+                self.assertNotIn("StoredProof.decode(", flow)
 
     def test_native_readiness_and_restore_use_confirmed_enrollment(self):
         root = ROOT / "antfly/src/metadata"

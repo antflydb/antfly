@@ -205,6 +205,13 @@ fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanag
     try projections.collect(a, request.fields);
     // Highlights can read unprojected documents independently of hit fields.
     if (request.highlight) |highlight| try projections.collect(a, highlight.fields);
+    // A grouped reranker can fall back from the best chunk to the parent.
+    // Include its input before groupedRerankerReadRequest widens the shard
+    // projection. Custom templates replace the field selector and only see
+    // generated values selected through the other explicit projections.
+    if (request.reranker) |cfg| {
+        if (cfg.template.len == 0) try projections.collect(a, &.{cfg.field});
+    }
     try projections.collect(a, request.hierarchy_source_fields);
     try projections.collect(a, request.hierarchy_match_fields);
     try projections.collect(a, request.hierarchy_unit_fields);
@@ -690,6 +697,44 @@ test "auth row filter search scopes cover snippets and retained named projection
         });
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "body", "dense" }), historical.roots);
     }
+}
+
+test "auth row filter search scopes include hidden reranker inputs and grouped parent fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ranked = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_search":{"match":"example","field":"body"},"fields":["body"],"reranker":{"provider":"antfly","field":"_artifacts.brief.statement"}}
+    );
+    defer ranked.deinit(a);
+    const catalog =
+        \\{"enrichments":[{"name":"summary","kind":"asset","field":"body"}]}
+    ;
+    const selected = try selectAlloc(a, catalog, ranked.req);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "summary" }), selected.roots);
+
+    var grouped = ranked.req;
+    grouped.hierarchy_grouped_matches = true;
+    grouped.hierarchy_match_fields = &.{"text"};
+    // The source field remains an input even if the chunk projection is
+    // ordinary and the producer has disappeared from the current catalog.
+    for ([_][]const u8{ "", "{}" }) |empty| {
+        grouped.reranker.?.field = "_embeddings.dense";
+        const named = try selectAlloc(a, empty, grouped);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dense"}), named.roots);
+        try std.testing.expect(!named.all_artifacts);
+        grouped.reranker.?.field = "_chunks.*";
+        try std.testing.expect((try selectAlloc(a, empty, grouped)).all_artifacts);
+    }
+
+    grouped.reranker.?.field = "body";
+    try std.testing.expectEqual(0, (try selectAlloc(a, catalog, grouped)).roots.len);
+    grouped.reranker.?.field = "_artifacts.unused";
+    grouped.reranker.?.template = "{{body}}";
+    try std.testing.expectEqual(0, (try selectAlloc(a, catalog, grouped)).roots.len);
+    grouped.hierarchy_match_fields = &.{"_chunks.excerpt"};
+    const explicit = try selectAlloc(a, "", grouped);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"excerpt"}), explicit.roots);
 }
 
 test "auth row filter search scopes pin member hint indexes and keep historical producers" {
