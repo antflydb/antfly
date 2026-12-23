@@ -22651,6 +22651,11 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u32, 10), profiled.query.k);
 
             const public = mapDenseSearchProfile(.{
+                .constraint_ns = 25,
+                .constraint_docs_ns = 3,
+                .constraint_ordinals_ns = 5,
+                .constraint_keys_ns = 7,
+                .constraint_intersect_ns = 9,
                 .search_route = "exact_native_filter",
                 .route_reason = "exact_storage_work_lower",
                 .route_estimated_exact_storage_bytes = 123,
@@ -22680,6 +22685,11 @@ fn consumerTests() type {
                 .hbc_leaf_scan_bytes = 64,
             });
             try std.testing.expectEqualStrings("exact_native_filter", public.search_route);
+            try std.testing.expectEqual(25, public.constraint_ns);
+            try std.testing.expectEqual(3, public.constraint_docs_ns);
+            try std.testing.expectEqual(5, public.constraint_ordinals_ns);
+            try std.testing.expectEqual(7, public.constraint_keys_ns);
+            try std.testing.expectEqual(9, public.constraint_intersect_ns);
             try std.testing.expectEqual(13, public.hbc_native_leaf_scan_hits);
             try std.testing.expectEqual(11, public.hbc_native_directory_reuses);
             try std.testing.expectEqual(@as(u64, 123), public.route_estimated_exact_storage_bytes);

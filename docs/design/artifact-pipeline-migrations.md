@@ -65,6 +65,75 @@ registration or choose a fresh suffix. Never silently overwrite a partial stage.
    job and retained reader. Remove dependencies in reverse order. No automatic
    deletion or garbage collection runs as part of promotion.
 
+## Creating indexes on a populated table
+
+Managed admission records one resumable source scan for each new consumer.
+Each scan selects the requested page or chunk outputs and their transitive
+inputs. The journal preserves that selection across restart. A page index
+does not request every chunk, embedding or caption derived from the page.
+If a row arrived between page and chunk registration, the chunk scan can
+build its missing output from the verified stored pages. It preserves the
+page payloads and existing chunk sets. Adding chunks advances the manifest
+generation, so restart any traversal pinned to the previous generation.
+The worker may create missing outputs and check existing fingerprints as
+usual. Attaching an index can therefore process **all** missing sources for
+that index. Finish a bounded pilot before attaching either consumer.
+
+The worker batches disjoint documents. If another build selects a document
+already in the batch, the worker ends the batch before the new selection.
+Each parked retry can then recover its exact scope from one journal entry.
+A new consumer that depends on a delayed producer shares its retry deadline.
+An explicit reprocess also includes the requested producer's
+downstream consumers. An ordinary source mutation still runs the full plan.
+Opening the table after a catalog change does not start a second scan.
+For a new text consumer, a current replay cursor and producer receipts do
+not prove that historical units or chunks were indexed. A reused producer
+can settle without emitting a new text write. The bounded snapshot build
+and catch-up must publish the new projection before it can serve. The
+alias keeps routing searches to the previously qualified generation.
+
+## Startup and missing receipts
+
+A local text or graph consumer may have a published projection but lack the
+current per-source completion records. Startup checks bounded pages of primary
+keys. It skips live rows with current receipts for the index generation, recipe
+and primary revision. Each remaining journal entry combines the missing producers
+and their prerequisites for a document. An ordinary write still runs the
+normal plan. Previously queued journal entries without this information
+retain their original behavior.
+
+Upgrade workers before relying on scoped recovery. A worker that predates
+producer selections can still read the document keys and may run the full
+plan for those rows. Current workers read both the earlier per-output
+selections and the grouped lists, including after a Lite database reopens.
+
+When a document extraction already exists, receipt recovery checks the source
+and recipe fingerprint, publication identity, saved unit descriptors and
+navigation summary. A receipt check alone leaves saved state and navigation
+blocks intact. A newly selected chunker can run from these verified pages.
+The extraction state records each completed chunker definition, including
+one that legitimately returned no chunks. An empty result keeps the current
+navigation generation. Existing chunks from a different definition, or
+older chunks with no saved definition, cannot prove a missing receipt.
+Recovery preserves those chunks and requests an explicit reprocess for the
+affected consumer.
+
+Source templates run locally for this check. A conditional branch that
+needs a remote helper requires an explicit reprocess.
+If it cannot prove reuse locally, it preserves the output and
+records `ExtractionReprocessRequired` in the repair inventory. Compare the
+source and the published text before requesting an explicit reprocess. A
+missing output can still require inference. Strict drains report unresolved
+requests even while a published projection remains available.
+
+A clean, installed full-text projection can continue to serve its published
+cut during local receipt recovery. The checkpoint must belong to this
+configuration and be covered by the resident applied sequence. A new catalog
+build, damaged projection, active rebuild cursor or unvalidated replacement
+cannot use this exception. Queryability requires admission on every shard.
+Completion additionally requires the source and consumer checkpoints to
+converge. Keep the alias pinned until qualification succeeds.
+
 ## Read boundary
 
 Use `hierarchy.children.artifact` for pinned comparisons and

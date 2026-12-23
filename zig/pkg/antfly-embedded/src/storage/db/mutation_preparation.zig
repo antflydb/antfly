@@ -905,15 +905,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            write_plan: index_manager_mod.IndexManager.WritePlanSnapshot,
+            write_plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
         ) !GeneratedBatchWritePlan {
             if (req.writes.len != extracted.len) return error.InvalidArgument;
             if (req.commit_requires == .direct_enrichments) return .{
                 .alloc = alloc,
                 .rows = &.{},
                 .catalog = write_plan,
-                .seed_catalog = write_plan.seed_catalog,
-                .direct_gate_supported = @import("commit_requirements.zig").catalogSupported(write_plan),
             };
             return planGeneratedWindow(alloc, req, extracted, write_plan, null, null);
         }
@@ -922,7 +920,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            write_plan: index_manager_mod.IndexManager.WritePlanSnapshot,
+            write_plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
             budget: ?*@import("commit_requirements.zig").OutputBudget,
             context: ?@import("antfly_inference_execution_context").RequestContext,
         ) !GeneratedBatchWritePlan {
@@ -930,7 +928,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 index_manager_mod.IndexManager.WritePlanSnapshot.BorrowedGeneratedRowPlan,
                 req.writes.len,
             );
-            var plan = GeneratedBatchWritePlan{ .alloc = alloc, .rows = rows, .seed_catalog = write_plan.seed_catalog, .direct_gate_supported = @import("commit_requirements.zig").catalogSupported(write_plan) };
+            var plan = GeneratedBatchWritePlan{ .alloc = alloc, .rows = rows, .catalog = write_plan };
             errdefer plan.deinit();
             for (req.writes, extracted) |write, row| {
                 if (context) |control| try control.check();
@@ -1074,7 +1072,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const end = @import("commit_requirements.zig").windowEnd(req.writes, start);
                 var window_req = req;
                 window_req.writes = req.writes[start..end];
-                var expected = try planGeneratedWindow(a, window_req, extracted[start..end], plan.*, &budget, null);
+                var expected = try planGeneratedWindow(a, window_req, extracted[start..end], plan, &budget, null);
                 defer expected.deinit();
                 for (expected.rows) |row| for (row.requests) |producer| {
                     if (!try shouldPrecomputeGeneratedRequest(self, .direct, producer)) continue;
@@ -1192,6 +1190,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 producer.doc_key = produced.doc_key;
                 const name = if (producer.kind == .dense_embedding or producer.kind == .sparse_embedding) requestEmbeddingName(producer) else requestArtifactName(producer);
                 try allowed.put(a, preparedScope(producer.doc_key, name), {});
+                if (producer.kind == .chunk_text and plan.local_coverage.needsInventory(name))
+                    try metadata.put(a, try @import("artifact_chunk_manifest.zig").keyAlloc(a, producer.doc_key, name), {});
                 if (producer.kind == .chunk_text and @import("artifact_seed_chunks.zig").needsRenderReceipt(producer))
                     try metadata.put(a, try @import("artifact_seed_chunks.zig").renderReceiptKey(a, producer.doc_key, name), {});
                 if (seed_documents != null) {
@@ -1307,31 +1307,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
                 return .{};
             }
-            if (preplanned) |plan| if (plan.catalog == null and plan.rows.len != req.writes.len) return error.InvalidArgument;
+            if (preplanned) |plan| if (precompute_mode != .direct and plan.rows.len != req.writes.len) return error.InvalidArgument;
             var fallback_write_plan = if (preplanned == null)
                 try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot()
             else
                 null;
             defer if (fallback_write_plan) |*view| view.release();
-            var fallback_generated_plan: ?GeneratedBatchWritePlan = if (precompute_mode == .direct and preplanned == null)
-                try planGeneratedEnrichmentsForRows(alloc, req, extracted, fallback_write_plan.?.plan().*)
-            else
-                null;
-            defer if (fallback_generated_plan) |*plan| plan.deinit();
-            const resolved_plan = preplanned orelse if (fallback_generated_plan) |*plan| plan else null;
-            const seed_catalog = if (resolved_plan) |plan| &plan.seed_catalog else &fallback_write_plan.?.plan().seed_catalog;
+            const pinned = if (preplanned) |plan| plan.catalog orelse return error.InvalidArgument else fallback_write_plan.?.plan();
+            const seed_catalog = &pinned.seed_catalog;
             // Bind every prewarmed result to the target resolved before any
             // provider call. The same memo survives optimistic retries, while
             // epochs may advance during the preceding attempt.
-            if (precompute_mode != .direct) if (resolved_plan) |plan| for (plan.rows) |row| {
+            if (precompute_mode != .direct) if (preplanned) |plan| for (plan.rows) |row| {
                 for (row.requests) |*request| {
                     if (request.kind != .dense_embedding and request.kind != .sparse_embedding) continue;
                     request.reprocess_generation = try embeddingTargetGeneration(self, alloc, request.*, force_generated_artifact_names);
                 }
             };
             if (precompute_mode == .direct) {
-                const supported = if (resolved_plan) |plan| plan.direct_gate_supported else @import("commit_requirements.zig").catalogSupported(fallback_write_plan.?.plan().*);
-                if (!supported) return error.UnsupportedCommitRequirement;
+                if (!@import("commit_requirements.zig").catalogSupported(pinned)) return error.UnsupportedCommitRequirement;
             }
             var fallback_memo = GeneratedEmbeddingMemo.init(alloc);
             defer fallback_memo.deinit();
@@ -1339,7 +1333,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (preparation_memo.context) |context| try context.check();
             // Legacy preparation retains its ordinary batching; direct gates
             // dispatch bounded windows and account effects between windows.
-            if (precompute_mode != .direct) if (resolved_plan) |plan| if (generated_memo) |memo| {
+            if (precompute_mode != .direct) if (preplanned) |plan| if (generated_memo) |memo| {
                 try prewarmGeneratedDenseMemo(self, req, extracted, precompute_mode, plan, memo, force_generated_artifact_names);
                 try prewarmGeneratedSparseMemo(self, req, extracted, precompute_mode, plan, memo, force_generated_artifact_names);
             };
@@ -1441,8 +1435,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     window_end = @import("commit_requirements.zig").windowEnd(req.writes, i);
                     var window_req = req;
                     window_req.writes = req.writes[i..window_end];
-                    const catalog = if (resolved_plan) |plan| plan.catalog orelse return error.InvalidArgument else fallback_write_plan.?.plan().*;
-                    owned_window_plan = try planGeneratedWindow(alloc, window_req, extracted[i..window_end], catalog, &output_budget, preparation_memo.context);
+                    owned_window_plan = try planGeneratedWindow(alloc, window_req, extracted[i..window_end], pinned, &output_budget, preparation_memo.context);
                     const window_plan = &owned_window_plan.?;
                     // Pin target generations once, after accounting the window
                     // and before any provider dispatch or memo prewarming.
@@ -1466,14 +1459,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer if (owned_row_plan) |*plan| plan.deinit();
                 const generated_templates = if (precompute_mode == .direct)
                     owned_window_plan.?.rows[i - window_start].requests
-                else if (resolved_plan) |plan|
+                else if (preplanned) |plan|
                     plan.rows[i].requests
                 else blk: {
                     owned_row_plan = try planGeneratedEnrichmentsForRows(
                         alloc,
                         .{ .writes = req.writes[i .. i + 1] },
                         extracted[i .. i + 1],
-                        fallback_write_plan.?.plan().*,
+                        pinned,
                     );
                     break :blk owned_row_plan.?.rows[0].requests;
                 };
@@ -1609,7 +1602,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer if (document_execution) |execution| execution.destroy();
                 for (generated, 0..) |request, request_index| {
                     const force_asset = request.kind == .asset and containsName(force_generated_artifact_names, requestArtifactName(request));
-                    const precompute = try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
+                    // Media receipts and vector labels consume a committed
+                    // chunk set. The foreground asset overlay only contains
+                    // scalar upstream values and would otherwise retire them.
+                    const upstream = request.upstream_artifact_name;
+                    const reads_inventory = precompute_mode == .all and request.kind == .asset and upstream.len != 0 and
+                        (pinned.local_coverage.label_inputs.contains(upstream) or pinned.local_coverage.needsInventory(upstream));
+                    const precompute = !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
                     const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests;
@@ -1836,6 +1835,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 self,
                                 upstream_document orelse cleaned,
                                 request,
+                                pinned.local_coverage.needsInventory(requestArtifactName(request)),
+                                &pending_deletes,
                                 &artifact_writes,
                                 &artifact_delete_keys,
                                 &documents,
