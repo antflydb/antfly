@@ -54,6 +54,9 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         ("YQ=\n=\n=8lcT", b"a"),
         ("YQ = = =8lcT", b"a"),
         ("YWI=\t=oRot", b"ab"),
+        ("YQ==\v=8lcT", b"a"),
+        ("YWI=\f=oRot\v\f", b"ab"),
+        ("YWJj\n\v=uhx7\n\f", b"abc"),
         ("YWJj \r\t=uhx7\t", b"abc"),
     ):
         for conn in (reference, antfly):
@@ -145,6 +148,10 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
         ("SELECT dearmor(%s)", (envelope.format("YWJj=uhx7"),), "39000"),
         ("SELECT dearmor(%s)", (envelope.format("YWJj =uhx8"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("Y\fWJj =uhx7"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj\v =uhx7"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj\f=uhx8"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj =uh\vx7"),), "39000"),
         ("SELECT dearmor(%s)", (envelope.format("YWJj =uhx7\n=uhx7"),), "39000"),
         (
             "SELECT dearmor(%s)",

@@ -26,6 +26,9 @@ const begin = "-----BEGIN PGP MESSAGE-----\n";
 const end = "-----END PGP MESSAGE-----\n";
 const line_bytes = 57;
 const whitespace = " \t\r\n";
+// PostgreSQL also accepts VT and FF at the checksum boundary and in
+// trailing whitespace. Neither belongs to the Base64 whitespace set.
+const checksum_whitespace = whitespace ++ "\x0b\x0c";
 
 pub const Headers = struct {
     keys: *const Array,
@@ -243,13 +246,19 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
         for (line, 0..) |byte, i| {
             if (i % 4096 == 0) try work.pollCheckpoint(@min(line.len - i, 4096));
             if (std.mem.indexOfScalar(u8, whitespace, byte) != null) continue;
-            if (byte == '=' and chars % 4 == 0 and (i == 0 or std.mem.indexOfScalar(u8, whitespace, line[i - 1]) != null)) {
-                const checksum = line[i + 1 ..];
+            // A page break can separate the last quartet from its CRC.
+            // Exclude only that one byte from the Base64 input and keep
+            // rejecting breaks within a quartet or within the CRC itself.
+            const page_break = byte == '\x0b' or byte == '\x0c';
+            if (page_break and (chars % 4 != 0 or i + 1 == line.len or line[i + 1] != '=')) return error.InvalidPgpArmor;
+            const marker = byte == '=' and chars % 4 == 0 and (i == 0 or std.mem.indexOfScalar(u8, whitespace, line[i - 1]) != null);
+            if (page_break or marker) {
+                const checksum = if (page_break) line[i + 2 ..] else line[i + 1 ..];
                 if (checksum.len < 4) return error.InvalidPgpArmor;
                 b64.Decoder.decode(&digest, checksum[0..4]) catch return error.InvalidPgpArmor;
                 for (checksum[4..], 0..) |tail, j| {
                     if (j % 4096 == 0) try work.pollCheckpoint(@min(checksum.len - 4 - j, 4096));
-                    if (std.mem.indexOfScalar(u8, whitespace, tail) == null) return error.InvalidPgpArmor;
+                    if (std.mem.indexOfScalar(u8, checksum_whitespace, tail) == null) return error.InvalidPgpArmor;
                 }
                 end_offset = start + i;
                 break :payload;
@@ -261,7 +270,7 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     while (nextLine(&lines)) |line| {
         try work.pollCheckpoint(line.len + 1);
         if (try delimiter(line, "-----END", work)) break;
-        if (std.mem.trim(u8, line, whitespace).len != 0) return error.InvalidPgpArmor;
+        if (std.mem.trim(u8, line, checksum_whitespace).len != 0) return error.InvalidPgpArmor;
     } else return error.InvalidPgpArmor;
     if (chars % 4 != 0 or padding > 2)
         return error.InvalidPgpArmor;
@@ -354,6 +363,9 @@ test "pgcrypto dearmor accepts PostgreSQL reflowed payload padding and checksums
         .{ "YQ=\n=\n=8lcT", "a" },
         .{ "YQ = = =8lcT", "a" },
         .{ "YWI=\t=oRot", "ab" },
+        .{ "YQ==\x0b=8lcT", "a" },
+        .{ "YWI=\x0c=oRot\x0b\x0c", "ab" },
+        .{ "YWJj\n\x0b=uhx7\n\x0c", "abc" },
         .{ "YWJj \r\t=uhx7\t", "abc" },
     }) |case| {
         const input = try std.mem.concat(a, u8, &.{ begin, "\n", case[0], "\n", end });
@@ -363,7 +375,10 @@ test "pgcrypto dearmor accepts PostgreSQL reflowed payload padding and checksums
         try std.testing.expectEqualStrings(case[1], decoded);
         try std.testing.expectError(error.SqlProgramLimitExceeded, decode(a, input, case[1].len - 1, &work));
     }
-    for ([_][]const u8{ "YWJj=uhx7", "YQ===8lcT", "YWJj =uhx8", "YWJj =uhx7\n=uhx7", "YWJj = uhx7", "YQ =8lcT" }) |bad| {
+    for ([_][]const u8{
+        "YWJj=uhx7",      "YQ===8lcT",      "YWJj =uhx8",    "YWJj =uhx7\n=uhx7", "YWJj = uhx7", "YQ =8lcT",
+        "Y\x0cWJj =uhx7", "YWJj\x0b =uhx7", "YWJj\x0c=uhx8", "YWJj =uh\x0bx7",    "YWJj\x0c=",
+    }) |bad| {
         const input = try std.mem.concat(a, u8, &.{ begin, "\n", bad, "\n", end });
         defer a.free(input);
         try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
