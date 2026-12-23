@@ -12418,7 +12418,7 @@ def test_fleet_pins_consensus_owners_before_first_restart(
 
     def owner(node):
         if backend == "raft":
-            return f"antfly/data-raft/wal/v1/{'ef' * 16}/17/{node}"
+            return f"antfly/data-raft/wal/v1/{node:032x}/17/{node}"
         if backend == "catalog":
             return catalog_targets(node, "61" * 32)[1].owner
         if backend == "agent":
@@ -12540,3 +12540,199 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         )
         coverage["raft_snapshot_refs"] = []
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "primary",
+        "journal",
+        "other_backend",
+        "staged",
+        "swap_disk",
+        "apply_group",
+        "session",
+        "missing_journal",
+        "root_pin",
+        "wal_path",
+    ],
+)
+def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
+    from pathlib import Path
+    from recovery.evidence import table_owners
+    from recovery.quepaxa import Shard, data_directories
+
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    root = "af" * 16
+    group = 17
+    shard = Shard(group, 9)
+    directories = {
+        item.path: item.owner for item in data_directories(1, "61" * 32, root, [shard])
+    }
+    if backend == "raft":
+        del directories["group-17/node-1/wal"]
+        directories["group-17/node-1/raft-log/state-wal"] = (
+            f"antfly/data-raft/wal/v1/{root}/17/1"
+        )
+    primary = "group-17/table-db"
+    journal = primary + "/change_journal"
+    directories[primary], directories[journal] = table_owners(backend, root, group)
+    if change == "primary":
+        directories[primary] = table_owners(backend, "ef" * 16, group)[0]
+    elif change == "journal":
+        directories[journal] = table_owners(backend, root, 18)[1]
+    elif change == "other_backend":
+        other = "raft" if backend == "quepaxa" else "quepaxa"
+        directories[primary], directories[journal] = table_owners(other, root, group)
+    elif change == "session":
+        directories["api-transaction-sessions"] = "antfly/data-sessions/v1/" + "da" * 16
+    elif change == "apply_group":
+        directories["data-apply-groups/group-17"] = (
+            f"antfly/data-raft/apply/v1/{root}/group-18"
+        )
+    elif change == "missing_journal":
+        del directories[journal]
+
+    member = plan["voter_recovery"]["roster"][0]
+    member["data_root_id"] = root if change != "root_pin" else "ad" * 16
+    report = reports["local"]
+    coverage = report["directory_envelope_coverage"][0]
+    if backend == "raft":
+        coverage["raft_snapshot_refs"] = []
+    for i, name in enumerate(sorted(directories, reverse=True), start=10):
+        owner = directories[name]
+        if change == "staged":
+            name = name.replace("table-db", "table-db.restore-stage-a-b")
+        if change == "wal_path":
+            name = name.replace("node-1", "node-2")
+        folder = 2 if change == "swap_disk" and name == journal else 1
+        ref, digest, store = f"disk-{i}", f"{i:02x}" * 32, f"{i:02x}" * 16
+        documents["copies"].append(
+            dict(
+                ref=ref,
+                format="directory_key",
+                owner=owner,
+                sha256=digest,
+                path=f"replica/{folder}/{name}/directory.key",
+            )
+        )
+        report["copies"].append(
+            dict(
+                ref=ref,
+                format="directory_key",
+                expected_sha256=digest,
+                object_id=store,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        )
+        coverage["envelope_count"] += 1
+        member["stores"][ref] = "new"
+        receipts[0]["stores"][ref] = dict(
+            store_id=store, envelope_sha256=digest, wrapping_key_id="new"
+        )
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+
+    coverage["secondary_index_sha256"] = evidence.secondary_commitment(
+        Path(coverage["path"]), path.parent, documents["copies"], {}
+    )
+    plan["require_audit_pins"] = True
+    publish()
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (path.parent / entry["report"]).read_bytes()
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if change == "valid":
+        assert result["status"] == evidence.CLEAR, result["fleet"]["voter_recovery"]
+        resources = manifest_scopes(result)["local"]["resources"]
+        stores = [r for r in resources if r["resource"]["ref"].startswith("disk-")]
+        assert len(stores) == len(directories)
+        assert all(r["voter_recovery"]["node_id"] == 1 for r in stores)
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("fault", ["duplicate_root", "epoch"])
+def test_fleet_rejects_inconsistent_physical_roster(voter_plan, fault):
+    _, _, _, _, publish, now = voter_plan
+    if fault == "epoch":
+        owners = {f"live-{n}": f"quepaxa-wal/{'61' * 32}/9/17/{n}/{n}" for n in (1, 2)}
+    else:
+        owners = {
+            f"live-{n}": f"antfly/data-raft/wal/v1/{'ef' * 16}/17/{n}" for n in (1, 2)
+        }
+    _bind_live_owners(voter_plan, owners)
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_table_only_recovery_needs_independent_root_id(backend):
+    from recovery.evidence import table_owners
+    from recovery.replica_roster import LiveReplicaOwners
+
+    root = "a1" * 16
+    primary, journal = table_owners(backend, root, 7)
+    paths = {
+        "journal": "group-7/table-db/change_journal/directory.key",
+        "table": "group-7/table-db/directory.key",
+    }
+    owners = {"journal": journal, "table": primary}
+    voter = dict(cluster="one", voter="5", stores={"journal": "key", "table": "key"})
+    with pytest.raises(ValueError, match="incomplete live table"):
+        LiveReplicaOwners().bind_member(voter, paths, owners)
+    with pytest.raises(ValueError, match="owners differ"):
+        LiveReplicaOwners().bind_member(
+            dict(voter, data_root_id="ab" * 16), paths, owners
+        )
+    voter["data_root_id"] = root
+    assert LiveReplicaOwners().bind_member(voter, paths, owners) == {
+        "journal": 5,
+        "table": 5,
+    }
+
+
+@pytest.mark.parametrize("value", [None, True, 1, "", "00" * 16, "AB" * 16, "a" * 31])
+def test_planned_root_must_be_a_canonical_incarnation(voter_plan, value):
+    plan, _, _, _, publish, now = voter_plan
+    plan["voter_recovery"]["roster"][0]["data_root_id"] = value
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("table_first", [False, True])
+def test_bind_live_group_backend_across_wal_and_table_only_voters(table_first):
+    from recovery.evidence import table_owners
+    from recovery.replica_roster import LiveReplicaOwners
+
+    root = "a1" * 16
+    primary, journal = table_owners("quepaxa", root, 7)
+    paths = {
+        "journal": "group-7/table-db/change_journal/directory.key",
+        "table": "group-7/table-db/directory.key",
+        "wal": "group-7/node-6/raft-log/state-wal/directory.key",
+    }
+    owners = {
+        "journal": journal,
+        "table": primary,
+        "wal": f"antfly/data-raft/wal/v1/{'b2' * 16}/7/6",
+    }
+    table = dict(
+        cluster="one",
+        voter="5",
+        data_root_id=root,
+        stores={"journal": "k", "table": "k"},
+    )
+    wal = dict(cluster="one", voter="6", stores={"wal": "k"})
+    first, second = (table, wal) if table_first else (wal, table)
+    roster = LiveReplicaOwners()
+    roster.bind_member(first, paths, owners)
+    with pytest.raises(ValueError, match="mixed consensus backends"):
+        roster.bind_member(second, paths, owners)
+    roster.bind_member(dict(second, cluster="two"), paths, owners)

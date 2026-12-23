@@ -16,9 +16,11 @@
 """Membership accounting for stopped consensus replica inventories."""
 
 import re
+from pathlib import Path
 
+from .evidence import table_owners
 from .key_dependency import validate_wal_owner
-from .quepaxa import CATALOG_APP, CATALOG_GROUP
+from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
 
 
 def planned_node(member):
@@ -43,7 +45,124 @@ class LiveReplicaOwners:
     def __init__(self):
         self.roles = set()
         self.groups = {}
-        self.epochs = {}
+        self.roots = set()
+        self.backends = {}
+
+    def _bind_backend(self, cluster, group, backend):
+        if self.backends.setdefault((cluster, group), backend) != backend:
+            raise ValueError("mixed consensus backends for live group")
+
+    def bind_member(self, member, paths, owners, inventory_dir=Path(".")):
+        """Bind the active data directories independent of inventory order."""
+        node = planned_node(member)
+        root_id = member.get("data_root_id")
+        disk = None
+        tables = {}
+        bound = {}
+        roles = set()
+
+        def bind_root(root, physical):
+            nonlocal root_id, disk
+            if root is not None:
+                if not re.fullmatch("[0-9a-f]{32}", root) or not int(root, 16):
+                    raise ValueError("invalid data root identity")
+                if root_id is not None and root_id != root:
+                    raise ValueError("mixed data roots on one voter")
+                root_id = root
+            if physical is None:
+                return
+            if disk is not None and disk != physical:
+                raise ValueError("mixed replica directories on one voter")
+            disk = physical
+
+        for ref in member["stores"]:
+            owner = owners[ref]
+            directory = (inventory_dir / paths[ref]).parent
+            verified = self.record(member, owner)
+            if verified is not None:
+                bound[ref] = verified
+            journal = directory.name == "change_journal"
+            primary = directory.parent if journal else directory
+            if primary.parent.name.startswith("group-") and primary.name.startswith(
+                "table-db"
+            ):
+                match = re.fullmatch("group-([1-9][0-9]{0,19})", primary.parent.name)
+                if not match or int(match[1]) >= 2**64 or primary.name != "table-db":
+                    raise ValueError("invalid or historical live table path")
+                group = int(match[1])
+                bind_root(None, primary.parent.parent)
+                pair = tables.setdefault(group, {})
+                if journal in pair:
+                    raise ValueError("duplicate table directory")
+                pair[journal] = owner
+                bound[ref] = node
+            elif owner.startswith("antfly/data-raft/wal/"):
+                root, group, _ = owner.split("/")[-3:]
+                if directory.parts[-2:] == ("raft-log", "state-wal"):
+                    if directory.parts[-4:-2] != (f"group-{group}", f"node-{node}"):
+                        raise ValueError("Raft WAL path differs from owner")
+                    bind_root(root, directory.parents[3])
+                else:
+                    bind_root(root, None)
+            elif owner.startswith("quepaxa-wal/"):
+                group, epoch, _ = map(int, owner.split("/")[-3:])
+                if group < 2**63:
+                    if directory.name == "wal" and directory.parent.name.startswith(
+                        "node-"
+                    ):
+                        if (
+                            directory.parts[-3:]
+                            != Path(Shard.wal_path(group, node, epoch)).parts
+                        ):
+                            raise ValueError("QuePaxa WAL path differs from owner")
+                        bind_root(None, directory.parents[2])
+            elif owner.startswith(("antfly/data-raft/apply/", "antfly/data-sessions/")):
+                match = re.fullmatch(
+                    r"antfly/data-raft/apply/v1/([0-9a-f]{32})/(root|group-[1-9][0-9]{0,19})",
+                    owner,
+                )
+                if match:
+                    root, role = match.groups()
+                    if role == "root":
+                        relative = ("data-apply-store",)
+                    else:
+                        if int(role[6:]) >= 2**64:
+                            raise ValueError("invalid apply group")
+                        relative = ("data-apply-groups", role)
+                else:
+                    session = re.fullmatch(
+                        r"antfly/data-sessions/v1/([0-9a-f]{32})", owner
+                    )
+                    if not session:
+                        raise ValueError("invalid voter directory owner")
+                    root = session[1]
+                    relative = ("api-transaction-sessions",)
+                if relative in roles or directory.parts[-len(relative) :] != relative:
+                    raise ValueError("duplicate or misplaced data directory")
+                roles.add(relative)
+                bind_root(root, directory.parents[len(relative) - 1])
+                bound[ref] = node
+            elif directory.name in ("data-apply-store", "api-transaction-sessions") or (
+                directory.parent.name == "data-apply-groups"
+                and directory.name.startswith("group-")
+            ):
+                raise ValueError("missing structured voter directory owner")
+
+        if root_id is not None:
+            key = (member["cluster"], root_id)
+            if key in self.roots:
+                raise ValueError("data root claimed by multiple voters")
+            self.roots.add(key)
+        for group, pair in tables.items():
+            if root_id is None or len(pair) != 2:
+                raise ValueError("incomplete live table identity")
+            for backend in ("raft", "quepaxa"):
+                if table_owners(backend, root_id, group) == (pair[False], pair[True]):
+                    self._bind_backend(member["cluster"], group, backend)
+                    break
+            else:
+                raise ValueError("table and journal owners differ from voter")
+        return bound
 
     def record(self, member, owner):
         cluster = member["cluster"]
@@ -73,11 +192,9 @@ class LiveReplicaOwners:
                 raise ValueError("invalid QuePaxa catalog application")
             # Agent groups have their own incarnation. Compare live members
             # within a group, and bind each projection to its local WAL epoch.
-            config = (incarnation, application)
+            config = (incarnation, application, epoch)
             if self.groups.setdefault((cluster, group), config) != config:
                 raise ValueError("mixed live QuePaxa group configurations")
-            if self.epochs.setdefault((cluster, group, node), epoch) != epoch:
-                raise ValueError("mixed live QuePaxa replica epochs")
         else:
             if owner.startswith("antfly/data-raft/wal/"):
                 raise ValueError("unsupported Raft WAL owner version")
@@ -85,6 +202,7 @@ class LiveReplicaOwners:
             return
         if planned_node(member) != node:
             raise ValueError("consensus owner differs from planned voter")
+        self._bind_backend(cluster, group, "raft" if raft is not None else "quepaxa")
         identity = (cluster, group, node, role)
         if identity in self.roles:
             raise ValueError("duplicate live consensus directory")

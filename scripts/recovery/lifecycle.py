@@ -453,7 +453,7 @@ def _verify_successor(table, plan, file_id, secret):
         )
 
 
-def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
+def _predecessor_presence(table, plan, secret):
     version = plan["version"]
     _, files = _active(table, plan["expected_file_id"], secret)
     matches = [item for item in files if item["version"] == version]
@@ -473,30 +473,38 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
         "predecessor digest changed",
     )
+    return matches[0]["presence"]
+
+
+def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
+    version = plan["version"]
+    presence = _predecessor_presence(table, plan, secret)
     if plan["operation"] == "retire" and state["phase"] == "complete":
-        _require(matches[0]["presence"] == "missing", "retired file reappeared")
+        _require(presence == "missing", "retired file reappeared")
         return state
-    if matches[0]["presence"] == "file":
+    if presence == "file":
         table.verify_retired_file(version, operator_secret=secret)
+        # A large predecessor may take much longer to authenticate than the
+        # inventory read. Never certify a different generation on return.
+        _require(
+            _predecessor_presence(table, plan, secret) == presence,
+            "predecessor changed during verification",
+        )
     else:
         _require(reclaim and state["phase"] == "reclaiming", "missing predecessor")
     if reclaim:
         if state["phase"] == "verified":
             save(dict(state, phase="reclaiming"))
         if before_reclaim is not None:
-            before_reclaim()
+            before_reclaim(presence)
         # The SDK checks the exact envelope digest, even for retry.
         table.reclaim_retired_file(
-            version, envelope_sha256=digest, operator_secret=secret
+            version,
+            envelope_sha256=bytes.fromhex(plan["envelope_sha256"]),
+            operator_secret=secret,
         )
-        _, files = _active(table, plan["expected_file_id"], secret)
         _require(
-            [
-                item["presence"]
-                for item in files
-                if item["version"] == version and item["role"] == "retired"
-            ]
-            == ["missing"],
+            _predecessor_presence(table, plan, secret) == "missing",
             "reclaim not confirmed",
         )
         return dict(state, phase="complete")
@@ -619,11 +627,17 @@ def advance(
             check()
             return saved
 
-        def confirm_intent():
+        def confirm_intent(presence):
             check()
             if before_reclaim is not None:
                 before_reclaim()
                 check()
+            # Fleet approval can involve reopening every other member.
+            _require(
+                _predecessor_presence(table, plan, operator_secret) == presence,
+                "predecessor changed before reclaim",
+            )
+            check()
             intent = _load(path, operator_secret, initial)
             _require(
                 intent == dict(state, phase="reclaiming"), "reclaim intent changed"
@@ -694,8 +708,9 @@ def advance(
             check()
             result = _rotate(table, plan, state, operator_secret, cancel)
         else:
+            table = db.protected_table(plan["table"])
             result = _historical(
-                db.protected_table(plan["table"]),
+                table,
                 plan,
                 state,
                 operator_secret,

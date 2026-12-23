@@ -47,6 +47,7 @@ LIST_KINDS = {
     "regions": "compute#regionList",
     "snapshots": "compute#snapshotList",
 }
+COLLECTIONS = ("disks", "instantSnapshots", "snapshots")
 KEY_FIELDS = {"disks": "diskEncryptionKey", "snapshots": "snapshotEncryptionKey"}
 
 
@@ -177,6 +178,44 @@ def verified_key(item, detail, field):
     return name, observed
 
 
+def checked_resources(get, base, collection, scopes):
+    for scope, item in list_resources(get, base, collection, scopes):
+        if not isinstance(item, dict) or not re.fullmatch(NAME, item["name"]):
+            raise ValueError("invalid Compute Engine resource name")
+        resource = scope + "/" + collection + "/" + item["name"]
+        if not RESOURCE.fullmatch(resource):
+            raise ValueError("out-of-scope resource")
+        check_resource(item, base + "/" + resource)
+        yield resource, item
+
+
+def read_key(get, path, item, field):
+    # A resource GET may expose the exact version omitted from a listing.
+    detail = get(path, {"fields": "id,name,selfLink,status," + field})
+    check_resource(detail, path)
+    return verified_key(item, detail, field)
+
+
+def confirm_inventory(get, base, expected, copies, scopes):
+    """Repeat every listing and detail read within the original audit budget."""
+    confirmed_scopes = []
+    for collection in COLLECTIONS:
+        for resource, item in checked_resources(
+            get, base, collection, confirmed_scopes
+        ):
+            # Consume the approved IDs to detect duplicates and omissions
+            # without retaining another per-resource metadata inventory.
+            if (
+                collection == "instantSnapshots"
+                or expected.pop(resource, None) != item["id"]
+            ):
+                return False
+            key, _ = read_key(get, base + "/" + resource, item, KEY_FIELDS[collection])
+            if key != copies[resource]["kms_key_name"]:
+                return False
+    return not expected and confirmed_scopes == scopes
+
+
 def audit(
     get, inventory, retiring, report, *, require_cmek=False, require_key_versions=False
 ):
@@ -186,18 +225,13 @@ def audit(
     problems = report["incomplete_reasons"]
     copies = {}
     report["completed_snapshot_scopes"] = []
-    for collection in ("disks", "instantSnapshots", "snapshots"):
+    for collection in COLLECTIONS:
         try:
-            for scope, item in list_resources(
+            for resource, item in checked_resources(
                 get, base, collection, report["completed_snapshot_scopes"]
             ):
-                if not isinstance(item, dict) or not re.fullmatch(NAME, item["name"]):
-                    raise ValueError("invalid Compute Engine resource name")
-                resource = scope + "/" + collection + "/" + item["name"]
-                path = base + "/" + resource
-                if not RESOURCE.fullmatch(resource) or resource in copies:
-                    raise ValueError("duplicate or out-of-scope resource")
-                check_resource(item, path)
+                if resource in copies:
+                    raise ValueError("duplicate Compute Engine resource")
                 row = {"resource": resource, "id": item["id"]}
                 copies[resource] = row
                 if collection == "instantSnapshots":
@@ -205,10 +239,7 @@ def audit(
                     continue
                 field = KEY_FIELDS[collection]
                 try:
-                    # Resource GET may expose the exact version omitted from a list.
-                    detail = get(path, {"fields": "id,name,selfLink,status," + field})
-                    check_resource(detail, path)
-                    key, dependency = verified_key(item, detail, field)
+                    key, dependency = read_key(get, base + "/" + resource, item, field)
                     matched, unknown = (
                         targets.match(dependency)
                         if dependency is not None
@@ -237,8 +268,18 @@ def audit(
         except ERRORS:
             problems.append(collection + "_listing_failed")
     report["copies"] = [copies[k] for k in sorted(copies)]
-    if {k: v["id"] for k, v in copies.items()} != expected:
+    if copies.keys() != expected.keys() or any(
+        copies[name]["id"] != resource_id for name, resource_id in expected.items()
+    ):
         problems.append("resources_differ_from_inventory")
+    if not problems:
+        try:
+            if not confirm_inventory(
+                get, base, expected, copies, report["completed_snapshot_scopes"]
+            ):
+                problems.append("resources_changed_during_audit")
+        except ERRORS:
+            problems.append("resource_recheck_failed")
     if problems:
         return "unverified"
     if any(row["required_retiring_keys"] for row in copies.values()):

@@ -236,6 +236,10 @@ associated snapshot keys, and checks the Region's default EBS key. It
 returns 1 when one or more listed keys are still required, and 2 when the
 evidence is incomplete or changes during the audit. Recycle Bin entries
 also return 2 because the listings do not expose enough key evidence.
+The default key ARN must match the audited Region. If confirmation fails
+after the first inventory matches, the report can preserve first-pass
+dependencies with `status: unverified`. An observed change of identity or
+inventory invalidates the evidence. Never use a partial report for clearance.
 The command leaves those resources untouched. [EBS default keys](https://docs.aws.amazon.com/ebs/latest/userguide/encryption-by-default.html) · [Snapshot Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-snapshots-in-recycle-bin.html) · [Volume Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-volumes-in-recycle-bin.html)
 
 An exit status of 0 clears the selected keys for the verified EC2
@@ -718,11 +722,24 @@ supply this mapping, and a node ID may appear once per cluster.
 
 The same check covers pending voters before the first restart. List
 previous epochs and disk copies as retained. Two live stores cannot
-claim the same group, voter and role. QuePaxa members of one group must
-agree on its incarnation and application. A voter's WAL and metadata
+claim the same group, voter and role. Each live group must use one
+consensus backend across WAL, projection and table-only inventories.
+QuePaxa members of one group must
+agree on its incarnation, application and epoch. A voter's WAL and metadata
 projection must use the same epoch. Distinct agent groups may use their
 own incarnations. Opaque owner labels still require the exact store ID,
 envelope digest and key from the audited inventory.
+
+For data voters, pin `data_root_id` on each roster member to the 32 lowercase
+hex characters from the approved root identity. The verifier can also
+derive the identity from a Raft WAL, apply store or session owner. A
+table-only inventory needs the explicit pin. Each root belongs to one
+live voter in the cluster. The roster must keep each physical replica's
+apply stores, session directory and group tables together. For each
+`group-N/table-db`, include the primary and its `change_journal` envelope.
+The verifier derives both owners from the same root ID, group and backend
+before authorizing the next restart. Frozen imports and restore staging
+directories belong in the retained inventory.
 
 For versions 4 through 9, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.

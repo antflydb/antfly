@@ -420,7 +420,10 @@ class AwsEncryptionTest(unittest.TestCase):
                     ):
                         path.write_text(manifest + " ")
                     if command in changes and (not second_pass or calls[command] == 2):
-                        return changes[command]
+                        value = changes[command]
+                        if isinstance(value, Exception):
+                            raise value
+                        return value
                     return replies[command]
 
                 flags = [item for key in keys for item in ("--retiring-key", key)]
@@ -574,9 +577,13 @@ class AwsEncryptionTest(unittest.TestCase):
                     False,
                 ),
                 (
-                    "changed default",
-                    {("ec2", "get-ebs-default-kms-key-id"): {"KmsKeyId": current}},
-                    True,
+                    "foreign region default",
+                    {
+                        ("ec2", "get-ebs-default-kms-key-id"): {
+                            "KmsKeyId": current.replace(region, "us-east-1")
+                        }
+                    },
+                    False,
                 ),
                 (
                     "changed identity",
@@ -599,6 +606,72 @@ class AwsEncryptionTest(unittest.TestCase):
                         [old], changes=changes, second_pass=second_pass
                     )
                     self.assertEqual((status, report), (2, {"status": "unverified"}))
+
+            for name, changes in (
+                (
+                    "changed default",
+                    {("ec2", "get-ebs-default-kms-key-id"): {"KmsKeyId": current}},
+                ),
+                (
+                    "missing volume",
+                    {("ec2", "describe-volumes"): {"Volumes": volumes[:1]}},
+                ),
+                (
+                    "changed key",
+                    {
+                        ("ec2", "describe-snapshots"): {
+                            "Snapshots": [{**snapshot, "KmsKeyId": old}]
+                        }
+                    },
+                ),
+                (
+                    "recycled snapshot",
+                    {
+                        ("ec2", "list-snapshots-in-recycle-bin"): {
+                            "Snapshots": [snapshot]
+                        }
+                    },
+                ),
+                (
+                    "timed out",
+                    {
+                        ("ec2", "describe-snapshots"): subprocess.TimeoutExpired(
+                            "private", 1
+                        )
+                    },
+                ),
+            ):
+                with self.subTest(case=name):
+                    status, report, _ = run(
+                        [old, associated, aws_default],
+                        changes=changes,
+                        second_pass=True,
+                    )
+                    self.assertEqual((status, report["status"]), (2, "unverified"))
+                    self.assertEqual(
+                        report["incomplete_reasons"], ["ebs_confirmation_failed"]
+                    )
+                    self.assertEqual(
+                        report["volumes"][0]["required_retiring_keys"], [old]
+                    )
+                    self.assertEqual(
+                        report["snapshots"][0]["required_retiring_keys"], [associated]
+                    )
+                    self.assertTrue(report["ebs_default_uses_retiring_key"])
+                    self.assertEqual(
+                        report["inventory_sha256"],
+                        hashlib.sha256(raw.encode()).hexdigest(),
+                    )
+                    self.assertEqual(report["audit"], "ebs-retirement")
+                    self.assertNotIn("private", json.dumps(report))
+
+            # Even if no first-pass dependency was found, drift blocks clearance.
+            status, report, _ = run(
+                [f"{kms}:key/unused"],
+                second_pass=True,
+                changes={("ec2", "describe-snapshots"): {"Snapshots": []}},
+            )
+            self.assertEqual((status, report["status"]), (2, "unverified"))
 
             status, report, _ = run([old], replace_inventory=True)
             self.assertEqual((status, report), (2, {"status": "unverified"}))

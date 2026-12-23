@@ -372,12 +372,18 @@ def voter_rows(rows, *, observed, rolling=False):
     members = {}
     rollouts = {}
     nodes = set()
+    optional = set() if observed else {"node_id", "data_root_id"}
     for row in rows:
         if (
             not isinstance(row, dict)
+            or row.keys() - optional != fields
             or (
-                row.keys() != fields
-                and (observed or row.keys() != fields | {"node_id"})
+                "data_root_id" in row
+                and (
+                    not isinstance(row["data_root_id"], str)
+                    or not re.fullmatch("[0-9a-f]{32}", row["data_root_id"])
+                    or not int(row["data_root_id"], 16)
+                )
             )
             or any(
                 not isinstance(row[k], str) or not row[k].strip()

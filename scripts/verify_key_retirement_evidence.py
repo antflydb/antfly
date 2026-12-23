@@ -1942,9 +1942,6 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
-            node = owners.record(member, scan.directory_owners[ref])
-            if node is not None and scan.receipts is not None:
-                consensus_nodes[scope, ref] = node
             stores[ref] = {
                 "store_id": copy["object_id"],
                 "envelope_sha256": copy["expected_sha256"],
@@ -1954,6 +1951,15 @@ def match_voter_recovery(
                 raise ValueError("missing, reused or mismatched voter store")
             remaining[scope].remove(ref)
             store_ids.add(copy["object_id"])
+        bound = owners.bind_member(
+            member,
+            scan.directory_paths,
+            scan.directory_owners,
+            entry["inventory"].parent,
+        )
+        if scan.receipts is not None:
+            for ref, node in bound.items():
+                consensus_nodes[scope, ref] = node
     if any(remaining.values()):
         raise ValueError(
             "directory envelope missing from voter roster or retained directories"

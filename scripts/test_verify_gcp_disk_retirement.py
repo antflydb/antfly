@@ -367,3 +367,85 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
         with pytest.raises(ValueError):
             get(*args)
     assert calls == ["GET", "closed"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "disk_key",
+        "regional_key",
+        "global_key",
+        "disk_missing",
+        "disk_replaced",
+        "instant_snapshot",
+        "duplicate",
+        "new_region",
+        "detail_failure",
+        "incomplete_page",
+        "deadline",
+    ],
+)
+def test_compute_rechecks_all_resources_under_original_deadline(
+    provider, monkeypatch, change
+):
+    _, data, _, run = provider
+    request = gcp.metadata_client("fixture", compute=True)
+    passes = 0
+    now = 0
+    monkeypatch.setattr(gcp.time, "monotonic", lambda: now)
+
+    def get(path, params, *, timeout):
+        nonlocal passes, now
+        if path == BASE + "aggregated/disks" and "pageToken" not in params:
+            passes += 1
+            if passes == 1:
+                now = 20
+            if passes == 2:
+                assert timeout == 10
+                # Keep the listed key family valid while the GET version changes.
+                if change == "disk_key":
+                    data[DISK, None]["diskEncryptionKey"]["kmsKeyName"] = OLD
+                elif change in ("regional_key", "global_key"):
+                    resource = REGIONAL if change == "regional_key" else SNAPSHOT
+                    data[resource, None]["snapshotEncryptionKey"]["kmsKeyName"] = OLD
+                elif change == "disk_missing":
+                    data["aggregated/disks", "disk2"]["items"].clear()
+                elif change == "disk_replaced":
+                    data["aggregated/disks", ""]["items"][ZONE]["disks"][0]["id"] = "56"
+                elif change == "instant_snapshot":
+                    data["aggregated/instantSnapshots", ""]["items"][ZONE] = dict(
+                        instantSnapshots=[item(ZONE + "/instantSnapshots/quick", 70)]
+                    )
+                elif change == "duplicate":
+                    data["global/snapshots", "snap2"]["items"] *= 2
+                elif change == "new_region":
+                    region = "regions/us-east1"
+                    data["regions", "region2"]["items"].append(item(region, 75))
+                    data[region + "/snapshots", ""] = dict(
+                        kind=disks.LIST_KINDS["snapshots"], items=[]
+                    )
+                elif change == "detail_failure":
+                    data[REPLICA, None] = OSError("unavailable disk")
+                elif change == "incomplete_page":
+                    data[REGION + "/snapshots", "snap2"]["unreachables"] = [REGION]
+                elif change == "deadline":
+                    now = 31
+        return request(path, params, timeout=timeout)
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    target = NEW if change == "deadline" else OLD
+    result = run(2, target, "--timeout-seconds", "30")
+    assert passes == 2
+    expected = (
+        "recovery deadline exceeded"
+        if change == "deadline"
+        else "resource_recheck_failed"
+        if change in ("detail_failure", "incomplete_page")
+        else "resources_changed_during_audit"
+    )
+    assert result["incomplete_reasons"] == [expected]
+    # Retain the original dependencies when confirmation cannot complete.
+    assert len(result["copies"]) == 4
+    assert all(row["kms_key_name"] == NEW for row in result["copies"])
+    if change == "deadline":
+        assert all(row["required_retiring_keys"] == [NEW] for row in result["copies"])

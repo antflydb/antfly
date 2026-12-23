@@ -56,6 +56,7 @@ from recovery.ebs import (
     associated_snapshot_keys,
     ebs_inventory_entries,
     ebs_retirement_inventory,
+    validate_default_key,
 )
 from recovery.ebs import (
     retirement_report as ebs_retirement_report,
@@ -261,7 +262,7 @@ def ebs_default_key(request, account, region):
     return configured, configured
 
 
-def verify_ebs_retirement(request, args):
+def verify_ebs_retirement(request, args, partial=None):
     if not re.fullmatch(r"[0-9]{12}", args.account_id) or any(
         not KMS_KEY_ARN.fullmatch(key) for key in args.retiring_key
     ):
@@ -339,16 +340,28 @@ def verify_ebs_retirement(request, args):
             raise VerificationError(
                 "EBS Recycle Bin contains retained resources with unverified keys"
             )
-        return (
-            volumes,
-            snapshots,
-            ebs_default_key(request, args.account_id, args.region),
-        )
+        default = ebs_default_key(request, args.account_id, args.region)
+        validate_default_key(*default, args.account_id, args.region)
+        return volumes, snapshots, default
 
     volumes, snapshots, default = snapshot()
     if (volumes, snapshots) != expected:
         raise VerificationError(
             "EBS inventory differs from observed volumes or snapshots"
+        )
+    report = {
+        **ebs_retirement_report(volumes, snapshots, default, retiring),
+        "account_id": args.account_id,
+        "region": args.region,
+        "audit_principal": identity["Arn"],
+        "inventory_sha256": source.sha256,
+    }
+    # A failed confirmation must never clear a key. Preserve known first-pass
+    # dependencies so operators can distinguish them from missing evidence.
+    # Only publish this partial view after matching the approved inventory.
+    if partial is not None:
+        partial.update(
+            report, status="unverified", incomplete_reasons=["ebs_confirmation_failed"]
         )
     if snapshot() != (volumes, snapshots, default):
         raise VerificationError(
@@ -358,17 +371,13 @@ def verify_ebs_retirement(request, args):
     if any(
         confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
     ) or not current_generations(source.pins):
+        if partial is not None:
+            partial.clear()
         raise VerificationError(
             "EBS inventory or audit identity changed during verification"
         )
 
-    return {
-        **ebs_retirement_report(volumes, snapshots, default, retiring),
-        "account_id": args.account_id,
-        "region": args.region,
-        "audit_principal": identity["Arn"],
-        "inventory_sha256": source.sha256,
-    }
+    return report
 
 
 def backup_encryption_key(row, encrypted):
@@ -1570,6 +1579,7 @@ def main(argv=None):
         "s3-retirement",
     )
     restore_mode = args.mode in ("s3-restore", "s3-managed-restore")
+    partial = {}
     started_at = audit_timestamp() if retirement_mode or restore_mode else None
     try:
         if retirement_mode or restore_mode:
@@ -1596,7 +1606,7 @@ def main(argv=None):
                 args.snapshot_key_arn,
             )
         elif args.mode == "ebs-retirement":
-            report = verify_ebs_retirement(audit, args)
+            report = verify_ebs_retirement(audit, args, partial)
         elif args.mode == "backup-vault-retirement":
             report = verify_backup_vault_retirement(audit, args)
         elif args.mode in ("s3-restore", "s3-managed-restore", "s3-retirement"):
@@ -1666,7 +1676,13 @@ def main(argv=None):
             error = "recovery evidence unavailable or invalid"
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
         if retirement_mode:
-            print(json.dumps({"status": "unverified"}))
+            if partial:
+                partial.update(
+                    audit=args.mode,
+                    started_at=started_at,
+                    completed_at=audit_timestamp(),
+                )
+            print(json.dumps(partial or {"status": "unverified"}, sort_keys=True))
             return 2
         return 1
     if restore_mode:

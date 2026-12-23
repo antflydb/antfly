@@ -2005,7 +2005,15 @@ The audit paginates [zonal and regional disks](https://cloud.google.com/compute/
 [global snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/snapshots/list)
 and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
 in each listed region. It reads each disk and standard or archive snapshot
-individually to resolve its current encryption key. `--require-cmek` rejects
+individually to resolve its current encryption key. Before issuing a
+verified result, the audit repeats the paginated listings, region discovery
+and resource reads under the original deadline. A changed ID, missing
+resource, new snapshot, changed key or failed confirmation makes the result
+unverified. The report preserves known dependencies from the first pass.
+Keep writes and inventory changes on hold through reconciliation. Two
+observations cannot establish an atomic snapshot.
+
+`--require-cmek` rejects
 resources without a customer-managed key. `--require-key-versions` requires
 the exact version for every customer-managed key. Even without these flags,
 an ambiguous project alias or missing version that could match a retirement

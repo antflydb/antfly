@@ -1572,3 +1572,63 @@ def test_fleet_verification_never_starts_missing_operation(tmp_path, phase):
             db, plan, path, operator_secret=secrets.token_bytes(32), verify_phase=phase
         )
     assert not path.exists() and not db.mock_calls
+
+
+@pytest.mark.parametrize("boundary", ["authenticate", "approval", "reclaim"])
+@pytest.mark.parametrize("change", ["active", "presence", "digest"])
+def test_predecessor_stays_bound_across_lifecycle_steps(tmp_path, boundary, change):
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = dict(
+        operation="recover" if boundary == "authenticate" else "retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    db = Mock()
+    table = db.protected_table.return_value
+    keys = dict(file_id=plan["expected_file_id"])
+    table.key_dependencies.return_value = keys
+    retired = dict(role="retired", version=None, presence="file")
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    envelope = dict(file_envelope_sha256=[238] * 32)
+    table.policy.return_value = dict(
+        retired_generations=dict(files=[dict(version=None, keys=envelope)])
+    )
+
+    def drift(*args, **kwargs):
+        if boundary == "reclaim":
+            retired["presence"] = "missing"
+        if change == "active":
+            keys["file_id"] = "bb" * 16
+        elif change == "presence":
+            retired["presence"] = "file" if boundary == "reclaim" else "missing"
+        else:
+            envelope["file_envelope_sha256"] = [0] * 32
+
+    def step(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    if boundary == "authenticate":
+        table.verify_retired_file.side_effect = drift
+    else:
+        assert step()["phase"] == "verified"
+        if boundary == "reclaim":
+            table.reclaim_retired_file.side_effect = drift
+
+    with pytest.raises(ValueError, match="changed|reclaim not confirmed"):
+        step(
+            reclaim=boundary != "authenticate",
+            before_reclaim=drift if boundary == "approval" else None,
+        )
+    if boundary != "reclaim":
+        table.reclaim_retired_file.assert_not_called()
+    assert json.loads(path.read_text())["phase"] == (
+        "planned" if boundary == "authenticate" else "reclaiming"
+    )
