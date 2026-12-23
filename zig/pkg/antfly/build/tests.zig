@@ -5128,6 +5128,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "native read scratch pool",
         "leann managed reembed cache",
         "external lake native chunk reclamation",
+        "lsm backend native WAL retention preserves disk pressure",
+        "lsm backend accounts retained wal bytes in the resource manager",
         "lsm backend resource manager throttles projected immutable state",
         "lsm backend resource manager reclaims local durable state before rejecting",
         "lsm local byte budget evicts cache ownership but charges pinned payload until final release",

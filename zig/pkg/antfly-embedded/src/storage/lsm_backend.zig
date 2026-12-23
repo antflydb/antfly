@@ -3248,20 +3248,18 @@ pub const Backend = struct {
     }
 
     fn syncTrackedWalRetentionUsageCurrentLocked(self: *Backend) void {
-        const manager = self.options.resource_manager orelse return;
-        if (!self.options.wal_enabled or self.root_dir == null) return;
+        if (self.options.resource_manager == null or !self.options.wal_enabled or self.root_dir == null) return;
         const retention = self.cachedWalRetentionLocked() catch wal_mod.RetentionStats{};
         const replay_retention = self.cachedWalReplayRetentionLocked() catch wal_mod.RetentionStats{};
-        manager.observeUsage(
-            .lsm_wal_retention,
-            &self.tracked_wal_retention_bytes,
-            retention.bytes +| replay_retention.bytes,
-        );
+        self.syncTrackedWalRetentionUsageLocked(retention.bytes +| replay_retention.bytes);
     }
 
     fn syncTrackedWalRetentionUsageLocked(self: *Backend, bytes: u64) void {
         const manager = self.options.resource_manager orelse return;
-        manager.observeUsage(.lsm_wal_retention, &self.tracked_wal_retention_bytes, bytes);
+        // File lengths drive retention pressure. In-flight buffers and
+        // replay state already have separate host-memory owners.
+        const file_backed = if (self.storage) |storage| storage.vtable.file_backed_wal else false;
+        manager.observeUsageWithHostCharge(.lsm_wal_retention, &self.tracked_wal_retention_bytes, bytes, if (file_backed) 0 else bytes);
     }
 
     fn estimateInMemoryStateBytesLocked(self: *const Backend) u64 {
@@ -3358,7 +3356,7 @@ pub const Backend = struct {
     pub fn releaseTrackedResourceUsage(self: *Backend) void {
         const manager = self.options.resource_manager orelse return;
         manager.observeUsage(.lsm_in_memory_state, &self.tracked_in_memory_state_bytes, 0);
-        manager.observeUsage(.lsm_wal_retention, &self.tracked_wal_retention_bytes, 0);
+        self.syncTrackedWalRetentionUsageLocked(0);
         manager.observeUsage(.lsm_recovery_working_set, &self.tracked_recovery_working_set_bytes, 0);
     }
 
@@ -12440,6 +12438,45 @@ fn implementationTests() type {
             try std.testing.expectEqual(lsm_table_file.PrefixExtractor.none, index.prefix_extractor);
         }
 
+        test "lsm backend native WAL retention preserves disk pressure without consuming host memory" {
+            var path_buf: [256]u8 = undefined;
+            const path = repository_mod.tmpPath(&path_buf, "wal-host-accounting");
+            defer repository_mod.cleanupTmp(path);
+
+            var budgets = resource_manager_mod.Options.defaultBudgets();
+            budgets[@backingInt(resource_manager_mod.Slice.lsm_wal_retention)] = .{ .hard_limit_bytes = 1 };
+            var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+            defer manager.deinit(std.testing.allocator);
+            var native = try storage_io.NativeStorage.init(std.testing.allocator, .threaded);
+            defer native.deinit();
+            var backend = try Backend.open(std.testing.allocator, std.mem.span(path), .{
+                .flush_threshold = 1024,
+                .storage = native.storage(),
+                .resource_manager = &manager,
+            });
+            defer backend.close();
+            {
+                var txn = try backend.beginWrite();
+                defer txn.abort();
+                try txn.put(.{ .name = "docs" }, "doc:a", "alpha");
+                try txn.commit();
+            }
+            const bytes = backend.snapshotMaintenanceStats().wal_retained_bytes;
+            try std.testing.expect(bytes > 1);
+            try std.testing.expectEqual(bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expect(manager.denseRepairReplayPressureIsHard());
+            const before = manager.snapshot().memory.used_bytes;
+            backend.syncTrackedWalRetentionUsageLocked(0);
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
+            try std.testing.expect(!manager.denseRepairReplayPressureIsHard());
+            backend.syncTrackedWalRetentionUsageCurrentLocked();
+            try std.testing.expectEqual(bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
+            try backend.finalizeDeferredStorageWork();
+            try std.testing.expectEqual(0, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
+        }
+
         test "lsm backend accounts retained wal bytes in the resource manager" {
             var storage = storage_io.MemoryStorage.init(std.testing.allocator);
             defer storage.deinit();
@@ -12463,6 +12500,11 @@ fn implementationTests() type {
             var maintenance = backend.snapshotMaintenanceStats();
             try std.testing.expect(maintenance.wal_retained_bytes > 0);
             try std.testing.expectEqual(maintenance.wal_retained_bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            const before = manager.snapshot().memory.used_bytes;
+            backend.syncTrackedWalRetentionUsageLocked(0);
+            try std.testing.expectEqual(before - maintenance.wal_retained_bytes, manager.snapshot().memory.used_bytes);
+            backend.syncTrackedWalRetentionUsageCurrentLocked();
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
 
             try backend.finalizeDeferredStorageWork();
             maintenance = backend.snapshotMaintenanceStats();
