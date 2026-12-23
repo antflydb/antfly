@@ -1589,6 +1589,14 @@ documents matched on the repaired voter after a cold restart. The shared
 key workload still had lower throughput and higher write p99 than Raft
 in both rounds. Raft remains the default.
 
+A [larger five-voter repair](../../bench/consensus/README.md#live-voter-snapshot-repair)
+with the private full-text merge fix at `2770c5337d` installed a
+1,131,341,423-byte native snapshot. The witness served a quorum read
+after 317.80 seconds. All 4,224 documents and their full-text results
+matched locally after a cold restart. An earlier attempt lost a voter
+before compaction. The 16 GiB stream limit is still above the largest
+indexed restore demonstrated here.
+
 The December 21 follow-up [public matrix](../../e2e/antfly/replication_matrix.py)
 at `375a370410` on macOS arm64 **failed** with 226 of 234 cases passing in
 8,137 seconds. It recorded 239 paired successes and eight paired rejections

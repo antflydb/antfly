@@ -6193,10 +6193,20 @@ def assert_initial_placement(
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
 
-        def await_selector(voter, checkpoint_kinds):
+        def require_live(voters):
+            for node in voters:
+                code = processes[node].poll()
+                if code is not None:
+                    raise AssertionError(
+                        f"Required snapshot voter {node} exited with {code}: "
+                        f"{logs[node].read_text(errors='replace')[-8192:]}"
+                    )
+
+        def await_selector(voter, checkpoint_kinds, peers):
             home = cluster.root / f"data-{voter}"
             deadline = time.monotonic() + 60 + snapshot_repair_mib
             while time.monotonic() < deadline:
+                require_live((voter, *peers))
                 for path in home.rglob("quepaxa-voter-wal.v1"):
                     if f"group-{group}" not in path.parts:
                         continue
@@ -6207,8 +6217,6 @@ def assert_initial_placement(
                         )
                         image = generation / "quepaxa-compaction-snapshot.v1"
                         return selection, image.stat().st_size
-                if processes[voter].poll() is not None:
-                    break
                 time.sleep(0.2)
             raise AssertionError(
                 f"Voter {voter} did not select a checkpoint: {logs[voter].read_text()[-8192:]}"
@@ -6239,6 +6247,7 @@ def assert_initial_placement(
 
         retries = Counter()
         for batch in range(snapshot_repair_mib):
+            require_live(ids[:-1])
             keys = [f"snapshot-{batch}-{i}" for i in range(4)]
             rows = {
                 key: {"payload": payload(key), "label": snapshot_label(batch)}
@@ -6287,7 +6296,9 @@ def assert_initial_placement(
         processes[donor].wait(timeout=15)
         start_data(donor, compact_group=group)
         stores = await_data_restarts(stores, (donor,), read_path, 2)
-        donor_selection, donor_size = await_selector(donor, (b"QWG1", b"QWG3"))
+        donor_selection, donor_size = await_selector(
+            donor, (b"QWG1", b"QWG3"), ids[1:-1]
+        )
 
         # Only the compacted donor can supply the missing snapshot. A full
         # data quorum returns after this live process selects the new image.
@@ -6313,7 +6324,7 @@ def assert_initial_placement(
         start_data(lagging)
         stores = await_data_restarts(stores, (lagging,))
         receiver_pid = processes[lagging].pid
-        installed, installed_size = await_selector(lagging, (b"QWG2",))
+        installed, installed_size = await_selector(lagging, (b"QWG2",), (donor,))
         assert installed[60:100] == donor_selection[60:100]
         assert installed_size == donor_size > 0, (installed_size, donor_size)
         print(f"Installed a {installed_size}-byte native snapshot.", flush=True)
@@ -6475,7 +6486,9 @@ def assert_initial_placement(
             processes[lagging].wait(timeout=15)
             start_data(lagging, compact_group=group)
             stores = await_data_restarts(stores, (lagging,), read_path, 4)
-            newer, newer_size = await_selector(lagging, (b"QWG1", b"QWG3"))
+            newer, newer_size = await_selector(
+                lagging, (b"QWG1", b"QWG3"), (donor, witness, spare)
+            )
             assert int.from_bytes(newer[60:68], "little") > int.from_bytes(
                 installed[60:68], "little"
             )
@@ -6485,7 +6498,7 @@ def assert_initial_placement(
                 processes[voter].wait(timeout=15)
             start_data(downstream)
             stores = await_data_restarts(stores, (downstream,))
-            relayed, relayed_size = await_selector(downstream, (b"QWG2",))
+            relayed, relayed_size = await_selector(downstream, (b"QWG2",), (lagging,))
             assert relayed[60:100] == newer[60:100]
             assert relayed_size == newer_size, (relayed_size, newer_size)
             start_data(witness)

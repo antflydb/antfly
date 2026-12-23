@@ -2153,6 +2153,8 @@ the remaining voter does not acknowledge an identified increment. Restoring
 the original WAL lets a quorum finish the same increment exactly once. Either
 survivor can replay its receipt after both restart.
 
+### Live voter snapshot repair
+
 Use `--live-voter-snapshot-repair` with the same stripped binaries to
 qualify snapshot recovery in a five-voter data shard. The fixture stops
 a voter before an identified increment and a later checkpoint boundary.
@@ -2224,6 +2226,29 @@ fresh increment took 30 ms. The receiver served the final count after
 a 0.34-second cold restart and returned all 1,088 documents locally.
 Seeding retried two transport failures and one 503. The Debug and
 ReleaseFast runs used different volumes and checkpoint sizes.
+
+A December 23 macOS arm64 stripped ReleaseFast run with the backfill fix
+at `2770c5337d` used 1,056 MiB of fields and the default full-text index.
+The donor served the expected count after 44.77 seconds. The receiver
+installed 1,131,341,423 bytes. Quorum recovery via the witness took 317.80
+seconds. Replaying the increment left the count at two. A fresh increment
+took 50 ms and advanced the count to three. The subsequent donor read
+took 14.30 seconds. After a cold restart the receiver served the expected
+count after 8.73 seconds. All 4,224 payloads and the exact IDs from 66
+local full-text queries matched. Seeding retried 15 conflicts and three
+transport failures. A separate 17 MiB relay run also passed.
+
+Before this change, a 1,056 MiB seed without the search labels reached
+`ResourceBudgetExceeded` during private full-text recovery. Replanning
+the two smallest segments alone only postponed the refusal. The private
+file-backed build can now use a merge task that accounts for actual
+allocations and publication costs within the existing hard limit.
+A stripped Debug run with this change was still rebuilding at the
+3,228-second deadline. In a separate ReleaseFast attempt voter 102
+exited before compaction for an undetermined reason. The fixture now
+checks every required process during seeding and checkpoint selection
+so that such a loss reports the exit status immediately. The successful
+run demonstrates recovery at this size, with substantial read delays.
 
 On macOS or Linux, use an empty root and `--snapshot-repair-pressure` with
 1–32 MiB of fields to test an index build denied by the disk reserve.
