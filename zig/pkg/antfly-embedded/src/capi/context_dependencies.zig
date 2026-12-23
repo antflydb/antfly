@@ -150,6 +150,27 @@ pub const Directory = struct {
         entry.value_ptr.* = table;
     }
 
+    // Catalog load reserved a slot for every named namespace. Validate
+    // the complete set first, then publish it without allocating. Readers
+    // can never see a half-restored cycle, even when two opens overlap.
+    fn publishInputs(self: *Directory, root: *h.Handle, restored: []const *tables.Table) !void {
+        if (restored.len == 0) return;
+        const io = h.handleLockIo();
+        root.embedded_table_open_mutex.lockUncancelable(io);
+        defer root.embedded_table_open_mutex.unlock(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (restored) |table| {
+            const existing = self.by_id.get(table.id) orelse return error.IdentityNamespaceMismatch;
+            if (existing != null and existing != table) return error.IdentityNamespaceMismatch;
+        }
+        for (restored) |table| {
+            self.by_id.getPtr(table.id).?.* = table;
+            table.context_published = true;
+            _ = root.embedded_table_errors.remove(table.name);
+        }
+    }
+
     pub fn retire(self: *Directory, table: *tables.Table, dropped: bool) void {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
@@ -456,24 +477,24 @@ pub fn restoreRoot(root: *h.Handle) !void {
     try tables.loadCatalog(root);
     if (root.embedded_table_records.count() == 0 and !root.db.core.index_manager.hasAssetContextSources()) return;
     try attach(root, null);
-    try restoreInputs(root, &root.context_host);
+    try restoreInputs(root.alloc, root, null);
 }
 
 /// A producer must be able to read its inputs before any explicit refresh.
 /// Follow only persisted, still-live identities. Mutual table references are
 /// legal even when the artifact graph is acyclic, so enqueue each newly
 /// opened namespace once and never hold a catalog lease across another open.
-pub fn restoreInputs(root: *h.Handle, owner: *Host) !void {
+pub fn restoreInputs(alloc: std.mem.Allocator, root: *h.Handle, owner: ?*tables.Table) !void {
     if (!h.liteOpenModeCanWrite(root.open_mode)) return;
-    const first = &owner.registry.?;
-    if (!first.own.core.index_manager.hasAssetContextSources()) return;
-    const alloc = root.alloc;
-    var pending = std.ArrayListUnmanaged(OpenTable).empty;
+    var current = if (owner) |table| &table.context_host.registry.? else &root.context_host.registry.?;
+    if (owner == null and !current.own.core.index_manager.hasAssetContextSources()) return;
+    var pending = std.AutoArrayHashMapUnmanaged(*tables.Table, void).empty;
     defer pending.deinit(alloc);
-    try pending.append(alloc, first);
+    if (owner) |table| try pending.put(alloc, table, {});
+    var next = pending.count();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    while (pending.pop()) |current| {
+    while (true) {
         _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         for (try declarations(scratch.allocator(), &.{current}, false)) |decl| {
             var config = try ctx.parseStoredJson(alloc, decl.context_sources_json);
@@ -487,12 +508,14 @@ pub fn restoreInputs(root: *h.Handle, owner: *Host) !void {
                     // the producer available and let the reader report it.
                     else => continue,
                 };
-                const table = opened.fresh orelse continue;
-                if (table.db.core.index_manager.hasAssetContextSources())
-                    try pending.append(alloc, &table.context_host.registry.?);
+                if (opened.pending) |table| try pending.put(alloc, table, {});
             }
         }
+        if (next == pending.count()) break;
+        current = &pending.keys()[next].context_host.registry.?;
+        next += 1;
     }
+    try root.context_directory.publishInputs(root, pending.keys());
 }
 
 /// Match direct and nested admissions against the final catalog. The
@@ -1121,6 +1144,16 @@ test "capi Lite cross-table context sources reopen mutual named inputs without u
         borrow.release();
         return error.UnrecoveredTablePublished;
     }
+    // Fail the first worklist allocation after SQL recovery. A cached
+    // producer must retry discovering its inputs before becoming readable.
+    const interrupted = (try tables.openNamespace(root, "teams")).pending orelse return error.MissingPendingContext;
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, restoreInputs(denied.allocator(), root, interrupted));
+    if (resolveDb(root, teams_id)) |borrow| {
+        borrow.release();
+        return error.PartialContextPublished;
+    }
+    try std.testing.expect(!root.embedded_tables.contains("orgs"));
     _ = try tables.get(root, "teams");
     const target = resolveDb(root, teams_id) orelse return error.MissingContextTarget;
     defer target.release();

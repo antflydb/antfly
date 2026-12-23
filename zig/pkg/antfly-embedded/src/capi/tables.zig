@@ -245,11 +245,11 @@ pub fn liteSchemaJson(handle: *h.Handle, alloc: std.mem.Allocator, id: u64) !?[]
 
 pub fn get(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
     const opened = try openNamespace(handle, name);
-    if (opened.fresh) |table| try @import("context_dependencies.zig").restoreInputs(handle, &table.context_host);
+    if (opened.pending) |table| try @import("context_dependencies.zig").restoreInputs(handle.alloc, handle, table);
     return opened.db;
 }
 
-const Opened = struct { db: *h.db_mod.DB, fresh: ?*Table = null };
+const Opened = struct { db: *h.db_mod.DB, pending: ?*Table = null };
 
 /// Native recovery opens participants internally, bypassing per-namespace
 /// admission. Directory and legacy stores recover the catalog as a whole.
@@ -264,16 +264,18 @@ fn admissionDeferred(handle: *h.Handle) bool {
 pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
     const opened = try getUnrecovered(handle, name);
     try @import("sql_ddl.zig").requireRecovered(handle, opened.db, name);
-    const table = opened.fresh orelse return opened;
+    const table = opened.pending orelse return opened;
     if (admissionDeferred(handle)) return .{ .db = opened.db };
     // Recovery runs outside the open mutex and can itself resolve tables.
-    // Exactly one successful admission publishes and discovers the inputs.
+    // Keep producers private until the entire discovery worklist succeeds.
+    // A failed attempt then naturally retries from its cached namespace.
+    if (h.liteOpenModeCanWrite(handle.open_mode) and table.db.core.index_manager.hasAssetContextSources()) return opened;
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
     if (admitted(handle, table)) return .{ .db = opened.db };
     if (!table.context_published) try publishContext(handle, table);
     _ = handle.embedded_table_errors.remove(name);
-    return opened;
+    return .{ .db = opened.db };
 }
 
 /// Under embedded_table_open_mutex, a cached namespace can still have a
@@ -290,7 +292,7 @@ fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
     if (handle.embedded_tables.get(name)) |table| return .{
         .db = &table.db,
-        .fresh = if (admitted(handle, table)) null else table,
+        .pending = if (admitted(handle, table)) null else table,
     };
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
     // Reserve before publishing a borrowable table. An allocation failure
@@ -302,7 +304,7 @@ fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
         return err;
     };
     handle.embedded_tables.putAssumeCapacityNoClobber(table.name, table);
-    return .{ .db = &table.db, .fresh = table };
+    return .{ .db = &table.db, .pending = table };
 }
 
 pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_exists: bool) !void {
