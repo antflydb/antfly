@@ -28371,7 +28371,7 @@ pub const IndexManager = struct {
             const snap = index.snapshot();
             const planned = (try text_index_maintenance.planPolicyMergeAlloc(self.alloc, snap, policy)) orelse return;
             defer self.alloc.free(planned);
-            var reservation = self.reserveTextMergeBuffers(index, snap, planned, .strict) catch |err| {
+            var reservation = self.reserveTextMergeBuffers(index, snap, planned, .strict) catch |err| fallback: {
                 if (err != error.ResourceBudgetExceeded or admission == .strict) return err;
                 // No merge has started. Replan a smaller set under the same
                 // hard limit. Both backfill callers recheck pending work before
@@ -28382,7 +28382,24 @@ pub const IndexManager = struct {
                     continue;
                 }
                 if (snap.segments.len <= text_backfill_compact_segment_threshold) return;
-                return err;
+
+                // Tier scoring can prefer two large, similarly sized segments
+                // and skip a much smaller input. Above the unpublished tail
+                // limit we need progress, so allow the same skewed pair as
+                // mandatory repair, still under strict synchronous admission.
+                if (planned.len != 2) return err;
+                const pair = smallestRepairPair(snap);
+                const left = @max(policy.floor_segment_size, snap.segments[pair[0]].data.len());
+                const right = @max(policy.floor_segment_size, snap.segments[pair[1]].data.len());
+                if (left > policy.max_segment_size or right > policy.max_segment_size - left) return err;
+                if (!std.mem.eql(usize, planned, &pair)) {
+                    @memcpy(planned, &pair);
+                    if (self.reserveTextMergeBuffers(index, snap, planned, .strict)) |smaller| {
+                        break :fallback smaller;
+                    } else |failure| if (failure != error.ResourceBudgetExceeded) return failure;
+                }
+                try self.streamBackfillPair(index, snap, pair);
+                continue;
             };
             defer if (reservation) |*active| active.release();
 
@@ -28396,6 +28413,37 @@ pub const IndexManager = struct {
                 "compact text index apply merge failed",
             )) return;
         }
+    }
+
+    // An unpublished backfill owns its inputs exclusively. A large term
+    // dictionary can exceed the synchronous estimate even for two inputs.
+    // Enforce the ordinary slice ceiling on live task allocations instead,
+    // including external reader costs during publication. No oversized grant.
+    fn streamBackfillPair(self: *IndexManager, index: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, pair: [2]usize) !void {
+        const manager = self.resource_manager orelse return error.ResourceBudgetExceeded;
+        if (!index.supportsFileBackedSegmentArtifacts()) return error.ResourceBudgetExceeded;
+        const limit = manager.sliceStats(.text_merge_buffers).hard_limit_bytes;
+        if (limit < 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
+        const reservation = try manager.reserve(.text_merge_buffers, limit);
+        var task = try self.initTextMergeTask("backfill", index, snap, &pair, reservation);
+        defer task.deinit(self.alloc);
+        var result = try executeTextMergeTask(self.alloc, &task);
+        defer result.deinit(self.alloc);
+        const ids = [2]u64{ task.source[0].id, task.source[1].id };
+        if (result.segments.len != 0) return error.ResourceBudgetExceeded;
+        const external = estimateTextMergePublicationExternalBytes(index, &task, &result) catch |err| return task.deletion_state.allocationError(err);
+        const charge = try task.deletion_state.budget.chargeExternal(external);
+        defer task.deletion_state.budget.releaseExternal(charge);
+        const prepared = result.prepared_segments;
+        result.prepared_segments = &.{};
+        result.prepared_owner = null;
+        const applied = index.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratch(
+            task.mergeAllocator(),
+            &ids,
+            prepared,
+            null,
+        ) catch |err| return task.deletion_state.allocationError(err);
+        if (!applied or index.snapshot().segments.len >= snap.segments.len) return error.ResourceBudgetExceeded;
     }
 
     pub fn beginTextMergeTask(self: *IndexManager) !?TextMergeTask {
@@ -28761,7 +28809,7 @@ pub const IndexManager = struct {
             retire_task = false;
             return error.TextMergePublicationLookupRequired;
         }
-        const publication_external_bytes = estimateTextMergePublicationExternalBytes(entry, task, result) catch |err| {
+        const publication_external_bytes = estimateTextMergePublicationExternalBytes(&entry.persistent, task, result) catch |err| {
             return task.deletion_state.allocationError(err);
         };
         const publication_external_charge = try task.deletion_state.budget.chargeExternal(publication_external_bytes);
@@ -29490,11 +29538,15 @@ pub const IndexManager = struct {
     }
 
     fn copyTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize) !TextMergeTask {
+        const reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
+        return self.initTextMergeTask(index_name, persistent, snap, planned, reservation);
+    }
+
+    fn initTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize, reservation: ?resource_manager_mod.Reservation) !TextMergeTask {
+        var buffer_reservation = reservation;
+        errdefer if (buffer_reservation) |*held| held.release();
         const owned_index_name = try self.alloc.dupe(u8, index_name);
         errdefer self.alloc.free(owned_index_name);
-
-        var buffer_reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
-        errdefer if (buffer_reservation) |*reservation| reservation.release();
 
         const deletion_state = try TextMergeDeletionState.create(self.alloc, &buffer_reservation, planned.len);
         deletion_state.preparation_io = self.checkpointIo();
@@ -29612,7 +29664,7 @@ pub const IndexManager = struct {
     }
 
     fn estimateTextMergePublicationExternalBytes(
-        entry: *TextIndex,
+        persistent: *persistent_mod.PersistentIndex,
         task: *const TextMergeTask,
         result: *const TextMergeResult,
     ) !u64 {
@@ -29629,7 +29681,7 @@ pub const IndexManager = struct {
             result.prepared_segments.len
         else
             result.segments.len;
-        const current = entry.persistent.snapshot();
+        const current = persistent.snapshot();
         if (task.source.len > current.segments.len) return error.InvalidSegment;
         const new_segment_count = try addTextMergeEstimate(
             @intCast(current.segments.len - task.source.len),
@@ -54634,7 +54686,7 @@ test "heap-backed text merge reservation covers output and publication working s
         defer result.deinit(alloc);
         var output_bytes: u64 = 0;
         for (result.segments) |segment| output_bytes += segment.len;
-        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(entry, &task, &result);
+        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(&entry.persistent, &task, &result);
         try std.testing.expect(publication_bytes > output_bytes);
 
         // Leave one byte less than the complete publication envelope. This is
@@ -56451,6 +56503,108 @@ test "text merge resource manager accounts pending bytes and active buffers" {
     try std.testing.expect((try manager.beginTextMergeTask()) == null);
     resource_stats = resource_manager.snapshot();
     try std.testing.expect(resource_stats.slices[@backingInt(resource_manager_mod.Slice.text_merge_buffers)].hard_limit_rejections > 0);
+}
+
+test "restore index load admission streams a private merge within a smaller live budget" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 8 * 1024 * 1024,
+    };
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = "restore" }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, activeTextMergePolicy()));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
+    var all = try resource_manager.reserve(.text_merge_buffers, 8 * 1024 * 1024);
+    all.release();
+}
+
+test "restore index load admission merges a smaller skewed pair under the same hard limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    var body = std.ArrayListUnmanaged(u8).empty;
+    defer body.deinit(alloc);
+    for (0..4096) |n| try body.print(alloc, "word{x} ", .{n});
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = if (i == 0) "tiny" else body.items }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    const snap = index.snapshot();
+    try std.testing.expectEqual(count, snap.segments.len);
+    const smallest = IndexManager.smallestRepairPair(snap);
+    var probe = (try manager.reserveTextMergeBuffers(index, snap, &smallest, .strict)).?;
+    const required = probe.bytes;
+    probe.release();
+    const stats = resource_manager.sliceStats(.text_merge_buffers);
+    var pressure = try resource_manager.reserve(.text_merge_buffers, stats.hard_limit_bytes - required);
+    defer pressure.release();
+
+    // The tier policy excludes the tiny input to avoid rewriting an
+    // unbalanced pair. Even its narrowest preferred merge cannot fit.
+    var policy = activeTextMergePolicy();
+    policy.max_merge_at_once = 2;
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, policy));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
 }
 
 test "restore index load admission leaves bounded text compaction pending" {
