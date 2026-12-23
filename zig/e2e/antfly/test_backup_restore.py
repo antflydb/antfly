@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -63,7 +64,7 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import assert_created_index, wait_until
+from helpers import assert_created_index, retry_index_creation, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import quepaxa_metadata_worker
@@ -4707,7 +4708,15 @@ def _interrupt_graph_controls(cluster, group, pointers):
 
 
 def _restart_index_voters(
-    cluster, group, markers, verify, *, rotate, previous, audit_vectors=False
+    cluster,
+    group,
+    markers,
+    verify,
+    *,
+    rotate,
+    previous,
+    audit_vectors=False,
+    additional_postings=(),
 ):
     """Authenticate each stopped replica at the same cut as the key inventory."""
     for process in cluster.data_procs:
@@ -4734,7 +4743,7 @@ def _restart_index_voters(
         primary, owner = _table_directory_stores(
             root, group, identity, cluster.backend
         )[0]
-        result = verify(cluster.cli_binary, primary, owner, ring)
+        result = verify(cluster.cli_binary, primary, owner, ring, *additional_postings)
         if audit_vectors:
             unbound.update(result)
     if audit_vectors:
@@ -5231,25 +5240,22 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
 
 
 def _create_external_index(cluster, session, table, name, settings):
-    assert_created_index(
-        _check_response(
-            session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table}/indexes/{name}",
-                json={
-                    "name": name,
-                    "type": "embeddings",
-                    "external": True,
-                    **settings,
-                },
-                timeout=30,
-            )
-        ),
-        name,
-        "embeddings",
-    )
+    def submit(remaining):
+        response = session.post(
+            f"{cluster.data_api_urls[0]}/tables/{table}/indexes/{name}",
+            json={"name": name, "type": "embeddings", "external": True, **settings},
+            timeout=remaining,
+        )
+        response.raise_for_status()
+        return response
+
+    response = retry_index_creation(submit, timeout_s=30)
+    assert_created_index(_check_response(response), name, "embeddings")
 
 
-def _check_vector_probes(cluster, session, table, probes, *, apis=None):
+def _check_vector_probes(
+    cluster, session, table, probes, *, apis=None, fixture_seed=None, previous_hits=None
+):
     def matches(api, name, vector, expected, observations):
         try:
             response = session.post(
@@ -5277,7 +5283,13 @@ def _check_vector_probes(cluster, session, table, probes, *, apis=None):
             return False
         if hits and _source_id(hits[0]) == expected:
             return True
-        observations.append("different top hit" if hits else "no hits")
+        # Record rank and score without logging document keys or vectors.
+        rank = next(
+            (i for i, hit in enumerate(hits, 1) if _source_id(hit) == expected), None
+        )
+        previous = (previous_hits or {}).get(name)
+        stale = previous is not None and bool(hits) and _source_id(hits[0]) == previous
+        observations.append((rank, stale, tuple(hit.get("_score") for hit in hits)))
         return False
 
     if apis is None:
@@ -5289,12 +5301,16 @@ def _check_vector_probes(cluster, session, table, probes, *, apis=None):
                 lambda: matches(api, name, vector, expected, observations),
                 timeout_s=45,
             ):
-                pytest.fail(f"{api} {name} {observations}\n{cluster.debug_logs()}")
+                pytest.fail(
+                    f"{api} {name} {fixture_seed=} rank, previous winner, scores "
+                    f"{observations[-8:]}\n"
+                    f"{cluster.debug_logs()}"
+                )
 
 
-def _verify_vector_files(binary, primary, owner, ring):
+def _verify_vector_files(binary, primary, owner, ring, *additional):
     verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
-    return verify_dense_postings(binary, primary, owner, ring, "dense")
+    return verify_dense_postings(binary, primary, owner, ring, "dense", *additional)
 
 
 def _wait_vector_files(cluster, groups):
@@ -5431,8 +5447,12 @@ def _audit_vector_snapshot(cluster, session, group, table):
 def _exercise_encrypted_vectors(cluster, session, admission):
     preexisting = admission == "backfill"
     table = f"vectors_{time.time_ns()}"
-    keys = [secrets.token_hex(24) for _ in range(2)]
-    dense = [(1 + secrets.randbelow(1023)) / 1024 for _ in range(16)]
+    # Seed only synthetic documents and vectors. Cluster keys and volume
+    # credentials continue to use independent randomness on every run.
+    seed = int(os.environ.get("ANTFLY_VECTOR_FIXTURE_SEED", secrets.randbits(64)))
+    fixture = random.Random(seed)
+    keys = [fixture.randbytes(24).hex() for _ in range(2)]
+    dense = [fixture.randrange(1, 1024) / 1024 for _ in range(16)]
     opposite = [-value for value in dense]
     markers = _retained_row_markers(dict(enumerate(keys)))
     markers.extend(struct.pack("<16f", *row) for row in (dense, opposite))
@@ -5445,7 +5465,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
 
     # Cross the 64-artifact coverage accounting boundary. Remove one
     # backfilled row after the first cold reopen, leaving the top hits intact.
-    extras = [secrets.token_hex(24) for _ in range(65)] if preexisting else []
+    extras = [fixture.randbytes(24).hex() for _ in range(65)] if preexisting else []
     expected = len(keys) + len(extras)
 
     def write(order):
@@ -5468,6 +5488,11 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                         "terms": {str(100 + i): 1.0},
                     },
                 }
+        if preexisting:
+            # Equal dimensions and opposite winners expose a swapped index
+            # after backfill, key rotation or replay of an overwrite.
+            for key, doc in docs.items():
+                doc["_embeddings"]["alternate"] = dense if key == order[1] else opposite
         batch = _batch_cluster_docs_when_writable(
             cluster, session, table, inserts=docs, sync_level="full_index"
         )
@@ -5546,6 +5571,9 @@ def _exercise_encrypted_vectors(cluster, session, admission):
         )
     if preexisting:
         _create_external_index(cluster, session, table, "terms", {"sparse": True})
+        _create_external_index(
+            cluster, session, table, "alternate", {"dimension": len(dense)}
+        )
     wait_complete("dense")
     wait_complete("terms")
 
@@ -5561,6 +5589,9 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             ("terms", {"indices": [11], "values": [1.0]}, order[1]),
             ("terms", {"indices": [22], "values": [1.0]}, order[0]),
         ]
+        if preexisting:
+            wait_complete("alternate")
+            probes.append(("alternate", dense, order[1]))
         if extras:
             # The deleted row has a unique sparse term. Check the adjacent
             # live term too so an empty index cannot pass a deletion check.
@@ -5577,7 +5608,16 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                 )
         _assert_group_local_rows(cluster, topology, documents)
 
-        _check_vector_probes(cluster, session, table, probes)
+        _check_vector_probes(
+            cluster,
+            session,
+            table,
+            probes,
+            fixture_seed=seed,
+            previous_hits={"dense": keys[0], "alternate": keys[1]}
+            if order != keys
+            else None,
+        )
 
     previous = None
     for order in (keys, keys[::-1]):
@@ -5604,6 +5644,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             audit_vectors=admission == "resident" and previous is None,
             rotate=preexisting,
             previous=previous,
+            additional_postings=("alternate",) if preexisting else (),
         )
         check(order)
         if admission in ("resident", "backfill") and order == keys:
@@ -5615,6 +5656,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                 audit_vectors=True,
                 rotate=False,
                 previous=previous,
+                additional_postings=("alternate",) if preexisting else (),
             )
             check(order)
 

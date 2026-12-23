@@ -13949,6 +13949,33 @@ submitted the write immediately after both catalog requests succeeded
 without waiting for local index files. Both backends passed. This case
 allows an admission race but does not force a particular interleaving.
 
+The [stopped-replica verifier](../scripts/recovery/encrypted_indexes.py)
+and inventory collector derive each posting file's index name from
+`indexes/<name>/posting-segments` inside the primary. This includes
+retained repair generations. The verifier authenticates every discovered
+posting store and requires a checkpoint for each requested index. Local
+and mounted retirement checks reject a checkpoint, segment or WAL whose
+inventory name differs from its directory.
+
+The expanded encrypted APFS backfill drill exposed intermittent stale
+rankings on CLI `4f817abe02fd`. The shared exact-vector WAL can already
+report a source sequence when another index at that sequence fails to
+capture its mutations. Once invalidated, the projection needs a fresh
+primary snapshot. Matching the sequence or the row count cannot clear
+that invalidation. A focused index-manager regression reproduced reuse
+of the incomplete generation and now checks that catalog rebinding keeps
+it unavailable until a primary snapshot rebuilds it.
+
+Stripped Debug CLI `223733598a6d` passed the expanded drill on Raft and
+QuePaxa with `ANTFLY_VECTOR_FIXTURE_SEED` set to 683, 684 and 685.
+Two dense indexes of the same dimension selected opposite top hits for
+the same query vector. After the overwrite, the winners switched. Each
+endpoint checked these rankings and sparse postings across cold restarts
+and key rotation. All three indexes reported 67 covered rows before
+deletion and 66 afterward. The seed reproduces synthetic input data.
+Scheduling and key generation remain independent. The additional catalog
+rebind guard passed focused Zig tests after this CLI was built.
+
 The `graph` enrollment also protects separate
 forward and reverse adjacency stores. Each derives its key from the
 mounted table, logical index name and direction. The two stores protect

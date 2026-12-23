@@ -4778,6 +4778,7 @@ pub const IndexManager = struct {
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         defer self.vector_block_build_mu.unlock();
 
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         const root = try self.vectorBlockRootAlloc();
         defer self.alloc.free(root);
         const scope_hashes = try self.vectorBlockArtifactScopeHashesAlloc();
@@ -5337,6 +5338,7 @@ pub const IndexManager = struct {
     ) !bool {
         const started_ns = platform_time.monotonicNs();
         if (mutations.len == 0 or !denseIndexUsesVectorBlocks(entry)) return false;
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         const storage = self.vector_block_storage orelse return false;
         const current = self.acquireVectorBlockGeneration() orelse return false;
         defer current.release();
@@ -5452,6 +5454,7 @@ pub const IndexManager = struct {
         if (self.vector_block_base_staging.swap(true, .acq_rel)) return false;
         defer self.vector_block_base_staging.store(false, .release);
 
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         var current = self.acquireVectorBlockGeneration() orelse return false;
         defer current.release();
         // This operation creates the preferred shard layout. Requiring that
@@ -5556,7 +5559,9 @@ pub const IndexManager = struct {
     }
 
     fn loadVectorBlockGenerationIfPresent(self: *IndexManager, read_only: bool) !void {
-        if (self.vector_block_storage == null) return;
+        // Catalog changes rebind an already-open primary too. A previous
+        // capture failure still requires a primary snapshot in that case.
+        if (self.vector_block_storage == null or self.vector_block_projection_dirty.load(.acquire)) return;
         if (self.acquireVectorBlockGeneration()) |current| {
             current.release();
             return;
@@ -5718,14 +5723,11 @@ pub const IndexManager = struct {
         // maintenance lane. The empty-bootstrap exception remains enforced
         // by vectorBlockGenerationReadyAtSequenceAndCount, so initial
         // publication still produces a cardinality-certified base.
-        if (!converting and self.vectorBlockReadyAtSequenceAndCount(
-            applied_sequence,
-            entry,
-            entry.index.stats().active_count,
-        )) {
-            self.vector_block_projection_dirty.store(false, .release);
-            return;
-        }
+        // A sibling posting transaction can invalidate this projection
+        // after the readiness check. Only a committed repair may lift its
+        // fence. A matching source sequence alone cannot prove coverage.
+        if (!converting and !self.vector_block_projection_dirty.load(.acquire) and
+            self.vectorBlockReadyAtSequenceAndCount(applied_sequence, entry, entry.index.stats().active_count)) return;
 
         // Prefer the transactionally complete native mutation generation.
         // Its shard-local merge preserves exact revisions and source coverage
@@ -5769,7 +5771,8 @@ pub const IndexManager = struct {
             const established_overlay = !base_only and (current.opened.baseVectorCount() orelse 0) != 0;
             const certified_coverage_count = denseVectorArtifactCoverageCount(&current.opened, entry);
             current.release();
-            if (current_coverage == applied_sequence and preferred_encoding and preferred_layout and
+            if (!self.vector_block_projection_dirty.load(.acquire) and
+                current_coverage == applied_sequence and preferred_encoding and preferred_layout and
                 (established_overlay or
                     (base_only and
                         (certified_coverage_count != null and certified_coverage_count.? == entry.index.stats().active_count))))
@@ -5826,7 +5829,12 @@ pub const IndexManager = struct {
             return err;
         };
         defer store.deinit();
-        if (store.manifest != null and store.covered_source_sequence == applied_sequence) {
+        // The on-disk WAL can contain one index's mutations at this cut
+        // while another index failed to capture its updates. Never restore
+        // that partial generation over the in-memory invalidation.
+        if (!self.vector_block_projection_dirty.load(.acquire) and
+            store.manifest != null and store.covered_source_sequence == applied_sequence)
+        {
             try self.loadVectorBlockGenerationIfPresent(false);
             if (!converting and self.vectorBlockReadyAtSequenceAndCount(
                 applied_sequence,
@@ -46138,6 +46146,22 @@ test "dense index unions multiple embedding artifact sources without overwriting
     defer updated_generation.release();
     try std.testing.expectEqual(base_generation, updated_generation.opened.store.manifest.?.base_generation);
     try std.testing.expect(updated_generation.opened.baseOnlyVectorCount() == null);
+
+    // Another posting transaction at this same source cut can fail to
+    // capture its exact mutations. Its fence must survive a CURRENT reload
+    // even though the previous WAL already reports the target sequence.
+    manager.vector_block_projection_dirty.store(true, .release);
+    manager.clearVectorBlockGeneration();
+    manager.bindPrimaryStore(&store, false);
+    if (manager.acquireVectorBlockGeneration()) |stale| {
+        stale.release();
+        return error.TestUnexpectedResult;
+    }
+    test_vector_block_primary_snapshot_builds.store(0, .release);
+    try manager.ensureVectorBlockBaseAtAppliedSequence("document_vectors", update_sequence);
+    try std.testing.expectEqual(@as(usize, 1), test_vector_block_primary_snapshot_builds.load(.acquire));
+    try std.testing.expect(!manager.vector_block_projection_dirty.load(.acquire));
+    try std.testing.expect(manager.vectorBlockReadyForDenseIndex("document_vectors"));
 }
 
 test "sparse multi-source requests carry semantic producer identity" {
