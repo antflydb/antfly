@@ -775,22 +775,35 @@ def test_sql_sources_resolve_members_from_the_id_column(stateful_api, echo_gener
     orgs = f"ctx_sql_orgs_{suffix}"
     people = f"ctx_sql_people_{suffix}"
 
-    def sql(statement: str, parameters: list | None = None) -> dict:
-        body: dict = {"statement": statement}
-        if parameters is not None:
-            body["parameters"] = parameters
-        return stateful_api.post("/sql", body)
+    def insert_org(key: str, org: str, title: str) -> None:
+        body = {
+            "statement": f"INSERT INTO {orgs} (_id, org, title) VALUES ($1, $2, $3)",
+            "parameters": [key, org, title],
+        }
 
-    sql(f"CREATE TABLE {orgs} (org TEXT, title TEXT)")
-    for key, org, title in (
-        ("org:1", "acme", "Acme Alpha"),
-        ("org:2", "acme", "Acme Beta"),
-        ("org:3", "globex", "Globex One"),
-    ):
-        sql(
-            f"INSERT INTO {orgs} (_id, org, title) VALUES ($1, $2, $3)",
-            [key, org, title],
-        )
+        def insert():
+            response = stateful_api._request("POST", "/sql", body)
+            # A freshly created Raft group may still be electing its leader.
+            # Retry only a busy statement that returned to idle without applying.
+            if response.status_code == 503:
+                error = response.json()
+                if (
+                    error.get("code") == "55P03"
+                    and error.get("retryable") is True
+                    and error.get("transaction_status") == "idle"
+                ):
+                    return False
+            assert response.ok, response.text
+            return True
+
+        assert wait_until(insert, timeout_s=20, interval_s=0.2), key
+
+    stateful_api.post(
+        "/sql", {"statement": f"CREATE TABLE {orgs} (org TEXT, title TEXT)"}
+    )
+    insert_org("org:1", "acme", "Acme Alpha")
+    insert_org("org:2", "acme", "Acme Beta")
+    insert_org("org:3", "globex", "Globex One")
     stateful_api.create_table(people, num_shards=NUM_SHARDS)
 
     peers = {
