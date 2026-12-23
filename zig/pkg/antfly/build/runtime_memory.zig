@@ -67,6 +67,11 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    // RC.2's server link includes symbols. The native Linux x86_64 API
+    // compiler reached 19,511,058,432 bytes. Reserve 10% above that peak.
+    if (unit == .api_kernel and profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and
+        profile.target.os.tag == .linux and profile.target.cpu.arch == .x86_64 and profile.target.abi == .gnu and
+        profile.optimize == .fast and !profile.strip) return 20 * 1024 * 1024 * 1024;
     // Release symbols are taken from an unstripped server link. Its CLI
     // compiler reached 4,461,297,664 bytes in run 51164809789. Five GiB
     // leaves 20% headroom and still fits beside the 20 GiB storage kernel.
@@ -636,7 +641,11 @@ test "measured release reservations admit storage with inference and preserve un
         try std.testing.expectEqual(runtimeCompileMaxRss(unit, conservative), runtimeCompileMaxRss(unit, profile));
         profile = measured;
         profile.strip = false;
-        try std.testing.expectEqual(runtimeCompileMaxRss(unit, conservative), runtimeCompileMaxRss(unit, profile));
+        if (unit == .api_kernel) {
+            try std.testing.expectEqual(20 * 1024 * 1024 * 1024, runtimeCompileMaxRss(unit, profile));
+        } else {
+            try std.testing.expectEqual(runtimeCompileMaxRss(unit, conservative), runtimeCompileMaxRss(unit, profile));
+        }
         profile = measured;
         profile.sanitize_thread = true;
         try std.testing.expectEqual(runtimeCompileMaxRss(unit, conservative), runtimeCompileMaxRss(unit, profile));
