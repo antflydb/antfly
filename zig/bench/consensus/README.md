@@ -729,6 +729,14 @@ and the final index entries. The extra fields add work, so compare backends
 within this profile. The independent workload still uses one document per
 client.
 
+When a contended increment is unconfirmed, the harness stops starting new
+increments, drains the writers and reads the affected counters from each
+configured reader with `read_index`. The log records attempted and observed
+counts even if a different client failed first. Only the diagnostic GET can
+wait up to 30 seconds for local ports to recycle after `EADDRNOTAVAIL`.
+An older counter cannot rule out a later commit. The trial fails regardless
+of the observations and never resubmits an ambiguous increment.
+
 The data fault trial accounts separately for acknowledged writes and
 ambiguous outcomes.
 Compare engines within each profile. Data voter loss measures acknowledged

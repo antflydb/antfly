@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1156,6 +1156,50 @@ def measure_public_voter_crash(
     return receipts, timings
 
 
+class UnconfirmedIncrement(AssertionError):
+    def __init__(self, client, count, reason):
+        self.client = client
+        self.count = count
+        super().__init__(f"writer_{client} increment {count} unconfirmed: {reason}")
+
+
+def report_unconfirmed_increments(readers, key, failures):
+    # Each writer has at most one outstanding increment. Observing its new
+    # count proves visibility. An older count cannot rule out a later commit.
+    expected = {f"writer_{err.client}": err.count for err in failures}
+    for reader in readers:
+        uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
+        evidence = {"reader": reader, "attempted": expected}
+        try:
+            # The same local port exhaustion can affect the diagnostic GET.
+            for attempt in range(31):
+                try:
+                    status, body = json_request(uri, "GET")
+                    break
+                except OSError as err:
+                    if (
+                        getattr(getattr(err, "reason", err), "errno", None)
+                        != errno.EADDRNOTAVAIL
+                        or attempt == 30
+                    ):
+                        raise
+                    evidence["port_retries"] = attempt + 1
+                    time.sleep(1)
+            evidence["status"] = status
+            if status == 200:
+                document = json.loads(body)
+                evidence["observed"] = {field: document[field] for field in expected}
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as err:
+            evidence["error"] = str(err)
+        print("Unconfirmed increments:", json.dumps(evidence), file=sys.stderr)
+
+
 def measure_public_mixed_rows(
     writer,
     readers,
@@ -1187,6 +1231,8 @@ def measure_public_mixed_rows(
         BoundedSemaphore(read_concurrency) if read_concurrency is not None else None
         for _ in readers
     ]
+
+    stopped = Event()
 
     def write(payload):
         deadline = time.monotonic() + 35
@@ -1271,7 +1317,20 @@ def measure_public_mixed_rows(
             if indexed:
                 operations[1]["value"] = mixed_index_label(count)
             begin = time.monotonic_ns()
-            result, retries = write(batch)
+            if contended and stopped.is_set():
+                break
+            try:
+                result, retries = write(batch)
+            except (
+                OSError,
+                http.client.HTTPException,
+                AssertionError,
+                ValueError,
+            ) as err:
+                if not contended:
+                    raise
+                stopped.set()
+                raise UnconfirmedIncrement(client, count, err) from err
             finished = time.monotonic_ns()
             writes.append(finished - begin)
             if catalog_crash is not None:
@@ -1362,7 +1421,19 @@ def measure_public_mixed_rows(
         ]
         begin = time.monotonic_ns()
         ready.wait()
-        results = [future.result() for future in futures]
+        try:
+            results = [future.result() for future in futures]
+        except Exception:
+            if contended:
+                wait(futures)
+                failures = [
+                    err
+                    for future in futures
+                    if isinstance(err := future.exception(), UnconfirmedIncrement)
+                ]
+                if failures:
+                    report_unconfirmed_increments(readers, keys[0], failures)
+            raise
         data_finished = time.monotonic_ns()
         catalog_results = [future.result() for future in catalog_futures]
     catalog_samples = []

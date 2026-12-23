@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for matched trials and ambiguous writes at the fault cut."""
 
+import errno
+import io
+import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
     ContendedCounter,
+    UnconfirmedIncrement,
+    measure_public_mixed_rows,
     catalog_sequence_identities,
     check_counter_history,
     measure_public_voter_crash,
@@ -18,6 +24,50 @@ from hosted_failover_comparison import PROFILES, arguments, retained_storage, ve
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_unknown_increments_are_observed_without_replay_or_success(self):
+        both = Barrier(2, timeout=5)
+
+        def send(url, method, payload, **kwargs):
+            if "inserts" in payload:
+                return 201, b'{"status":"committed","inserted":1}', {}
+            both.wait()
+            if payload["transforms"][0]["operations"][1]["path"] == "writer_0":
+                return 409, b"write outcome unknown", {}
+            raise ConnectionResetError("response lost")
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send) as post,
+            patch("hosted_catalog_recovery.assert_mixed_document"),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[
+                    TimeoutError("offline"),
+                    urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy")),
+                    (200, b'{"writer_0":1,"writer_1":0}'),
+                ],
+            ) as get,
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+            self.assertRaisesRegex(UnconfirmedIncrement, "write outcome unknown"),
+        ):
+            measure_public_mixed_rows(
+                "writer", ["one", "two"], "raft", 2, 3, contended=True
+            )
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(get.call_count, 3)
+        sleep.assert_called_once_with(1)
+        for call in get.call_args_list:
+            self.assertEqual(call.args[1], "GET")
+            self.assertIn("consistency=read_index", call.args[0])
+        first, second = [
+            json.loads(line.removeprefix("Unconfirmed increments: "))
+            for line in log.getvalue().splitlines()
+        ]
+        self.assertEqual(first["error"], "offline")
+        self.assertEqual(second["port_retries"], 1)
+        self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
+        self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
+
     def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
         killed = Event()
         process = Mock()
