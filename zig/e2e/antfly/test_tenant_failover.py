@@ -40,7 +40,7 @@ from conftest import (
     resolve_binary_path,
 )
 from e2e_scheduler import e2e_resource
-from helpers import wait_until
+from helpers import retryable_precommit_read, wait_until
 from process_lifecycle import stop_processes
 from tenant_capacity import (
     correlate_host_events,
@@ -2571,11 +2571,20 @@ def test_tenant_policy_transfer(
             destination.table_ids[name] = int(response.json()["table_id"])
 
         def assert_quarantined():
-            result = admin.post(
-                destination.backup_url(timeout_s=30) + "/sql",
-                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
-                timeout=15,
-            )
+            # Only an idle read refusal permits retry. A response containing
+            # rows must fail immediately, even if it also carries a retry hint.
+            for attempt in range(3):
+                result = admin.post(
+                    destination.backup_url(timeout_s=30) + "/sql",
+                    json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                    timeout=15,
+                )
+                if result.status_code != 503 or attempt == 2:
+                    break
+                diagnostic = result.json()
+                if "rows" in diagnostic or not retryable_precommit_read(diagnostic):
+                    break
+                time.sleep(0.25)
             assert result.status_code in (403, 409) and "rows" not in result.json(), (
                 result.status_code,
                 result.text[:200],
