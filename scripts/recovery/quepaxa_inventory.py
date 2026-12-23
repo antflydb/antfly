@@ -21,6 +21,7 @@ import re
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa_history import HistoryDirectory, history_fields
+from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import directory_envelope_members, inventory
 
 
@@ -39,36 +40,15 @@ def collect_replicas(
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
         raise ValueError("expected the 32-character catalog incarnation")
     scope = incarnation.encode().hex()
-    if any(type(node) is not int or not 0 < node < 2**64 for node in members):
-        raise ValueError("invalid roster member")
-    roster = set(members)
-    if not roster or len(roster) != len(members):
-        raise ValueError("expected distinct QuePaxa members")
-    retired = set(retired_members)
-    if (
-        any(type(node) is not int or not 0 < node < 2**64 for node in retired_members)
-        or len(retired) != len(retired_members)
-        or retired & roster
-    ):
-        raise ValueError(
-            "expected distinct retired QuePaxa members outside the live roster"
-        )
-    retained_nodes = set()
-    live = set()
+    roster = ReplicaRoster(members, retired_members)
     roots = {}
     copies = []
     cache = {}
     for kind, entries in (("voter", voters), ("retained", retained)):
-        allowed = roster if kind == "voter" else roster | retired
         for position, (node, path, *options) in enumerate(entries):
-            if not re.fullmatch(r"[1-9][0-9]{0,19}", node) or int(node) not in allowed:
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", node):
                 raise ValueError("unexpected QuePaxa voter")
-            if kind == "voter":
-                if int(node) in live:
-                    raise ValueError("duplicate live QuePaxa voter")
-                live.add(int(node))
-            else:
-                retained_nodes.add(int(node))
+            roster.record(int(node), retained=kind == "retained")
             root = Path(path).absolute()
             if any(root.is_relative_to(r) or r.is_relative_to(root) for r in roots):
                 raise ValueError("overlapping QuePaxa roots")
@@ -115,10 +95,7 @@ def collect_replicas(
                     copies[-1].update(history_fields(root, target, generations, cache))
             if indexes is not None:
                 indexes.extend(copies, generations, primaries)
-    if not retired <= retained_nodes:
-        raise ValueError("missing retained disk for retired QuePaxa member")
-    if live != roster:
-        raise ValueError("incomplete live QuePaxa roster")
+    roster.finish()
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
     for root, snapshot in roots.items():

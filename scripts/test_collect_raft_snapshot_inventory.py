@@ -203,3 +203,82 @@ def test_retained_voter_profiles_are_disk_scoped(tmp_path):
         collector.collect(voters, voter_profiles=profiles[:1])
     with pytest.raises(ValueError, match="duplicate"):
         collector.collect(voters, voter_profiles=profiles * 2)
+
+
+def test_replacement_roster_requires_live_and_retained_disks(
+    tmp_path, monkeypatch, capsys
+):
+    current = voter(tmp_path / "live", 5)
+    archived = voter(tmp_path / "prior", 5)
+    root, owner, _ = voter(tmp_path / "removed", 4)
+    retired = (root, owner.replace("af" * 16, "ef" * 16), "bc" * 16)
+    argv = ["collect", "--members", "5", "--retired-members", "4"]
+    for flag, disk in (
+        ("--voter", current),
+        ("--retained", archived),
+        ("--retained", retired),
+    ):
+        argv.extend([flag, *map(str, disk)])
+    monkeypatch.setattr("sys.argv", argv)
+    collector.main()
+    rows = inventory(capsys.readouterr().out)
+    assert len({r["ref"] for r in rows}) == 9
+    assert sum(r["owner"] == retired[1] for r in rows) == 3
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unlisted",
+        "absent",
+        "removed",
+        "overlap",
+        "duplicate",
+        "foreign",
+        "unbound",
+        "substitute",
+        "invalid",
+    ],
+)
+def test_reject_incomplete_replacement_roster(tmp_path, fault):
+    current = voter(tmp_path / "live", 5)
+    archive = voter(tmp_path / "old", 4)
+    live = [current]
+    retained = [archive]
+    members = [5]
+    retired = [4]
+    if fault == "unlisted":
+        retired = []
+    elif fault == "absent":
+        members.append(6)
+    elif fault == "removed":
+        retained = []
+    elif fault == "overlap":
+        members.append(4)
+    elif fault == "duplicate":
+        live.append(voter(tmp_path / "dup", 5))
+    elif fault == "foreign":
+        root, owner, scope = archive
+        other = root.parent.with_name("group-18")
+        root.parent.rename(other)
+        retained = [(other / root.name, owner.replace("/17/", "/18/"), scope)]
+    elif fault == "unbound":
+        members = None
+    elif fault == "substitute":
+        live = []
+        retained.append(current)
+    elif fault == "invalid":
+        members = [True]
+    with pytest.raises(ValueError):
+        collector.collect(
+            live, members=members, retired_members=retired, retained=retained
+        )
+
+
+def test_live_raft_disks_have_independent_roots_and_common_transfer_scope(tmp_path):
+    first = voter(tmp_path, 4)
+    root, owner, scope = voter(tmp_path, 5)
+    second = root, owner.replace("af" * 16, "ef" * 16), scope
+    assert len(collector.collect([first, second], members=[4, 5])["copies"]) == 6
+    with pytest.raises(ValueError, match="transfer scopes"):
+        collector.collect([first, (root, second[1], "ef" * 16)], members=[4, 5])

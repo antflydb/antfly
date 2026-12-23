@@ -925,6 +925,26 @@ primary. Avoid adding a second copy of the primary from the standalone
 command. Include each Raft table root alongside the node root when verifying
 directory coverage.
 
+For a Raft group that replaced voter 4 with voter 7, use the approved
+membership record to identify live and removed voters. For example,
+when 5, 6 and 7 are now live, collect stopped disks as follows.
+
+```sh
+python3 scripts/collect_raft_snapshot_inventory.py \
+  --members 5 6 7 --retired-members 4 \
+  --voter "$root5" "$owner5" "$scope" \
+  --voter "$root6" "$owner6" "$scope" \
+  --voter "$root7" "$owner7" "$scope" \
+  --retained "$root4" "$owner4" "$old_scope" > raft-copies.json
+```
+
+Add a separate `--retained` entry for each additional disk image. Use
+`--table` for every disk if collecting its table. The collector rejects
+missing or duplicate live voters, missing retired members, and mixed
+groups or live transfer scopes. Without `--members`, collection checks only the
+supplied disks. Verify the candidate inventory against the independently
+recorded disk list and keyrings before retiring a key.
+
 The collector includes the primary envelope, source maintenance controls,
 vector blocks, HBC segments and committed WALs. It authenticates each
 `CURRENT` and checks the exact length of each nonempty WAL. It refuses

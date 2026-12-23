@@ -31,6 +31,7 @@ from recovery.evidence import (
 )
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
+from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import (
     directory_envelope_members,
     inventory,
@@ -94,6 +95,9 @@ def _profiles(entries, roots, label):
 def collect(
     voters,
     *,
+    members=None,
+    retired_members=(),
+    retained=(),
     tables=(),
     voter_profiles=(),
     antfly=None,
@@ -102,17 +106,39 @@ def collect(
     retained_checkpoints=(),
 ):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
+    if members is None and (retired_members or retained):
+        raise ValueError("retained disks require an independent --members roster")
+    roster = ReplicaRoster(members, retired_members) if members is not None else None
+    group = None
+    live_scope = None
     roots = {}
-    for path, owner, scope in voters:
-        root = Path(path).absolute()
-        parts = validate_wal_owner(owner)
-        if not parts or not valid_transfer_scope(scope):
-            raise ValueError("expected a data WAL owner and transfer scope")
-        if root.parts[-2:] != (f"group-{parts[2]}", f"node-{parts[3]}"):
-            raise ValueError("voter path differs from WAL group or node")
-        if root in roots:
-            raise ValueError("duplicate voter root")
-        roots[root] = (owner, scope, directory_envelope_members(root))
+    for archived, entries in ((False, voters), (True, retained)):
+        for path, owner, scope in entries:
+            root = Path(path).absolute()
+            parts = validate_wal_owner(owner)
+            if not parts or not valid_transfer_scope(scope):
+                raise ValueError("expected a data WAL owner and transfer scope")
+            if root.parts[-2:] != (f"group-{parts[2]}", f"node-{parts[3]}"):
+                raise ValueError("voter path differs from WAL group or node")
+            if roster is not None:
+                # The root incarnation is local to each disk. Historical
+                # transfer scopes may differ after a deployment cutover.
+                if group is None:
+                    group = parts[2]
+                if group != parts[2]:
+                    raise ValueError("Raft roster spans multiple groups")
+                if not archived:
+                    if live_scope is None:
+                        live_scope = scope
+                    if live_scope != scope:
+                        raise ValueError("live Raft transfer scopes disagree")
+                roster.record(int(parts[3]), retained=archived)
+            if root in roots:
+                raise ValueError("duplicate voter root")
+            roots[root] = (owner, scope, directory_envelope_members(root))
+
+    if roster is not None:
+        roster.finish()
 
     profiles = _profiles(tables, roots, "table")
     recovery = _profiles(voter_profiles, roots, "snapshot")
@@ -205,6 +231,21 @@ def main():
         metavar=("NODE_ROOT", "WAL_OWNER", "TRANSFER_SCOPE"),
     )
     parser.add_argument(
+        "--members",
+        type=int,
+        nargs="+",
+        help="expected live voter IDs for one Raft group",
+    )
+    parser.add_argument("--retired-members", type=int, nargs="+", default=[])
+    parser.add_argument(
+        "--retained",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("NODE_ROOT", "WAL_OWNER", "TRANSFER_SCOPE"),
+        help="separate disk copy of a live or removed member, requires --members",
+    )
+    parser.add_argument(
         "--table",
         action="append",
         nargs=2,
@@ -225,6 +266,9 @@ def main():
     try:
         result = collect(
             args.voter,
+            members=args.members,
+            retired_members=args.retired_members,
+            retained=args.retained,
             tables=args.table,
             voter_profiles=args.voter_profiles,
             antfly=args.antfly,

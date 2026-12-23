@@ -1530,7 +1530,7 @@ class ThreeByThreeBackupCluster:
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
-        self.primary_keyrings: dict[int, Path] = {}
+        self.voter_primary_keyrings: dict[int, Path] = {}
         if self.auth_enabled:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
                 AUTH_BOOTSTRAP_PASSWORD
@@ -2346,9 +2346,9 @@ class ThreeByThreeBackupCluster:
                 log = self.data_log_files[index]
                 url, path = self.data_api_urls[index], "/status"
             env = self.process_env
-            if not metadata and index + 4 in self.primary_keyrings:
+            if not metadata and index + 4 in self.voter_primary_keyrings:
                 setting = f"ANTFLY_{self.data_backend.upper()}_PRIMARY_KEYRING"
-                env = {**env, setting: str(self.primary_keyrings[index + 4])}
+                env = {**env, setting: str(self.voter_primary_keyrings[index + 4])}
             for port in ports:
                 self.port_reservations.reserve_requested(port)
             procs[index] = self.port_reservations.handoff_to(
@@ -4070,7 +4070,7 @@ def _assert_table_protection(
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
     for node in nodes:
-        node_ring = cluster.primary_keyrings.get(node, ring)
+        node_ring = cluster.voter_primary_keyrings.get(node, ring)
         home = cluster.data_volumes[node - 4]
         assert home == cluster.root or home.is_mount()
         replica = home / f"data-{node}-replicas"
@@ -4149,7 +4149,7 @@ def _assert_quepaxa_table_protection(
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
     for node in nodes:
-        keyring = cluster.primary_keyrings.get(node, default_ring)
+        keyring = cluster.voter_primary_keyrings.get(node, default_ring)
         key_id = json.loads(keyring.read_text())["active"]
         volume = cluster.data_volumes[node - 4]
         root = volume / f"data-{node}-replicas"
@@ -4356,7 +4356,11 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
     common = ["--antfly", cluster.cli_binary, "--keyring-profiles", profiles]
     raft = cluster.backend == "raft"
     if raft:
-        command = [scripts / "collect_raft_snapshot_inventory.py"]
+        command = [
+            scripts / "collect_raft_snapshot_inventory.py",
+            "--members",
+            *map(str, cluster.data_node_ids),
+        ]
     else:
         command = [
             scripts / "collect_quepaxa_data_inventory.py",
@@ -6477,7 +6481,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             cluster.cli_binary,
             primary,
             owner,
-            cluster.primary_keyrings.get(node, ring),
+            cluster.voter_primary_keyrings.get(node, ring),
             "generated",
         )
         _assert_markers_absent(replica, markers)
@@ -6496,11 +6500,11 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             expected,
             consistency="read_index",
         )
-        assert node not in cluster.primary_keyrings
+        assert node not in cluster.voter_primary_keyrings
         rotated[node] = _rewrap_replacement_primary(
             cluster, group, node, ring, successor
         )
-        cluster.primary_keyrings[node] = successor
+        cluster.voter_primary_keyrings[node] = successor
         cluster.restart_crashed_node(metadata=False, index=node - 4)
 
     if disks:
