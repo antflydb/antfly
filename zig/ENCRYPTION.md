@@ -12830,6 +12830,9 @@ Remove `--dry-run` to execute one step. Repeat with the same plan and checkpoint
 until the returned phase is complete. A dry run validates the plan shape only.
 The CLI binds authenticated progress to the plan and local directory identity.
 Use one checkpoint per operation. Every plan includes `table` and `operation`.
+If the final rotation reply is lost, repeat the operation with the same
+checkpoint. Once the active file changes, a late cancellation leaves
+the pending checkpoint intact so a normal retry can verify publication.
 
 | Operation | Additional plan fields | Progress |
 |---|---|---|
@@ -16726,6 +16729,10 @@ The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext
 file once and retains its digest. Missing run order, unexpected members,
 changed files and mismatched index identities block retirement. Obtain
 fresh checkpoint reports before enabling this check on older inventories.
+For ordinary Raft voters the scan also compares active and retained
+snapshot names against the audited inventory, including an empty set.
+An extra hard link in the retained directory blocks retirement even if
+the active snapshot already accounts for the same inode.
 For filesystem artifact roots and pgwire spools the same walk recomputes
 the [native inventory](pkg/antfly/src/serverless/artifacts/root_audit.zig)
 from path-bound file digests, retaining one leaf per file. Packaged CLI

@@ -382,6 +382,7 @@ class SnapshotPaths:
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = set()
+        self.raft_snapshots = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -393,11 +394,41 @@ class SnapshotPaths:
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
+            (self.raft_snapshots, inventory.raft_snapshots),
         ):
             for path, pin in pins.items():
                 if target.setdefault(path, pin) != pin:
                     raise ValueError("conflicting mounted inventory commitments")
         self.namespaces.update(inventory.namespaces)
+
+    def register_raft_snapshots(self, voters, payloads):
+        """Keep the exact audited names, including a voter's empty snapshot set."""
+        cuts = {root: set() for root in voters}
+        for path in payloads:
+            root = path.parent
+            if root.name == "retained":
+                root = root.parent
+            if root in cuts:
+                cuts[root].add(path)
+        for root, paths in cuts.items():
+            if self.raft_snapshots.setdefault(root, paths) != paths:
+                raise ValueError("conflicting mounted Raft snapshot coverage")
+
+    def check_raft_snapshot(self, path, directory):
+        if path in self.raft_snapshots:
+            if not directory:
+                raise ValueError("invalid mounted Raft snapshot directory")
+            return
+        root = path.parent
+        if root.name == "retained":
+            root = root.parent
+        elif path.name == "retained" and directory:
+            return
+        # Each retained hard link has its own key dependency after rewrap.
+        if root in self.raft_snapshots and (
+            directory or path not in self.raft_snapshots[root]
+        ):
+            raise ValueError("unlisted mounted Raft snapshot")
 
     def register(self, base, item, audit):
         path = base / item["path"]
@@ -547,6 +578,8 @@ def verify_mounted_files(
             if aggregate is not None or not directory:
                 raise ValueError("invalid mounted inventory root")
             aggregate = trees[path]
+        if inventory.raft_snapshots:
+            inventory.check_raft_snapshot(path, directory)
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)

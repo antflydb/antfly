@@ -1506,6 +1506,8 @@ def match_local_inventory(
             voters, payloads = raft_snapshot_members(
                 Path(coverage["path"]), expected, inventory_dir
             )
+            if snapshot_paths is not None:
+                snapshot_paths.register_raft_snapshots(voters, payloads)
             # Older directory-only audits cannot attest even an empty
             # snapshot set for a protected ordinary voter.
             if (voters or payloads or "raft_snapshot_refs" in coverage) and string_set(

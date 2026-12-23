@@ -7749,6 +7749,69 @@ def test_mounted_snapshot_rechecks_generation_after_key_read(
     assert "dependency_manifest" not in result
 
 
+@pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
+def test_mounted_raft_snapshot_requires_audit_for_every_name(
+    mounted_plan, mixed_snapshots, tmp_path, provider
+):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    row = next(r for r in receipts if r["scope_id"] == provider)
+    scope = row["local_scope_id"]
+    entry = next(s for s in plan["scopes"] if s["id"] == scope)
+    inventory = tmp_path / entry["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    audit = reports[scope]
+    root = tmp_path / scope
+    key = root / "raft-log/state-wal/directory.key"
+    key.parent.mkdir(parents=True)
+    (root / "directory.key").rename(key)
+    doc["copies"][0].update(
+        path=str(key.relative_to(tmp_path)),
+        owner=f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1",
+    )
+    audit["directory_envelope_coverage"][0]["raft_snapshot_refs"] = []
+    raw = json.dumps(doc).encode()
+    inventory.write_bytes(raw)
+    pin = hashlib.sha256(raw).hexdigest()
+    entry["inventory_sha256"] = audit["inventory_sha256"] = row[
+        "local_inventory_sha256"
+    ] = pin
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    retained.mkdir(parents=True)
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    for extra in (snapshots / "state-4-1.snap", retained / ("cd" * 32 + ".snap")):
+        extra.write_bytes(b"new snapshot after audit")
+        result = reconcile()
+        outcome = result["fleet"]["snapshot_recovery"]
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "unlisted mounted Raft snapshot" in outcome["reason"]
+        assert "dependency_manifest" not in result
+        extra.unlink()
+
+
+def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path):
+    root = tmp_path.resolve()
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    retained.mkdir(parents=True)
+    active = snapshots / "state-4-1.snap"
+    link = retained / ("cd" * 32 + ".snap")
+    active.write_bytes(b"snapshot")
+    link.hardlink_to(active)
+    pins = evidence.SnapshotPaths()
+    pins.register_raft_snapshots([snapshots], [active, link])
+    pins.payloads = dict.fromkeys(
+        [active, link], hashlib.sha256(b"snapshot").hexdigest()
+    )
+    args = ({root: "restore"}, {"restore"}, {})
+    result = evidence.verify_mounted_files(*args, inventory=pins)
+    assert result["verified_payloads"] == 2
+    (retained / ("ab" * 32 + ".snap")).hardlink_to(active)
+    with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
+        evidence.verify_mounted_files(*args, inventory=pins)
+
+
 def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     (tmp_path / "member").touch()
     args = ({tmp_path: "restored"}, {"restored"}, {})
