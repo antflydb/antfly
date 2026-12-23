@@ -133,6 +133,13 @@ pub const ProductWorkspaceCursor = struct {
 pub const ScopeLimits = struct {
     max_pending_device_bytes: usize,
     max_dispatches: usize,
+    /// Nonzero: a full product workspace is taken again from its start
+    /// without draining the scope while the scope's pending bytes stay at or
+    /// below this value. Every workspace range is written and read inside
+    /// the operation that reserved it, and a scope's command buffers run in
+    /// the order they were committed, so the later operation's writes land
+    /// after the earlier one's reads. Zero drains at every full workspace.
+    recycle_workspace_pending_bytes: usize = 0,
 
     pub const hard_pending_device_bytes: usize = 4 * 1024 * 1024 * 1024;
     pub const hard_dispatches: usize = 4096;
@@ -189,6 +196,8 @@ pub const ScopeStats = struct {
     workspace_products: u64 = 0,
     workspace_oversized_products: u64 = 0,
     workspace_drains: u64 = 0,
+    /// Full workspaces taken again without a drain.
+    workspace_recycles: u64 = 0,
     /// Successful strict boundary fused-FFN dispatches in this backend scope.
     fused_ffn_calls: u64 = 0,
 };

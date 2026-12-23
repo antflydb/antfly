@@ -126,10 +126,21 @@ pub const Context = struct {
     /// download its own command buffer and wait).
     stage_downloads: bool = false,
     segment_dispatches: usize = max_segment_dispatches,
+    /// A streamed segment takes a full product workspace again without
+    /// draining (`ScopeLimits.recycle_workspace_pending_bytes`). The
+    /// workspace holds two encoder layers of products, so without this a
+    /// streamed encoder still waited for the device every two layers. The
+    /// budget bounds what the undrained scope holds: past it (a passage-sized
+    /// input after a few layers) the workspace drains as before, where the
+    /// device, not the host, is the limit anyway.
+    /// `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE=1` drains at
+    /// every full workspace.
+    recycle_workspace_pending_bytes: usize = 0,
     stream_period: usize = 0,
     streamed_dispatches: u64 = 0,
     const max_segment_dispatches: usize = 64;
     const streamed_segment_dispatches: usize = 1024;
+    const recycle_workspace_budget_bytes: usize = 64 * 1024 * 1024;
     /// The device takes about as long per dispatch as an optimized host takes
     /// to encode several, and a host that falls behind (a Debug build, a busy
     /// machine) starves it: at 16 a Debug passage request took 82 ms against
@@ -229,6 +240,10 @@ pub const Context = struct {
             !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
         self.segment_dispatches = if (streamed) streamed_segment_dispatches else max_segment_dispatches;
         self.stream_period = if (streamed) streamPeriod() else 0;
+        self.recycle_workspace_pending_bytes = if (streamed and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE"))
+            @min(recycle_workspace_budget_bytes, self.limits.max_device_bytes)
+        else
+            0;
         if (policy == .optimized_v2 and self.cb.kind() == .metal and
             (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES") or
                 platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES")))
@@ -357,6 +372,7 @@ pub const Context = struct {
             const scope = try self.cb.glinerBoundaryScope(&.{ .begin = .{
                 .max_pending_device_bytes = self.limits.max_device_bytes,
                 .max_dispatches = limit,
+                .recycle_workspace_pending_bytes = self.recycle_workspace_pending_bytes,
             } });
             self.scope_generation = scope.generation;
             self.scope_start_dispatches = scope.dispatches;

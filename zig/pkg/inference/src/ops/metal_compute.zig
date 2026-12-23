@@ -10930,6 +10930,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const cursor = self.boundary_workspace_cursor orelse return error.InvalidGlinerBoundaryWorkspaceRange;
         if (!try cursor.eligible(elements)) return error.InvalidGlinerBoundaryWorkspaceRange;
         if (!try self.boundary_workspace_cursor.?.needsDrain(elements)) return;
+        if (self.boundaryRecycleWorkspace()) return;
         // The caller still owns this logical scope token and dispatch budget.
         // Only its physical command buffer changes at this scratch fence.
         const generation = self.boundary_scope.stats.generation;
@@ -10942,6 +10943,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.boundary_scope.stats.workspace_drains +|= 1;
     }
 
+    /// See `ScopeLimits.recycle_workspace_pending_bytes`.
+    fn boundaryRecycleWorkspace(self: *MetalCompute) bool {
+        const budget = self.boundary_scope.limits.recycle_workspace_pending_bytes;
+        if (budget == 0 or !self.boundary_scope.stats.active or self.boundary_scope.stats.pending_device_bytes > budget) return false;
+        self.boundary_workspace_cursor.?.retired();
+        self.boundary_scope.stats.workspace_recycles +|= 1;
+        return true;
+    }
+
     pub fn boundaryEnsureWorkspaceSequenceRoom(self: *MetalCompute, elements: []const usize) !void {
         var cursor = self.boundary_workspace_cursor orelse return error.InvalidGlinerBoundaryWorkspaceRange;
         var total_bytes: usize = 0;
@@ -10951,6 +10961,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         if (total_bytes > cursor.capacity_bytes) return error.InvalidGlinerBoundaryWorkspaceRange;
         if (total_bytes <= cursor.capacity_bytes - cursor.used_bytes) return;
+        if (self.boundaryRecycleWorkspace()) return;
         const generation = self.boundary_scope.stats.generation;
         const dispatches = self.boundary_scope.scope_dispatches;
         try self.boundaryFinishOwnedScope();
@@ -51807,6 +51818,110 @@ fn prepareBoundaryWorkspaceTestOwner(compute: *MetalCompute, controller: *runtim
     try owner.workspace.install(&pending);
     compute.data.boundary_resident = owner;
     return owner;
+}
+
+test "strict GLiNER boundary scope recycles a full workspace without draining" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const resident = @import("gliner_boundary_resident.zig");
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer deinitSharedNativeProvider(&store);
+    var controller = runtime_root.tier.memory.AdmissionController{};
+    defer controller.deinit();
+    var owner: ?*resident.Owner = null;
+    defer if (owner) |value| value.destroy();
+    var compute = try MetalCompute.init(a, &store, null);
+    var compute_live = true;
+    defer if (compute_live) compute.deinit();
+    owner = try prepareBoundaryWorkspaceTestOwner(&compute, &controller, 32);
+    const runtime: *anyopaque = @ptrCast(compute.provider_impl.raw_decode_runtime.?);
+    var borrow = try owner.?.workspace.begin(runtime, owner.?.generation);
+    defer borrow.finish() catch unreachable;
+    try compute.bindBoundaryWorkspace(&borrow, 4);
+    const cb = compute.computeBackend();
+    var held: [3]CT = undefined;
+    var held_live: usize = 0;
+    defer if (compute_live) for (held[0..held_live]) |tensor| cb.free(tensor);
+    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
+    held[0] = input;
+    held_live = 1;
+    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
+    held[1] = weight;
+    held_live = 2;
+    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
+    held[2] = bias;
+    held_live = 3;
+    // The 32-byte workspace holds two 2x2 products. The third and fifth
+    // products take the first range again while the scope stays open, each
+    // after the bias kernel that read the range's earlier product.
+    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 16, .recycle_workspace_pending_bytes = 1024 } });
+    var scope_live = true;
+    var open_generation = scope.generation;
+    defer if (compute_live and scope_live) {
+        _ = cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = open_generation } }) catch {};
+    };
+    var outputs: [5]CT = undefined;
+    var live: usize = 0;
+    defer if (compute_live) for (outputs[0..live]) |output| cb.free(output);
+    var previous = input;
+    for (&outputs) |*output| {
+        output.* = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = previous, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
+        live += 1;
+        previous = output.*;
+    }
+    const queued = try cb.glinerBoundaryScope(&.snapshot);
+    try std.testing.expect(queued.active);
+    try std.testing.expectEqual(scope.generation, queued.generation);
+    try std.testing.expectEqual(@as(u64, 0), queued.workspace_drains);
+    try std.testing.expectEqual(@as(u64, 2), queued.workspace_recycles);
+    try std.testing.expectEqual(@as(u64, 0), queued.submissions);
+    try std.testing.expectEqual(@as(usize, 16), queued.workspace_pending_bytes);
+    const drained = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
+    scope_live = false;
+    try std.testing.expectEqual(@as(u64, 5), drained.workspace_products);
+    try std.testing.expectEqual(@as(u64, 1), drained.submissions);
+    const expected = [5][4]f32{
+        .{ 2.5, 5.5, 6.5, 11.5 },
+        .{ 5.5, 16, 13.5, 34 },
+        .{ 11.5, 47.5, 27.5, 101.5 },
+        .{ 23.5, 142, 55.5, 304 },
+        .{ 47.5, 425.5, 111.5, 911.5 },
+    };
+    var actual: [4]f32 = undefined;
+    for (outputs, expected) |output, want| {
+        try cb.glinerBoundaryDownload(output, &actual);
+        try std.testing.expectEqualSlices(f32, &want, &actual);
+    }
+    // Past the pending budget the same full workspace drains instead.
+    const bounded = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 16, .recycle_workspace_pending_bytes = 8 } });
+    open_generation = bounded.generation;
+    scope_live = true;
+    var tail: [3]CT = undefined;
+    var tail_live: usize = 0;
+    defer if (compute_live) for (tail[0..tail_live]) |output| cb.free(output);
+    previous = input;
+    for (&tail) |*output| {
+        output.* = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = previous, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
+        tail_live += 1;
+        previous = output.*;
+    }
+    const fenced = try cb.glinerBoundaryScope(&.snapshot);
+    try std.testing.expectEqual(drained.workspace_drains + 1, fenced.workspace_drains);
+    try std.testing.expectEqual(drained.workspace_recycles, fenced.workspace_recycles);
+    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = bounded.generation } });
+    scope_live = false;
+    try cb.glinerBoundaryDownload(tail[2], &actual);
+    try std.testing.expectEqualSlices(f32, &expected[2], &actual);
+    for (tail[0..tail_live]) |output| cb.free(output);
+    tail_live = 0;
+    for (outputs[0..live]) |output| cb.free(output);
+    live = 0;
+    for (held[0..held_live]) |tensor| cb.free(tensor);
+    held_live = 0;
+    // The backend releases its frame references before the borrow ends.
+    compute.deinit();
+    compute_live = false;
 }
 
 test "strict GLiNER boundary scope workspace products fence without escaping or overlapping live outputs" {
