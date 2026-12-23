@@ -2018,8 +2018,13 @@ The test verifies strong reads and new writes through the live voter,
 then checks exact receipt and catalog recovery after a cold restart.
 
 An exhausted quota can leave the filesystem's reported free space
-unchanged. After `DiskQuota`, a fenced WAL can attempt replay when the
-filesystem reports room for the failed frames. After `NoSpaceLeft`, a
+unchanged. After `DiskQuota`, data and metadata voters check for room
+for the failed frames, then write and sync a temporary file in the selected
+WAL directory. The [probe](../../pkg/antfly/src/quepaxa/voter_wal.zig)
+is limited to 64 KiB and is discarded without publication. A failed probe
+keeps the voter fenced without draining its routes or replaying the WAL.
+Passing this check cannot guarantee room for a larger append.
+After `NoSpaceLeft`, a
 voter with a free-space observation waits for that much **additional**
 space. Neither check authorizes a vote. Recovery still has to verify
 the durable history, and an append that fails again fences the voter.

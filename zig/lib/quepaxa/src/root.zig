@@ -25,6 +25,7 @@ pub const wire = @import("wire.zig");
 pub const testing = @import("testing.zig");
 pub const ReplicaLog = @import("replica_log.zig").ReplicaLog;
 pub const WalStore = @import("wal_store.zig").WalStore;
+pub const WalCapacityFailure = @import("wal_store.zig").CapacityFailure;
 pub const BackupCommand = @import("backup.zig").Command;
 
 /// A host-issued write identity. The host authenticates externally supplied

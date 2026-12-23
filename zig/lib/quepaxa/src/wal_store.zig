@@ -18,6 +18,13 @@
 const std = @import("std");
 const protocol = @import("root.zig");
 
+/// Captured with the poison latch. A quota change need not change the
+/// filesystem's available block count.
+pub const CapacityFailure = struct {
+    bytes: usize,
+    cause: union(enum) { filesystem: ?u64, quota },
+};
+
 /// One serialized owner per replica WAL. The WAL owns frame integrity and
 /// fsync. This layer binds records to the replica, validates the complete LSN
 /// sequence on open and stages all fallible allocation before durable writes.
@@ -41,8 +48,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         poisoned: bool = false,
         // Only a failed write for lack of space can trigger automatic
         // reopening. Read corruption and other I/O faults require diagnosis.
-        disk_full_bytes: ?usize = null,
-        disk_full_free_bytes: ?u64 = null,
+        capacity_failure: ?CapacityFailure = null,
         capacity_observer: ?struct {
             ptr: *anyopaque,
             freeBytes: *const fn (*anyopaque) ?u64,
@@ -234,13 +240,12 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             if (err != error.NoSpaceLeft and err != error.DiskQuota) return;
             var bytes_needed: usize = 0;
             for (frames) |frame| bytes_needed +|= frame.len;
-            self.disk_full_bytes = bytes_needed;
-            // A quota can be raised without releasing any filesystem blocks.
-            // In that case use the ordinary unknown-baseline capacity check.
-            // Only replay can remove the poison latch.
-            if (err == error.NoSpaceLeft) {
-                if (self.capacity_observer) |observer| self.disk_full_free_bytes = observer.freeBytes(observer.ptr);
-            }
+            self.capacity_failure = .{
+                .bytes = bytes_needed,
+                .cause = if (err == error.DiskQuota) .quota else .{
+                    .filesystem = if (self.capacity_observer) |observer| observer.freeBytes(observer.ptr) else null,
+                },
+            };
         }
 
         pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
@@ -315,7 +320,7 @@ test "history WAL fallback preserves order and fences ambiguous batch failures" 
     try std.testing.expectError(error.RecoveryRequired, poisoned.appendHistoryFrames(frames));
     try std.testing.expectEqual(1, failing.attempts);
     try std.testing.expectEqual(0, failing.memory.rows.items.len);
-    try std.testing.expectEqual(null, poisoned.disk_full_bytes);
+    try std.testing.expectEqual(null, poisoned.capacity_failure);
 
     const Capacity = struct {
         fn available(_: *anyopaque) ?u64 {
@@ -333,7 +338,11 @@ test "history WAL fallback preserves order and fences ambiguous batch failures" 
         defer exhausted.deinit();
         try std.testing.expectError(fault, exhausted.appendHistoryFrames(frames));
         try std.testing.expectError(error.RecoveryRequired, exhausted.appendFrame("later"));
-        try std.testing.expectEqual(@as(?usize, 15), exhausted.disk_full_bytes);
-        try std.testing.expectEqual(@as(?u64, if (fault == error.NoSpaceLeft) 4096 else null), exhausted.disk_full_free_bytes);
+        const failure = exhausted.capacity_failure.?;
+        try std.testing.expectEqual(15, failure.bytes);
+        if (fault == error.NoSpaceLeft)
+            try std.testing.expectEqual(@as(?u64, 4096), failure.cause.filesystem)
+        else
+            try std.testing.expect(failure.cause == .quota);
     }
 }

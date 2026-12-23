@@ -1667,20 +1667,20 @@ pub fn Replica(comptime voters: usize) type {
 
         fn observeWalFreeBytes(ptr: *anyopaque) ?u64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.availableWalBytes();
-        }
-
-        fn availableWalBytes(self: *Self) ?u64 {
             const fs = @import("antfly_platform").filesystem;
             if (!fs.capacity_supported) return null;
-            const selected = voter_wal.Generation.read(self.genesis.io, self.genesis.dir) catch return null;
-            const path = if (selected) |generation|
-                generation.walPath(self.alloc, self.root_path) catch return null
-            else
-                std.fmt.allocPrintSentinel(self.alloc, "{s}/{s}", .{ self.root_path, voter_wal.wal_name }, 0) catch return null;
+            const path = self.activeWalPath() orelse return null;
             defer self.alloc.free(path);
             const capacity = fs.capacity(path) catch return null;
             return capacity.available_bytes;
+        }
+
+        fn activeWalPath(self: *Self) ?[:0]u8 {
+            const selected = voter_wal.Generation.read(self.genesis.io, self.genesis.dir) catch return null;
+            return if (selected) |generation|
+                generation.walPath(self.alloc, self.root_path) catch return null
+            else
+                std.fmt.allocPrintSentinel(self.alloc, "{s}/{s}", .{ self.root_path, voter_wal.wal_name }, 0) catch return null;
         }
 
         /// Reported free space can exceed the logical record size when an
@@ -1688,12 +1688,15 @@ pub fn Replica(comptime voters: usize) type {
         /// filesystem before draining and replaying the fenced replica.
         pub fn diskSpaceAllowsWalRecovery(self: *Self) bool {
             if (!self.peer.mutex.tryLock()) return false;
-            const required = self.log.store.disk_full_bytes;
-            const free_at_failure = self.log.store.disk_full_free_bytes orelse 0;
+            const failure = self.log.store.capacity_failure;
             self.peer.mutex.unlock(self.peer.io);
-            const bytes_needed = required orelse return false;
-            const available = self.availableWalBytes() orelse return false;
-            return available -| free_at_failure >= bytes_needed;
+            const pressure = failure orelse return false;
+            const fs = @import("antfly_platform").filesystem;
+            if (!fs.capacity_supported) return false;
+            const path = self.activeWalPath() orelse return false;
+            defer self.alloc.free(path);
+            const capacity = fs.capacity(path) catch return false;
+            return voter_wal.canAttemptRecovery(self.genesis.io, path, capacity.available_bytes, pressure) catch false;
         }
 
         pub fn drainRoutes(self: *Self) void {

@@ -215,13 +215,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         pub fn recoverDiskFullCatalog(self: *Self, root: []const u8, key: [32]u8) !WalRecovery {
             const peer = &self.voter.peer;
             const io = self.genesis.io;
-            const failed_bytes, const free_at_failure = bytes: {
+            const failure = pressure: {
                 try peer.mutex.lock(io);
                 defer peer.mutex.unlock(io);
-                break :bytes .{
-                    self.log.store.disk_full_bytes orelse return .healthy,
-                    self.log.store.disk_full_free_bytes orelse 0,
-                };
+                break :pressure self.log.store.capacity_failure orelse return .healthy;
             };
             const fs_capacity = @import("antfly_platform").filesystem;
             if (!fs_capacity.capacity_supported) return .waiting;
@@ -229,9 +226,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const path = try self.walPath(root, generation);
             defer self.a.free(path);
             if (!std.mem.eql(u8, path, self.journal_path)) return error.CatalogWalSelectionUncertain;
-            // Free blocks at a failed append can already exceed the
-            // logical frame size. Wait for additional room before reopening.
-            if ((try fs_capacity.capacity(path)).available_bytes -| free_at_failure < failed_bytes)
+            if (!try voter_wal.canAttemptRecovery(io, path, (try fs_capacity.capacity(path)).available_bytes, failure))
                 return .waiting;
 
             const prior = position: {

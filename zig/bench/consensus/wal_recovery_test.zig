@@ -322,6 +322,42 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
     }
 }
 
+test "QuePaxa quota probe waits for writable WAL storage even when free blocks stay constant" {
+    const canAttemptRecovery = @import("quepaxa_voter_wal").canAttemptRecovery;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const pressure: qp.WalCapacityFailure = .{ .bytes = 1 << 20, .cause = .quota };
+    const available = 2 << 20;
+    const Fault = struct {
+        fn quota(_: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            const len = file.length(std.testing.io) catch return error.InputOutput;
+            if (len != 64 * 1024) return error.InputOutput;
+            return error.DiskQuota;
+        }
+        fn broken(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            return error.InputOutput;
+        }
+    };
+    var vtable = io.vtable.*;
+    var injected = io;
+    injected.vtable = &vtable;
+    vtable.fileSync = Fault.quota;
+    try std.testing.expect(!try canAttemptRecovery(injected, path, available, pressure));
+    vtable.fileSync = Fault.broken;
+    try std.testing.expectError(error.InputOutput, canAttemptRecovery(injected, path, available, pressure));
+    try std.testing.expect(!try canAttemptRecovery(injected, path, 0, pressure));
+    // ENOSPC uses the original free-space delta without issuing a test write.
+    const full: qp.WalCapacityFailure = .{ .bytes = 512, .cause = .{ .filesystem = available } };
+    try std.testing.expect(!try canAttemptRecovery(injected, path, available + 511, full));
+    try std.testing.expect(try canAttemptRecovery(injected, path, available + 512, full));
+    try std.testing.expect(try canAttemptRecovery(io, path, available, pressure));
+    var entries = tmp.dir.iterate();
+    try std.testing.expect(try entries.next(io) == null);
+}
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -641,7 +677,7 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
                     },
                 };
                 try std.testing.expectError(expected, log.recordWithPredecessor(1, third_vote, third, second.value));
-                try std.testing.expectEqual(fault == .no_space or fault == .disk_quota, log.store.disk_full_bytes != null);
+                try std.testing.expectEqual(fault == .no_space or fault == .disk_quota, log.store.capacity_failure != null);
                 switch (fault) {
                     .device_full, .no_space, .disk_quota => try std.testing.expectEqual(@as(u64, 1), device.deviceFullFaultsConsumed()),
                     .torn_write => try std.testing.expectEqual(@as(u64, 1), device.partialWriteFaultsConsumed()),

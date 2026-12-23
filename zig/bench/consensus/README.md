@@ -1501,6 +1501,17 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a QuePaxa data voter
 
+The [December 23 stripped Debug runs](results/hosted-quepaxa-disk-full-2026-12-23-debug-macos-arm64.jsonl)
+on macOS arm64 passed all three data and four metadata cases using a
+separate 256 MiB APFS image for each case. Each data pair recovered a
+count of three after cold restart and accepted another increment. Each
+metadata pair recovered all three acknowledged receipts and accepted a
+fresh mutation. The catalog reported an unknown outcome during pressure
+on the original WAL, compacted WAL and isolated WAL. The projection-only
+case reported a commit. These runs exercised filesystem capacity.
+The separate [quota test](wal_recovery_test.zig) injects a sync failure
+while keeping the reported free space constant.
+
 Run this scenario with both production server roles built with
 `-Dstrip=true`. The fixture mounts a private 256 MiB filesystem for the
 consensus WAL of data voter 100 and unmounts it on exit. It uses an APFS

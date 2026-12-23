@@ -25,6 +25,40 @@ const shared_checkpoint_magic = "QWG1";
 const install_snapshot_magic = "QWG2";
 const copied_checkpoint_magic = "QWG3";
 
+/// A positive result permits a replay attempt only. Never publish a probe
+/// file into the WAL or use this observation as proof of a durable append.
+pub fn canAttemptRecovery(io: std.Io, path: []const u8, available: u64, failure: @import("quepaxa").WalCapacityFailure) !bool {
+    switch (failure.cause) {
+        .filesystem => |before| return available -| (before orelse 0) >= failure.bytes,
+        .quota => {
+            if (available < failure.bytes) return false;
+            probeQuota(io, path, failure.bytes) catch |err| switch (err) {
+                error.DiskQuota, error.NoSpaceLeft => return false,
+                else => return err,
+            };
+            return true;
+        },
+    }
+}
+
+fn probeQuota(io: std.Io, path: []const u8, bytes: usize) !void {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var tmp = try dir.createFileAtomic(io, "quepaxa-quota-probe", .{});
+    defer tmp.deinit(io);
+    // Bound work even for a very large failed snapshot or history page.
+    // Force delayed allocation errors to surface before draining the voter.
+    var remaining = std.math.clamp(bytes, 1, 64 * 1024);
+    var buffer: [4096]u8 = undefined;
+    while (remaining != 0) {
+        const page = buffer[0..@min(remaining, buffer.len)];
+        io.random(page);
+        try tmp.file.writeStreamingAll(io, page);
+        remaining -= page.len;
+    }
+    try tmp.file.sync(io);
+}
+
 pub const Generation = struct {
     id: [16]u8,
     cut: Anchor,
