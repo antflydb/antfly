@@ -216,6 +216,9 @@ pub const KvPoolConfig = struct {
     /// GPU requests can reserve large zero-filled host fallback pages without
     /// touching their contents until a host read or write actually needs them.
     demand_paged_host_blocks: bool = false,
+    /// Smallest key block that is mapped rather than allocated and cleared
+    /// when `demand_paged_host_blocks` is set.
+    demand_paged_min_key_bytes: usize = 1024 * 1024,
 
     pub fn defaultValuesPerToken(self: KvPoolConfig) usize {
         return @as(usize, self.num_kv_heads) * @as(usize, self.head_dim);
@@ -278,6 +281,7 @@ pub const KvPoolConfig = struct {
             self.value_values_per_token == other.value_values_per_token and
             self.store_cpu_bytes == other.store_cpu_bytes and
             self.demand_paged_host_blocks == other.demand_paged_host_blocks and
+            self.demand_paged_min_key_bytes == other.demand_paged_min_key_bytes and
             self.sliding_window_size == other.sliding_window_size;
     }
 };
@@ -395,7 +399,7 @@ pub const KvPool = struct {
             const k_bytes = self.bytesPerKeyBlock();
             const v_bytes = self.bytesPerValueBlock();
             if (k_bytes == 0 or v_bytes == 0) return error.UnsupportedKvHeadDim;
-            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= 1024 * 1024 and k_bytes % 4 == 0) {
+            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= self.config.demand_paged_min_key_bytes and k_bytes % 4 == 0) {
                 const len = try std.math.add(usize, k_bytes, v_bytes);
                 entry.mapping = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch null;
             }
