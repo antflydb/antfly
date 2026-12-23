@@ -125479,6 +125479,12 @@ test "passage replay inventory distinguishes absent reservations from unrelated 
     try std.testing.expectError(error.IncompleteForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{ last, last }));
 }
 
+test "fixed-size post-ingest memory cycles" {
+    var dir = try TestDirectory.init("memory-cycles");
+    defer dir.cleanup();
+    try @import("memory_cycles.zig").run(DB, dir.path());
+}
+
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
     if (platform.env.getenv("ANTFLY_BENCH_SPLIT_QUALITY")) |path| return runScopedSplitQuality(path);
     const previous_level = std.testing.log_level;
