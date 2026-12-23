@@ -39476,16 +39476,47 @@ fn defaultFlatCentroidProbeCount() usize {
     return std.fmt.parseUnsigned(usize, std.mem.span(raw_z), 10) catch 0;
 }
 
+/// Interpret a catalog entry once, using the same validation as a live
+/// index. Stream names borrow the parsed config or the caller's index name.
+pub const DenseArtifactConfig = struct {
+    dense: DenseConfig,
+    generator: ?GeneratorConfig,
+    single_name: [1][]const u8,
+
+    pub fn init(alloc: Allocator, cfg: types.IndexConfig) !@This() {
+        if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, cfg.config_json, .{});
+        defer parsed.deinit();
+        const dense = try parseDenseConfigValue(alloc, parsed.value);
+        errdefer dense.deinit(alloc);
+        const generator = try parseDenseGeneratorConfigValue(alloc, parsed.value);
+        const name = if (generator) |g| g.embedding_name else dense.embedding_name;
+        return .{ .dense = dense, .generator = generator, .single_name = .{name orelse cfg.name} };
+    }
+
+    pub fn deinit(self: *const @This(), alloc: Allocator) void {
+        if (self.generator) |g| g.deinit(alloc);
+        self.dense.deinit(alloc);
+    }
+
+    pub fn requiresCoverage(self: *const @This()) bool {
+        return self.dense.external or self.dense.embedding_name != null or self.dense.embedding_names.len != 0 or self.generator != null;
+    }
+
+    pub fn names(self: *const @This()) []const []const u8 {
+        if (self.dense.embedding_names.len != 0) return self.dense.embedding_names;
+        return &self.single_name;
+    }
+};
+
 /// Returns whether rebuilding this dense projection depends on durable
 /// embedding artifacts and their authoritative coverage counter. Kept here so
 /// repair preflight and normal index open interpret the same config grammar.
 pub fn denseConfigRequiresArtifactCoverage(alloc: Allocator, cfg: types.IndexConfig) !bool {
     if (cfg.kind != .dense_vector) return false;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    return dense_cfg.external or dense_cfg.embedding_name != null or dense_cfg.embedding_names.len > 0 or generator != null;
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return config.requiresCoverage();
 }
 
 /// The first online vector family has no asynchronous/external producer.
@@ -39658,13 +39689,9 @@ pub fn denseConfigDimensions(alloc: Allocator, cfg: types.IndexConfig) !u32 {
 }
 
 pub fn denseConfigArtifactNameAlloc(alloc: Allocator, cfg: types.IndexConfig) ![]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    if (generator) |value| return try alloc.dupe(u8, value.embedding_name orelse cfg.name);
-    return try alloc.dupe(u8, dense_cfg.embedding_name orelse cfg.name);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return alloc.dupe(u8, config.single_name[0]);
 }
 
 pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
@@ -39687,18 +39714,9 @@ pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![
 /// singular helper above remains for compatibility-only call sites and must
 /// not be used for multi-source accounting or replay.
 pub fn denseConfigArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    const source_names: []const []const u8 = if (dense_cfg.embedding_names.len > 0)
-        dense_cfg.embedding_names
-    else if (generator) |value|
-        &.{value.embedding_name orelse cfg.name}
-    else
-        &.{dense_cfg.embedding_name orelse cfg.name};
-    return try cloneOwnedStrings(alloc, source_names);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return cloneOwnedStrings(alloc, config.names());
 }
 
 const TextConfig = struct {
@@ -40387,10 +40405,28 @@ pub fn denseArtifactFlagsRequired(alloc: Allocator, cfg: types.IndexConfig) !boo
     return if (dense.leann) |leann| leann.vector_storage.elides() else false;
 }
 
+fn configString(value: std.json.Value) ![]const u8 {
+    if (value != .string) return error.InvalidIndexConfig;
+    return value.string;
+}
+
+fn configUnsigned(comptime T: type, value: std.json.Value) !T {
+    if (value != .integer) return error.InvalidIndexConfig;
+    return std.math.cast(T, value.integer) orelse error.InvalidIndexConfig;
+}
+
+fn configBool(value: std.json.Value) !bool {
+    if (value != .bool) return error.InvalidIndexConfig;
+    return value.bool;
+}
+
 fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseConfigValue(alloc: Allocator, root: std.json.Value) !DenseConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
@@ -40405,26 +40441,22 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     }
     if (embedding_names.len > 0 and root.object.get("embedding_name") != null) return error.InvalidIndexConfig;
 
+    const field_name = try alloc.dupe(u8, try configString(field));
+    errdefer alloc.free(field_name);
+    const embedding_name = if (root.object.get("embedding_name")) |value| try alloc.dupe(u8, try configString(value)) else null;
+    errdefer if (embedding_name) |name| alloc.free(name);
+
     return .{
-        .field_name = try alloc.dupe(u8, field.string),
-        .dims = std.math.cast(u32, dims.integer) orelse return error.InvalidIndexConfig,
-        .metric = if (metric) |value| try parseMetric(value.string) else .l2_squared,
-        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(value.string) else .kmeans,
-        .embedding_name = if (root.object.get("embedding_name")) |value|
-            try alloc.dupe(u8, value.string)
-        else
-            null,
+        .field_name = field_name,
+        .dims = try configUnsigned(u32, dims),
+        .metric = if (metric) |value| try parseMetric(try configString(value)) else .l2_squared,
+        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(try configString(value)) else .kmeans,
+        .embedding_name = embedding_name,
         .embedding_names = embedding_names,
         .leann = leann,
-        .external = if (root.object.get("external")) |value|
-            switch (value) {
-                .bool => value.bool,
-                else => return error.InvalidIndexConfig,
-            }
-        else
-            false,
+        .external = if (root.object.get("external")) |value| try configBool(value) else false,
         .search_width = if (root.object.get("search_width")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             2 * 3 * 7 * 24,
         .epsilon = if (root.object.get("epsilon")) |value|
@@ -40436,41 +40468,41 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             7,
         .branching_factor = if (root.object.get("branching_factor")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .leaf_size = if (root.object.get("leaf_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .bulk_build_algo = if (root.object.get("bulk_build_algo")) |value|
-            try parseBulkBuildAlgo(value.string)
+            try parseBulkBuildAlgo(try configString(value))
         else
             .hilbert_seeded,
         .kmeans_backend = if (root.object.get("kmeans_backend")) |value|
-            try parseKmeansBackend(value.string)
+            try parseKmeansBackend(try configString(value))
         else
             .auto,
         .kmeans_update_strategy = if (root.object.get("kmeans_update_strategy")) |value|
-            try parseKmeansUpdateStrategy(value.string)
+            try parseKmeansUpdateStrategy(try configString(value))
         else
             .auto,
         .use_quantization = if (root.object.get("use_quantization")) |value|
-            value.bool
+            try configBool(value)
         else
             true,
         .rerank_policy = if (root.object.get("rerank_policy")) |value|
-            try parseDenseRerankPolicy(value.string)
+            try parseDenseRerankPolicy(try configString(value))
         else if (root.object.get("disable_reranking")) |value|
-            if (value.bool) .never else .boundary
+            if (try configBool(value)) .never else .boundary
         else
             .boundary,
         .quantizer_seed = if (root.object.get("quantizer_seed")) |value|
-            std.math.cast(u64, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u64, value)
         else
             42,
         .use_random_ortho_trans = if (root.object.get("use_random_ortho_trans")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
@@ -40482,27 +40514,27 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;
         } else .near_cutoff,
         .lazy_posting_maintenance = if (root.object.get("lazy_posting_maintenance")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .auto_posting_maintenance_max_postings = if (root.object.get("auto_posting_maintenance_max_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             0,
         .centroid_directory_mode = if (root.object.get("centroid_directory_mode")) |value|
-            try parseCentroidDirectoryMode(value.string)
+            try parseCentroidDirectoryMode(try configString(value))
         else
             defaultDenseCentroidDirectoryMode(),
         .flat_exact_min_postings = if (root.object.get("flat_exact_min_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             1024,
         .flat_centroid_block_size = if (root.object.get("flat_centroid_block_size")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             8192,
         .flat_centroid_probe_count = if (root.object.get("flat_centroid_probe_count")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             defaultFlatCentroidProbeCount(),
     };
@@ -40956,7 +40988,10 @@ fn parseSparseConfig(alloc: Allocator, raw: []const u8) !SparseConfig {
 fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseGeneratorConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseGeneratorConfigValue(alloc: Allocator, root: std.json.Value) !?GeneratorConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const generator = root.object.get("generator") orelse return null;
@@ -40992,14 +41027,14 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         &.{};
     errdefer alloc.free(owned_source_template);
     const owned_artifact_name = if (chunk_name_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else if (artifact_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         try alloc.dupe(u8, source_field.string);
     errdefer alloc.free(owned_artifact_name);
     const owned_embedding_name = if (generator.object.get("embedding_name")) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         null;
     errdefer if (owned_embedding_name) |value| alloc.free(value);
@@ -41010,11 +41045,11 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         .artifact_name = owned_artifact_name,
         .embedding_name = owned_embedding_name,
         .chunk_size = if (generator.object.get("chunk_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunk_overlap = if (generator.object.get("chunk_overlap")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunker_json = chunker_json,

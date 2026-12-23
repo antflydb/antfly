@@ -133,27 +133,14 @@ pub const DenseArtifactCounterCatalog = struct {
     pub fn addConfigs(catalog: *@This(), alloc: Allocator, configs: []const types.IndexConfig) !void {
         for (configs) |cfg| {
             if (cfg.kind != .dense_vector or catalog.indexTarget(cfg.name) != null) continue;
-            const requires_coverage = index_manager_mod.denseConfigRequiresArtifactCoverage(alloc, cfg) catch |err| switch (err) {
+            const config = index_manager_mod.DenseArtifactConfig.init(alloc, cfg) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                // Invalid/unsupported quarantined configs are deliberately
-                // isolated from healthy indexes. They cannot have a valid
-                // counter target and must not make unrelated writes fail.
+                // A quarantined config must not block healthy indexes.
                 else => continue,
             };
-            if (!requires_coverage) continue;
-            const artifact_names = index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            defer {
-                for (artifact_names) |name| alloc.free(name);
-                alloc.free(artifact_names);
-            }
-            const dims = index_manager_mod.denseConfigDimensions(alloc, cfg) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            for (artifact_names) |artifact_name| try catalog.add(alloc, cfg.name, artifact_name, dims);
+            defer config.deinit(alloc);
+            if (!config.requiresCoverage()) continue;
+            for (config.names()) |name| try catalog.add(alloc, cfg.name, name, config.dense.dims);
         }
     }
 

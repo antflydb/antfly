@@ -20695,12 +20695,8 @@ pub const DB = struct {
         read_txn: *docstore_mod.DocStore.Txn,
         cancel_check: ?types.RepairCancelCheck,
     ) !u64 {
-        const artifact_names = try index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg);
-        defer {
-            for (artifact_names) |name| alloc.free(name);
-            alloc.free(artifact_names);
-        }
-        const dims = try index_manager_mod.denseConfigDimensions(alloc, cfg);
+        const config = try index_manager_mod.DenseArtifactConfig.init(alloc, cfg);
+        defer config.deinit(alloc);
         const lower = try self.core.documentRangeLowerAlloc("");
         defer self.core.alloc.free(lower);
 
@@ -20741,8 +20737,8 @@ pub const DB = struct {
 
         var scan_state = ScanState{
             .alloc = alloc,
-            .artifact_names = artifact_names,
-            .dims = dims,
+            .artifact_names = config.names(),
+            .dims = config.dense.dims,
             .cancel_check = cancel_check,
         };
         try self.core.store.scanReadTxnWithContext(read_txn, lower, "", .{}, &scan_state, ScanState.scanEntry);
@@ -21886,9 +21882,12 @@ pub const DB = struct {
     }
 
     fn artifactBackedDenseRepairEstimate(self: *DB, alloc: Allocator, cfg: types.IndexConfig) !u64 {
-        if (!try index_manager_mod.denseConfigRequiresArtifactCoverage(alloc, cfg)) return 0;
+        if (cfg.kind != .dense_vector) return 0;
+        const config = try index_manager_mod.DenseArtifactConfig.init(alloc, cfg);
+        defer config.deinit(alloc);
+        if (!config.requiresCoverage()) return 0;
         const target_count = (try loadDenseArtifactTargetCounter(alloc, self.core.store, cfg.name)) orelse return 0;
-        const dims = try index_manager_mod.denseConfigDimensions(alloc, cfg);
+        const dims = config.dense.dims;
         // Candidate storage contains the source vector, HBC node/posting
         // state, quantized payloads, keys, and LSM metadata. Two times the raw
         // vector payload plus a per-vector structural allowance is a
@@ -143875,6 +143874,33 @@ test "db dense artifact counter bootstrap fences stale concurrent attempt" {
         current_snapshot.attempt_id,
         0,
     );
+}
+
+test "dense artifact counters isolate malformed configs and release partial fields" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var catalog: DB.DenseArtifactCounterCatalog = .{};
+            defer catalog.deinit(a);
+            try catalog.addConfigs(a, &.{
+                .{ .name = "negative", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":-1}" },
+                .{ .name = "invalid", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"embedding_name\":\"leaked\",\"external\":0}" },
+                .{ .name = "wrong_dims", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":\"3\",\"external\":true}" },
+                .{ .name = "wrong_metric", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"metric\":1,\"external\":true}" },
+                .{ .name = "wrong_bool", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"external\":true,\"use_quantization\":[]}" },
+                .{ .name = "wrong_name", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"generator\":{\"source_field\":\"x\",\"embedding_name\":false}}" },
+                .{ .name = "wrong_size", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"generator\":{\"source_field\":\"x\",\"chunk_size\":true}}" },
+                .{ .name = "inline", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3}" },
+                .{ .name = "external", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"external\":true}" },
+                .{ .name = "paired", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":3,\"sources\":[{\"artifact\":\"external\"},{\"artifact\":\"other\"}]}" },
+                .{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":4,\"generator\":{\"source_field\":\"text\",\"embedding_name\":\"other\"}}" },
+            });
+            try std.testing.expectEqual(3, catalog.targets.items.len);
+            try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, catalog.targetsFor("external", 3));
+            try std.testing.expectEqualSlices(usize, &.{1}, catalog.targetsFor("other", 3));
+            try std.testing.expectEqualSlices(usize, &.{2}, catalog.targetsFor("other", 4));
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "db malformed quarantined dense config does not block healthy artifact counters" {
