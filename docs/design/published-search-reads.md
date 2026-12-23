@@ -211,6 +211,39 @@ ladder remain independently required.
   response and confirmation time for both rotation sizes. Keep pending
   confirmation work separate from RPC duration and never resubmit a write.
 
+#### Qualification of parallel retirement at `cba899cd21`
+
+- [x] Small and medium ladder runs 1377–1378 passed 208 component
+  tests per run. Run 1378 passed five integration checks. The 16-shard,
+  12,000-row case completed 32 rotations and 122 reads including 23
+  exact scans. Up to three commits overlapped a scan. All 35 decisions
+  retired. Activation logged a topology change and no wait timeouts.
+- [x] Paired diagnostic 1380 compared migrated `92e6aa2b84` against
+  `cba899cd21` at the same 3 s per reader, with tracing disabled and
+  ordered apply enabled. All 400 rotations and 220 concurrent reads
+  passed. No missed slots or pending acknowledgments. Write p99 changed
+  from 722 to 499 ms forward and from 612 to 697 ms in reverse.
+  The overlap regression proves parallelism. The tail benefit is unresolved.
+- [ ] Run 1381 used fresh stripped builds with the same medium fixture
+  and `--reader-period-ms 3000`. Unmodified `cb0ed1c534` failed the
+  first rotation with HTTP 503 both times and returned three read 503s
+  in reverse. Exclude both upstream attempts from performance attribution.
+  Both candidate modes completed all writes and reads with no missed
+  slots. All 400 writes returned committed. The measured delay precedes
+  acknowledgment. No client confirmation loop ran.
+
+| Order | Timeline | Exact responses | Writer seconds | Write p99 ms | Ordinary p99 ms | Scan p99 ms |
+|---|---|---:|---:|---:|---:|---:|
+| Forward | off | 40 | 27.09 | 376 | 1214 | 1369 |
+| Forward | migrate | 52 | 37.05 | 501 | 1065 | 1257 |
+| Reverse | migrate | 76 | 55.75 | 1170 | 1309 | 1638 |
+| Reverse | off | 48 | 35.42 | 580 | 1957 | 1594 |
+
+Keep automatic activation disabled. Pre-run load ranged from 13.88 to
+20.14 on 14 CPUs. Require isolated-host latency qualification and
+investigate the control failures. Preserve the failed controls and
+never replay an unconfirmed mutation to collect more samples.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and
