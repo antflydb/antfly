@@ -9309,7 +9309,10 @@ pub const DB = struct {
     /// packet's `seeds` are the per-item outcomes for the proposer. Unseeded
     /// outputs stay pending for the leader's worker, as for any write.
     pub fn prepareSeedEnrichments(self: *DB, alloc: Allocator, req: types.BatchRequest) ![]u8 {
-        if (req.commit_requires == .direct_enrichments or req.prepared_enrichments_json != null) return error.InvalidBatchRequest;
+        // Only document writes and transforms can supply seeds. Standalone
+        // controls dispatch before the preparation capture in batchInternal.
+        if ((req.writes.len == 0 and req.transforms.len == 0) or req.commit_requires == .direct_enrichments or
+            req.prepared_enrichments_json != null) return error.InvalidBatchRequest;
         const digest = try execution_resources.PreparedEnrichments.requestDigest(alloc, req);
         var prepared_req = req;
         if (req.transaction) |control| {
@@ -114622,6 +114625,24 @@ fn seededDenseArtifactBytesForTest(alloc: Allocator, db: *DB, doc_key: []const u
     defer docstore_mod.DocStore.freeResults(alloc, artifacts);
     try std.testing.expectEqual(@as(usize, 1), artifacts.len);
     return try alloc.dupe(u8, artifacts[0].value);
+}
+
+test "db artifact seed preparation rejects standalone controls without applying them" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+
+    const key = try @import("enrichment/context_dependency_command.zig").inboxKeyAlloc(alloc, "notice");
+    defer alloc.free(key);
+    const request: types.BatchRequest = .{ .context_dependency = .{ .inbox = &.{"notice"} } };
+    try std.testing.expectError(error.InvalidBatchRequest, db.prepareSeedEnrichments(alloc, request));
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get(key));
 }
 
 test "db artifact seed preparation cannot commit when the last mapping disappears" {
