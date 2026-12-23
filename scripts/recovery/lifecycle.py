@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .evidence import (
     canonical_json_sha256,
+    file_generation,
     unique_fields,
     verify_checkpoint_publication,
 )
@@ -110,9 +111,20 @@ def _tag(state, secret):
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
-def _load(path, secret, initial):
+def _check_directory(path, directory):
+    if not os.path.samestat(os.fstat(directory), path.parent.stat()):
+        raise ValueError("lifecycle checkpoint directory changed")
+
+
+def _load(path, secret, initial, *, directory=None):
+    if directory is not None:
+        _check_directory(path, directory)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(
+            path if directory is None else path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
     except FileNotFoundError:
         return initial
     with os.fdopen(fd, "rb") as stream:
@@ -126,14 +138,27 @@ def _load(path, secret, initial):
             "invalid lifecycle checkpoint",
         )
         state = json.loads(stream.read(4097), object_pairs_hook=unique_fields)
-    tag = state.pop("tag", "")
-    _require(
-        hmac.compare_digest(tag, _tag(state, secret)),
-        "unauthenticated lifecycle checkpoint",
-    )
-    _require(state["plan_sha256"] == initial["plan_sha256"], "lifecycle plan changed")
-    _require(state.get("store") == initial.get("store"), "lifecycle store changed")
-    return state
+        tag = state.pop("tag", "")
+        _require(
+            hmac.compare_digest(tag, _tag(state, secret)),
+            "unauthenticated lifecycle checkpoint",
+        )
+        _require(
+            state["plan_sha256"] == initial["plan_sha256"], "lifecycle plan changed"
+        )
+        _require(state.get("store") == initial.get("store"), "lifecycle store changed")
+        if directory is not None:
+            # A lost reply may have left a synced file with an unsynced rename.
+            # Confirm that rename before resuming any side effect.
+            os.fsync(directory)
+            _check_directory(path, directory)
+        _require(
+            file_generation(info)
+            == file_generation(os.fstat(fd))
+            == file_generation(path.lstat()),
+            "lifecycle checkpoint changed during resume",
+        )
+        return state
 
 
 def _save(path, directory, state, secret):
@@ -141,8 +166,7 @@ def _save(path, directory, state, secret):
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
     # Keep staging, replacement and sync on the same locked directory.
-    if not os.path.samestat(os.fstat(directory), path.parent.stat()):
-        raise ValueError("lifecycle checkpoint directory changed")
+    _check_directory(path, directory)
     name = ".lifecycle-" + secrets.token_hex(16)
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     with os.fdopen(fd, "w+b") as stream:
@@ -150,6 +174,7 @@ def _save(path, directory, state, secret):
             stream.write(expected)
             stream.flush()
             os.fsync(fd)
+            _check_directory(path, directory)
             os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
             with suppress(FileNotFoundError):
@@ -258,7 +283,7 @@ def _verify_successor(table, plan, file_id, secret):
         )
 
 
-def _historical(table, plan, state, secret, reclaim, save):
+def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
     version = plan["version"]
     _, files = _active(table, plan["expected_file_id"], secret)
     matches = [item for item in files if item["version"] == version]
@@ -290,6 +315,8 @@ def _historical(table, plan, state, secret, reclaim, save):
     if reclaim:
         if state["phase"] == "verified":
             save(dict(state, phase="reclaiming"))
+        if before_reclaim is not None:
+            before_reclaim()
         # The SDK checks the exact envelope digest, even for retry.
         table.reclaim_retired_file(
             version, envelope_sha256=digest, operator_secret=secret
@@ -352,6 +379,7 @@ def advance(
     cancel=False,
     reclaim=False,
     store=None,
+    before_reclaim=None,
 ):
     """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
     kind = _validate(plan)
@@ -373,10 +401,19 @@ def advance(
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = _load(path, operator_secret, initial)
+        state = _load(path, operator_secret, initial, directory=directory)
 
         def save(progress):
             return _save(path, directory, progress, operator_secret)
+
+        def confirm_intent():
+            if before_reclaim is not None:
+                before_reclaim()
+            _check_directory(path, directory)
+            intent = _load(path, operator_secret, initial)
+            _require(
+                intent == dict(state, phase="reclaiming"), "reclaim intent changed"
+            )
 
         if state["phase"] == "cancelled":
             return state
@@ -429,6 +466,7 @@ def advance(
                 operator_secret,
                 reclaim,
                 save,
+                confirm_intent,
             )
         return save(result)
     finally:

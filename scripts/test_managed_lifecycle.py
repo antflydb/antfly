@@ -77,6 +77,44 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         run()
 
 
+@pytest.mark.parametrize("fault", ["sync", "replace", "directory"])
+def test_lifecycle_requires_durable_resume_before_next_page(
+    tmp_path, monkeypatch, fault
+):
+    db = Mock()
+    table = db.protected_table.return_value
+    table.rekey_field.return_value = dict(
+        rows_copied=2, cancelled=False, complete=False, file_id="bb" * 16
+    )
+    secret = secrets.token_bytes(32)
+    root = tmp_path / "state"
+    root.mkdir()
+    path = root / "member"
+    plan = rotation()
+    assert advance(db, plan, path, operator_secret=secret)["rows"] == 2
+    sync = os.fsync
+
+    def interrupted(fd):
+        if fault == "sync":
+            raise OSError("unsynced resume")
+        sync(fd)
+        if fault == "directory":
+            root.rename(tmp_path / "original")
+            root.mkdir()
+            return
+        other = root / "other"
+        other.write_bytes(path.read_bytes())
+        other.chmod(0o600)
+        other.replace(path)
+
+    monkeypatch.setattr(os, "fsync", interrupted)
+    with pytest.raises(
+        (ValueError, OSError), match="unsynced resume|checkpoint.*changed"
+    ):
+        advance(db, plan, path, operator_secret=secret)
+    table.rekey_field.assert_called_once()
+
+
 @pytest.mark.parametrize("rows", [True, 0, 129])
 def test_invalid_page(tmp_path, rows):
     with pytest.raises(ValueError, match="batch size"):
@@ -623,6 +661,24 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     private(peer, saved)
     assert recover()["phase"] == "complete"
     save = lifecycle._save
+
+    # After the cold roster check, change a peer during each intent sync.
+    # Neither a durable fleet intent nor a durable member intent permits
+    # removal if another store's verification is no longer current.
+    for operation in ("fleet", "retire"):
+
+        def replace_peer(path, directory, progress, secret):
+            result = save(path, directory, progress, secret)
+            if progress["operation"] == operation and progress["phase"] == "reclaiming":
+                replacement = private("replacement", peer.read_bytes())
+                replacement.replace(peer)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", replace_peer)
+            with pytest.raises(ValueError, match="fleet authority changed"):
+                retire("--reclaim")
+        assert recover()["phase"] == "complete"
 
     def lost_reply(path, directory, progress, secret):
         if progress["operation"] == "fleet" and progress["cursor"] == 1:

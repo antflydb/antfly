@@ -12993,7 +12993,11 @@ published members keep their successors.
 
 For retirement, wait for `verified`, then repeat with `--reclaim` through
 `complete`. Each removal requires another check of the full roster.
-A lost reply resumes from the authenticated per-store receipts. Supply
+The coordinator rechecks the other members’ receipts after syncing the
+fleet and member reclaim intents, immediately before removing the file.
+A changed receipt stops the operation. A retry authenticates the checkpoint
+and syncs its directory before resuming, including after a lost reply.
+Supply
 `members/0.json` from the state directory with the first member's original
 retirement plan to `inspect --reclaimed`, and likewise for each subsequent
 zero-based member. Preserve these receipts with the maintenance records.

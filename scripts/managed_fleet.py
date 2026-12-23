@@ -61,7 +61,7 @@ class Member:
         if self.step()["phase"] != expected:
             raise ValueError("managed fleet verification failed")
 
-    def step(self, *, reclaim=False, cancel=False):
+    def step(self, *, reclaim=False, cancel=False, before_reclaim=None):
         import antfly_embedded as af
 
         self.check()
@@ -75,6 +75,7 @@ class Member:
                 operator_secret=secret,
                 store=self.identity,
                 reclaim=reclaim,
+                before_reclaim=before_reclaim,
                 cancel=cancel,
             )
 
@@ -212,7 +213,9 @@ def run(argv=None):
         initial = dict(
             version=1, operation="fleet", plan_sha256=binding, phase="planned", cursor=0
         )
-        progress = lifecycle._load(control, secret, initial)
+        progress = lifecycle._load(
+            control, secret, initial, directory=None if args.dry_run else fd
+        )
         if progress is initial and any(state.iterdir()):
             raise ValueError("expected empty fleet state directory")
         # Validate every source before staging the first member. Once the
@@ -263,8 +266,16 @@ def run(argv=None):
         ):
             raise ValueError("invalid fleet checkpoint directory")
 
-        def publish(phase, cursor, step=None):
+        def check_roster():
+            lifecycle._check_directory(control, fd)
+            if not os.path.samestat(info, child.lstat()):
+                raise ValueError("fleet member directory changed")
             check()
+
+        check_roster()
+
+        def publish(phase, cursor, step=None):
+            check_roster()
             pending = bool(step and step["phase"] in {"copying", "staged"})
             saved = lifecycle._save(
                 control,
@@ -272,6 +283,7 @@ def run(argv=None):
                 dict(progress, phase=phase, cursor=cursor, pending=pending),
                 secret,
             )
+            check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
 
         cursor = progress["cursor"]
@@ -298,7 +310,7 @@ def run(argv=None):
             # without rechecking it for every page of a long copy.
             if cursor and not progress.get("pending"):
                 members[cursor - 1].verify(terminal)
-                check()
+                check_roster()
             receipt = members[cursor].step()
             if receipt["phase"] == "cancelled":
                 return publish("cancelled", cursor, receipt)
@@ -321,15 +333,39 @@ def run(argv=None):
             ):
                 continue
             member.verify(expected)
+            # Reclaim rewrites only the current member. Keep every other cold
+            # verification pinned until the fleet publishes the next cursor.
+            if (
+                not args.reclaim
+                or phase in {"confirming", "complete"}
+                or index != cursor
+            ):
+                observed.append(recovery_generation(member.checkpoint))
         if kind != "retire" or phase == "complete" or phase == "confirming":
             return publish("complete", len(members))
         if not args.reclaim:
             return publish("verified", 0)
-        check()
+        check_roster()
+        reclaiming = dict(progress, phase="reclaiming")
         if phase == "verified":
-            lifecycle._save(control, fd, dict(progress, phase="reclaiming"), secret)
-        receipt = members[cursor].step(reclaim=True)
-        if receipt["phase"] != "complete":
+            lifecycle._save(control, fd, reclaiming, secret)
+        # The fleet and member intent renames both precede removal. Recheck
+        # all other receipts after those syncs, immediately before reclaim.
+        intent = recovery_generation(control)
+
+        def before_reclaim():
+            check_roster()
+            if (
+                not current_generations([intent])
+                or lifecycle._load(control, secret, initial) != reclaiming
+            ):
+                raise ValueError("fleet reclaim intent changed")
+
+        before_reclaim()
+        receipt = members[cursor].step(reclaim=True, before_reclaim=before_reclaim)
+        before_reclaim()
+        observed.append(recovery_generation(members[cursor].checkpoint))
+        if receipt["phase"] != "complete" or members[cursor].progress() != receipt:
             raise ValueError("fleet reclaim did not complete")
         cursor += 1
         return publish(
