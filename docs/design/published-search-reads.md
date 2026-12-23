@@ -565,6 +565,21 @@ never replay an unconfirmed mutation to collect more samples.
   readers finishing after the last write. Resource samples taken at
   endpoints and every tenth write can miss transient read-only peaks.
 
+- [x] Run 1439 stopped at the QuePaxa linked-owner restart test.
+  A one-second sample mapped through the stripped executable's link map
+  placed the test in HTTP listener join and its worker in TCP accept.
+  The reason the socket wake did not arrive is unknown. Run 1441
+  reproduced a missed wake with a bounded accept stub, failing one of
+  142 HTTP server tests. Cancel the owned accept task when joining after
+  immediate stop. Graceful shutdown retains its drain. Run 1442 passed
+  142/142 via `zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1`.
+  Run 1443 passed all 18 mounted tests including the restart.
+- [x] BEGIN and PREPARE retain exclusive admission and the original
+  pre-decision clock through contention. Run 1443 passed 12 admission
+  tests including cancellation and borrowed deadline expiry while a
+  competing owner still holds the group. Both left zero queued waiters.
+  No timing improvement is inferred from this cancellation fix.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

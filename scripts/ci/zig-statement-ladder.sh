@@ -46,6 +46,11 @@ fi
 mkdir -p .zig-cache
 reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
 echo "Statement qualification reports in $reports"
+# Include the root "server" test so Zig discovers the listener regressions.
+# Use a separate invocation to keep the other suites' filters unchanged.
+if [[ "$stage" == release ]]; then
+    zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
+fi
 zig build "${targets[@]}" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="data runtime background worker capacity" \
@@ -63,6 +68,7 @@ for required in \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
+    "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
@@ -86,6 +92,7 @@ for required in \
     "restarts every completion phase from durable state" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
+    "QuePaxa routed rows survive a linked owner restart" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \

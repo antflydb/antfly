@@ -11287,6 +11287,21 @@ pub const ProvisionedTableWriteSource = struct {
         self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null, operation_name) catch unreachable;
     }
 
+    fn checkPreDecisionWait(ptr: *const anyopaque) anyerror!void {
+        const context: *const distributed_txn.PreDecisionContext = @ptrCast(@alignCast(ptr));
+        try ensurePreDecisionContextActive(context.*);
+    }
+
+    // Admission is synchronous. Preserve the calling clock and the typed
+    // pre-proposal deadline while a conflicting owner holds the group.
+    fn beginPreDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, context: *const distributed_txn.PreDecisionContext) !void {
+        const cancellation: db_mod.types.CancellationToken = if (context.deadline_ns != null)
+            .{ .ptr = context, .check_fn = checkPreDecisionWait }
+        else
+            context.cancellation;
+        try self.beginBatchGroupOperation(table_name, group_id, cancellation, .exclusive, null);
+    }
+
     fn beginDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
         return self.beginBatchGroupOperation(table_name, group_id, cancellation, .exclusive, null);
     }
@@ -24465,7 +24480,7 @@ pub const ProvisionedTableWriteSource = struct {
         // admission window. Otherwise a split can publish after validation
         // but before this transaction becomes visible to the pending-txn
         // transition fence.
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        try self.beginPreDecisionOperation(table_name, group_id, &context);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (context.restore_staging_scope) |scope| {
@@ -24613,7 +24628,7 @@ pub const ProvisionedTableWriteSource = struct {
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        try self.beginPreDecisionOperation(table_name, group_id, &context);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (req.restore_staging_scope != null) {
@@ -34997,6 +35012,38 @@ test "cold serving write admission with a pinned reader and queued transition" {
     probe.calls = 0;
     try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null));
     try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7001));
+}
+
+test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {
+    var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    source.testingMarkGroupOperationActive("docs", 7);
+    defer source.endGroupOperation("docs", 7);
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer clock.deinit();
+    const Probe = struct {
+        source: *ProvisionedTableWriteSource,
+        clock: *@import("vopr").vopr_io.VoprIo,
+        expire: bool,
+
+        fn check(ptr: *const anyopaque) anyerror!void {
+            const probe: *const @This() = @ptrCast(@alignCast(ptr));
+            if (probe.source.testingGroupOperationWaiterCount("docs", 7) == 0) return;
+            if (!probe.expire) return error.Canceled;
+            probe.clock.monotonic_ns = 100;
+        }
+    };
+    for ([_]bool{ false, true }) |expire| {
+        const probe = Probe{ .source = &source, .clock = &clock, .expire = expire };
+        const context = distributed_txn.PreDecisionContext{
+            .deadline_ns = if (expire) 100 else null,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&clock.io()),
+            .cancellation = .{ .ptr = &probe, .check_fn = Probe.check },
+        };
+        const expected: anyerror = if (expire) error.PreDecisionDeadlineExceeded else error.Canceled;
+        try std.testing.expectError(expected, source.beginPreDecisionOperation("docs", 7, &context));
+        try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7));
+    }
 }
 
 pub const consumer_tests = consumerTests();

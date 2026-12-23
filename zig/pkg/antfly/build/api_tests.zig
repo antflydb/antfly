@@ -1241,7 +1241,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         api_transactions_docid_test_mod,
     }, .{
         &[_][]const u8{"authoritative write routing pins keys and identity"},
-        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator" },
+        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases" },
         &[_][]const u8{
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn retries an ambiguous coordinator decision under the same id",

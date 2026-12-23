@@ -1588,7 +1588,14 @@ pub const Server = struct {
                     self.server.allocator.destroy(run_state);
                     self.run_state = null;
                 }
-                future.await(self.io) catch |err| {
+                // An immediate stop cannot rely on opening another socket.
+                // Cancel the owned accept task at the join boundary if the
+                // loopback wake failed. Graceful shutdown still drains.
+                const result = if (self.server.shutdown_mode.load(.acquire) == 2)
+                    future.cancel(self.io)
+                else
+                    future.await(self.io);
+                result catch |err| {
                     self.terminal_failure = err;
                     return err;
                 };
@@ -5709,6 +5716,47 @@ test "repeated stop requests do not inflate connection admission permits" {
     server.requestStop();
     server.requestStop();
     try std.testing.expectEqual(@as(usize, 3), server.conn_semaphore.permits);
+}
+
+test "listener task immediate join cancels accept when the wake connection is unavailable" {
+    const Blocked = struct {
+        var io: Io = undefined;
+        var entered: Io.Event = .unset;
+        var canceled = false;
+
+        fn accept(_: ?*anyopaque, _: Io.net.Socket.Handle, _: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+            entered.set(io);
+            // Bound a broken join without depending on ephemeral ports.
+            io.sleep(.fromSeconds(2), .awake) catch {
+                canceled = true;
+                return error.Canceled;
+            };
+            return error.Canceled;
+        }
+    };
+    var threaded = Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    Blocked.io = threaded.io();
+    Blocked.entered = .unset;
+    Blocked.canceled = false;
+    var vtable = Blocked.io.vtable.*;
+    vtable.netAccept = Blocked.accept;
+    const io: Io = .{ .userdata = Blocked.io.userdata, .vtable = &vtable };
+    var server = Server.initWithConfig(std.testing.allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .borrow_http_runtime_io = true,
+        .h1_disconnect_cancellation = .disabled,
+    });
+    defer server.deinit();
+    var task = Server.ListenerTask.init(&server);
+    try task.start();
+    Blocked.entered.waitUncancelable(Blocked.io);
+    server.wake_port.store(0, .release);
+    task.requestStop();
+    try task.join();
+    try std.testing.expect(Blocked.canceled);
+    try std.testing.expectEqual(Server.ListenerTask.RuntimeState.stopped, task.runtimeState());
 }
 
 test "listener cancellation exits without accept error or retry" {
