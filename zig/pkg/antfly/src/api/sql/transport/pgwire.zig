@@ -1931,7 +1931,7 @@ pub const Adapter = struct {
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
         errdefer Credential.release(credential, alloc);
         if (self.server.tenantProfile() != null and credential.tenant_session == null) return error.Unauthorized;
-        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
+        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .detach_transaction = Credential.detachTransaction, .renewable = credential.trusted_server != null };
     }
 
     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
@@ -3134,6 +3134,7 @@ const CursorAdmission = struct {
 const RetainedRead = struct {
     const Domain = @import("antfly_local_sources").system_catalog_domain;
     tenant_grant: ?tenant_grants.Cut = null,
+    routed_policies: ?*const execution.Adapter.TenantPolicies = null,
     adapter: *Adapter,
     policies: []const OwnedRead.Policy,
     bindings: []const Domain.CursorBinding,
@@ -3287,9 +3288,17 @@ const RetainedRead = struct {
         // Advance both hints only after the complete check. The original cut
         // still owns the incarnation, policy digest and materialization fence.
         if (self.tenant_grant) |before| {
-            var caller = try credential.identity(a);
-            defer caller.deinit(a);
-            try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller, context));
+            var caller: ?http.AuthenticatedIdentity = try credential.identity(a);
+            defer caller.?.deinit(a);
+            if (self.routed_policies) |saved| {
+                // Physical bindings alone cannot detect a handoff or a
+                // publication change on the logical root between fetches.
+                var root: execution.Adapter = .{ .server = self.adapter.server, .context = context, .identity = &caller };
+                var policies = saved.*;
+                policies.allocator = a;
+                try policies.validate(&root);
+            }
+            try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller.?, context));
         }
         self.validated = revision;
         self.validated_stamp = cut.stamp;
@@ -3481,6 +3490,14 @@ const Credential = struct {
         return id;
     }
 
+    fn detachTransaction(raw: *anyopaque) void {
+        const self: *Credential = @ptrCast(@alignCast(raw));
+        self.transaction_guard = null;
+        self.tenant_transaction = null;
+        if (self.writable_block) |block| block.destroy();
+        self.writable_block = null;
+    }
+
     fn transactionGuard(self: *const Credential, id: [16]u8) !@import("../../transactions.zig").Mutation {
         const guard = self.transaction_guard orelse return error.SessionLeaseLost;
         if (!std.mem.eql(u8, &id, &guard.id)) return error.SessionLeaseLost;
@@ -3611,7 +3628,7 @@ const Credential = struct {
     fn release(raw: *anyopaque, alloc: std.mem.Allocator) void {
         const self: *Credential = @ptrCast(@alignCast(raw));
         std.crypto.secureZero(u8, &self.verifier_mac);
-        if (self.writable_block) |block| block.destroy();
+        detachTransaction(raw);
         if (self.trusted_identity) |*cached| cached.deinit(alloc);
         if (self.trusted_issuer) |issuer| alloc.free(issuer);
         alloc.free(self.username);
@@ -4112,6 +4129,7 @@ const Job = struct {
         var context = try authority.context();
         var tenant_policies: execution.Adapter.TenantPolicies = .{ .allocator = self.alloc };
         var local_slot: ?http.ApiHttpServer.TenantLease = null;
+        var tenant_limits: http.ApiHttpServer.TenantLimits = .{};
         defer if (local_slot) |slot| slot.release();
         var cluster_slot: ?tenant_quota.Lease = null;
         defer if (cluster_slot) |slot| slot.release() catch {};
@@ -4121,7 +4139,12 @@ const Job = struct {
             // possible after withdrawal or exhaustion of a tenant quota.
             if (compiled.statement == .rollback) break :blk null;
             const tenant = try usermgr.row_policy_authority.tenant_scope.selected(self.alloc, identity.?.metadata_json) orelse return error.Forbidden;
-            local_slot = try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
+            local_slot = try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, config);
+            tenant_limits = config.placement.forTenant(tenant).limits;
+            if (tenant_limits.timeout_ms) |ms| {
+                const deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms;
+                context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
+            }
             const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
             if ((writable_begin or block != null) and !before.sql_transactions) return error.Forbidden;
             if (self.request.session_id != null) {
@@ -4221,7 +4244,7 @@ const Job = struct {
             const x = try docs.bindAccess(self.alloc, &native_adapter, route, grant.?, tenant, try scope.Range.init(self.alloc, tenant, null), name);
             if ((!x.entry.native_sql_writes and !x.entry.sql_set_writes) or
                 x.filter != null or
-                !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+                !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
             write_state = try tenant_set.State.open(x, &tenant_policies, &native_adapter, route);
             write_state.?.binding = .{ .ptr = &guarded, .check = GuardedCatalog.tenantBinding };
             if (block) |active| {
@@ -4358,13 +4381,14 @@ const Job = struct {
         execution_backend.parameter_descriptor_hints = self.request.parameter_descriptors;
         execution_backend.setting_capture = setting_capture;
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        const limits: @import("antfly_local_sources").sql_runtime.Limits = .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner };
+        var limits: @import("antfly_local_sources").sql_runtime.Limits = .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner };
+        tenant_limits.tighten(&limits);
         var result = (if (write_state) |*state| guarded_write: {
             state.route.params = parameters;
             if (block != null) {
                 var bounded = limits;
                 bounded.mutation_rows = @import("../execution/tenant_documents.zig").sql_mutation_limit;
-                bounded.scan_rows = 65536;
+                bounded.scan_rows = @min(bounded.scan_rows, 65536);
                 break :guarded_write native_adapter.execute(result_allocator, compiled, parameters, bounded, execution_backend);
             }
             break :guarded_write state.run(result_allocator, execution_backend, limits);
@@ -4392,10 +4416,7 @@ const Job = struct {
                 };
             }
         } else {
-            self.credential.transaction_guard = null;
-            self.credential.tenant_transaction = null;
-            if (self.credential.writable_block) |active| active.destroy();
-            self.credential.writable_block = null;
+            Credential.detachTransaction(self.credential);
         }
         if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
         errdefer if (native_adapter.result_session_id) |id| {
@@ -4434,7 +4455,12 @@ const Job = struct {
                 cluster_slot = null;
                 try slot.release();
             }
-            if (self.credential.writable_block) |active| try active.absorb(&tenant_policies);
+            if (self.credential.writable_block) |active| {
+                try active.absorb(&tenant_policies);
+                if (write_state) |*state| if (result.output.rows_affected != 0) {
+                    try active.trackSources(&tenant_policies, &state.sources);
+                };
+            }
             try tenant_policies.validate(&native_adapter);
             try before.recheck(try tenant_grants.capture(self.alloc, server, identity.?, context));
         }
@@ -4447,6 +4473,12 @@ const Job = struct {
             const pinned = try self.alloc.create(RetainedRead);
             pinned.* = capture;
             pinned.tenant_grant = grant;
+            if (tenant_policies.owners.count() != 0) {
+                // Both maps and their strings already belong to this portal.
+                const routed = try self.alloc.create(execution.Adapter.TenantPolicies);
+                routed.* = tenant_policies;
+                pinned.routed_policies = routed;
+            }
             break :authority_result .{ .ptr = pinned, .validate = RetainedRead.validateBuffered };
         } else null;
         self.result = .{
@@ -7697,13 +7729,15 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
     var fixture: Fixture = .{};
     const server = try a.create(http.ApiHttpServer);
     defer a.destroy(server);
-    server.alloc = a;
-    server.source = .{
+    // Snapshot import consults configured history capabilities before the
+    // replication factory is attached. Start with a real, empty server.
+    server.* = http.ApiHttpServer.init(a, .{}, .{
         .ptr = &fixture,
         .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalogCall },
         .changefeeds = .{ .ptr = &fixture, .read_fn = Fixture.readSlot, .mutate_fn = Fixture.mutateSlot, .authority_fn = Fixture.slotAuthority },
         .pg_publications = .{ .ptr = &fixture, .read = Fixture.read, .mutate = Fixture.mutate },
-    };
+    }, null, null);
+    defer server.deinit();
     const cancelled: std.atomic.Value(bool) = .init(false);
     var authority: Authority = .{ .credential = credential, .identity = &identity, .request = .{
         .statement = "",
@@ -7842,6 +7876,7 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
             .bootstrap = .{ .ptr = &fixture, .identify = Fixture.identify, .create = Fixture.createSlot },
         };
         server.cfg = .{ .pgwire_replication = factory.factory() };
+        defer server.cfg = .{};
         var adapter: Adapter = .{ .server = server };
         const backend = adapter.backend();
         const session = try backend.vtable.open_replication_session.?(backend.context, a, .{ .context = credential, .release = Credential.release }, authority.request);

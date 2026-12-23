@@ -168,6 +168,17 @@ pub fn Genesis(comptime Log: type) type {
             return self.finishVerified(log, application, index, 0);
         }
 
+        // The private staging root stays outside the configured serving
+        // path until the host has verified and applied the remaining suffix.
+        pub fn finishReplacement(self: *Self, log: *const Log, anchor: @import("quepaxa").membership.Anchor) !void {
+            if (!self.pending or !std.meta.eql(log.config, self.config) or self.config.epoch != 1 or self.config.incarnation == null or
+                anchor.index == 0 or log.committed != anchor.index or try log.readUpperBound() != anchor.index or
+                !std.meta.eql(try log.prefixHash(anchor.index), anchor.hash)) return error.InvalidReplicaEnrollment;
+            try createMarker(self.io, self.dir, ready_name);
+            try fs.syncDirectoryHandlePortable(self.io, self.dir);
+            self.pending = false;
+        }
+
         fn finishVerified(self: *Self, log: *const Log, application: u64, index: u64, base_index: u64) !void {
             if (!std.meta.eql(log.config, self.config) or application != self.config.application) return error.InvalidReplicaEnrollment;
             if (self.config.parent) |parent| {

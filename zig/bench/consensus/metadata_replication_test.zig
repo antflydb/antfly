@@ -143,6 +143,162 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(49, catalog.application_id, true, fixture.members, null, null, @splat('5'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const Set = struct {
+        fn capability(peer: *fixture.Group, features: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.read_capabilities = features;
+        }
+    };
+    const required = catalog.sql_cast_and_routine_reads;
+    for (&cluster.peers) |*peer| Set.capability(peer, required);
+    const cut = try mounted.readBarrierWithCapabilities(required);
+    for (&cluster.peers) |*peer| {
+        Set.capability(peer, required << 1);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.readBarrierWithCapabilities(required));
+        try std.testing.expectEqual(cut, try mounted.readBarrier());
+        Set.capability(peer, required);
+        try std.testing.expectEqual(cut, try mounted.readBarrierWithCapabilities(required));
+    }
+    cluster.stop(2);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.readBarrierWithCapabilities(required));
+    try std.testing.expectEqual(cut, try mounted.readBarrier());
+}
+
+test "QuePaxa HTTP ranked SQL activation binds the generation, guards the key and survives one loss" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(50, catalog.application_id, true, fixture.members, null, null, @splat('6'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const gate = try a.create(catalog.RankedGate);
+    defer a.destroy(gate);
+    gate.* = .{};
+    mounted.enableRankedProtocol(gate);
+    try std.testing.expectError(error.ReservedCatalogOwner, mounted.propose(1, .{ .compare_and_set_job_state = .{
+        .key = "quepaxa/catalog-ranked-sql-v1",
+        .expected_hash = "",
+        .value = "fake",
+    } }));
+    const Set = struct {
+        fn capability(peer: *fixture.Group, features: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.read_capabilities = features;
+        }
+    };
+    const mask = cluster.peers[0].config.read_capabilities;
+    Set.capability(&cluster.peers[1], mask);
+    Set.capability(&cluster.peers[2], catalog.sql_cast_and_routine_reads);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.rankedControl(.activate, 0));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    Set.capability(&cluster.peers[2], mask);
+    const activation = try mounted.rankedControl(.activate, 0);
+    try std.testing.expect(activation.active and activation.epoch == 1);
+    const index = try gate.barrier(&mounted);
+    try std.testing.expectEqual(index, try gate.barrier(&mounted));
+    const source = antfly.metadata.quepaxa_catalog_http.adminSource(&mounted);
+    const read = source.vtable.system_catalog.?;
+    const Call = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const request: Call = .{ .sql_cast_snapshot = .{
+        .database = "default",
+        .pair = .{ .source = .{ .scalar = .text }, .target = .{ .scalar = .jsonb } },
+    } };
+    const first = try read(source.ptr, a, .{ .setting_admin = true }, request);
+    defer a.free(first);
+    var retained: usize = 0;
+    for (&gate.slots) |*slot| {
+        if (slot.index == index) retained += 1;
+    }
+    try std.testing.expectEqual(1, retained);
+    const second = try read(source.ptr, a, .{ .setting_admin = true }, request);
+    defer a.free(second);
+    try std.testing.expectEqualSlices(u8, first, second);
+    try std.testing.expectError(error.Forbidden, read(source.ptr, a, .{}, request));
+    var stale = request;
+    stale.sql_cast_snapshot.expected_revision = std.math.maxInt(u64);
+    try std.testing.expectError(error.CatalogGenerationChanged, read(source.ptr, a, .{ .setting_admin = true }, stale));
+    // A prior generation cannot donate authority with an imported checkpoint.
+    gate.* = .{ .generation = @splat('a') };
+    try std.testing.expect(!(try mounted.rankedControl(.status, null)).active);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    try std.testing.expect((try mounted.rankedControl(.activate, 1)).active);
+    cluster.stop(2);
+    _ = try gate.barrier(&mounted);
+    // A live predecessor cannot stand in for a compatible majority.
+    Set.capability(&cluster.peers[1], catalog.sql_cast_and_routine_reads);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    Set.capability(&cluster.peers[1], mask);
+    const off = try mounted.rankedControl(.deactivate, 2);
+    try std.testing.expect(!off.active and off.epoch == 3);
+    try std.testing.expectError(error.PrefixChanged, mounted.rankedControl(.drain, 2));
+    try std.testing.expect(!(try mounted.rankedControl(.drain, 3)).active);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+}
+
+test "QuePaxa HTTP ranked barriers do not admit late arrivals or cache failed rounds" {
+    const Gate = antfly.metadata.quepaxa_catalog.RankedGate;
+    const Fixture = struct {
+        peer: struct { io: std.Io } = .{ .io = std.testing.io },
+        calls: u64 = 0,
+        fail: bool = false,
+        pub fn activatedRankedBarrier(self: *@This(), _: u64) !u64 {
+            self.calls += 1;
+            if (self.fail) return error.ReadCapabilityUnavailable;
+            return self.calls;
+        }
+        fn read(g: *Gate, f: *@This()) anyerror!u64 {
+            return g.barrier(f);
+        }
+    };
+    var fixture: Fixture = .{};
+    const gate = try a.create(Gate);
+    defer a.destroy(gate);
+    gate.* = .{};
+    const io = std.testing.io;
+    {
+        try gate.batch.lock(io);
+        var locked = true;
+        defer if (locked) gate.batch.unlock(io);
+        var one = try io.concurrent(Fixture.read, .{ gate, &fixture });
+        defer _ = one.cancel(io) catch {};
+        var two = try io.concurrent(Fixture.read, .{ gate, &fixture });
+        defer _ = two.cancel(io) catch {};
+        for (0..1000) |_| {
+            if (gate.tickets.load(.monotonic) == 2) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        gate.batch.unlock(io);
+        locked = false;
+        try std.testing.expectEqual(1, try one.await(io));
+        try std.testing.expectEqual(1, try two.await(io));
+    }
+    fixture.fail = true;
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&fixture));
+    fixture.fail = false;
+    try std.testing.expectEqual(3, try gate.barrier(&fixture));
+}
+
 test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -958,7 +1114,50 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const observation = for (probes.targets) |probe| {
         if (probe.observed.store_id == roots[2].store_id) break probe.observed;
     } else return error.MissingProbeTarget;
+    // An unbounded exclusive relation follows the same physical pool
+    // through automatic repair, operator lookup and direct reservation.
+    // Keep the old voters alive while a fresh in-pool root takes over.
+    mounted.tenant_profile = .{
+        .grants_table_id = table_id + 1,
+        .tables = &.{.{ .table_id = table_id, .exclusive_tenant = "a", .policy_generation = 1, .catalog_epoch = 1 }},
+        .placement = .{
+            .staging_table_ids = &.{table_id + 2},
+            .tenant_index_ranges = true,
+            .overrides = &.{.{
+                .tenant_id = "a",
+                .node_ids = &.{ roots[0].node_id, roots[1].node_id, roots[4].node_id },
+                .consensus_groups = .dedicated,
+            }},
+        },
+    };
+    try mounted.tenant_profile.?.validate();
+    var query: metadata.quepaxa_successor.RepairQuery = .{};
+    try query.attach(tmp, mounted.tenant_profile.?);
+    try std.testing.expectEqual(1, query.dedicated.len);
+    try std.testing.expectEqual(table_id, query.dedicated[0].table_id);
+    try std.testing.expectEqual(2, query.keyed_tables.len);
+    for ([_]u64{ table_id + 1, table_id + 2 }) |id|
+        try std.testing.expect(std.mem.indexOfScalar(u64, query.keyed_tables, id) != null);
+    const exclusive = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, query), .{});
+    const goal = exclusive.plan orelse return error.MissingSuccessorPlan;
+    try std.testing.expectEqual(roots[4].node_id, goal.successor[2].node_id);
+    const manual = try metadata.QuePaxaSuccessorPlan.decode(tmp, try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup));
+    defer manual.deinit();
+    try std.testing.expectEqual(try goal.digest(), try manual.value.digest());
+    try std.testing.expectError(error.InvalidSuccessorPlan, mounted.reserveSuccessor(plan));
+    try std.testing.expect((try mounted.readSuccessorPlan(a, shard, 1)) == null);
+    mounted.tenant_profile = null;
     const suspected = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{ .failures = &.{observation} }), .{});
+    const migrate = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{
+        .pools = &.{.{ .tenant_id = "a", .node_ids = &.{roots[2].node_id} }},
+        .keyed_tables = &.{plan.table_id},
+    }), .{});
+    try std.testing.expectEqual(try plan.digest(), try (migrate.plan orelse return error.MissingSuccessorPlan).digest());
+    const dedicated = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{
+        .pools = &.{.{ .tenant_id = "a", .partition_only = true, .node_ids = &.{ roots[0].node_id, roots[1].node_id, roots[3].node_id } }},
+        .dedicated = &.{.{ .table_id = plan.table_id, .pool_index = 0 }},
+    }), .{});
+    try std.testing.expectEqual(try plan.digest(), try (dedicated.plan orelse return error.MissingSuccessorPlan).digest());
     try std.testing.expectEqual(try plan.digest(), try (suspected.plan orelse return error.MissingSuccessorPlan).digest());
     var replaced_reporter = observation;
     replaced_reporter.status_generation -= 1;
@@ -990,6 +1189,12 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(committed.index, (try mounted.readCut()).index);
     try source.cancelNodeShutdown(roots[2].node_id);
     try std.testing.expectEqualStrings(candidate, try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup));
+
+    // The serving roster still matches while the current epoch is
+    // reserved. Check the donor at this cut before resolving the missing
+    // peer. A historical reservation must stop blocking after activation.
+    mounted.allow_online_merge_admissions = true;
+    try std.testing.expectError(error.TableTransitionActive, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
 
     const readiness = metadata.quepaxa_successor;
     const ready = try readiness.ReadyCut.init(plan, .{ .index = 55, .hash = @splat(7) });
@@ -1040,6 +1245,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(ready, try readiness.ReadyCut.decode(tmp, active));
     const completed_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
     try std.testing.expect(completed_page.plan == null);
+    try std.testing.expectError(error.UnsupportedOperation, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const active_committed = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.activateSuccessor(ready));
     try std.testing.expectEqual(active_committed.index, (try mounted.readCut()).index);
@@ -1104,6 +1310,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const repair_cut = try mounted.readWorkCut(work);
     const fresh_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     try mounted.reserveRepairAt(repair_cut, fresh_page.plan orelse return error.MissingSuccessorPlan);
+    try std.testing.expectError(error.TableTransitionActive, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const reserved_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     try std.testing.expect(reserved_page.plan == null);
 
@@ -1126,6 +1333,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .receipts = &.{ next_first, next_second },
     }));
     try std.testing.expectEqual(next_cut, try mounted.activateSuccessor(next_cut));
+    try std.testing.expectError(error.UnsupportedOperation, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const latest = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.activateSuccessor(ready));
     try std.testing.expectEqual(latest.index, (try mounted.readCut()).index);

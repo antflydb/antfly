@@ -111,8 +111,9 @@ previously peaked at 17.02 GiB for machine code and the inline API at 17.63 GiB.
 The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
 engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
 machine code. The serial production archive job admits 19 GiB. This job
-qualifies the unstripped Debug archives. The release packager builds the
-server and embedded downloads with `-Doptimize=fast -Dstrip=true`.
+qualifies the unstripped Debug archives. Release downloads use fast
+optimization. The workflow strips the server after saving its symbols
+and builds the embedded library with `-Dstrip=true`.
 
 On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
 10.76 GiB and passed the same C consumer check. In the stripped functional
@@ -429,6 +430,39 @@ On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
 inference when the inference modules also use fast optimization and
 ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
 36 GiB fallback for that product build.
+
+The release workflow links the server with symbols, preserves that exact
+binary for symbolication, and strips the distributed copy. The successful
+[ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
+recorded the following compiler peaks for the unstripped fast build.
+
+| Compiler | Peak (GB) | Reservation (GiB) |
+| --- | ---: | ---: |
+| API | 34.63 | 36 |
+| Storage engine | 32.26 | 34 |
+| Inference core | 23.40 | 36 |
+| Distributed | 18.11 | 19 |
+| Serverless | 11.04 | 12 |
+| CLI | 4.65 | 5 |
+
+Inference retains the larger native fast reservation measured on the Spark.
+With a 36 GiB budget the distributed, serverless and CLI steps can still
+run together. The API, storage engine and inference core compile separately.
+The stripped CLI retains its 4 GiB reservation.
+
+The [Linux x86_64 symbol build](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974183)
+peaked at 19.51 GB for the API, 18.46 GB for storage and 12.96 GB for
+inference. Their 20, 19 and 14 GiB reservations keep each compiler at
+least 10% above its observed peak. Each can run alongside the 11 GiB
+distributed compiler even within a 32 GiB scheduling budget.
+
+The [Darwin cross-build with symbols](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974679)
+peaked at 34.06 GB for the API, 32.17 GB for storage and 4.36 GB for
+the CLI. Linux x86_64 hosts targeting macOS ARM64 reserve 35, 33 and
+5 GiB respectively for these steps. Use a 36 GiB Zig budget in a
+48 GiB release pod. This keeps the two largest compilations separate
+and leaves 12 GiB for peaks and other processes. The SDK-specific
+stripped profile continues to use its own measurements.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification

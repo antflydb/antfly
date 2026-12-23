@@ -138,6 +138,17 @@ pub const MetadataControlLoop = struct {
 
         try self.applyObservedTransitionOutcomes(&current);
 
+        const Source = switch (@typeInfo(@TypeOf(service))) {
+            .pointer => |pointer| pointer.child,
+            else => @TypeOf(service),
+        };
+        if (comptime @hasDecl(Source, "projectedStore") and @hasField(Source, "metadata_group_id")) {
+            if (service.projectedStore()) |store| {
+                if (comptime @hasDecl(@TypeOf(store.*), "requirePolicyTopologyMutationAllowed"))
+                    current.current.topology_guard = .init(store, service.metadata_group_id);
+            }
+        }
+
         var plan = try self.reconciler.computePlan(
             self.state.tableManager(),
             self.state.placementCandidates(),
