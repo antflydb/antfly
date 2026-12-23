@@ -8836,7 +8836,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     metadata_ring = write_keyring("metadata.json")
     next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
     wrong_ring = write_keyring("wrong.json")
-    data_ring = write_keyring("data-projection.json")
+    data_ring = write_keyring("data-projection.json", "projection")
+    wrong_data = write_keyring("wrong-projection.json", "projection")
     primary_ring = write_keyring("table-primary.json", "table-original")
     wrong_primary = write_keyring("wrong-primary.json", "table-original")
     next_primary_ring = write_keyring("table-primary-next.json", "table-next")
@@ -9089,7 +9090,12 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 ):
                     receipts[path / "directory.key"] = (
                         profile,
-                        verify_key(path, member, keyring),
+                        verify_key(
+                            path,
+                            member,
+                            keyring,
+                            "projection" if profile == "data" else "journal",
+                        ),
                     )
                 stores = (
                     *_table_directory_stores(root, group, identity),
@@ -9141,7 +9147,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert copy_row["sha256"] == receipt["sha256"]
 
             data_command = debuggable_command(cluster._data_command(0))
-            env = {**cluster.process_env, data_keyring: str(wrong_ring)}
+            env = {**cluster.process_env, data_keyring: str(wrong_data)}
             assert_recovery_rejected(env, data_command)
             for variable in (data_keyring, snapshot_keyring, snapshot_scope):
                 del env[variable]
@@ -9798,6 +9804,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores,
                     next_primary_ring,
                     restored_group,
+                    table=table,
+                    topology=restored_topology,
+                    documents=documents,
+                    expected=expected,
                     rows_sha256=rows_digest([expected]),
                     row_count=expected["row_count"],
                     recover_archive=partial(
@@ -10530,6 +10540,10 @@ def _check_voter_retirement(
     ring,
     group,
     *,
+    table,
+    topology,
+    documents,
+    expected,
     recover_archive,
     rows_sha256,
     row_count,
@@ -10615,7 +10629,7 @@ def _check_voter_retirement(
         },
     }
 
-    def check(expected_exit):
+    def check(expected_exit, *extra):
         plan.write_text(json.dumps(settings))
         result = subprocess.run(
             [
@@ -10623,6 +10637,7 @@ def _check_voter_retirement(
                 "-B",
                 REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
                 "--dependency-manifest",
+                *extra,
                 plan,
             ],
             check=False,
@@ -10712,6 +10727,183 @@ def _check_voter_retirement(
     publish(summary["copies"])
     verified = check(1)["backup_recovery"]
     assert verified["status"] == "verified" and verified["copy_count"] == 1
+
+    checkpoint = _roll_recovered_voters(
+        cluster,
+        table,
+        topology,
+        documents,
+        expected,
+        settings,
+        recovered,
+        recovery,
+        plan,
+        stores,
+        ring,
+    )
+    final = check(1, "--resume-from", checkpoint)
+    assert final["voter_recovery"]["rolling"]["group_count"] == 1
+
+
+def _roll_recovered_voters(
+    cluster,
+    table,
+    topology,
+    documents,
+    expected,
+    settings,
+    recovered,
+    recovery,
+    plan,
+    stores,
+    ring,
+):
+    """Drive each real restart from a freshly replayed operator checkpoint."""
+    utc = "%Y-%m-%dT%H:%M:%SZ"
+    nodes = cluster.data_node_ids
+    order = list(map(str, nodes))
+    (group,) = topology[1]
+    name = cluster.catalog_incarnation
+    groups = {str(group): {"voters": order, "quorum": 2}}
+    membership = hashlib.sha256(
+        json.dumps([name, groups], sort_keys=True).encode()
+    ).hexdigest()
+
+    def processes():
+        cluster.assert_processes_alive()
+        return {
+            str(node): str(proc.pid)
+            for node, proc in zip(nodes, cluster.data_procs, strict=True)
+        }
+
+    def scan():
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1) == topology,
+            timeout_s=60,
+        )
+        assert _restore_rosters(cluster, topology[1], 3)[group] == set(nodes)
+        return list(
+            map(str, _scan_restored_rows(cluster, topology, documents, expected))
+        )
+
+    def available():
+        ids = []
+        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+            path = Path(cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"])
+            ids.extend(entry["id"] for entry in json.loads(path.read_bytes())["keys"])
+        return sorted(ids)
+
+    voter_plan = settings["voter_recovery"]
+    voter_plan["rolling"] = {
+        name: dict(
+            order=order,
+            groups=groups,
+            membership_sha256=membership,
+            initial_processes=processes(),
+            keyrings={
+                v: ["journal", "metadata-next", "projection", "table-next", "transfer"]
+                for v in order
+            },
+        )
+    }
+    report = {"version": 2, "voters": [], "final": {}}
+    checkpoint = None
+
+    def advance():
+        nonlocal checkpoint
+        recovery.write_text(json.dumps(report))
+        voter_plan["sha256"] = file_sha256(recovery).hex()
+        plan.write_text(json.dumps(settings))
+        output = plan.with_name(
+            f"step-{len(report['voters'])}-{len(report['final'])}.json"
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+                "--rotation-progress",
+                "--checkpoint-out",
+                output,
+                *(["--resume-from", checkpoint] if checkpoint else []),
+                plan,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode == 3, (result.stdout, result.stderr)
+        progress = json.loads(output.read_bytes())
+        assert progress == json.loads(result.stdout)
+        assert progress["retained_dependency"] is True
+        checkpoint = output
+        return progress["clusters"][name]
+
+    def later(previous):
+        while (stamp := datetime.now(UTC).strftime(utc)) <= previous:
+            time.sleep(0.05)
+        return stamp
+
+    previous = ""
+    for index, (node, receipt) in enumerate(zip(nodes, recovered, strict=True)):
+        step = advance()
+        assert step["next_check"] == "before_restart" and step["voter"] == str(node)
+        before = scan()
+        proc = cluster.data_procs[index]
+        assert step["expected_before_process"] == str(proc.pid)
+        started = later(previous)
+        proc.kill()
+        proc.wait(timeout=10)
+        others = set(nodes) - {node}
+        during = _scan_restored_rows(
+            cluster, topology, documents, expected, voters=others
+        )
+        # Prove quorum service as well as local availability on both peers.
+        _assert_group_local_rows(
+            cluster,
+            topology,
+            {"retained": documents["retained"]},
+            voters=set(range(len(nodes))) - {index},
+            consistency="read_index",
+        )
+        for ref, (path, owner) in stores[node].items():
+            verified = _verify_directory_key(
+                cluster.cli_binary, path, owner, ring, "table-next"
+            )
+            assert verified["sha256"] == receipt["stores"][ref]["envelope_sha256"]
+        keys = available()
+        assert keys == step["expected_available_keys"]
+        cluster.assert_processes_alive(offline_data=(index,))
+        cluster.restart_crashed_node(metadata=False, index=index)
+        after = scan()
+        previous = later(started)
+        report["voters"].append(
+            dict(
+                receipt,
+                recovered_at=previous,
+                restart=dict(
+                    started_at=started,
+                    membership_sha256=membership,
+                    before_process=str(proc.pid),
+                    after_process=str(cluster.data_procs[index].pid),
+                    ready_before=before,
+                    ready_during=list(map(str, during)),
+                    ready_after=after,
+                    available_keys=keys,
+                ),
+            )
+        )
+    assert advance()["next_check"] == "final_local_reads"
+    reads = scan()
+    report["final"][name] = dict(
+        membership_sha256=membership,
+        rollout=str(group),
+        verified_at=later(previous),
+        ready=reads,
+        local_reads=reads,
+        processes=processes(),
+    )
+    assert advance()["next_check"] == "verify_retirement"
+    return checkpoint
 
 
 def _issue_native_receipt(

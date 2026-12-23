@@ -90,10 +90,27 @@ On resume it derives
 the earlier restart decision from the pinned roster and the corresponding
 prefix of verified receipts. The saved checkpoint must match that decision,
 including its next voter, scope, required keys and readiness set.
+Pin `initial_processes` and `keyrings` in each cluster for exact restart
+evidence. The verifier checks that each successor is new to the cluster,
+that the final reads use those successors and that every observed key
+set equals the approved set. The operator supplies process identities
+and collects readiness and read evidence.
 The checkpoint's `voter_key_index` maps successor keys to audited live
 stores and restart positions, including voters still awaiting recovery. Progress output
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
+
+Stripped Debug CLI `22d00c94fdd7` passed the document and relational
+QuePaxa rotation drills on disposable encrypted APFS volumes. Each
+single-shard drill restarted three data voters one at a time under a
+pinned five-key inventory. The two surviving voters each served a
+read-index request and a full local scan during each outage. All three
+served complete scans after each restart and again at the final check.
+The verifier resumed from disk between steps and checked process IDs
+within the local host. The final manifest covered nine live envelopes.
+The retained primary and archive still required the original table key.
+These drills exercised the local operator contract. They did not
+exercise a hosted key service or a production Kubernetes rollout.
 
 For local Lite snapshots and portable archives, the
 [local restore drill](../docs/reference/s3-storage.md#verifying-retained-backup-recovery)

@@ -157,6 +157,8 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
                 name: group["quorum"] for name, group in pin["groups"].items()
             },
         )
+        if "initial_processes" in pin:
+            step["expected_before_process"] = pin["initial_processes"][voter]
         if "keyrings" in pin:
             step["expected_available_keys"] = sorted(pin["keyrings"][voter])
     elif final_sha256 is None:
@@ -290,13 +292,23 @@ def check_rolling_recovery(
         pin = pins[cluster]
         if (
             not isinstance(pin, dict)
-            or pin.keys() - {"keyrings"} != {"membership_sha256", "order", "groups"}
+            or pin.keys() - {"keyrings", "initial_processes"}
+            != {"membership_sha256", "order", "groups"}
             or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
             or string_set(pin["order"]) != voters
             or not isinstance(pin["groups"], dict)
             or not pin["groups"]
         ):
             raise ValueError("invalid rolling cluster plan")
+        # Bind the process seen before each restart to the trusted roster.
+        # A successor must be fresh even relative to pending voters.
+        initial = pin.get("initial_processes")
+        processes = {}
+        seen = set()
+        if "initial_processes" in pin:
+            if not isinstance(initial, dict) or initial.keys() != voters:
+                raise ValueError("incomplete initial process inventory")
+            seen = string_set(list(initial.values()))
         # A pinned ring describes the entire approved set, including KMS
         # versions and any shared keys. Check pending voters before advising
         # the first restart, not only when their receipts eventually arrive.
@@ -342,7 +354,8 @@ def check_rolling_recovery(
             if (
                 not isinstance(restart, dict)
                 or restart.keys()
-                != {
+                != ({"before_process", "after_process"} if initial else set())
+                | {
                     "membership_sha256",
                     "started_at",
                     "ready_before",
@@ -353,6 +366,17 @@ def check_rolling_recovery(
                 or restart["membership_sha256"] != pin["membership_sha256"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
+            if initial:
+                successor = restart["after_process"]
+                if (
+                    restart["before_process"] != initial[voter]
+                    or not isinstance(successor, str)
+                    or not successor.strip()
+                    or successor in seen
+                ):
+                    raise ValueError("unexpected predecessor or reused voter process")
+                seen.add(successor)
+                processes[voter] = successor
             started = timestamp(restart["started_at"])
             recovered = timestamp(row["recovered_at"])
             completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
@@ -403,13 +427,15 @@ def check_rolling_recovery(
         if (
             not isinstance(result, dict)
             or result.keys()
-            != {
+            != ({"processes"} if initial else set())
+            | {
                 "membership_sha256",
                 "rollout",
                 "verified_at",
                 "ready",
                 "local_reads",
             }
+            or (initial and result["processes"] != processes)
             or result["membership_sha256"] != pin["membership_sha256"]
             or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
             or not previous < timestamp(result["verified_at"]) <= now

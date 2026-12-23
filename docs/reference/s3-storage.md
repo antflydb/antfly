@@ -799,6 +799,23 @@ The next step lists the exact `expected_available_keys`. Each restart
 receipt must report that set, including any approved shared keys.
 Omitting `keyrings` allows extra keys that pass the retirement checks.
 
+To verify process continuity, pin `initial_processes` beside `groups`.
+Map every voter ID to its unique running instance before the first
+restart. For example, use a Kubernetes pod UID together with the
+container ID. Use a fresh identity even when a container restarts in
+the same pod. A host-local PID alone can repeat across machines.
+
+With this pin, each restart receipt must include `before_process` and
+`after_process` inside `restart`. Compare the running identity with the
+checkpoint's `expected_before_process` before stopping that voter.
+The successor must differ from every initial process and every earlier
+successor in the cluster. During the final reads, collect a fresh
+`processes` map in the cluster's `final` entry. It must match the
+successors exactly. If any voter restarted again, collect new evidence.
+The dependency manifest records the process pair for each live store.
+Without this pin the verifier checks the operator's cold reopen and
+readiness observations but cannot establish process continuity.
+
 Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
 key absent. Start after the corresponding audit completes. Record only

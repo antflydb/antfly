@@ -343,6 +343,9 @@ class RecoveryReceiptIndex:
         if final is not None:
             proof["membership_sha256"] = final["membership_sha256"]
             proof["verified_at"] = final["verified_at"]
+            if "processes" in final:
+                proof["before_process"] = receipt["restart"]["before_process"]
+                proof["after_process"] = final["processes"][receipt["voter"]]
         row["voter_recovery"] = proof
 
     def artifact(self, receipt, report_sha256):

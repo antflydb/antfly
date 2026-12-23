@@ -11107,3 +11107,108 @@ def test_scope_recomputes_archive_kms_family_without_fleet_index(retirement, pro
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
     row[field] = row[field].replace("my-project", "12345")
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+def bind_rolling_processes(plan, document):
+    pin = plan["voter_recovery"]["rolling"]["cluster-1"]
+    initial = pin["initial_processes"] = {v: f"old-{v}" for v in pin["order"]}
+    final = document["final"]["cluster-1"]["processes"] = {}
+    for row in document["voters"]:
+        voter = row["voter"]
+        final[voter] = f"new-{voter}"
+        row["restart"].update(before_process=initial[voter], after_process=final[voter])
+    return pin
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "absent_pin",
+        "empty_pin",
+        "missing_pending",
+        "duplicate_initial",
+        "missing_before",
+        "wrong_before",
+        "unchanged",
+        "other_initial",
+        "duplicate_after",
+        "missing_after",
+        "empty_after",
+        "missing_final",
+        "changed_final",
+        "extra_final",
+    ],
+)
+def test_rolling_process_continuity(rolling_plan, fault):
+    plan, _, document, reconcile = rolling_plan
+    pin = bind_rolling_processes(plan, document)
+    restart = document["voters"][0]["restart"]
+    final = document["final"]["cluster-1"]
+    if fault == "absent_pin":
+        del pin["initial_processes"]
+    elif fault == "empty_pin":
+        pin["initial_processes"] = None
+    elif fault == "missing_pending":
+        del pin["initial_processes"]["3"]
+    elif fault == "duplicate_initial":
+        pin["initial_processes"]["3"] = "old-1"
+    elif fault == "missing_before":
+        del restart["before_process"]
+    elif fault == "wrong_before":
+        restart["before_process"] = "old-2"
+    elif fault == "unchanged":
+        restart["after_process"] = "old-1"
+    elif fault == "other_initial":
+        restart["after_process"] = "old-3"
+    elif fault == "duplicate_after":
+        restart["after_process"] = "new-2"
+    elif fault == "missing_after":
+        del restart["after_process"]
+    elif fault == "empty_after":
+        restart["after_process"] = " "
+    elif fault == "missing_final":
+        del final["processes"]
+    elif fault == "changed_final":
+        final["processes"]["2"] = "newer-2"
+    elif fault == "extra_final":
+        final["processes"]["4"] = "new-4"
+    verdict = reconcile(dependency_manifest=True)
+    assert verdict["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in verdict
+    if fault in ("missing_pending", "duplicate_initial", "empty_pin"):
+        document.update(voters=[], final={})
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.UNVERIFIED
+    assert "clusters" not in progress
+
+
+def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
+    plan, _, document, reconcile = rolling_plan
+    bind_rolling_processes(plan, document)
+    complete = deepcopy(document)
+    document.update(voters=document["voters"][:1], final={})
+    cut = reconcile(rotation_progress=True)
+    step = cut["clusters"]["cluster-1"]
+    assert step["expected_before_process"] == "old-2"
+    checkpoint = tmp_path / "prior.json"
+    checkpoint.write_text(json.dumps(cut))
+    document.update(complete)
+    assert (
+        reconcile(rotation_progress=True, resume_from=checkpoint)["status"]
+        == evidence.PROGRESS
+    )
+    output = reconcile(dependency_manifest=True)
+    assert output["status"] == evidence.CLEAR
+    proofs = [
+        row["voter_recovery"]
+        for scope in output["dependency_manifest"]["scopes"]
+        for row in scope["resources"]
+        if "voter_recovery" in row
+    ]
+    assert {(p["before_process"], p["after_process"]) for p in proofs} == {
+        (f"old-{v}", f"new-{v}") for v in (1, 2, 3)
+    }
+    step["expected_before_process"] = "another"
+    checkpoint.write_text(json.dumps(cut))
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(rotation_progress=True, resume_from=checkpoint)
