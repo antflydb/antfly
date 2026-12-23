@@ -425,7 +425,7 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         step(verify)
 
 
-@pytest.mark.parametrize("fault", ["plan", "ring", "store", "after_page"])
+@pytest.mark.parametrize("fault", ["plan", "ring", "store", "open_table", "after_page"])
 def test_managed_cli_rechecks_authority_at_durable_boundaries(
     tmp_path, monkeypatch, fault
 ):
@@ -476,6 +476,13 @@ def test_managed_cli_rechecks_authority_at_durable_boundaries(
             file_id=rotation()["expected_file_id"],
         )
 
+    if fault == "open_table":
+
+        def open_table(name):
+            ring.write_text("changed")
+            return db.protected_table.return_value
+
+        db.protected_table.side_effect = open_table
     page.side_effect = copy
     sync = os.fsync
 
@@ -501,6 +508,56 @@ def test_managed_cli_rechecks_authority_at_durable_boundaries(
     if fault in ("plan", "ring"):
         assert step()["phase"] == "copying"
         page.assert_called_once()
+
+
+@pytest.mark.parametrize("boundary", ["stage", "publish"])
+def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        schema={"storage_mode": "protected_document"},
+        source=str(tmp_path / "source"),
+        source_sha256="ab" * 32,
+    )
+    receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=3)
+    db.migrate_plaintext_table.return_value = receipt
+    db.list_tables.return_value = []
+    db.pending_plaintext_migrations.return_value = [dict(receipt, table="docs")]
+    table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file")]
+    )
+
+    def step():
+        return advance(db, plan, cursor, operator_secret=secret)
+
+    preflight = db.protected_table
+    if boundary == "publish":
+        assert step()["phase"] == "staged"
+        db.migrate_plaintext_table.reset_mock()
+        preflight = db.pending_plaintext_migrations
+
+    def replace_cursor(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(cursor.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(cursor)
+        return preflight.return_value
+
+    preflight.side_effect = replace_cursor
+    with pytest.raises(ValueError, match="checkpoint changed during operation"):
+        step()
+    db.migrate_plaintext_table.assert_not_called()
+    preflight.side_effect = None
+    assert step()["phase"] == ("staged" if boundary == "stage" else "complete")
+    db.migrate_plaintext_table.assert_called_once()
+    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] == (
+        boundary == "stage"
+    )
 
 
 def test_scope_binds_checkpoint_to_store(tmp_path):

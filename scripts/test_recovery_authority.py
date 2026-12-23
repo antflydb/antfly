@@ -270,3 +270,75 @@ def test_recheck_authority_between_archive_authentication_and_restore(
         drills.authenticate_download(
             args, None, archive, key, [drills.recovery_generation(key)]
         )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["stable", "empty", "hardlink", "symlink", "restore", "status", "lookup"],
+)
+def test_lite_restore_binds_cold_reads_to_private_destination(tmp_path, fault):
+    from subprocess import CompletedProcess
+
+    archive = tmp_path / "retained.afe"
+    destination = tmp_path / "recovered.aflite"
+    ring = tmp_path / "ring"
+    ring.write_bytes(b"keyring")
+    archive.write_bytes(b"archive")
+    observed = [drills.recovery_generation(path) for path in (archive, ring)]
+    commands = []
+    source = {"message": "fixture"}
+
+    def replace(path):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+
+    def antfly(*command):
+        if "restore" in command:
+            commands.append("restore")
+            if fault == "hardlink":
+                destination.hardlink_to(archive)
+            elif fault == "symlink":
+                destination.symlink_to(archive)
+            else:
+                destination.write_bytes(b"" if fault == "empty" else b"restored")
+            if fault == "restore":
+                replace(ring)
+            return CompletedProcess(command, 0)
+        if "status" in command:
+            commands.append("status")
+            if fault == "status":
+                replace(destination)
+            return CompletedProcess(
+                command, 1, b"", b"antfly lite: failed (error.LiteFileKeyRequired)"
+            )
+        assert "lookup" in command
+        commands.append("lookup")
+        if fault == "lookup":
+            replace(destination)
+        row = json.dumps(dict(found=True, _id="canary", _source=source)).encode()
+        return CompletedProcess(command, 0, row)
+
+    def restore():
+        drills.restore_lite_document(
+            antfly,
+            archive,
+            tmp_path / "archive-key",
+            destination,
+            ring,
+            "canary",
+            drills.document_digest(source),
+            "cd" * 32,
+            observed,
+        )
+
+    if fault == "stable":
+        restore()
+        assert observed[-1] == drills.recovery_generation(destination)
+        assert commands == ["restore", "status", "lookup"]
+    else:
+        with pytest.raises(drills.VerificationError, match="private|changed"):
+            restore()
+        expected = ["restore", "status", "lookup"]
+        last = fault if fault in expected else "restore"
+        assert commands == expected[: expected.index(last) + 1]

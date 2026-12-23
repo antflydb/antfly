@@ -270,7 +270,7 @@ def _active(table, expected, secret):
     return keys, files
 
 
-def _migrate(db, plan, state, secret):
+def _migrate(db, plan, state, secret, check):
     name = plan["table"]
     table = db.protected_table(name)
     stage = state["phase"] == "planned"
@@ -288,6 +288,9 @@ def _migrate(db, plan, state, secret):
                 and jobs[0]["rows"] == state["rows"],
                 "migration reservation changed",
             )
+        # Opening a table and enumerating reservations may both block.
+        # A changed checkpoint or authority must stop publication itself.
+        check()
         receipt = db.migrate_plaintext_table(
             name,
             plan["schema"],
@@ -632,11 +635,11 @@ def advance(
         # Recheck the caller's authority after the sync, before native work.
         check()
         if kind == "migrate":
-            result = _migrate(db, plan, state, operator_secret)
+            result = _migrate(db, plan, state, operator_secret, check)
         elif kind == "rotate":
-            result = _rotate(
-                db.protected_table(plan["table"]), plan, state, operator_secret, cancel
-            )
+            table = db.protected_table(plan["table"])
+            check()
+            result = _rotate(table, plan, state, operator_secret, cancel)
         else:
             result = _historical(
                 db.protected_table(plan["table"]),

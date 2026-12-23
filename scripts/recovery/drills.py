@@ -115,6 +115,7 @@ def restore_lite_document(
     document_key,
     document_sha256,
     archive_sha256,
+    observed,
 ):
     lite = ("lite", "--file-keyring", file_keyring)
     restored = antfly(
@@ -130,8 +131,14 @@ def restore_lite_document(
     )
     if restored.returncode:
         raise VerificationError("Antfly could not restore the retained archive to Lite")
+    # Pin the closed restore before the first cold open. Both the denial
+    # and the canary must refer to the file inspected for the final receipt.
+    info = destination.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+        raise VerificationError("expected a private restored Lite file")
+    observed.append((destination, file_generation(info)))
     check_lite_document(
-        antfly, destination, file_keyring, document_key, document_sha256
+        antfly, destination, file_keyring, document_key, document_sha256, observed
     )
 
 
@@ -148,14 +155,22 @@ def verify_denial_diagnostic(stdout, stderr, command, reason):
 
 
 def check_lite_document(
-    antfly, destination, file_keyring, document_key, document_sha256
+    antfly, destination, file_keyring, document_key, document_sha256, observed
 ):
+    def confirm():
+        if not current_generations(observed):
+            raise VerificationError(
+                "archive, destination or keyrings changed during Lite verification"
+            )
+
+    confirm()
     denied = antfly("lite", "status", destination)
     if denied.returncode != 1:
         raise VerificationError("unverified Lite rejection without its file keyring")
     verify_denial_diagnostic(
         denied.stdout, denied.stderr, "lite", "LiteFileKeyRequired"
     )
+    confirm()
     found = antfly(
         "lite",
         "--file-keyring",
@@ -169,6 +184,7 @@ def check_lite_document(
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
     verify_lite_document(found.stdout, document_key, document_sha256)
+    confirm()
 
 
 def verify_lite_document(raw, document_key, document_sha256):
@@ -206,8 +222,8 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
         args.document_key,
         args.document_sha256,
         args.archive_sha256,
+        observed,
     )
-    observed.append(recovery_generation(destination))
     return lite_restore_evidence(
         archive_report,
         inspect_destination(antfly, destination, file_keyring),

@@ -22,7 +22,8 @@ const placement = @import("managed_primary_placement.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = local.storage_db_root_signing_identity;
 const Sha384 = std.crypto.hash.sha2.Sha384;
-const detached = @import("hybrid_proof.zig").detached;
+const proofs = @import("hybrid_proof.zig");
+const detached = proofs.detached;
 
 const Purpose = union(enum) {
     prepare,
@@ -75,13 +76,11 @@ const ConfirmedVerifier = struct {
 // Mount digests and voter signatures must describe the same enrolled root.
 // Only the key ID survives another read from this transaction.
 fn confirmedVerifier(a: std.mem.Allocator, reader: anytype, group: u64, identity: enrollment.Identity) !ConfirmedVerifier {
-    var buf: [256]u8 = undefined;
-    const raw = reader.get(try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
+    const confirmed = proofs.lookupEnrollment(a, reader, group, identity, 4096) catch |err| switch (err) {
         error.NotFound => return error.StoreRootEnrollmentChanged,
         else => return err,
     };
-    const confirmed = try identity.confirmedIdentity(a, raw);
-    const verifier = @import("hybrid_proof.zig").lookupVerifier(reader, group, confirmed) catch |err| switch (err) {
+    const verifier = proofs.lookupVerifier(reader, group, confirmed) catch |err| switch (err) {
         error.NotFound => return error.StoreRootEnrollmentChanged,
         error.StoreRootEnrollmentChanged => return error.InvalidNativePrimaryReadiness,
         else => return err,

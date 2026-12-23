@@ -367,8 +367,9 @@ def test_no_evidence_if_recovery_changes_after_download(
         },
     )
 
-    def restore(_cli, _archive, _keys, destination, *_):
+    def restore(_cli, _archive, _keys, destination, *args):
         destination.write_bytes(b"closed-Lite")
+        args[-1].append(drills.recovery_generation(destination))
 
     def inspect(_cli, destination, _keys):
         if fault == "bucket":

@@ -26,7 +26,8 @@ const signing = local.storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
 const pq_context = detached.Family.restore.context();
-const detached = @import("hybrid_proof.zig").detached;
+const proofs = @import("hybrid_proof.zig");
+const detached = proofs.detached;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 
 const PqProof = struct {
@@ -165,13 +166,15 @@ pub const Acceptance = struct {
         if (self.native_restore_mldsa87 == null) return;
         if (self.metadata_group_id != group) return error.InvalidRestoreStaging;
         const claim = self.proof.identity;
-        var buf: [256]u8 = undefined;
-        const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
-        const confirmed = claim.confirmedIdentity(a, raw) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRestoreStaging;
+        const confirmed = proofs.lookupEnrollment(a, reader, group, claim, 4096) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return error.InvalidRestoreStaging,
+            else => return err,
+        };
         const key_id = confirmed.pq_key_id orelse return error.InvalidRestoreStaging;
+        var buf: [256]u8 = undefined;
         const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
         if (!std.mem.eql(u8, required, &key_id)) return error.InvalidRestoreStaging;
-        const public = @import("hybrid_proof.zig").lookupVerifier(reader, group, confirmed) catch |err| switch (err) {
+        const public = proofs.lookupVerifier(reader, group, confirmed) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.InvalidRestoreStaging,
             else => return err,
         };
@@ -383,6 +386,21 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     } };
     const retained = &recovered.native_empty_acceptance.?;
     try retained.verifyRetainedPq(a, rows, group);
+    // Snapshot readers can invalidate the previous value on every get.
+    // Enrollment and activation must be consumed before reading the key.
+    const BorrowedReader = struct {
+        source: Reader,
+        scratch: [4096]u8 = undefined,
+
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+            const value = try self.source.get(key);
+            @memset(&self.scratch, 0);
+            @memcpy(self.scratch[0..value.len], value);
+            return self.scratch[0..value.len];
+        }
+    };
+    var borrowed: BorrowedReader = .{ .source = rows };
+    try retained.verifyRetainedPq(a, &borrowed, group);
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, rows, group + 1));
     try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = rows.rows[3..] }, group));
     // Later enrollment must not retroactively require a countersignature.
@@ -398,8 +416,15 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = replacement[0..2] }, group));
     replacement[2].value = pq_public[0 .. pq_public.len - 1];
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
-    replacement[0].value = successor_bytes;
     replacement[2] = rows.rows[2];
+    const classical_bytes = try std.json.Stringify.valueAlloc(a, enrolled.legacy(), .{});
+    defer a.free(classical_bytes);
+    // A detached key and the activation marker cannot promote an old
+    // enrollment to a hybrid enrollment during checkpoint recovery.
+    replacement[0].value = classical_bytes;
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
+    try receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group);
+    replacement[0].value = successor_bytes;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     replacement[0] = rows.rows[0];
     replacement[2].value = &successor_public;

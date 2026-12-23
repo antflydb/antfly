@@ -276,7 +276,7 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         return CompletedProcess(args, code, stdout, diagnostic)
 
     with pytest.raises(local.VerificationError) as error:
-        local.check_lite_document(run, "target", "ring", "record", "digest")
+        local.check_lite_document(run, "target", "ring", "record", "digest", ())
     assert "unexpected output" not in str(error.value)
     assert "FileNotFound" not in str(error.value)
 
