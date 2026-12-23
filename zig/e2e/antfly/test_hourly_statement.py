@@ -2019,16 +2019,23 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             assert outcome == ("materialized_temporal",), outcome
             assert same_versions(resumed, final_cut), (resumed, final_cut)
             resource_samples.append(hourly_resources(api._server, "resumed"))
-        check_hourly_resources(resource_samples)
 
+    # Report all independent qualification failures from this expensive run.
+    failures = []
+    if measure:
+        try:
+            check_hourly_resources(resource_samples)
+        except AssertionError as err:
+            failures.append(err)
     if qualified and (stress or (mode == "distributed" and rounds >= 600)):
-        # Include seed, final exact scan and retirement. A successful HTTP
-        # response cannot erase a missed internal read deadline.
-        check_statement_admission(api._server.data_log_path, boundaries)
-
-    # Preserve every failed request, but collect retirement and high-water
-    # evidence even when the workload missed its availability gate.
-    assert sum(results.values()) > 4 and all(map(successful, results)), results
+        try:
+            check_statement_admission(api._server.data_log_path, boundaries)
+        except AssertionError as err:
+            failures.append(err)
+    if sum(results.values()) <= 4 or not all(map(successful, results)):
+        failures.append(AssertionError(results))
+    if failures:
+        raise ExceptionGroup("Hourly statement qualification failed", failures)
 
     crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
     if qualified and tagged and crash:

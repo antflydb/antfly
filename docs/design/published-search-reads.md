@@ -399,6 +399,39 @@ never replay an unconfirmed mutation to collect more samples.
 - [ ] Require a full repeat without 503s or internal timeouts. Keep timing
   comparisons separate from correctness tests on shared hosts.
 
+- [ ] Run 1412 at `93d649be53` failed the 3 GiB RSS limit. All 2,591
+  reads passed, all 1,200 replacements completed and all 1,224 decisions
+  retired. Materialized, exact and write p99 were 1,684, 5,448 and
+  1,109 ms. Lower host load precludes attributing the timing change.
+  Combined RSS peaked at 4,267,744 KiB, then measured 3,286,864 KiB
+  at 60 seconds idle. Disk peaked at 631,360 KiB with seven WAL drops.
+  The memory assertion prevented checking internal timeouts in this run.
+  Require both checks regardless of either outcome and measure resident
+  memory by region before diagnosing a retained-reader leak.
+
+- [ ] Diagnostic 1413 repeated 1,200 replacements with memory summaries
+  and independent assertion reporting. All 2,558 reads passed, all 1,224
+  decisions retired and no apply or read-index timeout was recorded.
+  Combined RSS still failed at 3,753,344 KiB. Metadata untagged VM grew
+  from 36.5 MiB to 358 MiB and remained at 362.9 MiB after 60 s idle.
+  Live metadata malloc allocations stayed near 240 MiB.
+- [x] Diagnostic 1414 captured VM stacks on the smaller fixture. Relinking
+  with a symbol map in 1415 produced a byte-identical stripped binary.
+  Stacks traced small LSM run filters, index keys and memtable allocations
+  to the WAL store's page allocator in the Raft append and truncate paths.
+  Run 1416 switched the long-lived store to the process allocator and
+  passed WAL, modeled recovery and QuePaxa WAL tests. Keep the unchanged
+  3 GiB RSS gate and compare both processes through idle and resume.
+
+- [x] Run 1417 passed the instrumented full workload. The same workload
+  and VM sampling points as 1413 returned 3,149 correct reads, 1,200
+  replacements, no public failures or internal timeouts and 1,224 retired
+  decisions. One acknowledgement was deferred. Peak combined RSS was
+  2,354,528 KiB, disk 697,480 KiB, with eight metadata WAL drops.
+  At batch 1,200 metadata untagged mappings fell from 22,103 to 48 and
+  data mappings from 28,867 to 1,003. Different swap pressure affects
+  RSS. Use a separate run without VM sampling for performance checks.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

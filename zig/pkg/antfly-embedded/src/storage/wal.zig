@@ -409,12 +409,20 @@ pub const WAL = struct {
         };
     }
 
+    // Memtable nodes, filters and run indexes survive many WAL operations.
+    // Use a process-lifetime allocator that packs small objects, including
+    // when the WAL is owned by a worker other than the opening thread.
+    fn storeAllocator() Allocator {
+        return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
+    }
+
+    /// Open or create a WAL at the given path.
     /// Open or create a WAL at the given path.
     pub fn open(path: [*:0]const u8, opts: WalOptions) !WAL {
-        var store_owner = try openStoreOwner(std.heap.page_allocator, path, opts);
-        errdefer store_owner.close(std.heap.page_allocator);
+        var store_owner = try openStoreOwner(storeAllocator(), path, opts);
+        errdefer store_owner.close(storeAllocator());
 
-        var store = try store_owner.runtimeNamespaceStore(std.heap.page_allocator);
+        var store = try store_owner.runtimeNamespaceStore(storeAllocator());
         errdefer store.deinit();
 
         // Scan for the highest existing LSN
@@ -457,7 +465,7 @@ pub const WAL = struct {
 
     pub fn close(self: *WAL) void {
         self.store.deinit();
-        self.store_owner.close(std.heap.page_allocator);
+        self.store_owner.close(storeAllocator());
         self.* = undefined;
     }
 
@@ -467,7 +475,7 @@ pub const WAL = struct {
     /// into the recovered generation.
     pub fn abandonAfterCrash(self: *WAL) void {
         self.store.deinit();
-        self.store_owner.abandonAfterCrash(std.heap.page_allocator);
+        self.store_owner.abandonAfterCrash(storeAllocator());
         self.* = undefined;
     }
 
@@ -2464,6 +2472,15 @@ fn runWalSoak(allocator: Allocator) !void {
     for (sim_cases) |case| {
         try runWalSimCase(allocator, case);
     }
+}
+
+test "wal retained LSM objects use a suballocating process allocator" {
+    if (comptime !builtin.link_libc and builtin.single_threaded) return error.SkipZigTest;
+    var wal = try WAL.open("/wal-allocator", .{ .backend = .lsm_memory });
+    defer wal.close();
+    // Check the actual owner, not a temporary allocation used to open it.
+    const backend = wal.store_owner.lsm.backend;
+    try std.testing.expect(backend.allocator.vtable != std.heap.page_allocator.vtable);
 }
 
 test "wal defaults to adaptive commit backend" {
