@@ -19248,14 +19248,15 @@ pub const DataServer = struct {
         return false;
     }
 
-    pub fn seedPreparationEligible(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
-        return seedPreparationCandidate(req) and try hasExplicitSeedMembers(alloc, req);
-    }
+    const RaftBatchRequirements = struct {
+        version: u16,
+        seed_preparation: enum { none, explicit, check_mappings },
+    };
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
     /// from enrichment field mappings need the table's mapping signal too
     /// (`ProvisionedKernelOwnerSource.hasSeedMappings`).
-    pub fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
+    fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
         if (req.prepared_enrichments_json != null or req.commit_requires == .direct_enrichments) return false;
         if (req.writes.len == 0 and req.transforms.len == 0) return false;
         // The trigger proof signs the encoded body, packet included
@@ -19399,6 +19400,12 @@ pub const DataServer = struct {
     }
 
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
+        return (try raftBatchRequirements(alloc, req)).version;
+    }
+
+    /// The protocol floor and leader preparation use the same document
+    /// scan. Only the table's mapping signal needs a resident leader.
+    pub fn raftBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
@@ -19415,9 +19422,12 @@ pub const DataServer = struct {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_split_cancel_protocol_version);
         };
         const seed_protocol = try preparedSeedProtocol(req);
+        const candidate = seedPreparationCandidate(req);
+        const seed_catalog = antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol);
+        const explicit_seeds = (candidate or (seed_protocol == 0 and !seed_catalog)) and try hasExplicitSeedMembers(alloc, req);
         if (seed_protocol != 0) {
             required = @max(required, seed_protocol);
-        } else if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req)) {
+        } else if (seed_catalog or explicit_seeds) {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         }
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
@@ -19425,7 +19435,10 @@ pub const DataServer = struct {
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
         if (req.relational_index_owner_control != null) required = @max(required, data_raft_batch.index_owner_control_protocol_version);
         if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
-        return required;
+        return .{
+            .version = required,
+            .seed_preparation = if (!candidate) .none else if (explicit_seeds) .explicit else .check_mappings,
+        };
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
@@ -21256,8 +21269,9 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
+        const requirements = try raftBatchRequirements(alloc, req);
         var minimum_protocol_version = protocol.withExactEnvelopeFloor(
-            try requiredRaftBatchProtocolVersion(alloc, req),
+            requirements.version,
             @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
         ).?;
         var required_protocol_version = minimum_protocol_version;
@@ -21423,15 +21437,19 @@ pub const DataServer = struct {
                     }
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
+                protocol_activation_entry = activation_entry;
                 required_protocol_version = preferredRaftBatchProtocolVersion(req, minimum_protocol_version, activation_entry.protocol_version.load(.acquire), activation_entry.revision_probe_after_ns.load(.acquire), self.dataRaftMonotonicNs());
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
+                        .none => false,
+                        .explicit => true,
+                        .check_mappings => seedMappingsSignal(self, group_id, table_name),
+                    };
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
-                protocol_activation_entry = activation_entry;
                 if (activation_entry.protocol_version.load(.acquire) >= required_protocol_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
@@ -52677,6 +52695,29 @@ fn consumerTests() type {
             };
             try server.syncDataRaftFromSnapshot(&snapshot, .linearizable);
             try std.testing.expect(server.localDataRaftLeaderReady(77));
+            if (comptime linked_storage) {
+                // Fail the first request allocation after protocol selection.
+                // An escaped seed key forces the scanner to decode its name.
+                const entry = try server.dataRaftProtocolActivationEntry(77);
+                defer entry.release(alloc);
+                const before = entry.ref_count.load(.acquire);
+                const Probe = struct {
+                    fn reach(p: *anyopaque, event: DataRequestLifecycleEvent) !void {
+                        if (event.phase != .routing_started) return;
+                        const failing: *std.testing.FailingAllocator = @ptrCast(@alignCast(p));
+                        failing.fail_index = failing.alloc_index;
+                    }
+                };
+                var failing = std.testing.FailingAllocator.init(alloc, .{});
+                server.data_request_lifecycle_hook = .{ .ptr = &failing, .reach_fn = Probe.reach };
+                defer server.data_request_lifecycle_hook = null;
+                const result = server.proposeRaftBatchGroup(failing.allocator(), 77, "docs", .{
+                    .writes = &.{.{ .key = "doc", .value = "{\"\\u005fchunks\":{}}" }},
+                    .sync_level = .write,
+                }, .{ .discovery = .cached, .allow_remote_forward = false });
+                try std.testing.expectError(error.OutOfMemory, result);
+                try std.testing.expectEqual(before, entry.ref_count.load(.acquire));
+            }
             const deadline = server.dataRaftMonotonicNs() + 100 * std.time.ns_per_ms;
             try server.refreshDataRaftMetadataForBatchGroupWithBudget(77, deadline, null);
             try std.testing.expectEqual(@as(usize, 0), metadata.calls);
@@ -65130,6 +65171,53 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "scalar window retirement ordered catalog requires the all-member protocol" {
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+            var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+                .namespace = @splat(1),
+                .catalogs = .{},
+                .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+            } };
+            try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+            try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        }
+
+        test "grouped source protocol dominates coexisting graph envelope features" {
+            const protocol = @import("../common/data_raft_protocol.zig");
+            var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+                .namespace = @splat(1),
+                .catalogs = .{},
+                .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
+            }, .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R", .edge_id = "one" }} };
+            // A relationship ID uses v22. Guarded endpoint cleanup needs
+            // neutral document versions (v28), even with the same catalog.
+            try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            const cleanup: antfly.db.types.BatchRequest = .{ .artifact_catalog = request.artifact_catalog, .graph_endpoint_cleanup = true };
+            try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, cleanup));
+            request.artifact_catalog.?.binding.effect_protocol = 17;
+            try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            // Independently added SQL and execution payloads share one batch. Even a
+            // malformed private command must not lower the decoder chosen before
+            // native validation; admission must use the newer decoder.
+            const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
+            request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
+            try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
+            try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.artifact_catalog = null;
+            try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
+            try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.group_source.?.action = .activate_catalog;
+            try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
+            defer std.testing.allocator.free(encoded);
+            var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
+            defer decoded.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
+        }
+
         test "graph endpoint cleanup routing worker requires an attached Raft owner and generation protocol" {
             var server: DataServer = undefined;
             server.data_raft = null;
@@ -74987,49 +75075,6 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
-}
-
-test "scalar window retirement ordered catalog requires the all-member protocol" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
-    } };
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
-    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-}
-
-test "grouped source protocol dominates coexisting graph envelope features" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
-    }, .graph_endpoint_cleanup = true };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = 17;
-    try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    // Independently added SQL and execution payloads share one batch. Even a
-    // malformed private command must not lower the decoder chosen before
-    // native validation; admission must use the newer decoder.
-    const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
-    request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
-    try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog = null;
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.group_source.?.action = .activate_catalog;
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
-    defer std.testing.allocator.free(encoded);
-    var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
-    defer decoded.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
 }
 
 const SourcePlanHttpFixture = struct {
