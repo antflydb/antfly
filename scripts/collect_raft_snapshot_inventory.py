@@ -22,7 +22,7 @@ from pathlib import Path
 import sys
 import subprocess
 
-from collect_vector_inventory import ReplicaVectors
+from collect_vector_inventory import ReplicaIndexes
 from recovery.evidence import (
     pin_inventory_file as _pin,
     table_owners,
@@ -38,7 +38,7 @@ from verify_retained_backup_keys import (
 )
 
 
-def _table(root, owner, profile, position, cache, tables, inputs, vectors, copies):
+def _table(root, owner, profile, position, cache, tables, inputs, indexes, copies):
     group = root.parent
     disk = group.parent
     primary = group / "table-db"
@@ -71,7 +71,7 @@ def _table(root, owner, profile, position, cache, tables, inputs, vectors, copie
                 recovery_profile=profile,
             )
         )
-    vectors.extend(copies, generations, {primary: copies[-2]})
+    indexes.extend(copies, generations, {primary: copies[-2]})
 
 
 def _profiles(entries, roots, label):
@@ -117,7 +117,7 @@ def collect(
     recovery = _profiles(voter_profiles, roots, "snapshot")
     if not profiles and (antfly is not None or keyring_profiles is not None):
         raise ValueError("vector verification requires --table")
-    vectors = ReplicaVectors(antfly, keyring_profiles, retained_wals)
+    indexes = ReplicaIndexes(antfly, keyring_profiles, retained_wals)
     primaries = {}
     inputs = []
     copies = []
@@ -174,7 +174,7 @@ def collect(
                 cache,
                 primaries,
                 inputs,
-                vectors,
+                indexes,
                 copies,
             )
 
@@ -188,7 +188,7 @@ def collect(
             raise ValueError("Raft table changed during collection")
     if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
         raise ValueError("Raft enrollment changed during collection")
-    vectors.finish()
+    indexes.finish()
     return manifest
 
 
@@ -217,7 +217,7 @@ def main():
         metavar=("NODE_ROOT", "WAL_PROFILE", "TRANSFER_PROFILE"),
         help="select independent WAL and snapshot transfer keyrings for each disk",
     )
-    ReplicaVectors.add_arguments(parser)
+    ReplicaIndexes.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(

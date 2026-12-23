@@ -134,10 +134,10 @@ def enrollment_envelopes(marker):
     # that exact envelope even when the table enrollment marker is missing.
     # Other directories named wal (including archived journals) own keys.
     # Sparse and text stores can mark the index root itself. Graph
-    # directions and the full-text WAL each mark their own subdirectory.
+    # directions, the full-text catalog and its WAL each mark their own subdirectory.
     index = directory
     if (
-        name in ("wal", "forward", "reverse")
+        name in ("index", "wal", "forward", "reverse")
         and directory.parent.parent.name == "indexes"
     ):
         index = directory.parent

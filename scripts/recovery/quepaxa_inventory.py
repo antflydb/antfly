@@ -32,7 +32,7 @@ def collect_replicas(
     derive_targets,
     *,
     validate_root=None,
-    vectors=None,
+    indexes=None,
     retired_members=(),
 ):
     """Collect the exact directory set for live and explicitly retired QuePaxa voters."""
@@ -113,8 +113,8 @@ def collect_replicas(
                     primaries[envelope.parent] = copies[-1]
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
-            if vectors is not None:
-                vectors.extend(copies, generations, primaries)
+            if indexes is not None:
+                indexes.extend(copies, generations, primaries)
     if not retired <= retained_nodes:
         raise ValueError("missing retained disk for retired QuePaxa member")
     if live != roster:
@@ -124,6 +124,6 @@ def collect_replicas(
     for root, snapshot in roots.items():
         if directory_envelope_members(root, track_payloads=True) != snapshot:
             raise ValueError("QuePaxa replica changed during collection")
-    if vectors is not None:
-        vectors.finish()
+    if indexes is not None:
+        indexes.finish()
     return manifest

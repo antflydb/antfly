@@ -5218,6 +5218,35 @@ marker and updating its inventory digest failed authentication against
 the primary. The candidate CLI and embedded library run this check together
 in the full recovery lane.
 
+#### Secondary index dependencies on stopped replicas
+
+The Raft table collector, QuePaxa data collector and stopped-voter rewrap
+export use the same [replica index collector](../scripts/collect_vector_inventory.py).
+Each collected primary carries `secondary_index_version: 1`. Supply a
+`--directory-envelope-root` covering each marked primary to
+`verify_retained_backup_keys.py`. Use the profile map that resolves every
+primary and its retained generations. The verifier enumerates physical
+members again and authenticates their contents with the native CLI.
+
+The inventory includes text segments and the WAL segments and immutable
+runs of the text catalog, text WAL, graph adjacency stores, sparse
+indexes and dense compatibility stores. Forward and reverse graph files
+retain distinct roles. The collector records each physical path under
+the primary, including repair generations. Hard links share digest work
+and keep separate references. Missing or duplicate members, incomplete
+publications and mismatched owners or scopes block verification.
+Preserve the exact inventory and audit digest in the fleet plan. An
+envelope-only inventory cannot establish this file coverage. Audit
+sealed checkpoints, manifests and external indexes separately.
+
+Local [cold-restart tests](e2e/antfly/test_backup_restore.py) on encrypted
+APFS with the stripped Debug CLI `8e0f23c14403` exercised graph indexes,
+text segments, sparse terms and dense vectors on Raft and QuePaxa. All
+eight initial and backfill cases passed. Each successful inventory audit
+matched primary references against the fleet key index. Both chunked
+vector replacement cases also passed with a mixed-key quorum and an
+inaccessible old disk.
+
 The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
 protection decision for all its files. Query operators, lake segment
 builders, distributed workers and search callers supply budgets and

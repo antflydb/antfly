@@ -60,6 +60,9 @@ from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
+    SECONDARY_SUFFIXES,
+    secondary_members,
+    secondary_candidate,
     wal_member_path,
     VectorInventory,
     native_member,
@@ -336,6 +339,14 @@ def inventory(raw):
             "[0-9a-f]{64}", copy["sha256"]
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if "secondary_index_version" in copy and (
+            type(copy["secondary_index_version"]) is not int
+            or copy["secondary_index_version"] != 1
+            or fmt != "directory_key"
+            or "disposition" in copy
+            or Path(copy["path"]).name != "directory.key"
+        ):
+            raise ValueError("invalid secondary index inventory version")
         if "inherited_journal_marker_sha256" in copy:
             marker_digest = copy["inherited_journal_marker_sha256"]
             if (
@@ -3336,6 +3347,8 @@ def directory_envelope_members(root, *, track_payloads=False):
                     or track_payloads
                     or directory.name in INDEX_DIRECTORIES
                     or item.name.endswith(VECTOR_SUFFIXES)
+                    or (item.name == "wal.protection" or secondary_candidate(item.name))
+                    and "indexes" in directory.parts
                 ):
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
@@ -3423,6 +3436,41 @@ def check_vector_coverage(root, generations, copies, results, inventory_dir):
             inventory.check_file(path, identity, info.st_size)
 
 
+def check_secondary_coverage(root, generations, copies, results, inventory_dir):
+    primaries = {}
+    declared = {}
+    for item, result in zip(copies, results, strict=True):
+        if "disposition" in item:
+            continue
+        source = inventory_dir / item["path"]
+        path = Path(os.path.abspath(source))
+        if not path.is_relative_to(root):
+            continue
+        if "secondary_index_version" in item:
+            primaries[path.parent] = item
+        elif path.name.endswith(SECONDARY_SUFFIXES):
+            declared.setdefault(path, []).append((source, item, result))
+    for primary, path, identity in secondary_members(generations, primaries):
+        parent = primaries[primary]
+        expected = dict(
+            identity,
+            owner=parent["owner"],
+            envelope_sha256=parent["sha256"],
+            recovery_profile=parent.get("recovery_profile"),
+        )
+        if len(declared.get(path, ())) != 1:
+            raise ValueError("missing or duplicated index member")
+        ((source, item, result),) = declared[path]
+        if (
+            result["status"] == "unverified"
+            or any(item.get(k) != v for k, v in expected.items())
+            or source.resolve(strict=True) != path
+            or (inventory_dir / item["envelope"]).resolve(strict=True)
+            != primary / "directory.key"
+        ):
+            raise ValueError("secondary index member differs from primary")
+
+
 def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
     declared = {}
     for copy, result in zip(copies, results, strict=True):
@@ -3453,6 +3501,11 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
             check_vector_coverage(root, generations, copies, results, inventory_dir)
         except (ValueError, OSError, RuntimeError):
             report.update(status="unverified", reason="incomplete_vector_inventory")
+            continue
+        try:
+            check_secondary_coverage(root, generations, copies, results, inventory_dir)
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_secondary_inventory")
             continue
         try:
             voters, payloads = raft_snapshot_members(root, copies, inventory_dir)
@@ -3790,6 +3843,13 @@ def main(argv=None):
             directory_snapshots[root] = directory_envelope_members(root)
         except (OSError, ValueError, RuntimeError):
             directory_snapshots[root] = None
+    for copy in copies:
+        if "secondary_index_version" in copy:
+            primary = Path(os.path.abspath(args.inventory.parent / copy["path"])).parent
+            if not any(primary.is_relative_to(root) for root in directory_snapshots):
+                parser.error(
+                    "secondary index inventory requires a covering directory root"
+                )
     records_path = args.destruction_records
     args.destruction_records = {}
     if records_path is not None:

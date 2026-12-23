@@ -344,7 +344,7 @@ def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
     with pytest.raises(ValueError, match="unknown vector file location"):
         retention.check_vector_coverage(root, files, [], [], root)
     with pytest.raises(ValueError, match="unknown vector file location"):
-        collector.ReplicaVectors(None, None).extend([], files, {root: {}})
+        collector.ReplicaIndexes(None, None).extend([], files, {root: {}})
 
 
 @pytest.mark.parametrize(

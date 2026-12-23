@@ -27,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from collect_vector_inventory import ReplicaVectors, RetainedWals
+from collect_vector_inventory import ReplicaIndexes, RetainedWals
 from recovery.drills import verify_denial_diagnostic
 from recovery.evidence import (
     VerificationError,
@@ -168,7 +168,7 @@ def primary_inventory(args, root, selected, entries, snapshots):
     """Export only the rotated scope, never a claim about the entire voter."""
     binary = shutil.which(args.antfly)
     require(binary is not None, "missing recovery CLI")
-    vectors = ReplicaVectors.for_keyring(
+    indexes = ReplicaIndexes.for_keyring(
         Path(binary), args.inventory_profile, args.successor, args.retained_vector_wal
     )
     copies = []
@@ -187,8 +187,8 @@ def primary_inventory(args, root, selected, entries, snapshots):
         if directory.name == "table-db":
             primaries[directory] = row
     for _, _, generations, _ in snapshots.values():
-        vectors.extend(copies, generations, primaries)
-    vectors.finish()
+        indexes.extend(copies, generations, primaries)
+    indexes.finish()
     manifest = dict(version=1, copies=copies)
     inventory(json.dumps(manifest))
     return manifest
@@ -202,8 +202,8 @@ def reconcile(args, root, fd):
         old["id"] != new["id"] and prior != successor, "expected distinct wrapping keys"
     )
     del prior, successor
-    # Reuse the coverage walk for vector discovery. It pins all directory
-    # entries, envelopes, enrollment markers and native vector members.
+    # Reuse the coverage walk for index discovery. It pins all directory
+    # entries, envelopes, enrollment markers and secondary index members.
     snapshots = {} if args.inventory_profile is not None else None
     selected = targets(
         root, args.backend, args.root_id, args.group, snapshots=snapshots

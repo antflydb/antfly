@@ -372,6 +372,28 @@ def test_ordinary_raft_inventory_does_not_cover_sibling_vector_stores(tmp_path):
         verify()
 
 
+def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
+    entry = dict(
+        ref="primary",
+        path="table-db/directory.key",
+        owner="table",
+        sha256="ab" * 32,
+        format="directory_key",
+        secondary_index_version=1,
+    )
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(dict(version=1, copies=[entry])))
+    for roots in ([], ["--directory-envelope-root", str(tmp_path / "other")]):
+        with pytest.raises(SystemExit) as error:
+            retention.main([str(path), "--retiring-key", "old", *roots])
+        assert error.value.code == 2
+        assert "requires a covering directory root" in capsys.readouterr().err
+    for version in (True, None, 2, "1"):
+        entry["secondary_index_version"] = version
+        with pytest.raises(ValueError, match="secondary index inventory version"):
+            retention.inventory(json.dumps(dict(version=1, copies=[entry])))
+
+
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "reason"),
     [
@@ -382,6 +404,7 @@ def test_ordinary_raft_inventory_does_not_cover_sibling_vector_stores(tmp_path):
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
+        ("omitted_secondary", 2, "incomplete_secondary_inventory"),
         ("omitted_vector", 2, "incomplete_vector_inventory"),
         ("orphan_control", 2, "incomplete_vector_inventory"),
         ("unfinished_vector", 2, "incomplete_vector_inventory"),
@@ -483,6 +506,10 @@ def test_directory_envelope_coverage(
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
     (index_wal / "wal.protection").touch()
+    if scenario == "omitted_secondary":
+        entries[0]["secondary_index_version"] = 1
+        (index_wal / "wal").mkdir()
+        (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
     if scenario in PROTECTED_STORES:
         store = root / scenario
         store.mkdir(parents=True)

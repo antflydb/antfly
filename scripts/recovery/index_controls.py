@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Native vector checkpoint identities shared by recovery and retirement."""
+"""Native index member and checkpoint identities shared by recovery and retirement."""
 
 import re
 
@@ -33,6 +33,77 @@ INDEX_DIRECTORIES = {
     "source-vectors": "source_vector",
     "posting-segments": "hbc_posting",
 }
+
+
+SECONDARY_SUFFIXES = (".seg", ".log", ".tbl")
+LSM_SUBDIRECTORIES = {
+    "index": "text_catalog",
+    "wal": "text_wal",
+    "forward": "graph_forward",
+    "reverse": "graph_reverse",
+}
+
+
+def secondary_candidate(name):
+    return name.endswith(SECONDARY_SUFFIXES) or ".tmp-" in name or name.endswith(".tmp")
+
+
+def secondary_members(generations, primaries):
+    """Identify mounted secondary files, including retained repair generations."""
+    for path in generations:
+        if not secondary_candidate(path.name):
+            continue
+        primary = next((p for p in path.parents if p in primaries), None)
+        if primary is None:
+            continue
+        relative = path.relative_to(primary).parts
+        if "indexes" not in relative:
+            continue
+        parts = relative[relative.index("indexes") + 1 :]
+        if len(parts) == 1 and path.is_dir():
+            continue  # A user-supplied index name can contain a file suffix.
+        if ".tmp-" in path.name or path.name.endswith(".tmp"):
+            raise ValueError("unfinished secondary index publication")
+        if len(parts) not in (3, 4) or not re.fullmatch("[0-9]+", path.stem):
+            raise ValueError("unknown secondary index member")
+        name, lane = parts[0], parts[-2]
+        number = int(path.stem)
+        if number >= 2**64:
+            raise ValueError("invalid secondary index identity")
+        if len(parts) == 3 and lane == "segments" and path.suffix == ".seg":
+            yield (
+                primary,
+                path,
+                dict(
+                    format="directory_index_artifact",
+                    kind="text_segment",
+                    index_name=name,
+                    artifact_id=number,
+                ),
+            )
+            continue
+        store = path.parent.parent
+        if len(parts) == 4:
+            scope = LSM_SUBDIRECTORIES.get(parts[1])
+        else:
+            # The native verifier checks the derived scope against the
+            # ciphertext. Never retry with a different role on failure.
+            scope = (
+                "hbc_compatibility"
+                if store / "posting-segments" in generations
+                else "sparse"
+            )
+        if not scope or store / "wal.protection" not in generations:
+            raise ValueError("unknown or unenrolled secondary index store")
+        if lane == "wal" and path.suffix == ".log" and number:
+            identity = dict(format="directory_wal_segment", lane="main", segment=number)
+        elif lane == "runs" and path.suffix == ".tbl":
+            identity = dict(
+                format="directory_index_artifact", kind="lsm_run", artifact_id=number
+            )
+        else:
+            raise ValueError("unexpected secondary index lane")
+        yield primary, path, dict(identity, index_name=name, lsm_scope=scope)
 
 
 def native_member(path):

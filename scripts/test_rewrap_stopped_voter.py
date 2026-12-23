@@ -408,3 +408,119 @@ def test_inventory_binds_vectors_to_rewrapped_table(voter, monkeypatch, fault):
         assert row["control_ref"] == control["ref"]
         assert row["envelope_sha256"] == parent["sha256"]
         assert row["owner"] == parent["owner"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "duplicate",
+        "direction",
+        "owner",
+        "unverified",
+        "marker",
+        "unexpected",
+        "unfinished",
+        "added",
+        "changed",
+    ],
+)
+def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch):
+    import sys
+    from verify_retained_backup_keys import (
+        check_secondary_coverage,
+        directory_envelope_members,
+    )
+
+    primary = voter.paths[1]
+    expected = {}
+    for prefix in ("", ".repair-shadow-fresh-a1-1"):
+        indexes = primary / prefix / "indexes"
+        segment = indexes / "words/segments/3.seg"
+        segment.parent.mkdir(parents=True)
+        if prefix:
+            segment.hardlink_to(primary / "indexes/words/segments/3.seg")
+        else:
+            segment.write_bytes(b"segment")
+        expected[str(segment)] = "text_segment"
+        for location, scope in (
+            ("words/index", "text_catalog"),
+            ("words/wal", "text_wal"),
+            ("links/forward", "graph_forward"),
+            ("links/reverse", "graph_reverse"),
+            ("terms", "sparse"),
+            ("dense", "hbc_compatibility"),
+        ):
+            store = indexes / location
+            store.mkdir(parents=True)
+            (store / "wal.protection").touch()
+            if scope == "hbc_compatibility":
+                (store / "posting-segments").mkdir()
+            for member in ("wal/00000000000000000001.log", "runs/5.tbl"):
+                path = store / member
+                path.parent.mkdir()
+                path.write_bytes(b"payload")
+                expected[str(path)] = scope
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
+    if fault in ("marker", "unexpected", "unfinished"):
+        if fault == "marker":
+            (indexes / "terms/wal.protection").unlink()
+        elif fault == "unfinished":
+            (indexes / "terms/runs/4.tbl.tmp-7").touch()
+        else:
+            (indexes / "terms/runs/invalid.tbl").touch()
+        with pytest.raises(ValueError, match="secondary index"):
+            rotate.run(command)
+        return
+    import collect_vector_inventory as collector
+
+    misses = []
+    pin_file = collector.pin_inventory_file
+
+    def pin(path, generation, cache):
+        if generation not in cache:
+            misses.append(path)
+        return pin_file(path, generation, cache)
+
+    monkeypatch.setattr(collector, "pin_inventory_file", pin)
+    copies = rotate.run(command)["copies"]
+    assert len(misses) == len(expected) - 1
+    assert sum(path.suffix == ".seg" for path in misses) == 1
+    assert {
+        item["path"]: item.get("lsm_scope", item.get("kind"))
+        for item in copies
+        if item["format"] != "directory_key"
+    } == expected
+    row = next(item for item in copies if item.get("lsm_scope") == "graph_reverse")
+    if fault == "missing":
+        copies.remove(row)
+    elif fault == "duplicate":
+        copies.append(dict(row, ref="second"))
+    elif fault == "direction":
+        row["lsm_scope"] = "graph_forward"
+    elif fault == "owner":
+        row["owner"] = "other"
+    snapshot = directory_envelope_members(primary)
+    if fault == "changed":
+        segment.write_bytes(b"new segment data")
+        assert directory_envelope_members(primary) != snapshot
+        return
+    if fault == "added":
+        (indexes / "terms/runs/6.tbl").touch()
+        snapshot = directory_envelope_members(primary)
+    results = [
+        {
+            "status": "unverified"
+            if fault == "unverified" and item is row
+            else "requires_key"
+        }
+        for item in copies
+    ]
+    args = primary, snapshot[2], copies, results, voter.root
+    if fault:
+        with pytest.raises(ValueError, match="index member"):
+            check_secondary_coverage(*args)
+    else:
+        check_secondary_coverage(*args)

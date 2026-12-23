@@ -22,7 +22,7 @@ from pathlib import Path
 import sys
 import subprocess
 
-from collect_vector_inventory import ReplicaVectors
+from collect_vector_inventory import ReplicaIndexes
 from recovery.evidence import validate_data_root, unique_fields
 from recovery.quepaxa import Shard, data_directories
 from recovery.quepaxa_history import history_targets
@@ -98,7 +98,7 @@ def collect(
         retained,
         targets,
         validate_root=validate_data_root,
-        vectors=ReplicaVectors(antfly, keyring_profiles, retained_wals),
+        indexes=ReplicaIndexes(antfly, keyring_profiles, retained_wals),
         retired_members=retired_members,
     )
 
@@ -140,7 +140,7 @@ def main():
             default=[],
             metavar=("NODE", "ROOT", "ROOT_ID", "WAL", "DATA", "PRIMARY"),
         )
-    ReplicaVectors.add_arguments(parser)
+    ReplicaIndexes.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(

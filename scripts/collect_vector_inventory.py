@@ -29,8 +29,8 @@ from recovery.encrypted_indexes import (
     file_sha256,
     native_vector_files,
 )
-from recovery.index_controls import checkpoint_members, native_member
-from recovery.evidence import inherited_journal_marker
+from recovery.index_controls import checkpoint_members, native_member, secondary_members
+from recovery.evidence import inherited_journal_marker, pin_inventory_file
 from recovery.generations import path_absent, current_generations, recovery_generation
 from verify_retained_backup_keys import inventory, load_recovery_profiles
 
@@ -100,8 +100,8 @@ class RetainedWals:
             raise ValueError("unused or changed retained vector WAL evidence")
 
 
-class ReplicaVectors:
-    """Attach checkpoint-bound members to the physical primary of each replica."""
+class ReplicaIndexes:
+    """Bind secondary files and vector checkpoints to each physical primary."""
 
     @staticmethod
     def add_arguments(parser):
@@ -122,6 +122,7 @@ class ReplicaVectors:
             raise ValueError("supply --antfly and --keyring-profiles together")
         self.binary = binary
         self.inputs = {}
+        self.secondary_files = {}
         self.profiles = {}
         if binary is not None:
             self.profiles, config = load_recovery_profiles(profiles, {"keyring"})
@@ -173,6 +174,32 @@ class ReplicaVectors:
             if dict(parent, ref=row["ref"]) != row:
                 raise ValueError("vector primary differs from replica enrollment")
             copies.extend(members)
+
+        # Bind every secondary member to the same approved primary as its
+        # vector siblings. The independent retention audit authenticates the
+        # payloads and checks the complete mounted set against this export.
+        for primary, row in primaries.items():
+            if primary in generations:
+                row["secondary_index_version"] = 1
+        for primary, path, identity in sorted(
+            secondary_members(generations, primaries)
+        ):
+            _, digest = pin_inventory_file(
+                path, generations[path], self.secondary_files
+            )
+            parent = primaries[primary]
+            copies.append(
+                dict(
+                    **identity,
+                    ref=parent["ref"] + "/" + str(path.relative_to(primary)),
+                    path=str(path),
+                    sha256=digest,
+                    envelope=parent["path"],
+                    envelope_sha256=parent["sha256"],
+                    owner=parent["owner"],
+                    recovery_profile=parent["recovery_profile"],
+                )
+            )
 
     def finish(self):
         self.retained.finish()

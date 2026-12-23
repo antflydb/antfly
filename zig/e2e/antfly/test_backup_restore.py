@@ -75,7 +75,7 @@ BACKUP_CONNECTION = "e2e-backups"
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
-    from collect_vector_inventory import ReplicaVectors
+    from collect_vector_inventory import ReplicaIndexes
     from verify_retained_backup_keys import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
     from recovery.encrypted_indexes import (
@@ -4358,7 +4358,7 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
-def _audit_vector_inventory(cluster, group, unbound):
+def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False):
     """Collect from a stopped cohort, then authenticate every listed member."""
     scripts = REPO_ROOT.parent / "scripts"
     profiles = cluster.root / "vector-profiles.json"
@@ -4386,6 +4386,7 @@ def _audit_vector_inventory(cluster, group, unbound):
         ]
     roots = []
     primaries = set()
+    snapshots = set()
     for node in cluster.data_node_ids:
         root = cluster.root / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
@@ -4393,6 +4394,7 @@ def _audit_vector_inventory(cluster, group, unbound):
         primary = voter.parent / "table-db"
         primaries.add(primary / "directory.key")
         if raft:
+            snapshots.update((voter / "snapshots").rglob("*.snap"))
             _, owner = next(_raft_wal_directories(root, node, [group], identity))
             command.extend(
                 [
@@ -4449,12 +4451,28 @@ def _audit_vector_inventory(cluster, group, unbound):
     inventory.write_bytes(candidate.stdout)
     copies = json.loads(inventory.read_bytes())["copies"]
     assert {
-        Path(row["envelope"])
-        for row in copies
-        if row["format"] == "directory_index_control"
+        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 1
     } == primaries
-    # Probe retirement of the actual primary key. Every authenticated
-    # vector member must keep that key live, including after rewrap.
+    assert {
+        Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
+    } == snapshots
+    if graph:
+        assert {
+            Path(row["envelope"]) for row in copies if row.get("kind") == "text_segment"
+        } == primaries
+    if not graph:
+        assert {
+            Path(row["envelope"])
+            for row in copies
+            if row["format"] == "directory_index_control"
+        } == primaries
+    for scope in (
+        ["graph_forward", "graph_reverse"] if graph else ["sparse"] if sparse else []
+    ):
+        assert {
+            Path(row["envelope"]) for row in copies if row.get("lsm_scope") == scope
+        } == primaries
+    # Every physical index member must retain its primary key dependency.
     primary_ring = Path(cluster.process_env[prefix + "PRIMARY_KEYRING"])
     active_key = json.loads(primary_ring.read_text())["active"]
     verify = subprocess.run(
@@ -4473,10 +4491,30 @@ def _audit_vector_inventory(cluster, group, unbound):
         timeout=180,
     )
     assert verify.returncode == 1, (verify.stderr, verify.stdout[:1500])
-    receipts = {row["ref"]: row for row in json.loads(verify.stdout)["copies"]}
+    report = json.loads(verify.stdout)
+    receipts = {row["ref"]: row for row in report["copies"]}
     assert len(receipts) == len(copies)
+    manifest = _check_voter_fleet(
+        inventory,
+        roots,
+        report,
+        [active_key],
+        1,
+        transfer_scope=cluster.process_env[prefix + "DATA_SNAPSHOT_SCOPE"]
+        if snapshots
+        else None,
+    )
+    resources = manifest["scopes"][0]["resources"]
+    assert len(resources) == len(copies)
+    indexed = {
+        resources[usage["resource_index"]]["resource"]["ref"]
+        for key in manifest["key_index"]
+        if key["key_reference"] == active_key
+        for usage in key["resources"]
+    }
     for item in copies:
         if item["recovery_profile"] == "PRIMARY":
+            assert item["ref"] in indexed
             receipt = receipts[item["ref"]]
             assert receipt["status"] == "requires_key", receipt
             assert receipt["wrapping_key_id"] == active_key, receipt
@@ -4518,7 +4556,11 @@ def _restart_index_voters(
             # A cold writer has replayed and fenced the active tail. There
             # have been no user writes since that restart.
             assert not unbound, unbound
-        _audit_vector_inventory(cluster, group, unbound)
+        _audit_index_inventory(
+            cluster, group, unbound, sparse=verify is _verify_vector_files
+        )
+    elif verify is verify_graph_files:
+        _audit_index_inventory(cluster, group, unbound, graph=True)
     cluster.restart_crashed_nodes(
         metadata=False, indices=range(len(cluster.data_procs))
     )
@@ -13298,9 +13340,9 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
         if Path(row["path"]).parent.name == "table-db"
     }
     before = directory_envelope_members(replica, track_payloads=True)
-    vectors = ReplicaVectors(Path(cluster.cli_binary), rings)
-    vectors.extend(copies, before[2], primaries)
-    vectors.finish()
+    indexes = ReplicaIndexes(Path(cluster.cli_binary), rings)
+    indexes.extend(copies, before[2], primaries)
+    indexes.finish()
     assert directory_envelope_members(replica, track_payloads=True) == before
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 
