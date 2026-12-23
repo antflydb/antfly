@@ -407,18 +407,21 @@ pub const ForeignReads = struct {
         const key: Projection = .{ .physical = physical, .fields = fields };
         if (self.projections.get(key)) |prior| {
             try checkAudience(prior, audience);
-            return audience;
+            return prior;
         }
         const a = self.arena.allocator();
-        try self.projections.put(a, .{
-            .physical = try a.dupe(u8, physical),
-            .fields = try strings(a, fields),
-        }, .{
+        // Hydration may authorize other owners before dispatch. Hand the
+        // worker the same immutable audience we will check at release.
+        const snapshot: types.RecordedContextAudience = .{
             .all_artifacts = audience.all_artifacts,
             .artifacts = try strings(a, audience.artifacts),
             .allowed_source_ids = try strings(a, audience.allowed_source_ids),
-        });
-        return audience;
+        };
+        try self.projections.put(a, .{
+            .physical = try a.dupe(u8, physical),
+            .fields = try strings(a, fields),
+        }, snapshot);
+        return snapshot;
     }
 
     fn same(lhs: []const []const u8, rhs: []const []const u8) bool {
@@ -501,13 +504,15 @@ test "artifact graph expansion rechecks foreign ownership rows and borrowed audi
         try std.testing.expect(grant.allowed);
     }
     var fields = [_][]const u8{"brief"};
-    _ = try scoped.authorizeProjection("table:4", &fields);
-    _ = try scoped.authorizeProjection("table:4", &.{"brief"});
+    const first = try scoped.authorizeProjection("table:4", &fields);
+    const second = try scoped.authorizeProjection("table:4", &.{"brief"});
     try std.testing.expectEqual(1, reads.projections.count());
     fields[0] = "changed";
     try reads.revalidate(a);
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
     fixture.source[2] = '2';
+    try std.testing.expectEqualStrings("t:1", first.allowed_source_ids[0]);
+    try std.testing.expectEqualStrings("t:1", second.allowed_source_ids[0]);
     try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("table:4", &.{"brief"}));
     try std.testing.expectError(error.Forbidden, reads.revalidate(a));
     fixture.source[2] = '1';

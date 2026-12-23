@@ -2573,6 +2573,41 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(check, before)
         self.assertIn("errdeferresult.deinit();" + check + "returnresult;", after)
 
+    def test_graph_workers_revalidate_before_consuming_results(self):
+        source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
+        for method, dispatch in (
+            ("executeGraphExpand", "tryself.vtable.execute_graph_expand("),
+            ("executeGraphHydrate", "tryself.vtable.execute_graph_hydrate("),
+            ("executeGraphGetEdges", "tryfunc("),
+            ("executeGraphGetEdgesBatch", "tryfunc("),
+            ("resolveIncomingSourceGroups", "tryfunc("),
+        ):
+            with self.subTest(method=method):
+                before, after = function_flow(source, method).split(dispatch)
+                self.assertIn("tryself.revalidate();", before)
+                self.assertIn("tryself.revalidate();return", after)
+        child = function_flow(source, "forFanout")
+        self.assertLess(
+            child.index("tryself.revalidate();"),
+            child.index("child.coordinator_release=null;"),
+        )
+        waves = (
+            ("parallelPrefix", "reader.worker"),
+            ("getEdgeSelection", "self.worker"),
+            ("executeGraphExpandBatchesParallel", "worker"),
+            ("hydrateHitsForKeys", "worker"),
+        )
+        for method, parent in waves:
+            with self.subTest(wave=method):
+                flow = function_flow(source, method)
+                dispatch = flow.index("group.async(")
+                self.assertLess(flow.index(f"{parent}.forFanout();"), dispatch)
+                completed = flow.index("trygroup.await(io);", dispatch)
+                self.assertLess(
+                    flow.index(f"{parent}.revalidate();", completed),
+                    flow.index("for(slots", completed),
+                )
+
     def test_ranked_source_evidence_stays_on_the_trusted_host_path(self):
         # Only the routed host can attest to the physical index generations.
         # The wire decoder may carry this evidence into resolution. Other

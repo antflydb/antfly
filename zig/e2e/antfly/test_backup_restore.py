@@ -78,6 +78,7 @@ with pytest.MonkeyPatch.context() as patch:
     from collect_vector_inventory import ReplicaIndexes
     from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
+    from recovery.replica_roster import LiveReplicaOwners
     from recovery.encrypted_indexes import (
         GraphEdge,
         verify_dense_postings,
@@ -4369,12 +4370,14 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
             "--members",
             *map(str, cluster.data_node_ids),
         ]
+    disk_ids = {}
     roots = []
     primaries = set()
     snapshots = set()
     for node in cluster.data_node_ids:
         root = cluster.root / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
+        disk_ids[node] = identity[12:28].hex()
         voter = root / f"group-{group}/node-{node}"
         primary = voter.parent / "table-db"
         primaries.add(primary / "directory.key")
@@ -4435,6 +4438,18 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
     assert candidate.returncode == 0, candidate.stderr
     inventory.write_bytes(candidate.stdout)
     copies = json.loads(inventory.read_bytes())["copies"]
+    live = LiveReplicaOwners()
+    envelopes = [row for row in copies if row["format"] == "directory_key"]
+    for node, root_id in disk_ids.items():
+        disk = cluster.root / f"data-{node}-replicas"
+        rows = [row for row in envelopes if Path(row["path"]).is_relative_to(disk)]
+        paths = {row["ref"]: row["path"] for row in rows}
+        owners = {row["ref"]: row["owner"] for row in rows}
+        member = dict(
+            cluster="index-audit", voter=str(node), data_root_id=root_id, stores=paths
+        )
+        assert len(paths) == (3 if raft else 6)
+        assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
         Path(row["path"]) for row in copies if row.get("secondary_index_version") == 1
     } == primaries
@@ -4691,6 +4706,39 @@ def _exercise_graph_split_routes(cluster):
         )
 
 
+def _wait_for_graph_publication(cluster, group):
+    # Full-index acknowledgement can precede a follower's final rename.
+    # Observe two matching generations before deliberately killing the cohort.
+    # The stopped inventory still rejects any unfinished file left by the crash.
+    previous = None
+
+    def stable():
+        nonlocal previous
+        generation = {}
+        try:
+            for node in cluster.data_node_ids:
+                primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+                if not any(primary.rglob("indexes/links")):
+                    previous = None
+                    return False
+                for path in primary.rglob("*"):
+                    if "indexes" not in path.relative_to(primary).parts:
+                        continue
+                    if ".tmp-" in path.name or path.name.endswith(".tmp"):
+                        previous = None
+                        return False
+                    info = path.lstat()
+                    generation[path] = (info.st_ino, info.st_size, info.st_mtime_ns)
+        except FileNotFoundError:
+            previous = None
+            return False
+        settled = previous == generation
+        previous = generation
+        return settled
+
+    assert wait_until(stable, timeout_s=30, interval_s=0.2), cluster.debug_logs()
+
+
 def _exercise_graph_cold_restart(cluster, *, backfill):
     table = f"graph_store_{time.time_ns()}"
     start, end, replacement = (secrets.token_hex(24) for _ in range(3))
@@ -4752,6 +4800,11 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                 cluster.debug_logs()
             )
             check_edges(edge)
+            destinations = seed_docs | {
+                key: {"title": "destination"} for key in (*edge.previous, edge.target)
+            }
+            _assert_group_local_rows(cluster, topology, destinations)
+            _wait_for_graph_publication(cluster, group)
             previous = _restart_index_voters(
                 cluster,
                 group,
@@ -4761,15 +4814,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                 previous=previous,
             )
             check_edges(edge)
-            _assert_group_local_rows(
-                cluster,
-                topology,
-                seed_docs
-                | {
-                    key: {"title": "destination"}
-                    for key in (*edge.previous, edge.target)
-                },
-            )
+            _assert_group_local_rows(cluster, topology, destinations)
     if backfill:
         # Rotate the original table before creating additional stores so the
         # stopped-voter audit still accounts for the entire key inventory.

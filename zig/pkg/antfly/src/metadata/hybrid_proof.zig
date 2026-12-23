@@ -471,3 +471,64 @@ test "relational index publication adapters delegate cryptography to the shared 
         }
     }
 }
+
+test "relational index publication hybrid proof recovery uses only the retained incarnation after promotion" {
+    const Reader = struct {
+        root_key: []const u8,
+        verifier_key: []const u8,
+        record: ?[]const u8,
+        verifier: ?[]const u8,
+        verifier_reads: usize = 0,
+
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, key, self.root_key)) return self.record orelse error.NotFound;
+            if (!std.mem.eql(u8, key, self.verifier_key)) return error.NotFound;
+            self.verifier_reads += 1;
+            return self.verifier orelse error.NotFound;
+        }
+    };
+    const a = std.testing.allocator;
+    const public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(58))).public_key.toBytes();
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    const identity: enrollment.Identity = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .node_id = 3,
+        .store_id = 5,
+        .root_incarnation = 7,
+        .public_key = pair.public_key.toBytes(),
+        .pq_key_id = keys.pqKeyId(&public),
+    };
+    const record = try std.json.Stringify.valueAlloc(a, identity, .{});
+    defer a.free(record);
+    var root_buf: [256]u8 = undefined;
+    var verifier_buf: [256]u8 = undefined;
+    var reader: Reader = .{
+        .root_key = try enrollment.key(&root_buf, 1, 5, 7),
+        .verifier_key = try enrollment.pqKey(&verifier_buf, 1, 5, 7),
+        .record = record,
+        .verifier = null,
+    };
+    const claim = identity.legacy();
+    try std.testing.expect(try retainedRootVerifier(a, &reader, 1, claim, false) == null);
+    try std.testing.expectEqual(0, reader.verifier_reads);
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim, true));
+    reader.verifier = &public;
+    const signer: keys.PqIdentity = .{ .seed = @splat(58), .root_incarnation = 7, .key_id = identity.pq_key_id.? };
+    const encoded = try sign(.index_owner_ack, &signer, @splat(3), @splat(4));
+    const binding = try verify(.index_owner_ack, &encoded, @splat(3), @splat(4));
+    try requireBinding(binding, try retainedRootVerifier(a, &reader, 1, claim, true));
+    const replacement = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(59))).public_key.toBytes();
+    reader.verifier = &replacement;
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim, true));
+    reader.verifier = &public;
+    var successor = identity;
+    successor.root_incarnation += 1;
+    const newer = try std.json.Stringify.valueAlloc(a, successor, .{});
+    defer a.free(newer);
+    reader.record = newer;
+    for ([_]bool{ false, true }) |hybrid| {
+        try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim, hybrid));
+    }
+    reader.record = null;
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim, false));
+}

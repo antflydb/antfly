@@ -129,6 +129,7 @@ pub const Worker = struct {
         index: []const u8,
         scope: GraphEdgesRequest.ArtifactScope,
     };
+    coordinator_release: ?db_mod.types.SearchRequest.DerivedRelease = null,
     artifact_source: ?ArtifactSource = null,
     hydration_target: ?struct { table: []const u8, audience: db_mod.types.RecordedContextAudience } = null,
     ptr: *anyopaque,
@@ -182,6 +183,25 @@ pub const Worker = struct {
         fanout_width_cap: ?*const fn (ptr: *anyopaque) usize = null,
     };
 
+    fn admitted(self: Worker, req: db_mod.types.SearchRequest) Worker {
+        var scoped = self;
+        if (req.derived_release) |release| scoped.coordinator_release = release;
+        return scoped;
+    }
+
+    fn revalidate(self: Worker) !void {
+        if (self.coordinator_release) |release| try release.revalidate();
+    }
+
+    // The release callback borrows coordinator state. Check it on the
+    // coordinator around each wave, never concurrently in dispatch fibers.
+    fn forFanout(self: Worker) !Worker {
+        try self.revalidate();
+        var child = self;
+        child.coordinator_release = null;
+        return child;
+    }
+
     pub fn executeGraphExpand(
         self: Worker,
         alloc: std.mem.Allocator,
@@ -195,11 +215,13 @@ pub const Worker = struct {
         try self.ensureActive();
         var controlled = req;
         if (self.artifact_source != null) return error.UnsupportedQueryRequest;
+        try self.revalidate();
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_expand(self.ptr, alloc, group_id, table_name, controlled, consistency);
         errdefer response.deinit(alloc);
         try self.ensureActive();
+        try self.revalidate();
         return response;
     }
 
@@ -233,11 +255,13 @@ pub const Worker = struct {
             if (controlled.recorded_context_audience) |audience|
                 try @import("context_index_access.zig").requireProjectionAudience(req.fields, audience);
         }
+        try self.revalidate();
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_hydrate(self.ptr, alloc, group_id, table_name, controlled, consistency);
         errdefer response.deinit(alloc);
         try self.ensureActive();
+        try self.revalidate();
         return response;
     }
 
@@ -264,11 +288,13 @@ pub const Worker = struct {
         try self.ensureActive();
         var controlled = req;
         try self.scopeEdges(table_name, &controlled);
+        try self.revalidate();
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try func(self.ptr, alloc, group_id, table_name, controlled, consistency);
         errdefer response.deinit(alloc);
         try self.ensureActive();
+        try self.revalidate();
         return response;
     }
 
@@ -279,6 +305,7 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .get_edges, 1);
         var controlled = req;
         try self.scopeEdges(table_name, &controlled);
+        try self.revalidate();
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         // Uninstrumented workers remain safe: never infer zero from an error
@@ -288,6 +315,7 @@ pub const Worker = struct {
         errdefer result.deinit(alloc);
         if (req.physical_scan_observation) |observed| observed.* = result.scanned_rows;
         try self.ensureActive();
+        try self.revalidate();
         return result;
     }
 
@@ -301,9 +329,11 @@ pub const Worker = struct {
         try self.ensureActive();
         if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.resolve_incoming_source_groups orelse return null;
+        try self.revalidate();
         var response = try func(self.ptr, alloc, table_name, req, consistency);
         errdefer response.deinit(alloc);
         try self.ensureActive();
+        try self.revalidate();
         return response;
     }
 
@@ -315,6 +345,7 @@ pub const Worker = struct {
     ) !void {
         if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.record_incoming_source_groups orelse return;
+        try self.revalidate();
         try func(self.ptr, table_name, req, response);
     }
 
@@ -2340,7 +2371,7 @@ fn executeCrossRangeOnce(
         if (i != 0) try grants.revalidate(alloc);
         if (req.derived_release) |release| try release.revalidate();
         const graph_query = req.graph_queries[query_index];
-        var query_worker = worker;
+        var query_worker = worker.admitted(req);
         if (req.recorded_context_audience != null)
             query_worker.artifact_source = try artifactSourceForQuery(req, table_name, graph_query.query.index_name);
         results[i] = executeSingleCrossRange(
@@ -2858,7 +2889,7 @@ const GraphNodeAdmissionContext = struct {
         return .{
             .alloc = alloc,
             .catalog = catalog,
-            .worker = worker,
+            .worker = worker.admitted(req),
             .source_table = source_table,
             .graph_index_name = graph_index_name,
             .source = query_authorization.GraphSource.admitted(req, source_topology_epoch, source_result_identity_read_generation, source_identity_read_generations),
@@ -4079,11 +4110,12 @@ const CanonicalEdgeBatch = struct {
                 if (reader.worker.work_cost_port) |port| try port.charge(memory.group_id, .get_edges, 1);
                 try memory.reserve(per_memory, per_scans);
             }
-            var worker = reader.worker;
+            var worker = try reader.worker.forFanout();
             worker.work_cost_port = null;
             var group: std.Io.Group = .init;
             for (slots[0..count]) |slot| group.async(io, CanonicalBatchSlot.run, .{ slot.?, worker, entry.physical, reader.consistency });
             try group.await(io);
+            try reader.worker.revalidate();
             // Refund unused reservations before installing responses. Actual
             // response storage remains charged until ownership moves or it is evicted.
             for (slots[0..count]) |slot| {
@@ -4640,10 +4672,12 @@ const DistributedEdgeReader = struct {
                     const fair_edges = @max(@as(usize, 1), std.math.divCeil(usize, remaining_edges, wave_len) catch 1);
                     const fair_bytes = @max(@as(usize, 1), std.math.divCeil(usize, remaining_bytes, wave_len) catch 1);
                     var group: std.Io.Group = .init;
+                    var child = self;
+                    child.worker = try self.worker.forFanout();
                     for (candidate_group_ids.items[start..end], 0..) |group_id, i| {
                         const group_direction: graph_mod.EdgeDirection = direction;
                         group.async(io, Fiber.run, .{
-                            self,
+                            child,
                             &slots[i],
                             table_name,
                             table_state,
@@ -4657,6 +4691,7 @@ const DistributedEdgeReader = struct {
                         });
                     }
                     try group.await(io);
+                    try self.worker.revalidate();
 
                     // Balanced shards complete concurrently within a fair share
                     // of the remaining request budget. A skewed shard retries
@@ -9614,9 +9649,10 @@ fn executeGraphExpandBatchesParallel(
     while (start < entries.len) : (start += width) {
         const end = @min(start + width, entries.len);
         var group: std.Io.Group = .init;
+        const child = try worker.forFanout();
         for (entries[start..end], start..end) |entry, i| {
             group.async(io, Fiber.run, .{
-                worker,
+                child,
                 &slots[i],
                 graph_query,
                 frontier,
@@ -9632,6 +9668,7 @@ fn executeGraphExpandBatchesParallel(
             });
         }
         try group.await(io);
+        try worker.revalidate();
         try worker.ensureActive();
         for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
@@ -10030,39 +10067,8 @@ fn hydrateHitsForKeys(
     const fanout_io = worker.fanoutIo();
     const graph_fanout_plan = planGraphFanout(fanout_io != null, worker.fanoutWidthCap(), batches.count());
     recordGraphFanoutPlan(.hydrate, graph_fanout_plan);
-    if (fanout_io) |io| {
-        if (!graph_fanout_plan.parallel) {
-            var batch_it = batches.iterator();
-            while (batch_it.next()) |entry| {
-                const owned_keys = try dupKeys(alloc, entry.value_ptr.items);
-                var req: GraphHydrateRequest = .{
-                    .keys = owned_keys,
-                };
-                req.topology_epoch = topology_epoch;
-                req.identity_read_generation = try identityReadGenerationForGroup(
-                    identity_read_generation,
-                    identity_read_generations,
-                    entry.key_ptr.*,
-                );
-                req.filter_query_json = filter_query_json;
-                req.exclusion_query_json = exclusion_query_json;
-                req.include_stored = include_stored;
-                req.include_all_fields = include_all_fields;
-                req.fields = fields;
-                req.resolved_doc_filter = resolved_doc_filter;
-                req.resolved_doc_filter_wire_context = resolved_doc_filter_wire_context;
-                defer req.deinit(alloc);
-
-                var res = try worker.executeGraphHydrate(alloc, entry.key_ptr.*, table_name, req, consistency);
-                defer res.deinit(alloc);
-                for (res.hits) |hit| {
-                    try out.ensureUnusedCapacity(alloc, 1);
-                    out.appendAssumeCapacity(try hit.clone(alloc));
-                }
-            }
-            return try finalizeHydratedHits(alloc, &out, cross_group_hydrate);
-        }
-
+    if (graph_fanout_plan.parallel) {
+        const io = fanout_io.?;
         const fanout_start_ns = platform_time.monotonicNs();
         const entries = try alloc.alloc(GraphHydrateBatchEntry, batches.count());
         defer alloc.free(entries);
@@ -10133,8 +10139,9 @@ fn hydrateHitsForKeys(
         while (start < entries.len) : (start += graph_fanout_plan.width) {
             const end = @min(start + graph_fanout_plan.width, entries.len);
             var group: std.Io.Group = .init;
+            const child = try worker.forFanout();
             for (entries[start..end], start..end) |entry, i| {
-                group.async(io, Fiber.run, .{ worker, &slots[i], table_name, entry, topology_epoch, filter_query_json, exclusion_query_json, resolved_doc_filter, resolved_doc_filter_wire_context, include_stored, include_all_fields, fields, consistency });
+                group.async(io, Fiber.run, .{ child, &slots[i], table_name, entry, topology_epoch, filter_query_json, exclusion_query_json, resolved_doc_filter, resolved_doc_filter_wire_context, include_stored, include_all_fields, fields, consistency });
             }
             worker.reachLifecycle(.{
                 .phase = .hydration_fanout_started,
@@ -10143,6 +10150,7 @@ fn hydrateHitsForKeys(
             });
             try group.await(io);
             try worker.ensureActive();
+            try worker.revalidate();
             for (slots[start..end]) |slot| if (slot.err) |err| return err;
         }
         recordGraphParallelFanout(.hydrate, @intCast(platform_time.monotonicNs() - fanout_start_ns));
@@ -10164,6 +10172,7 @@ fn hydrateHitsForKeys(
         var req: GraphHydrateRequest = .{
             .keys = owned_keys,
         };
+        defer req.deinit(alloc);
         req.topology_epoch = topology_epoch;
         req.identity_read_generation = try identityReadGenerationForGroup(
             identity_read_generation,
@@ -10177,7 +10186,6 @@ fn hydrateHitsForKeys(
         req.fields = fields;
         req.resolved_doc_filter = resolved_doc_filter;
         req.resolved_doc_filter_wire_context = resolved_doc_filter_wire_context;
-        defer req.deinit(alloc);
 
         var res = try worker.executeGraphHydrate(alloc, entry.key_ptr.*, table_name, req, consistency);
         defer res.deinit(alloc);
@@ -14254,6 +14262,82 @@ pub fn testHydrateIdentityGenerationAndCrossRangeOrdinalBoundary(alloc: std.mem.
 
 pub fn testCrossTableHydrateAppliesTargetAuthorizationAndClearsOrdinals(alloc: std.mem.Allocator) !void {
     try testCrossTableHydration(alloc, false, true);
+}
+
+test "artifact graph expansion rechecks row grants around serial and parallel hydration before caching" {
+    const Probe = struct {
+        parallel: bool,
+        denied: bool = true,
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.denied or self.calls.load(.acquire) != 0) return error.Forbidden;
+        }
+
+        fn fanout(ptr: *anyopaque) ?std.Io {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return if (self.parallel) std.testing.io else null;
+        }
+
+        fn hydrate(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (req.include_stored or req.filter_query_json.len == 0) return error.UnexpectedTestCall;
+            _ = self.calls.fetchAdd(1, .release);
+            return .{};
+        }
+
+        fn expand(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .release);
+            return .{ .expansions = &.{} };
+        }
+    };
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |parallel| {
+        var probe = Probe{ .parallel = parallel };
+        const worker = Worker{ .ptr = &probe, .vtable = &.{
+            .execute_graph_expand = Probe.expand,
+            .execute_graph_hydrate = Probe.hydrate,
+            .fanout_io = Probe.fanout,
+        } };
+        const request = db_mod.types.SearchRequest{
+            .authorization_filter_query_json =
+            \\{"doc_id":["a","z"]}
+            ,
+            .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+        };
+        const scoped = worker.admitted(request);
+        try std.testing.expectError(error.Forbidden, scoped.forFanout());
+        probe.denied = false;
+        const child = try scoped.forFanout();
+        try std.testing.expect(child.coordinator_release == null);
+        try std.testing.expectError(error.Forbidden, scoped.executeGraphExpand(alloc, 11, "docs", .{
+            .name = &.{},
+            .index_name = &.{},
+            .frontier = &.{},
+            .exclude_nodes = &.{},
+            .exclude_edges = &.{},
+            .params = .{},
+        }, .read_index));
+        try std.testing.expectEqual(1, probe.calls.swap(0, .acq_rel));
+        probe.denied = true;
+
+        var admission = GraphNodeAdmissionContext.init(alloc, ShortestPathTestHarness.FakeCatalog.multiIface(), worker, "docs", "graph_idx", 0, request, null, &.{}, .{}, .read_index);
+        defer admission.deinit();
+        var predicate = admission.forPredicate(.{});
+        defer predicate.deinit();
+        const keys = [_][]const u8{ "a", "z" };
+        try std.testing.expectError(error.Forbidden, predicate.iface().filterLocalKeysAlloc(alloc, &keys));
+        try std.testing.expectEqual(0, probe.calls.load(.acquire));
+
+        // Revoking during hydration must discard even negative decisions.
+        // A parallel wave can finish both RPCs before the coordinator checks.
+        probe.denied = false;
+        try std.testing.expectError(error.Forbidden, predicate.iface().filterLocalKeysAlloc(alloc, &keys));
+        try std.testing.expectEqual(@as(u32, if (parallel) 2 else 1), probe.calls.load(.acquire));
+        try std.testing.expectEqual(0, (try predicate.ensureTable("docs")).decisions.count());
+    }
 }
 
 test "system catalog graph hydration authorizes logical names and routes physical identities for artifact graph expansion" {

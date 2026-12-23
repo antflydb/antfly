@@ -13305,6 +13305,10 @@ the pending checkpoint intact so a normal retry can verify publication.
 Use 32 lowercase hex digits for operation IDs, file IDs and generation
 versions, JSON null for the original generation and 64 hex digits for SHA-256.
 Keep external approval and retention records for each reclaimed envelope.
+Recovery checks the active file, generation presence and signed envelope
+again after authenticating the predecessor. Retirement repeats those checks
+after fleet approval and confirms the same generation is missing after
+reclaim. Keep the directory offline throughout these separate checks.
 Local reclaim never deletes provider keys.
 
 ```sh
@@ -15817,10 +15821,15 @@ verification gate the next voter.
 
 ### Local recovery and authorization checks
 
-The stripped Debug CLI `4152c1d5645f` passed four graph cold restarts on
-Raft and QuePaxa, with and without backfill. The stopped-voter audit
-checked the live roster and index dependencies before reopening each
-cohort. Separate inventory tests cover removed voters and multiple
+The stripped Debug CLI `1da8503923e6` passed four graph cold restarts on
+Raft and QuePaxa, with and without backfill. Before stopping the voters,
+the test checked each local row set and waited for two stable index
+observations. This exercises restart after publication. An interruption
+during publication requires separate coverage. The stopped-voter audit
+checked the root identity, table, journal and consensus owners against
+each replica's inventory before reopening the cohort. The earlier package
+`1eb958162b33` passed both resident vector restarts with this audit.
+Separate inventory tests cover removed voters and multiple
 retained images of a live voter.
 
 Managed migration checks the checkpoint and operator authority again after
@@ -15860,6 +15869,15 @@ or failed authentication invalidates the generation across leases until
 the caller publishes a fresh generation. An out-of-bounds range leaves
 the generation usable. Keep the scratch directory private. These checks
 do not make path lookup and rename one atomic operation.
+
+Graph expansion, edge reads, incoming group resolution and hydration
+inherit the request's release check through nested MATCH predicates.
+The coordinator revalidates before and after each serial dispatch and
+parallel wave. Only the coordinator uses the borrowed callback. Revocation
+stops further dispatch and discards results before the coordinator can
+cache even a negative row decision.
+Foreign projection audiences are copied into request-owned memory so
+another authorization call cannot change an admitted worker request.
 
 The distributed graph coordinator rechecks the live derived grant before
 each named traversal. It rechecks previously used foreign tables, row filters
@@ -15975,6 +15993,13 @@ stage and physical acknowledgment receipts share a metadata-group
 minimum. Every registered store-root family now declares exactly one
 activation policy. Other signature protocols and historical key archives
 still require independent qualification.
+
+The metadata proof suite checks recovery of an index owner acknowledgment
+against the original root after PQ enrollment. The historical identity can
+omit its PQ ID. A countersigned receipt still requires the verifier from the
+original enrollment. A missing enrollment, a successor incarnation or a
+different verifier prevents recovery of that receipt. This test uses a
+generated catalog fixture.
 
 Decoder 351 binds schema validation initiated by a PostgreSQL command
 to that command's executor, principal, database and sequence. The
