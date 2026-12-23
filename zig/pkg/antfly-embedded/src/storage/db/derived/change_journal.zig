@@ -632,20 +632,48 @@ pub fn singleHintMask(hint: TargetHint) u8 {
 }
 
 pub fn encodedRecordHintMask(raw: []const u8) !u8 {
-    if (looksLikeBinaryRecord(raw)) {
-        if (raw.len < binary_magic.len + @sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8)) {
-            return error.EndOfStream;
+    var input = try LaneInput.init(std.heap.page_allocator, raw, 0);
+    defer input.deinit(std.heap.page_allocator);
+    return input.mask;
+}
+
+/// Binary records borrow the original bytes and need only a header read.
+/// For legacy JSON, inspect the hints once. Normalize only when a selected
+/// lane needs a payload, before admission measures its maximum encoded size.
+pub const LaneInput = struct {
+    mask: u8,
+    bytes: []const u8,
+    owned: bool = false,
+
+    pub fn init(alloc: Allocator, raw: []const u8, project_mask: u8) !LaneInput {
+        if (looksLikeBinaryRecord(raw)) {
+            const offset = binary_magic.len + @sizeOf(u16) + @sizeOf(u64);
+            if (raw.len <= offset) return error.EndOfStream;
+            return .{ .mask = raw[offset], .bytes = raw };
         }
-        return raw[binary_magic.len + @sizeOf(u16) + @sizeOf(u64)];
+        var legacy = try decodeRecord(alloc, raw);
+        defer legacy.deinit();
+        const mask = hintMask(legacy.record.target_hints);
+        if (mask & project_mask == 0) return .{ .mask = mask, .bytes = raw };
+        return .{ .mask = mask, .bytes = try encodeRecord(alloc, legacy.record), .owned = true };
     }
 
-    const decoded = try decodeRecord(std.heap.page_allocator, raw);
-    defer {
-        var owned = decoded;
-        owned.deinit();
+    /// Opaque entries without readable hints belong to the all lane only.
+    /// An allocation failure must never silently drop a valid record's hints.
+    pub fn forAppend(alloc: Allocator, raw: []const u8, copy_lanes: bool) !LaneInput {
+        const opaque_entry: LaneInput = .{ .mask = 0, .bytes = raw };
+        if (!looksLikeEncodedRecord(raw)) return opaque_entry;
+        return init(alloc, raw, if (copy_lanes) 0xff else 0) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return opaque_entry,
+        };
     }
-    return hintMask(decoded.record.target_hints);
-}
+
+    pub fn deinit(self: *LaneInput, alloc: Allocator) void {
+        if (self.owned) alloc.free(self.bytes);
+        self.* = undefined;
+    }
+};
 
 fn decodeHintMask(alloc: Allocator, mask: u8) ![]TargetHint {
     var count: usize = 0;

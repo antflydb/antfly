@@ -346,11 +346,12 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // binary still finds every hinted record; on a shared-lane store, which
     // filters the all-lane at read time, an empty index entry, so "a record
     // for this hint in (a, b]" stays one seek.
-    const mask_all = change_journal_mod.encodedRecordHintMask(payload) catch 0;
+    var input = try change_journal_mod.LaneInput.forAppend(alloc, payload, keep_base_layout);
+    defer input.deinit(alloc);
+    const mask_all = input.mask;
     const mask = if (keep_base_layout) mask_all else 0;
-    const lane_count: u64 = 1 + @popCount(mask);
-    const index_count: u64 = if (keep_base_layout) 0 else @popCount(mask_all);
-    const upper_bound_charge: u64 = lane_count * (internal_keys.replay_key_len + payload.len) + index_count * internal_keys.replay_key_len;
+    const hint_bytes = internal_keys.replay_key_len + (if (keep_base_layout) input.bytes.len else 0);
+    const upper_bound_charge: u64 = internal_keys.replay_key_len + payload.len + @as(u64, @popCount(mask_all)) * hint_bytes;
     // Loaded once here for the admission check and reused below for the
     // final charge instead of a second `txn.get` of the same key: nothing
     // in between writes `journal_credit_ledger_key` (the puts above are to
@@ -360,7 +361,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     if (txn.owner) |owner| {
         const ledger = try loadJournalCreditLedger(txn);
         const admissible = owner.journal_credit_capacity_bytes -| owner.journal_credit_progress_reserve_bytes;
-        if (ledger.bytes + upper_bound_charge > admissible) return error.JournalCreditCapacityExceeded;
+        if (upper_bound_charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
         reserved_ledger = ledger;
     }
 
@@ -391,16 +392,17 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
 
     write_hints: {
         if (mask == 0) break :write_hints;
-        if (mask == change_journal_mod.singleHintMask(.enrichment) and change_journal_mod.isEnrichmentProjection(payload)) {
-            try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
-            charged_bytes += internal_keys.replay_key_len + payload.len;
+        if (mask == change_journal_mod.singleHintMask(.enrichment) and change_journal_mod.isEnrichmentProjection(input.bytes)) {
+            try writeOriginalReplayHintEntries(txn, sequence, mask, input.bytes);
+            charged_bytes += internal_keys.replay_key_len + input.bytes.len;
             charged_records += 1;
             break :write_hints;
         }
 
-        var projection = change_journal_mod.LaneProjection.init(alloc, payload) catch {
-            try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
-            charged_bytes += @as(u64, @popCount(mask)) * (internal_keys.replay_key_len + payload.len);
+        var projection = change_journal_mod.LaneProjection.init(alloc, input.bytes) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try writeOriginalReplayHintEntries(txn, sequence, mask, input.bytes);
+            charged_bytes += @as(u64, @popCount(mask)) * hint_bytes;
             charged_records += @popCount(mask);
             break :write_hints;
         };
@@ -7516,6 +7518,43 @@ test "compatible replay credit retirement detects an older writer changing the p
     try batch.delete(&internal_keys.replayEntryKey(internal_keys.replay_all_kind, 1));
     try std.testing.expectEqual(heads, (try storedReplayCreditLaneHeads(txn)).?);
     try std.testing.expect(!try DocStore.replayRetirementPrefixesUnchanged(txn, &plan));
+}
+
+test "docstore replay credit includes binary expansion of legacy hints" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    try std.testing.expect(!store.sharedReplayLane());
+
+    // One-byte JSON strings take fewer bytes than length-prefixed keys.
+    const keys: [256][]const u8 = @splat("x");
+    const record: change_journal_mod.Record = .{ .sequence = 1, .target_hints = &.{.full_text}, .changed_doc_keys = &keys };
+    const payload = try std.json.Stringify.valueAlloc(a, record, .{});
+    defer a.free(payload);
+    const lane = try change_journal_mod.encodeRecord(a, record);
+    defer a.free(lane);
+    try std.testing.expect(lane.len > payload.len);
+    store.setJournalCreditPolicy(2 * (internal_keys.replay_key_len + payload.len), 0);
+    try std.testing.expectError(error.JournalCreditCapacityExceeded, store.appendReplayOpaque(a, 1, payload));
+    const total = 2 * internal_keys.replay_key_len + payload.len + lane.len;
+    store.setJournalCreditPolicy(total, 0);
+    {
+        var batch = try store.beginWriteBatch();
+        defer batch.abort();
+        var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, writeReplayEntries(denied.allocator(), batch.asTxn(), 1, payload));
+    }
+    try store.appendReplayOpaque(a, 1, payload);
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqualStrings(payload, try read.get(&internal_keys.replayEntryKey(internal_keys.replay_all_kind, 1)));
+    try std.testing.expectEqualSlices(u8, lane, try read.get(&internal_keys.replayEntryKey(replayHintOrdinal(.full_text), 1)));
+    const ledger = try loadJournalCreditLedger(&read);
+    try std.testing.expectEqual(total, ledger.bytes);
+    try std.testing.expectEqual(2, ledger.records);
 }
 
 test "WS5 DocStore journal credit ledger is charged on append and released on retirement" {

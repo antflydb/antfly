@@ -10555,7 +10555,6 @@ fn scanReplayJournalLedger(txn: *Txn) !internal_keys.JournalCreditLedger {
 }
 
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
-    _ = alloc;
     // WS5: upgrade a journal the base revision initialized in this append's
     // own transaction (a DocStore open normally already did it), and stamp
     // a fresh journal with the current version so every later append (and
@@ -10585,7 +10584,9 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // Each hint the record carries also gets an empty index entry in its
     // lane: "a record for this hint in (a, b]" is then one seek instead of a
     // filtered scan of the shared lane's backlog.
-    const hint_mask = change_journal_mod.encodedRecordHintMask(payload) catch 0;
+    var input = try change_journal_mod.LaneInput.forAppend(alloc, payload, false);
+    defer input.deinit(alloc);
+    const hint_mask = input.mask;
     const hint_entries: u64 = @popCount(hint_mask);
     const charge: u64 = internal_keys.replay_key_len + payload.len + hint_entries * internal_keys.replay_key_len;
     // Loaded once here for the admission check and reused below for the
@@ -10597,7 +10598,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     if (txn.store) |store| {
         const ledger = try loadJournalCreditLedger(txn);
         const admissible = store.journal_credit_capacity_bytes -| store.journal_credit_progress_reserve_bytes;
-        if (ledger.bytes + charge > admissible) return error.JournalCreditCapacityExceeded;
+        if (charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
         reserved_ledger = ledger;
     }
 
@@ -10723,15 +10724,17 @@ fn forEachReplayLane(
             // `last_sequence` only ever names a record this lane has
             // verified, so a worker persisting it never skips a mutation it
             // still needs.
-            const mask = try change_journal_mod.encodedRecordHintMask(payload);
-            if ((mask & change_journal_mod.singleHintMask(self.hint)) != 0) {
+            const alloc = self.store.allocator;
+            const wanted = change_journal_mod.singleHintMask(self.hint);
+            var input = try change_journal_mod.LaneInput.init(alloc, payload, wanted);
+            defer input.deinit(alloc);
+            if (input.mask & wanted != 0) {
                 // The shared journal already holds the exact enrichment
                 // projection for discovery. Borrow it through the callback.
-                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(payload)) {
-                    try self.inner_callback(self.inner_ctx, sequence, payload);
+                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(input.bytes)) {
+                    try self.inner_callback(self.inner_ctx, sequence, input.bytes);
                 } else {
-                    const alloc = self.store.allocator;
-                    var projection = try change_journal_mod.LaneProjection.init(alloc, payload);
+                    var projection = try change_journal_mod.LaneProjection.init(alloc, input.bytes);
                     defer projection.deinit(alloc);
                     const filtered = try projection.encode(alloc, self.hint, &self.output);
                     try self.inner_callback(self.inner_ctx, sequence, filtered);
@@ -15769,6 +15772,45 @@ test "WS5 credit ledger matches a scan and an explicit drain restores admission 
 
     try store.appendReplayOpaque(a, 2, payload2);
     try expectLedgerMatchesScanForTest(&store);
+}
+
+test "lite replay preserves legacy hint indexes across admission and projection failures" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "legacy-hints.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io });
+    defer store.close();
+    const raw =
+        \\{"sequence":1,"target_hints":["enrichment","full_text"],"changed_doc_keys":["new"],"deleted_doc_keys":["old"]}
+    ;
+    {
+        var write = try Txn.openWriteWithPrefix(&store, "");
+        defer write.abort();
+        var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, writeReplayEntries(denied.allocator(), &write, 1, raw));
+    }
+    store.setJournalCreditPolicy(3 * internal_keys.replay_key_len + raw.len, 0);
+    try store.appendReplayOpaque(a, 1, raw);
+    try expectLedgerMatchesScanForTest(&store);
+    const expected = try change_journal_mod.encodeRecord(a, .{
+        .sequence = 1,
+        .target_hints = &.{.enrichment},
+        .changed_doc_keys = &.{"new"},
+    });
+    defer a.free(expected);
+    const Context = struct {
+        expected: []const u8,
+        fn handle(ptr: *anyopaque, seq: u64, payload: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(1, seq);
+            try std.testing.expectEqualSlices(u8, self.expected, payload);
+        }
+    };
+    var ctx = Context{ .expected = expected };
+    const stats = try store.forEachReplayLaneFrom(replayHintOrdinal(.enrichment), 1, 0, &ctx, Context.handle);
+    try std.testing.expectEqual(1, stats.matched_entries);
 }
 
 test "lite replay readers propagate allocation errors before and after callbacks" {
