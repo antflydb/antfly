@@ -386,7 +386,7 @@ def test_index_probe_rechecks_full_generation(tmp_path, monkeypatch, change):
     from recovery import encrypted_indexes as indexes
 
     primary = tmp_path / "primary"
-    posting = primary / "posting-segments"
+    posting = primary / "indexes/dense/posting-segments"
     posting.mkdir(parents=True)
     files = {
         "binary": tmp_path / "antfly",

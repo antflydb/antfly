@@ -822,6 +822,8 @@ def secondary_commitment(root, base, copies, results):
             continue
         parent = independent[child] if direct else primaries[primary]
         _verify_index_parent(base, parent, item)
+        if item.get("kind", "").startswith("hbc_posting"):
+            require_posting_owner(Path(*relative), item)
         if Path(parent["path"]).parent.name == "primary-lsm":
             identity = native_member(path)
             if identity is not None:
@@ -1266,6 +1268,19 @@ def validate_authority_pin(item):
         raise ValueError("invalid posting authority pin")
 
 
+def posting_index_name(path):
+    """Resolve the owner of a live or retained posting file from its directory."""
+    parts = path.parts
+    if len(parts) < 4 or parts[-4] != "indexes" or parts[-2] != "posting-segments":
+        raise ValueError(f"unknown vector posting index owner: {path}")
+    return parts[-3]
+
+
+def require_posting_owner(path, item):
+    if item.get("index_name") != posting_index_name(path):
+        raise ValueError(f"vector posting index owner differs from inventory: {path}")
+
+
 def native_member(path):
     """Return the native file identity within a vector store, independent of CURRENT."""
     kind = INDEX_DIRECTORIES.get(path.parent.name)
@@ -1444,6 +1459,8 @@ class VectorInventory:
             for k, v in identity.items()
         ):
             raise ValueError("mounted vector identity differs from filename")
+        if identity.get("kind", "").startswith("hbc_posting"):
+            require_posting_owner(path, item)
         control = item.get("control_ref")
         self.members.add(path)
         if self.links.setdefault(path, control) != control:

@@ -441,10 +441,6 @@ def _collect_vectors(
             envelope=str(envelope),
             envelope_sha256=digest,
         )
-        if identity.get("kind", "").startswith("hbc_posting"):
-            if path.parents[2].name != "indexes":
-                raise ValueError(f"unknown posting index owner: {path}")
-            item["index_name"] = path.parents[1].name
         rows[path] = item
         if identity["format"] != "directory_index_control":
             continue

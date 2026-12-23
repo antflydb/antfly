@@ -35,8 +35,8 @@ def probe_args(tmp_path):
 def test_dense_audit_accounts_for_payloads_without_current(
     tmp_path, monkeypatch, probe_args
 ):
-    active = tmp_path / "live/posting-segments"
-    retired = tmp_path / "old/posting-segments"
+    active = tmp_path / "indexes/dense/posting-segments"
+    retired = tmp_path / ".repair-shadow-5/indexes/dense/posting-segments"
     for directory in (active, retired):
         directory.mkdir(parents=True)
     (active / "CURRENT").touch()
@@ -104,12 +104,73 @@ def test_dense_audit_accounts_for_payloads_without_current(
         encrypted_indexes.verify_dense_postings(*probe_args, "dense")
 
 
+def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_args):
+    stores = {
+        "dense": tmp_path / "indexes/dense/posting-segments",
+        "other": tmp_path / ".repair-shadow-3/indexes/other/posting-segments",
+    }
+    for store in stores.values():
+        store.mkdir(parents=True)
+        (store / "CURRENT").touch()
+        (store / "segment-0.afps").touch()
+        (store / "wal-1.afpw").write_bytes(b"x")
+    seen = set()
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        assert path.parent == stores[name]
+        assert args[-1] == name
+        seen.add((name, command))
+        if command == "index-control":
+            return dict(
+                kind="hbc_posting",
+                control_cipher="aes256-gcm",
+                segments=[dict(generation=0, admission_checksum=1)],
+                sealed_extents=[],
+                active_extent=dict(generation=1, committed_bytes=1),
+            )
+        if command == "index-wal":
+            return dict(
+                kind="hbc_posting",
+                generation=1,
+                checkpoint_prefix=1,
+                aes256_gcm_records=1,
+            )
+        return dict(
+            kind="hbc_posting_segment",
+            artifact_id=0,
+            admission_checksum=1,
+            index_cipher="aes256-gcm",
+        )
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    assert not encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    assert seen == {
+        (name, command)
+        for name in stores
+        for command in ("index-control", "index-artifact", "index-wal")
+    }
+    with pytest.raises(ValueError, match="incomplete vector checkpoint"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense", "absent")
+    (stores["other"] / "CURRENT").unlink()
+    with pytest.raises(ValueError, match="incomplete vector checkpoint"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense", "other")
+
+
+def test_dense_postings_require_an_owner_inside_the_primary(tmp_path):
+    primary = tmp_path / "indexes/outer"
+    store = primary / "posting-segments"
+    store.mkdir(parents=True)
+    (store / "CURRENT").touch()
+    with pytest.raises(ValueError, match="posting index owner"):
+        encrypted_indexes.native_vector_files(primary)
+
+
 @pytest.mark.parametrize("field", ["admission_checksum", "segment_checksum"])
 def test_dense_audit_binds_authenticated_segment_to_control(
     tmp_path, monkeypatch, field, probe_args
 ):
-    store = tmp_path / "posting-segments"
-    store.mkdir()
+    store = tmp_path / "indexes/dense/posting-segments"
+    store.mkdir(parents=True)
     (store / "CURRENT").touch()
     (store / "segment-9.afps").touch()
     descriptor = {"generation": 9, field: 7}
@@ -332,8 +393,8 @@ def test_index_lsm_matches_receipt_to_physical_file(
 def test_vector_audit_verifies_sealed_active_and_retained_files(
     tmp_path, monkeypatch, probe_args, directory, kind, fault
 ):
-    posting = tmp_path / "posting-segments"
-    posting.mkdir()
+    posting = tmp_path / "indexes/dense/posting-segments"
+    posting.mkdir(parents=True)
     (posting / "CURRENT").touch()
     (posting / "segment-0.afps").touch()
     store = tmp_path / directory

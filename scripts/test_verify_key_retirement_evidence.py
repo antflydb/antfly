@@ -10144,10 +10144,10 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
     from recovery.index_controls import native_member
 
     root = tmp_path.resolve()
-    directory = root / store
-    directory.mkdir()
-    current = directory / "CURRENT"
     posting = store == "posting-segments"
+    directory = root / "indexes/dense" / store if posting else root / store
+    directory.mkdir(parents=True)
+    current = directory / "CURRENT"
     wal = directory / ("wal-8.afpw" if posting else "wal-8.afvw")
     block = directory / ("segment-3.afps" if posting else "block-3-1.afvb")
     audit = dict(
@@ -10200,6 +10200,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 **identity,
             )
+            if posting:
+                item["index_name"] = "dense"
             if path != current:
                 item["control_ref"] = (
                     "other" if fault == "other_control" else current.name
@@ -10228,6 +10230,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 **native_member(path),
             )
+            if posting:
+                item["index_name"] = "dense"
             if path != current:
                 item["control_ref"] = "scope2-CURRENT"
             if fault == "overlapping_active" and path == wal:
@@ -10245,6 +10249,23 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
     else:
         with pytest.raises(ValueError, match="vector"):
             verify()
+
+
+@pytest.mark.parametrize("member", ["CURRENT", "wal-8.afpw", "segment-3.afps"])
+@pytest.mark.parametrize("generation", ["", ".repair-shadow-5"])
+def test_posting_inventory_matches_physical_owner(tmp_path, member, generation):
+    from recovery.index_controls import VectorInventory, native_member
+
+    path = tmp_path / generation / "indexes/dense/posting-segments" / member
+    identity = native_member(path)
+    item = dict(identity, index_name="other", ref=member)
+    audit = dict(
+        sealed_extents=[],
+        active_extent=dict(generation=8, committed_bytes=42),
+        segments=[dict(generation=3, admission_checksum=9)],
+    )
+    with pytest.raises(ValueError, match="posting index owner"):
+        VectorInventory().register(path, identity, item, audit)
 
 
 @pytest.mark.parametrize(

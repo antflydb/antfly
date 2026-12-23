@@ -28,6 +28,7 @@ from .index_controls import (
     checkpoint_members,
     native_member,
     posting_authority,
+    posting_index_name,
     secondary_members,
 )
 from .key_dependency import EnvelopeDependency, valid_cipher_count
@@ -253,22 +254,27 @@ def native_vector_files(primary):
         if identity is not None:
             if not path.is_file():
                 raise ValueError("expected a regular index member")
+            if identity.get("kind", "").startswith("hbc_posting"):
+                identity["index_name"] = posting_index_name(path.relative_to(primary))
             files[path] = identity
     return files
 
 
 @_stable_index_scan
-def verify_dense_postings(binary, primary, owner, ring, name):
+def verify_dense_postings(binary, primary, owner, ring, name, *additional):
+    """Authenticate all stores and require a checkpoint for each requested index."""
     files = native_vector_files(primary)
 
     def probe(path, command, *args):
         identity = files[path]
-        index = name if identity["kind"].startswith("hbc_posting") else None
+        index = identity.get("index_name")
         report = _verify_index_file(
             binary, primary, owner, ring, index, command, path, identity["kind"], *args
         )
         _require_fields(
-            report, path, **{k: v for k, v in identity.items() if k != "format"}
+            report,
+            path,
+            **{k: v for k, v in identity.items() if k not in ("format", "index_name")},
         )
         return report
 
@@ -276,13 +282,13 @@ def verify_dense_postings(binary, primary, owner, ring, name):
     committed = {}
     active = set()
     descriptors = {}
-    postings = 0
+    postings = set()
     for path, identity in files.items():
         if identity["format"] != "directory_index_control":
             continue
-        posting = identity["kind"] == "hbc_posting"
+        index = identity.get("index_name")
         control = probe(
-            path, "index-control", *(("--index-name", name) if posting else ())
+            path, "index-control", *(("--index-name", index) if index else ())
         )
         if control["control_cipher"] != "aes256-gcm":
             raise ValueError("invalid index control cipher")
@@ -293,9 +299,10 @@ def verify_dense_postings(binary, primary, owner, ring, name):
                     active.add(member)
             else:
                 descriptors[member] = descriptor
-        postings += int(posting)
+        if index:
+            postings.add(index)
     if (
-        not postings
+        not {name, *additional} <= postings
         or not descriptors.keys() <= files.keys()
         or not committed.keys() <= files.keys()
     ):
@@ -310,9 +317,9 @@ def verify_dense_postings(binary, primary, owner, ring, name):
                 report, path, control_name=path.name, control_cipher="aes256-gcm"
             )
             continue
-        posting = identity["kind"].startswith("hbc_posting")
+        index = identity.get("index_name")
         if identity["format"] == "directory_index_artifact":
-            selector = name if posting else str(identity["shard"])
+            selector = index or str(identity["shard"])
             report = probe(
                 path, "index-artifact", str(identity["artifact_id"]), selector
             )
@@ -345,7 +352,7 @@ def verify_dense_postings(binary, primary, owner, ring, name):
                 "index-wal",
                 str(identity["generation"]),
                 *boundary,
-                *(("--index-name", name) if posting else ()),
+                *(("--index-name", index) if index else ()),
             )
             if (
                 type(report.get("checkpoint_prefix")) is not type(prefix)
