@@ -170,12 +170,11 @@ def _generation(path, directory):
     return file_generation(info)
 
 
-def _save(path, directory, state, secret):
+def _save(path, directory, state, secret, prior):
     expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
     # Keep staging, replacement and sync on the same locked directory.
-    prior = _generation(path, directory)
     name = ".lifecycle-" + secrets.token_hex(16)
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     with os.fdopen(fd, "w+b") as stream:
@@ -194,6 +193,42 @@ def _save(path, directory, state, secret):
             raise
         verify_checkpoint_publication(directory, path, stream, expected)
     return state
+
+
+class LockedCheckpoint:
+    """Bind one cursor to its loaded generation under a caller-held directory lock."""
+
+    def __init__(self, path, directory, secret, initial, *, dry_run=False):
+        self.path = path
+        self.directory = directory
+        self.secret = secret
+        self.initial = initial
+        self.dry_run = dry_run
+        self.generation = _generation(path, directory)
+        self.state = _load(
+            path, secret, initial, directory=None if dry_run else directory
+        )
+        self.check()
+
+    def check(self):
+        _require(
+            _generation(self.path, self.directory) == self.generation,
+            "lifecycle checkpoint changed during operation",
+        )
+
+    def save(self, progress):
+        _require(not self.dry_run, "cannot publish dry-run checkpoint")
+        self.check()
+        saved = _save(self.path, self.directory, progress, self.secret, self.generation)
+        self.generation = _generation(self.path, self.directory)
+        _require(
+            self.generation is not None
+            and _load(self.path, self.secret, self.initial) == saved,
+            "lifecycle checkpoint changed after publication",
+        )
+        self.check()
+        self.state = saved
+        return saved
 
 
 def _active(table, expected, secret):
@@ -478,8 +513,8 @@ def advance(
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        generation = _generation(path, directory)
-        state = _load(path, operator_secret, initial, directory=directory)
+        cursor = LockedCheckpoint(path, directory, operator_secret, initial)
+        state = cursor.state
         if verify_phase is not None:
             # The fleet may have spent time reopening a store. Verify the
             # checkpoint under the same lock used for any native operation.
@@ -490,25 +525,11 @@ def advance(
         def check():
             if check_current is not None:
                 check_current()
-            # Directory locking serializes cooperating runners. Also detect
-            # replacement, rollback or removal by an external publisher.
-            _require(
-                _generation(path, directory) == generation,
-                "lifecycle checkpoint changed during operation",
-            )
+            cursor.check()
 
         def save(progress):
-            nonlocal generation
-            # A native page may have run while an input was replaced. Leave
-            # the prior cursor intact so a retry can reconcile native progress.
             check()
-            saved = _save(path, directory, progress, operator_secret)
-            generation = _generation(path, directory)
-            _require(
-                generation is not None
-                and _load(path, operator_secret, initial) == saved,
-                "lifecycle checkpoint changed after publication",
-            )
+            saved = cursor.save(progress)
             check()
             return saved
 

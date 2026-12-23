@@ -225,9 +225,10 @@ def run(argv=None):
         initial = dict(
             version=1, operation="fleet", plan_sha256=binding, phase="planned", cursor=0
         )
-        progress = lifecycle._load(
-            control, secret, initial, directory=None if args.dry_run else fd
+        checkpoint = lifecycle.LockedCheckpoint(
+            control, fd, secret, initial, dry_run=args.dry_run
         )
+        progress = checkpoint.state
         if progress is initial and any(state.iterdir()):
             raise ValueError("expected empty fleet state directory")
         # Validate every source before staging the first member. Once the
@@ -251,6 +252,8 @@ def run(argv=None):
             raise ValueError("verify all fleet members before reclaim")
         child = state / "members"
         if args.dry_run:
+            check()
+            checkpoint.check()
             return dict(
                 progress,
                 kind=kind,
@@ -266,7 +269,7 @@ def run(argv=None):
                 ],
             )
         if progress is initial:
-            lifecycle._save(control, fd, progress, secret)
+            checkpoint.save(progress)
         if not child.exists() and progress["phase"] == "planned":
             child.mkdir(mode=0o700)
             os.fsync(fd)
@@ -279,10 +282,11 @@ def run(argv=None):
             raise ValueError("invalid fleet checkpoint directory")
 
         def check_roster():
-            lifecycle._check_directory(control, fd)
+            checkpoint.check()
             if not os.path.samestat(info, child.lstat()):
                 raise ValueError("fleet member directory changed")
             check()
+            checkpoint.check()
 
         check_roster()
 
@@ -292,7 +296,7 @@ def run(argv=None):
             updated = dict(progress, phase=phase, cursor=cursor, pending=pending)
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None
-            saved = lifecycle._save(control, fd, updated, secret)
+            saved = checkpoint.save(updated)
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
 
@@ -367,7 +371,7 @@ def run(argv=None):
         check_roster()
         reclaiming = dict(progress, phase="reclaiming")
         if phase == "verified":
-            lifecycle._save(control, fd, reclaiming, secret)
+            checkpoint.save(reclaiming)
         # The fleet and member intent renames both precede removal. Recheck
         # all other receipts after those syncs, immediately before reclaim.
         intent = recovery_generation(control)

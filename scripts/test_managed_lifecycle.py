@@ -309,10 +309,10 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
 
     save = lifecycle._save
 
-    def interrupted(path, directory, state, secret):
+    def interrupted(path, directory, state, secret, prior):
         if state["phase"] == "complete":
             raise OSError("lost reply")
-        return save(path, directory, state, secret)
+        return save(path, directory, state, secret, prior)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
@@ -650,7 +650,13 @@ def test_completed_retirement_requires_durable_receipt(tmp_path, monkeypatch, fa
         with monkeypatch.context() as patch:
             patch.setattr(os, "fsync", interrupted)
             with pytest.raises(OSError, match="unsynced retirement"):
-                lifecycle._save(path, directory, state, secret)
+                lifecycle._save(
+                    path,
+                    directory,
+                    state,
+                    secret,
+                    lifecycle._generation(path, directory),
+                )
         assert path.exists()
         if fault == "publishing":
             with pytest.raises(BlockingIOError):
@@ -878,8 +884,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     rotate, state = campaign("rotate")
     save = lifecycle._save
 
-    def replace_peer_plan(path, directory, progress, secret):
-        result = save(path, directory, progress, secret)
+    def replace_peer_plan(path, directory, progress, secret, prior):
+        result = save(path, directory, progress, secret, prior)
         if progress["operation"] == "rotate" and progress["phase"] == "planned":
             peer_plan = tmp_path / "rotate1"
             private("replacement-plan", peer_plan.read_bytes()).replace(peer_plan)
@@ -907,6 +913,22 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
         if progress["phase"] == "complete":
             break
     assert progress["phase"] == "complete"
+    assert rotate()["phase"] == "complete"
+    # The last publication must still refer to the cursor read before the
+    # cold roster checks. Replacing even identical bytes requires a retry.
+    fleet_cursor = state / "fleet.json"
+    verified = fleet_cursor.read_bytes()
+
+    def swap_before_stage(path, directory, progress, secret, prior):
+        assert path == fleet_cursor
+        private("replaced-cursor", verified).replace(path)
+        return save(path, directory, progress, secret, prior)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", swap_before_stage)
+        with pytest.raises(ValueError, match="checkpoint changed during staging"):
+            rotate()
+    assert fleet_cursor.read_bytes() == verified
     assert rotate()["phase"] == "complete"
     for i, row in enumerate(rows):
         current = json.loads((state / "members" / f"{i}.json").read_bytes())
@@ -984,8 +1006,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     # removal if another store's verification is no longer current.
     for operation in ("fleet", "retire"):
 
-        def replace_peer(path, directory, progress, secret):
-            result = save(path, directory, progress, secret)
+        def replace_peer(path, directory, progress, secret, prior):
+            result = save(path, directory, progress, secret, prior)
             if progress["operation"] == operation and progress["phase"] == "reclaiming":
                 replacement = private("replacement", peer.read_bytes())
                 replacement.replace(peer)
@@ -997,10 +1019,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
                 retire("--reclaim")
         assert recover()["phase"] == "complete"
 
-    def lost_reply(path, directory, progress, secret):
+    def lost_reply(path, directory, progress, secret, prior):
         if progress["operation"] == "fleet" and progress["cursor"] == 1:
             raise OSError("lost fleet reply")
-        return save(path, directory, progress, secret)
+        return save(path, directory, progress, secret, prior)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", lost_reply)
@@ -1127,13 +1149,13 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
 
     try:
         with pytest.raises(ValueError, match="oversized"):
-            lifecycle._save(path, fd, dict(state, extra="x" * 4096), secret)
+            lifecycle._save(path, fd, dict(state, extra="x" * 4096), secret, None)
         assert not path.exists()
         monkeypatch.setattr(os, "fsync", substitute)
         with pytest.raises(ValueError, match="checkpoint changed during sync"):
-            lifecycle._save(path, fd, state, secret)
+            lifecycle._save(path, fd, state, secret, lifecycle._generation(path, fd))
         with pytest.raises(ValueError, match="checkpoint directory changed"):
-            lifecycle._save(path, fd, state, secret)
+            lifecycle._save(path, fd, state, secret, lifecycle._generation(path, fd))
     finally:
         os.close(fd)
 
