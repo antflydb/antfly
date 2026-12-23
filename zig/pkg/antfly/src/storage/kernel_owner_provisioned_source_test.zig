@@ -584,6 +584,8 @@ test "native index owner adapter inspects cold native ownership and rejects fore
         try std.testing.expectEqualDeep(actual_binding.fence.namespace, recovered_state.state.namespace);
         {
             const audit_key = try local.storage_db_root_signing_identity.loadOrCreate(alloc, std.testing.io, schema_root);
+            var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, schema_root);
+            std.crypto.secureZero(u8, &audit_signer.seed);
             // The runtime discovers a cold owner before it knows the job and
             // probes its native continuation before downloading immutable ASVI.
             const cold_probe = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{ .records = 1 }, .{});
@@ -858,13 +860,16 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     .snapshot = .{ .index = producer_request.index, .term = producer_request.term },
                     .image = producer_request,
                 };
-                // An unenrolled root cannot reserve an outbox or pin a
-                // snapshot. Provision its independent signer before capture.
+                // Temporarily withhold the provisioned signer. Capture must
+                // fail before reserving an outbox or pinning a snapshot.
+                const keys_dir = try std.Io.Dir.cwd().openDir(std.testing.io, schema_root, .{});
+                defer keys_dir.close(std.testing.io);
+                const key_file = "root_signing_identity.v2.checkpoint";
+                try std.Io.Dir.rename(keys_dir, key_file, keys_dir, "withheld-pq-key", std.testing.io);
                 const before_enrollment = retainer.calls;
                 try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
                 try std.testing.expectEqual(before_enrollment, retainer.calls);
-                var pq = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, schema_root);
-                std.crypto.secureZero(u8, &pq.seed);
+                try std.Io.Dir.rename(keys_dir, "withheld-pq-key", keys_dir, key_file, std.testing.io);
                 try std.testing.expectError(error.NotLeader, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
                 const namespace = local.storage_db_online_source_contract.namespaceBytes(actual_binding.fence.namespace);
                 const capture_serial = serial: {
@@ -1632,6 +1637,8 @@ test "native index owner adapter executes fresh permission stages and recovers r
         // Test startup establishes the root key before reading/signing. Serving
         // code only loads the existing key and never creates one after a read.
         const signing_root = try local.storage_db_root_signing_identity.loadOrCreate(alloc, std.testing.io, root);
+        var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, root);
+        std.crypto.secureZero(u8, &audit_signer.seed);
         const native_root: @import("../metadata/standalone_native_owner.zig").Binding = .{ .metadata_incarnation = metadata.value.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = signing_root.root_incarnation };
         metadata.value.native_signing = .{ .identity = .{ .metadata_incarnation = native_root.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = signing_root.root_incarnation, .public_key = signing_root.public_key }, .reporter_incarnation = 4, .binding_digest = try native_root.digest() };
         // ACK-status recovery authenticates every visited stage, not only

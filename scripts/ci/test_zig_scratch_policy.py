@@ -570,17 +570,6 @@ class HybridProofPolicy(unittest.TestCase):
                 ("common/mldsa87.zig", "verify", "mldsa87"),
                 ("common/mldsa87.zig", "verify", "pq_verifier"),
                 ("storage/db/root_signing_identity.zig", "verify", "ed25519"),
-                # Local progress under an exclusive physical-root lease.
-                (
-                    "storage/db/relational/indexes/audit_checkpoint.zig",
-                    "decode",
-                    "root",
-                ),
-                (
-                    "storage/db/relational/schema_change/schema_audit_checkpoint.zig",
-                    "decode",
-                    "root",
-                ),
                 (
                     "storage/db/relational/schema_change/schema_root_contract.zig",
                     "verifySignature",
@@ -669,12 +658,39 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertCountEqual(
             direct,
             [
+                ("storage/db/root_audit_checkpoint_io.zig", "verifyPinnedPq"),
                 ("common/mldsa87.zig", "signWithContext"),
                 ("common/mldsa87.zig", "verifyWithContext"),
                 ("common/mldsa87.zig", "mldsa87"),
                 ("common/mldsa87.zig", "pq_verifier"),
             ],
         )
+
+    def test_local_audits_authenticate_before_parsing(self):
+        base = ROOT / "antfly-embedded/src/storage/db"
+        shared = (base / "root_audit_checkpoint_io.zig").read_text()
+        self.assertIn(
+            "trysigning.verifyPinnedPq(pin_id,public,&hash(bytes[0..body]),self.context(),signature);",
+            function_flow(shared, "authenticate"),
+        )
+        self.assertNotIn("preparePqIdentity", shared)
+        for kind, file in (
+            ("index", "indexes/audit_checkpoint.zig"),
+            ("schema", "schema_change/schema_audit_checkpoint.zig"),
+        ):
+            source = (base / "relational" / file).read_text()
+            self.assertIn(
+                f"const progress_proof: checkpoints.Progress = .{kind};", source
+            )
+            self.assertIn(
+                "trycheckpoints.Progress.pin(&opened)", function_flow(source, "open")
+            )
+            self.assertIn("tryprogress_proof.seal(", function_flow(source, "encode"))
+            decode = function_flow(source, "decode")
+            self.assertLess(
+                decode.index("progress_proof.authenticate("),
+                decode.index("std.json.parseFromSlice("),
+            )
 
     def test_new_server_proofs_use_shared_codecs(self):
         root = ROOT / "antfly/src"

@@ -16378,12 +16378,40 @@ thresholds. Other signature protocols and historical key archives
 still require independent qualification.
 
 CI inventories direct signature verifiers in the server and embedded
-packages, including relative imports of the root signer. Two local
-progress files still use Ed25519, the relational index audit checkpoint
-and the schema row audit checkpoint. These files let a scanner resume
-under the same physical root. They cannot authorize publication.
-The embedded schema root wire verifier also checks Ed25519. A successful
-wire check alone cannot establish enrollment or authorize adoption.
+packages, including relative imports of the root signer.
+
+The [local audit checkpoint codec](pkg/antfly-embedded/src/storage/db/root_audit_checkpoint_io.zig)
+requires a prepared ML-DSA-87 identity on the signing root. Provision it
+before starting a relational index or schema row audit. An audit cannot
+create a missing signer. Each scanner pins the verifier fingerprint when
+opening its namespace and checks the current root before reading and
+publishing progress. The checkpoint carries the 2,592-byte public key
+and 4,627-byte signature. The verifier checks the fingerprint and the
+signature over the BLAKE3 digest of the framed payload before parsing
+the header or cursor. Index and schema progress have separate signature
+contexts.
+
+The scanners use new slots in `.relational-index-audits-v2` and
+`.schema-validation-audits-v2`. After upgrade they rescan from the
+authoritative job and data instead of trusting a classical progress
+file. Old slots can remain on disk. They no longer supply progress.
+A corrupt current slot fails verification. Progress alone cannot
+authorize publication. The signature authenticates the stored cursor.
+Use encrypted volumes for confidentiality of these local files.
+
+The stripped Debug tests covered 28 selected schema and Raft owner
+cases and all 28 index page and candidate cases. They included cold
+resume, a missing signer, a changed pin, a foreign root, a signature
+from the wrong scan context, and a signed noncanonical schema header.
+The index pages test binary uses a 32 MiB Debug stack to exercise
+multiple owners during standby replay. Two native foreign-key transaction
+tests and three storage-owner adapter tests also passed. Native recovery
+must recognize both the validation progress and immutable input keys as
+transaction metadata.
+
+The separate embedded schema root wire verifier still checks Ed25519.
+A successful wire check alone cannot establish enrollment or authorize
+adoption.
 The inventory detects new direct calls for review. It does not certify
 a proof family's signing or historical recovery policy.
 

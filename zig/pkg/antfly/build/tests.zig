@@ -1815,6 +1815,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const concurrent_index_run = addFilteredTestRunArtifact(b, concurrent_index_tests);
     concurrent_index_run.addArg("--require-no-skips");
     b.step("antfly-relational-concurrent-index-test", "Verify live writes, bounded historical backfill, cold progress and retired-generation readers").dependOn(&concurrent_index_run.step);
+    // Debug replay exercises several live DB owners and their prepared
+    // controls in one frame. Match the storage DB owner's test stack.
+    if (optimize == .debug) relational_index_page_tests.stack_size = 32 * 1024 * 1024;
     const relational_index_page_step = b.step("antfly-relational-index-pages-test", "Verify bounded public/private index pages, frozen source CAS and pre-generation writer drain");
     relational_index_page_step.dependOn(&addFilteredTestRunArtifact(b, relational_index_page_tests).step);
     const native_ranked_hydration_tests = b.addTest(.{

@@ -602,6 +602,8 @@ fn expectReplacementCancellation(source: *db_mod.DB, directory: []const u8, name
     // The existing composite audit independently checks rows, transaction
     // debt, transaction snapshots and committed control history at one MVCC cut.
     const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.Options.debug_io, path);
+    var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(a, std.Options.debug_io, path);
+    std.crypto.secureZero(u8, &audit_signer.seed);
     for (0..256) |_| {
         const result = try replacement.stepSchemaOwnerRowAudit(binding.fence.owner_group_id, binding, inputs, .{ .rows = 1, .records = 1 }, path, signing.root_incarnation, .{});
         try result.requireFor(binding, signing.root_incarnation, signing.public_key);
@@ -934,6 +936,8 @@ test "foreign key validation native snapshot restarts unaccepted coverage on the
     // A released FK is publication history, not a new data-validity grant.
     // Qualify the actual standby root after the transient record was deleted.
     const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.Options.debug_io, peer_path);
+    var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(a, std.Options.debug_io, peer_path);
+    std.crypto.secureZero(u8, &audit_signer.seed);
     for (0..256) |_| {
         const audit = try peer.stepSchemaOwnerRowAudit(binding.fence.owner_group_id, binding, candidate.inputs, .{ .rows = 1, .records = 1 }, peer_path, signing.root_incarnation, .{});
         try audit.requireFor(binding, signing.root_incarnation, signing.public_key);

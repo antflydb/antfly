@@ -115,6 +115,11 @@ const NullabilityJobFixture = struct {
     }
 };
 
+fn prepareAuditKey(io: std.Io, path: []const u8) !void {
+    var key = try @import("../../root_signing_identity.zig").preparePqIdentity(alloc, io, path);
+    std.crypto.secureZero(u8, &key.seed);
+}
+
 test "relational index system nullability job retained history audit yields and binds one immutable cut" {
     const F = NullabilityJobFixture;
     const outcomes = @import("../schema_change/schema_apply_outcome.zig");
@@ -329,6 +334,7 @@ test "relational index system nullability job seals source prefix and preserves 
         try Write.at(path, &raw);
     }
     const identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+    try prepareAuditKey(io, directory.path());
     const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
     const proof = try F.completeAudit(&database, binding, candidate.inputs, budget, directory.path(), identity.root_incarnation);
     try std.testing.expect(proof == .complete);
@@ -1308,6 +1314,7 @@ test "relational index system nullability job Raft committed controls preserve c
             for ([_]*db_mod.DB{ &primary, &peer }) |database| {
                 const path = if (database == &primary) primary_path else peer_path;
                 const key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, path);
+                try prepareAuditKey(std.testing.io, path);
                 const captured_cut = (try database.orderedApplyReceipt()).?;
                 var writes_after_capture: u64 = 0;
                 // One-record turns include independent history coverage;
@@ -1583,6 +1590,7 @@ test "relational index system nullability job row audit checkpoints survive reop
         try std.testing.expectEqual(F.job.Phase.ready, (try F.page(&database, &page)).phase);
     }
     const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+    try prepareAuditKey(io, directory.path());
     const physical_root = database.root_incarnation;
     {
         var unsigned = try @import("../../../../common/test_directory.zig").TestDirectory.init("schema-audit-unprovisioned-key");
@@ -1591,7 +1599,11 @@ test "relational index system nullability job row audit checkpoints survive reop
         var audit = try F.job.RowAudit.init(alloc, database.core, binding, candidate.inputs, .{});
         defer audit.deinit();
         try std.testing.expectError(error.FileNotFound, Checkpoint.open(alloc, io, unsigned.path(), identity.incarnation, physical_root, &audit, .{}));
-        try std.testing.expectError(error.FileNotFound, @import("../../root_signing_identity.zig").load(alloc, io, unsigned.path()));
+        const keys = @import("../../root_signing_identity.zig");
+        try std.testing.expectError(error.FileNotFound, keys.load(alloc, io, unsigned.path()));
+        _ = try keys.loadOrCreate(alloc, io, unsigned.path());
+        try std.testing.expectError(error.FileNotFound, Checkpoint.open(alloc, io, unsigned.path(), identity.incarnation, physical_root, &audit, .{}));
+        try std.testing.expect(try keys.loadPqIdentity(alloc, io, unsigned.path(), identity.incarnation) == null);
     }
     const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
     {
@@ -1603,6 +1615,9 @@ test "relational index system nullability job row audit checkpoints survive reop
         try std.testing.expect(try guard.load() == null);
         try guard.save(&audit);
         try std.testing.expectError(error.SchemaValidationNotReady, guard.evidence(&audit));
+        guard.pq_key_id[0] ^= 1;
+        try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, guard.load());
+        try std.testing.expectError(error.InvalidRootSigningIdentity, guard.save(&audit));
     }
     database.close();
     live = false;
@@ -1648,13 +1663,17 @@ test "relational index system nullability job row audit checkpoints survive reop
         old_progress = try eof_audit.checkpoint(alloc);
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, guard.path, alloc, .limited(256 * 1024));
         defer alloc.free(raw);
-        for ([_]usize{ 0, 8, 12, 16, raw.len - 65, raw.len - 1 }) |offset| {
+        const Progress = @import("../../root_audit_checkpoint_io.zig").Progress;
+        const trailer = Progress.trailer;
+        try Progress.schema.authenticate(guard.pq_key_id, raw);
+        try std.testing.expectError(error.SignatureVerificationFailed, Progress.index.authenticate(guard.pq_key_id, raw));
+        for ([_]usize{ 0, 8, 12, 16, raw.len - trailer - 1, raw.len - trailer, raw.len - 1 }) |offset| {
             raw[offset] ^= 1;
             try Write.at(guard.path, raw);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
             raw[offset] ^= 1;
         }
-        for ([_]usize{ 0, 7, 15, 16, raw.len - 64, raw.len - 1 }) |len| {
+        for ([_]usize{ 0, 7, 15, 16, raw.len - trailer, raw.len - 1 }) |len| {
             try Write.at(guard.path, raw[0..len]);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
         }
@@ -1668,13 +1687,9 @@ test "relational index system nullability job row audit checkpoints survive reop
             std.mem.writeInt(u32, noncanonical[8..12], json_len + 1, .little);
             @memcpy(noncanonical[16..][0..json_len], raw[16..][0..json_len]);
             noncanonical[16 + json_len] = ' ';
-            @memcpy(noncanonical[17 + json_len .. noncanonical.len - 64], raw[16 + json_len .. raw.len - 64]);
-            var hash_state = std.crypto.hash.Blake3.init(.{});
-            hash_state.update("antfly/schema-validation-root-row-checkpoint/v1");
-            hash_state.update(noncanonical[0 .. noncanonical.len - 64]);
-            var digest: [32]u8 = undefined;
-            hash_state.final(&digest);
-            @memcpy(noncanonical[noncanonical.len - 64 ..], &try signing_identity.sign(&digest));
+            @memcpy(noncanonical[17 + json_len .. noncanonical.len - trailer], raw[16 + json_len .. raw.len - trailer]);
+            try Progress.schema.seal(&guard, noncanonical);
+            try Progress.schema.authenticate(guard.pq_key_id, noncanonical);
             try Write.at(guard.path, noncanonical);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
         }
@@ -1689,6 +1704,7 @@ test "relational index system nullability job row audit checkpoints survive reop
         var peer = try @import("../../../../common/test_directory.zig").TestDirectory.init("schema-audit-foreign-key");
         defer peer.cleanup();
         const peer_key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, peer.path());
+        try prepareAuditKey(io, peer.path());
         var foreign = try Checkpoint.open(alloc, io, peer.path(), peer_key.root_incarnation, physical_root, &eof_audit, .{});
         defer foreign.deinit();
         try Write.at(foreign.path, raw);
@@ -1974,6 +1990,7 @@ test "relational index system nullability job owned cache joins maintenance and 
             try std.testing.expectEqual(F.job.Phase.ready, (try F.page(database, &page)).phase);
         }
         const key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
         const first = try database.stepSchemaOwnerRowAudit(F.namespace.shard_id, binding, candidate.inputs, budget, directory.path(), key.root_incarnation, .{});
         try std.testing.expect(first == .pending);
@@ -4654,6 +4671,7 @@ test "relational index system Raft owner controls commit authentic phase cuts at
         defer signing_dir.cleanup();
         const signing = @import("../../root_signing_identity.zig");
         const root = try signing.loadOrCreate(alloc, std.testing.io, signing_dir.path());
+        try prepareAuditKey(std.testing.io, signing_dir.path());
         var audit_request = try owner_control.BuildRequest.initRaft(identity, reserved_binding, .{ .records = 1, .time_ns = std.time.ns_per_s });
         audit_request.target_expectation = expected;
         var turns: usize = 0;
@@ -4866,6 +4884,7 @@ test "relational index system Raft owner controls commit authentic phase cuts at
         defer audit_directory.cleanup();
         const signing = @import("../../root_signing_identity.zig");
         const root = try signing.loadOrCreate(alloc, std.testing.io, audit_directory.path());
+        try prepareAuditKey(std.testing.io, audit_directory.path());
         const budget: @import("jobs.zig").Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
         var turns: usize = 0;
         const audited = audited: while (turns < 64) : (turns += 1) {
@@ -6217,6 +6236,7 @@ fn testInstalledIndexCheckpoint(database: *db_mod.DB, root_path: []const u8, int
     const native = @import("owner_control.zig");
     const io = database.backend_runtime.io().?;
     const signer = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, root_path);
+    try prepareAuditKey(io, root_path);
     const start_compilations = database.native_index_build_cache.compilations;
     const page_budget: @import("jobs.zig").Budget = .{ .records = 4, .time_ns = std.time.ns_per_s };
     const installation: native.InstallationRequest = .{ .intent = intent, .budget = page_budget };
@@ -7738,6 +7758,7 @@ test "relational index build pages identity dispatch caches immutable candidates
             const checkpoint = @import("audit_checkpoint.zig");
             const io = std.testing.io;
             _ = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+            try prepareAuditKey(io, directory.path());
             try std.testing.expectError(error.PrivateIndexAuditScopeChanged, db.stepNativeIndexOwnerAudit("items", validation_request, directory.path(), db.root_incarnation ^ 1, .{}));
             const original = original: {
                 var read = try db.core.store.beginReadTxn();
@@ -7846,6 +7867,9 @@ test "relational index build pages identity dispatch caches immutable candidates
                         try file.sync(std.testing.io);
                     }
                 };
+                const Progress = @import("../../root_audit_checkpoint_io.zig").Progress;
+                try Progress.index.authenticate(guard.pq_key_id, raw);
+                try std.testing.expectError(error.SignatureVerificationFailed, Progress.schema.authenticate(guard.pq_key_id, raw));
                 const corrupted = try alloc.dupe(u8, raw);
                 defer alloc.free(corrupted);
                 corrupted[corrupted.len - 1] ^= 1;
@@ -7860,6 +7884,7 @@ test "relational index build pages identity dispatch caches immutable candidates
                 var peer = try @import("../../../../common/test_directory.zig").TestDirectory.init("native-index-audit-peer-root");
                 defer peer.cleanup();
                 const peer_key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, peer.path());
+                try prepareAuditKey(io, peer.path());
                 var guard = try checkpoint.open(alloc, io, peer.path(), peer_key.root_incarnation, peer_key.root_incarnation, binding, validation_request.target_expectation.?, .{});
                 defer guard.deinit();
                 {
@@ -8216,6 +8241,7 @@ test "relational index build pages identity dispatch caches immutable candidates
                     try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, InstallPreparationChecks.run(&install_primary, mismatched_command));
                     const pending_install = pending_install: {
                         const primary_signer = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, install_primary.backend_runtime.io().?, install_primary_directory.path());
+                        try prepareAuditKey(install_primary.backend_runtime.io().?, install_primary_directory.path());
                         const installation: native.InstallationRequest = .{ .intent = install_command.intent(), .budget = .{ .records = 4, .time_ns = std.time.ns_per_s } };
                         var partial_pages: usize = 0;
                         for (0..128) |_| {
@@ -12755,6 +12781,7 @@ test "relational index system compatible default retirement drains zero rows and
         live = true;
         try std.testing.expectEqualDeep(ready_header, try F.current(&database));
         const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const audit = try F.completeAudit(&database, binding, candidate.inputs, .{ .records = 1, .time_ns = std.time.ns_per_s }, directory.path(), signing_identity.root_incarnation);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.rows);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.records);
@@ -12855,6 +12882,7 @@ test "dependent retirement owner preserves relational LSM bytes through cold ins
         live = true;
         try std.testing.expectEqualDeep(ready_header, try F.current(&database));
         const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const audit = try F.completeAudit(&database, binding, candidate.inputs, .{ .records = 1, .time_ns = std.time.ns_per_s }, directory.path(), signing_identity.root_incarnation);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.rows);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.records);
