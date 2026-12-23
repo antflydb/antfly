@@ -39,6 +39,7 @@ const Json = std.json.Value;
 pub const ConstrainedRuntime = @import("../generating/constrained_runtime.zig").Runtime;
 
 pub const Executor = struct {
+    embedding_guard: ?@import("provider_limits.zig").AdmissionGuard = null,
     view: gateway.View,
     generator_override: ?generating.GeneratorConfig = null,
     http: *httpx.Client,
@@ -301,6 +302,14 @@ pub const Executor = struct {
         defer embedder.deinit();
         if (!embedder.hasDenseEntries() or embedder.hasSparseEntries()) return error.UnsupportedInferenceFeature;
         const dims = cfg.dimensions orelse cfg.dimension orelse embedder.entries[0].dimensions;
+        // This embedder belongs to this synchronous call only. Never
+        // retain the borrowed callback in a registry or provider runtime.
+        if (self.embedding_guard) |guard| {
+            for (embedder.entries) |*entry| entry.guarded_attempt = .{
+                .guard = guard,
+                .quota = if (entry.quota) |quota| quota.limiter() else null,
+            };
+        }
         return embedder.embedTaskBatchWithContext(a, "gateway", texts, dims, task_type, self.context);
     }
 

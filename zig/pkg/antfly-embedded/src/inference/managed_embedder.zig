@@ -731,6 +731,7 @@ pub const ManagedEmbeddingEntry = struct {
     burst: u32 = default_pacing_burst,
     rate_limit: provider_limits.Policy = .{},
     quota: ?provider_limits.Handle = null,
+    guarded_attempt: ?provider_limits.GuardedAttempt = null,
     antfly_provider: ?AntflyProvider = null,
     shared_remote_capability_cache: ?*remote_capabilities.Cache = null,
     remote_capability_cache: ?remote_capabilities.Cache = null,
@@ -2757,7 +2758,51 @@ fn ensureEntryDeadline(entry: *const ManagedEmbeddingEntry) !void {
 }
 
 fn embeddingAttemptObserver(entry: *const ManagedEmbeddingEntry) ?httpx.AttemptObserver {
+    if (entry.guarded_attempt) |*attempt| return attempt.observer();
     return if (entry.quota) |quota| quota.limiter().observer(0) else null;
+}
+
+test "decision functions embedding retry rechecks grants and releases admission" {
+    const Gate = struct {
+        checks: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks > 1) return error.Forbidden;
+        }
+        fn no(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    const a = std.testing.allocator;
+    var registry = provider_limits.Registry.init(a);
+    defer registry.deinit();
+    var quota = try registry.acquire(.{ .operation = .embedding, .endpoint = .{
+        .provider = .openai,
+        .endpoint = "https://example.invalid",
+        .model = "remote",
+        .credentials = .none(),
+    } }, .{ .max_concurrency = 1 });
+    defer quota.release();
+    var gate = Gate{};
+    const entry = ManagedEmbeddingEntry{
+        .alloc = a,
+        .index_name = @constCast("semantic"),
+        .provider = .openai,
+        .model = @constCast("remote"),
+        .base_url = @constCast("https://example.invalid"),
+        .dimensions = 3,
+        .quota = quota,
+        .guarded_attempt = .{ .guard = .{ .ptr = &gate, .check = Gate.check }, .quota = quota.limiter() },
+    };
+    const observer = embeddingAttemptObserver(&entry).?;
+    const context = httpx.AttemptObserver.Context{ .io = std.testing.io, .deadline_ms = null, .cancellation_ptr = &gate, .is_cancelled = Gate.no, .body_bytes = 1, .output_tokens = 0 };
+    try observer.before(observer.ptr, context);
+    try std.testing.expectEqual(@as(u32, 1), quota.limiter().in_flight);
+    observer.after(observer.ptr, null);
+    try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, context));
+    try std.testing.expectEqual(@as(u32, 0), quota.limiter().in_flight);
+    try std.testing.expectEqual(@as(usize, 2), gate.checks);
 }
 
 fn embeddingHttpClientConfig(entry: *const ManagedEmbeddingEntry) !httpx.ClientConfig {
@@ -8549,6 +8594,7 @@ fn embedBatchWithEntryForTaskOnce(
                 try context.check();
                 if ((task_type == .clustering or task_type == .classification) and local.embed_dense_texts_with_context == null) return error.UnsupportedEmbeddingTaskType;
                 if ((context.model_identity != null or context.model_revision != null) and local.embed_dense_texts_with_context == null) return error.InvalidEmbeddingIdentity;
+                if (entry.guarded_attempt) |attempt| try attempt.guard.revalidate();
                 if (trace_batch) provider_started = monotonicNowNs();
                 const vectors = (if (local.embed_dense_texts_with_context) |embed_with_context|
                     AntflyProviderBoundary.call("embed_dense_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })

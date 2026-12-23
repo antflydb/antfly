@@ -463,7 +463,24 @@ pub fn applyReranker(
     }
     const content = documents.content();
 
+    // Preserve the original authorization error across provider adapters
+    // that translate transport failures into operational errors.
+    const Gate = struct {
+        release: ?db_mod.types.SearchRequest.DerivedRelease,
+        failure: ?anyerror = null,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.failure) |err| return err;
+            self.release.?.revalidate() catch |err| {
+                self.failure = err;
+                return err;
+            };
+        }
+    };
+    var gate = Gate{ .release = req.derived_release };
     const dependencies: reranking_runtime.Options = .{
+        .admission_guard = if (gate.release != null) .{ .ptr = &gate, .check = Gate.check } else null,
         .antfly_provider = if (connection == null) runtime_cfg.antfly_provider else null,
         .secret_store = runtime_cfg.secret_store,
         .inference_api_key = if (connection == null) runtime_cfg.inference_api_key else null,
@@ -488,6 +505,10 @@ pub fn applyReranker(
         &.{}
     else
         reranking_runtime.rerankContentWithOptions(alloc, http, cfg, dependencies, req.reranker_query_text, content);
+    if (gate.failure) |err| {
+        if (scores) |values| alloc.free(values) else |_| {}
+        return err;
+    }
     const owned_scores = scores catch |err| switch (err) {
         error.InvalidRateLimitPolicy,
         error.ConflictingRateLimitPolicy,

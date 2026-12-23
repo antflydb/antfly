@@ -1972,6 +1972,88 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )[0],
         )
 
+    def test_typed_decisions_recheck_after_provider_admission(self):
+        root = ROOT / "antfly-embedded/src"
+        runtime = (root / "functions/runtime.zig").read_text()
+        batch = function_flow(runtime, "evaluateOrdinaryCore")
+        self.assertLess(
+            batch.index("if(self.derived_release!=null)batch_size=1;"),
+            batch.index("if(jobs.len==1)job.run()"),
+        )
+        job = function_flow(runtime.split("const Job = struct", 1)[1], "invoke")
+        guard = job.index("reservation.admission_guard=")
+        observer = job.index("constobserver=reservation.observer();", guard)
+        self.assertIn("self.runtime.admissionGuard()", job[guard:observer])
+        self.assertIn(
+            "tryobserver.before(", job[observer : job.index("embedded.decideJson(")]
+        )
+        self.assertIn(".attempt_observer=observer,", job[job.index("http.post(") :])
+        limits = (root / "common/provider_limits.zig").read_text()
+        admission = function_flow(
+            limits.split("pub const TokenReservation = struct", 1)[1], "before"
+        )
+        reserved = admission.index("tryself.limiter.beforeCost(")
+        release = admission.index("errdeferLimiter.after(self.limiter,null);", reserved)
+        self.assertIn("tryguard.revalidate();", admission[release:])
+
+    def test_named_embedding_grant_reaches_local_and_remote_attempts(self):
+        root = ROOT / "antfly-embedded/src"
+        source = (root / "functions/embedding_decisions.zig").read_text()
+        self.assertIn(
+            ".embedding_guard=runtime.admissionGuard(),",
+            function_flow(source, "batchPartial"),
+        )
+        tasks = (root / "common/inference_tasks.zig").read_text()
+        task = function_flow(tasks, "embedForTask")
+        self.assertLess(
+            task.index("entry.guarded_attempt="),
+            task.index("embedder.embedTaskBatchWithContext("),
+        )
+        managed = (root / "inference/managed_embedder.zig").read_text()
+        local = function_flow(managed, "embedBatchWithEntryForTaskOnce")
+        self.assertLess(
+            local.index("tryattempt.guard.revalidate();"),
+            local.index("AntflyProviderBoundary.call("),
+        )
+        remote = function_flow(managed, "embeddingAttemptObserver")
+        self.assertIn(
+            "if(entry.guarded_attempt)|*attempt|returnattempt.observer();", remote
+        )
+        limits = (root / "common/provider_limits.zig").read_text()
+        admission = function_flow(
+            limits.split("pub const GuardedAttempt = struct", 1)[1], "before"
+        )
+        reserved = admission.index("tryLimiter.before(")
+        release = admission.index(
+            "errdeferif(self.quota)|quota|Limiter.after(quota,null);", reserved
+        )
+        self.assertIn("tryself.guard.revalidate();", admission[release:])
+
+    def test_reranker_rechecks_grants_on_retries_and_preserves_denial(self):
+        root = ROOT / "antfly/src"
+        query = function_flow(
+            (root / "api/query_post_processing.zig").read_text(), "applyReranker"
+        )
+        call = query.index("rerankContentWithOptions(")
+        self.assertIn(".admission_guard=if(gate.release!=null)", query[:call])
+        self.assertIn(
+            "if(gate.failure)|err|", query[call : query.index("scorescatch", call)]
+        )
+        source = (root / "reranking/mod.zig").read_text()
+        flow = function_flow(source, "rerankContentWithOptions")
+        dispatch = "tryrepair_failure.checkAdmissionDispatch(request_context);"
+        self.assertEqual(flow.count(dispatch), 2)
+        self.assertEqual(
+            flow.count(
+                dispatch + "if(options.admission_guard)|guard|tryguard.revalidate();"
+            ),
+            2,
+        )
+        self.assertEqual(
+            flow.count("options.attemptObserver(quota,&guarded_attempt)"), 4
+        )
+        self.assertNotIn("quota.limiter().observer(", flow)
+
     def test_generated_windows_and_retries_inherit_grants(self):
         root = ROOT / "antfly-embedded/src"
         decision = (root / "functions/runtime.zig").read_text()

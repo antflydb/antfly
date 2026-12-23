@@ -296,6 +296,8 @@ pub fn rerankDocumentsWithAntflyProvider(
 }
 
 pub const Options = struct {
+    admission_guard: ?provider_limits.AdmissionGuard = null,
+
     antfly_provider: ?managed_embedder.AntflyProvider = null,
     secret_store: ?*common_secrets.FileStore = null,
     capability_cache: ?*remote_capabilities.Cache = null,
@@ -312,6 +314,12 @@ pub const Options = struct {
     /// request never ran) is retried before giving up, like the enrichment
     /// and probe paths. Null uses `repair_failure.default_admission_retry_budget_ns`.
     admission_retry_budget_ns: ?u64 = null,
+
+    fn attemptObserver(self: Options, quota: provider_limits.Handle, slot: *provider_limits.GuardedAttempt) httpx.AttemptObserver {
+        const guard = self.admission_guard orelse return quota.limiter().observer(0);
+        slot.* = .{ .guard = guard, .quota = quota.limiter() };
+        return slot.observer();
+    }
 };
 
 const remote_rerank_max_response_bytes: usize = 4 << 20;
@@ -392,6 +400,7 @@ pub fn rerankContentWithOptions(
     try request_context.check();
     const policy = try provider_limits.Policy.fromConfig(cfg.rate_limit);
 
+    var guarded_attempt: provider_limits.GuardedAttempt = undefined;
     switch (cfg.provider) {
         .antfly => {
             const explicit_endpoint = if (std.mem.trim(u8, cfg.url, " \t\r\n").len > 0) cfg.url else null;
@@ -421,6 +430,7 @@ pub fn rerankContentWithOptions(
                         var remaining_budget_ns: u64 = options.admission_retry_budget_ns orelse repair_failure.default_admission_retry_budget_ns;
                         while (true) {
                             try repair_failure.checkAdmissionDispatch(request_context);
+                            if (options.admission_guard) |guard| try guard.revalidate();
                             if (managed_embedder.AntflyProviderBoundary.call(
                                 "rerank_documents_with_context",
                                 local.boundary_dispatch,
@@ -452,6 +462,7 @@ pub fn rerankContentWithOptions(
                     var remaining_budget_ns: u64 = options.admission_retry_budget_ns orelse repair_failure.default_admission_retry_budget_ns;
                     while (true) {
                         try repair_failure.checkAdmissionDispatch(request_context);
+                        if (options.admission_guard) |guard| try guard.revalidate();
                         const attempt_result = if (linked_context_reranker) |rerank|
                             managed_embedder.AntflyProviderBoundary.call(
                                 "rerank_texts_with_context",
@@ -493,7 +504,7 @@ pub fn rerankContentWithOptions(
             defer quota.release();
             var provider = antfly_provider.Provider.init(alloc, http, endpoint);
             defer provider.deinit();
-            provider.attempt_observer = quota.limiter().observer(0);
+            provider.attempt_observer = options.attemptObserver(quota, &guarded_attempt);
             try provider.setSourceTable(options.execution.routing.source_table);
             if (request_context.cancellation) |cancellation|
                 provider.setRequestCancellation(cancellation);
@@ -588,7 +599,7 @@ pub fn rerankContentWithOptions(
             defer alloc.free(endpoint);
             var quota = try acquireQuotaForEndpoint(cfg, options, endpoint, auth.identity(cfg), "", "", policy);
             defer quota.release();
-            const scores = try rerankCloudflare(alloc, http, cfg, endpoint, token, request_context, quota.limiter().observer(0), query, documents);
+            const scores = try rerankCloudflare(alloc, http, cfg, endpoint, token, request_context, options.attemptObserver(quota, &guarded_attempt), query, documents);
             errdefer alloc.free(scores);
             try validateScores(scores, documents.len);
             try request_context.check();
@@ -600,7 +611,7 @@ pub fn rerankContentWithOptions(
             const token = auth.token orelse return error.InvalidRerankerConfig;
             var quota = try acquireQuota(cfg, options, auth.identity(cfg), "", "", policy);
             defer quota.release();
-            const scores = try rerankCohere(alloc, http, cfg, token, request_context, quota.limiter().observer(0), query, documents);
+            const scores = try rerankCohere(alloc, http, cfg, token, request_context, options.attemptObserver(quota, &guarded_attempt), query, documents);
             errdefer alloc.free(scores);
             try validateScores(scores, documents.len);
             try request_context.check();
@@ -636,7 +647,7 @@ pub fn rerankContentWithOptions(
             defer provider.deinit();
             var quota = try acquireQuota(cfg, options, auth.identity(cfg), provider.project_id, "global", policy);
             defer quota.release();
-            provider.attempt_observer = quota.limiter().observer(0);
+            provider.attempt_observer = options.attemptObserver(quota, &guarded_attempt);
             const scores = try provider.rerank(alloc, cfg.model, query, documents, .{
                 .timeout_ms = try request_context.remainingTimeoutMs(),
                 .cancellation = httpCancellation(request_context.cancellation),
@@ -1224,6 +1235,10 @@ test "reranking runtime retries antfly admission refusals and recovers within bu
         calls: usize = 0,
         failures_remaining: usize,
 
+        fn check(ptr: *anyopaque) !void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            if (state.calls != 0) return error.Forbidden;
+        }
         fn dense(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![][]f32 {
             return try a.alloc([]f32, 0);
         }
@@ -1260,6 +1275,13 @@ test "reranking runtime retries antfly admission refusals and recovers within bu
     defer alloc.free(scores);
     try std.testing.expectEqual(@as(usize, 3), state.calls);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), scores[0], 0.0001);
+
+    state = .{ .failures_remaining = 1 };
+    try std.testing.expectError(error.Forbidden, rerankDocumentsWithOptions(alloc, &client, cfg, .{
+        .antfly_provider = local,
+        .admission_guard = .{ .ptr = &state, .check = State.check },
+    }, "query", &.{ "doc1", "doc2" }));
+    try std.testing.expectEqual(@as(usize, 1), state.calls);
 }
 
 test "reranking runtime authentication owns wire credentials and stable quota sources" {

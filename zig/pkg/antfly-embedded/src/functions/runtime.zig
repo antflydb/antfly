@@ -372,6 +372,11 @@ pub const Runtime = struct {
         try self.checkRelease();
     }
 
+    pub fn admissionGuard(self: *Runtime) ?quotas.AdmissionGuard {
+        if (self.derived_release == null) return null;
+        return .{ .ptr = self, .check = authorizeInvocation };
+    }
+
     fn generateBatchPartial(self: *Runtime, a: std.mem.Allocator, cfg: decisions.DeciderConfig, requests: []const decisions.Request, remaining_input_tokens: u64) !GeneratedBatch {
         const source_table = if (requests[0].source_table.len > 0) requests[0].source_table else self.source_table;
         const media = batchHasImages(requests);
@@ -535,6 +540,7 @@ pub const Runtime = struct {
             } }, try quotas.Policy.fromConfig(cfg.rate_limit));
             defer quota.release();
             var reservation: quotas.TokenReservation = .{ .limiter = quota.limiter(), .input_tokens = try estimateInputTokens(cfg, self.request.input, payload) };
+            reservation.admission_guard = self.runtime.admissionGuard();
             defer if (reservation.reported_usage) |usage| {
                 self.usage = .{ .input_tokens = usage.input_tokens, .output_tokens = usage.output_tokens };
             };
@@ -706,10 +712,10 @@ pub const Runtime = struct {
             if (policy.tokens_per_minute != 0 and estimate > policy.tokens_per_minute) return error.DecisionLimitExceeded;
             estimated = std.math.add(u64, estimated, estimate) catch return error.DecisionLimitExceeded;
             if (estimated > cfg.max_input_tokens) return error.DecisionLimitExceeded;
-            // A generated job can split or retry a provider call. Keep its
-            // borrowed grant on the coordinator even for heterogeneous jobs.
-            // Compatible generated requests still use the packed path below.
-            if (self.derived_release != null and cfg.decision_method == .generated) batch_size = 1;
+            // Guard callbacks borrow coordinator state. Only unguarded
+            // decisions may enter the worker pool. Compatible embedding
+            // and generated batches retain their packed dispatch below.
+            if (self.derived_release != null) batch_size = 1;
             batch_size = @min(batch_size, cfg.batch_size);
         }
         self.estimated_input_tokens +|= estimated - budget.estimated_input_tokens;
@@ -1617,6 +1623,32 @@ test "decision functions partial batches preserve siblings order and failed usag
     try std.testing.expectEqual(@as(u64, 2), runtime.batches);
     try std.testing.expectEqual(@as(u64, 2), runtime.rows);
     try std.testing.expectEqual(@as(u64, 3), runtime.reserved_rows);
+    // Revoke between the outer window check and physical admission.
+    // A partial caller must see the original denial and no paid response.
+    const Guard = struct {
+        checks: usize = 0,
+        calls: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks > 1) return error.Forbidden;
+        }
+        fn decide(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?execution.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.UnexpectedProviderCall;
+        }
+    };
+    var guard = Guard{};
+    var guarded_provider = runtime.antfly_provider.?;
+    guarded_provider.ptr = &guard;
+    guarded_provider.decide_json = Guard.decide;
+    var guarded = Runtime{ .registry = &registry, .http = &client, .io = io, .antfly_provider = guarded_provider, .derived_release = .{ .ptr = &guard, .check = Guard.check } };
+    defer guarded.deinit();
+    try std.testing.expectError(error.Forbidden, guarded.evaluatePartial(alloc, &requests));
+    try std.testing.expectEqual(@as(usize, 2), guard.checks);
+    try std.testing.expectEqual(@as(usize, 0), guard.calls);
+    try std.testing.expectEqual(@as(u64, 0), guarded.input_tokens);
     // The same preflight keeps native providers text-only even in a mixed batch.
     requests[2].input = try decisions.Input.fromJson(try std.json.parseFromSliceLeaky(decisions.Json, alloc,
         \\[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/a.png"}]}]
@@ -2647,6 +2679,20 @@ test "decision provider embedding similarity batches and deduplicates named embe
     try std.testing.expect(!std.mem.eql(u8, results[0].object.get("answers").?.array.items[0].object.get("prototype_set_hash").?.string, classified_answer.object.get("prototype_set_hash").?.string));
     runtime.antfly_provider.?.embed_dense_texts_with_context = null;
     try std.testing.expectError(error.UnsupportedEmbeddingTaskType, runtime.provider().evaluateBatch(a, &.{request}));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    runtime.antfly_provider.?.embed_dense_texts_with_context = Fake.dense;
+    const Gate = struct {
+        checks: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            gate.checks += 1;
+            if (gate.checks == 2) return error.Forbidden;
+        }
+    };
+    var gate = Gate{};
+    runtime.derived_release = .{ .ptr = &gate, .check = Gate.check };
+    try std.testing.expectError(error.Forbidden, runtime.evaluatePartial(a, &.{ request, request }));
+    try std.testing.expectEqual(@as(usize, 2), gate.checks);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 

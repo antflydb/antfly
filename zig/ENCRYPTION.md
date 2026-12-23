@@ -15193,12 +15193,25 @@ without derived index protection still seals this key. Both focused graph
 restore tests passed, including tampering and bounded replay. The plaintext
 cursor remains available for plaintext stores.
 
+If a later frame fails during an encrypted scratch read, the reader erases
+the prefix it already copied into the destination buffer. For LSM scratch,
+a missing file, unexpected length or failed authentication invalidates the
+generation across leases. Reads, appends and renames then fail until the
+caller publishes a fresh generation. A caller requesting an out-of-bounds
+range leaves the generation usable.
+
 The decision coordinator rechecks a derived grant around each worker window,
-named embedding batch and generated batch. Generated requests also recheck the
-grant before each split window, repair or execution lease retry.
-Revocation stops cascade fallback
-and partial results. The 112 decision and provider tests passed using local
-mock servers. These checks cannot recall inputs a provider already received.
+named embedding batch and generated batch. Generated requests recheck before
+each split window, repair or execution lease retry. Guarded typed decisions
+run on the coordinator so worker threads never share a borrowed grant.
+Compatible embedding and generation requests still use packed batches.
+
+Typed decisions, named embedding decisions and rerankers recheck after
+provider quota waits. Remote embedding and reranking attempts repeat this
+check on transport retries. Local rerankers also check after each capacity
+backoff. Denial releases the concurrency permit and preserves the original
+authorization error. Revocation stops cascade fallback and partial results.
+These checks cannot recall inputs a provider already received.
 
 New relational index source acceptance and completion require the activated
 ML-DSA-87 protocol. Standby replay can retain an identical prior record.
@@ -16755,6 +16768,10 @@ The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext
 file once and retains its digest. Missing run order, unexpected members,
 changed files and mismatched index identities block retirement. Obtain
 fresh checkpoint reports before enabling this check on older inventories.
+For native repositories the scan checks manifest and blob names against
+each root's audit, including roots whose final manifest was destroyed.
+List orphaned blobs separately at their exact content-addressed paths.
+An overlapping scope cannot add members to another root's inventory.
 For ordinary Raft voters the scan also compares active and retained
 snapshot names against the audited inventory, including an empty set.
 An extra hard link in the retained directory blocks retirement even if

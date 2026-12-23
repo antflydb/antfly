@@ -24139,6 +24139,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
             gate.remaining = hits.len + 1;
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            gate.remaining = hits.len + 2;
             _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
             try std.testing.expectEqual(@as(usize, 1), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);

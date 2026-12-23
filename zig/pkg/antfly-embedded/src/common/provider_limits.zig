@@ -167,6 +167,39 @@ pub fn responseUsage(body: []const u8) ?ReportedUsage {
     return null;
 }
 
+/// A synchronous provider attempt borrows its caller’s grant.
+pub const AdmissionGuard = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+
+    pub fn revalidate(self: AdmissionGuard) !void {
+        try self.check(self.ptr);
+    }
+};
+
+/// Combine a borrowed grant with the provider's per-attempt quota.
+/// The caller keeps this binding alive until the synchronous request ends.
+pub const GuardedAttempt = struct {
+    guard: AdmissionGuard,
+    quota: ?*Limiter,
+
+    pub fn observer(self: *const GuardedAttempt) httpx.AttemptObserver {
+        return .{ .ptr = @constCast(self), .before = before, .after = after };
+    }
+
+    fn before(ptr: *anyopaque, context: httpx.AttemptObserver.Context) !void {
+        const self: *const GuardedAttempt = @ptrCast(@alignCast(ptr));
+        if (self.quota) |quota| try Limiter.before(quota, context);
+        errdefer if (self.quota) |quota| Limiter.after(quota, null);
+        try self.guard.revalidate();
+    }
+
+    fn after(ptr: *anyopaque, response: ?*const httpx.Response) void {
+        const self: *const GuardedAttempt = @ptrCast(@alignCast(ptr));
+        if (self.quota) |quota| Limiter.after(quota, response);
+    }
+};
+
 /// Request-owned token accounting. Explicit input estimates support non-text
 /// inputs; excess provider usage becomes shared debt even for a fresh caller.
 /// Failed attempts retain their reservations, and successful calls never refund.
@@ -181,6 +214,8 @@ pub const TokenReservation = struct {
     /// response within its arena budget. Reconciliation may run more than once.
     reported_usage: ?ReportedUsage = null,
     usage_observer: ?UsageObserver = null,
+    /// Borrowed for synchronous calls. A quota wait can outlive a read grant.
+    admission_guard: ?AdmissionGuard = null,
 
     pub fn observer(self: *@This()) httpx.AttemptObserver {
         return .{ .ptr = self, .before = before, .after = after, .output_tokens = self.output_tokens };
@@ -189,6 +224,10 @@ pub const TokenReservation = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const cost = self.input_tokens +| self.output_tokens +| (if (self.include_body_bytes) context.body_bytes -| self.body_bytes_discount else 0);
         try self.limiter.beforeCost(context, cost);
+        // The caller only pairs successful admission with after(). Keep the
+        // normal quota charge on failure, but never strand a concurrency slot.
+        errdefer Limiter.after(self.limiter, null);
+        if (self.admission_guard) |guard| try guard.revalidate();
         self.charged = cost;
         self.reported_usage = null;
     }
@@ -696,6 +735,29 @@ test "provider quotas observe every retry and retain the permit through streamed
     try std.testing.expectEqual(state.starts, state.finishes);
     try std.testing.expectEqual(@as(usize, 0), state.active);
     try std.testing.expectEqual(@as(usize, 8), state.writes);
+}
+
+test "decision functions denied admission releases its acquired permit" {
+    const Guard = struct {
+        fn deny(ptr: *anyopaque) !void {
+            const limiter: *Limiter = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u32, 1), limiter.in_flight);
+            return error.Forbidden;
+        }
+        fn no(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    var limiter = Limiter.init(.{ .max_concurrency = 1 });
+    var reservation: TokenReservation = .{ .limiter = &limiter, .input_tokens = 1, .admission_guard = .{ .ptr = &limiter, .check = Guard.deny } };
+    const observer = reservation.observer();
+    const context = httpx.AttemptObserver.Context{ .io = std.testing.io, .deadline_ms = null, .cancellation_ptr = &limiter, .is_cancelled = Guard.no, .body_bytes = 1, .output_tokens = 0 };
+    try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, context));
+    try std.testing.expectEqual(@as(u32, 0), limiter.in_flight);
+    reservation.admission_guard = null;
+    try observer.before(observer.ptr, context);
+    observer.after(observer.ptr, null);
+    try std.testing.expectEqual(@as(u32, 0), limiter.in_flight);
 }
 
 test "decision functions quota reservations reconcile actual usage before releasing concurrency" {
