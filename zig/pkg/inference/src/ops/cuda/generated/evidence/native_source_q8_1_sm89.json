@@ -10,7 +10,7 @@
   "changed_instructions": [],
   "changed_resources": [],
   "original_image_sha256": "0cc41e211289f4415649458aa8fd5322221f8b567e98b682212f02eedd77850d",
-  "candidate_image_sha256": "6c92659f6cbdbf38d4a0db2c0a0873ef1d14992d15c8dfab6d061c67e7eb046f",
+  "candidate_image_sha256": "212a06e05dab4bc4362f170f718e3b7f66b0676554e5beb6697431ff1da06618",
   "programs": [
     {
       "arch": "sm_89",

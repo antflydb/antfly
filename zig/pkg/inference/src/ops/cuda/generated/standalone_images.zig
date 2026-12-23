@@ -55,4 +55,5 @@ pub const images = struct {
     pub const @"relative_score_softmax_f32.ptx" = @embedFile("../relative_score_softmax_f32.ptx") ++ "\x00";
     pub const @"quant_plane_f16.ptx" = @embedFile("../quant_plane_f16.ptx") ++ "\x00";
     pub const @"paged_causal_prefill_f16_m128n64.ptx" = @embedFile("../paged_causal_prefill_f16_m128n64.ptx") ++ "\x00";
+    pub const @"dense_bf16_projection_k16.ptx" = @embedFile("../dense_bf16_projection_k16.ptx") ++ "\x00";
 };

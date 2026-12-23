@@ -54,6 +54,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/softcapped_cross_entropy_f32.cu", .data = gpu.license_header ++ @import("antfly_tile").cross_entropy.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },
     .{ .path = "src/ops/cuda/prototypes/quant_plane_f16.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").plane_source },
+    .{ .path = "src/ops/cuda/prototypes/dense_bf16_projection_k16.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_projection.cuda_k16_source },
     .{ .path = "src/ops/cuda/prototypes/pooled_key_selection.cu", .data = gpu.license_header ++ @import("families/pooled_key_selection.zig").source },
     .{ .path = "src/ops/cuda/generated/tile_whisper_logits.cu", .data = gpu.renderCuda(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_model.metal", .data = gpu_model.renderModule(whisper_model.kernels, .metal, "src/tile/whisper_model.zig") },

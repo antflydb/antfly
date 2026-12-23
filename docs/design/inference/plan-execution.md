@@ -2593,6 +2593,123 @@ What is left:
   through the GEMM (25), BF16-only norm outputs (10), or an integer
   Q4_0 by q8_1 dense family.
 
+### Q4_0 register tiles and expert block projections on CUDA
+
+Three kernel families were written for the rows still behind llama.cpp
+v1.2.0 on the GB10. One is a default, one is the fallback when planes
+are off, one was measured and dropped.
+
+**Dense integer Q4_0 by q8_1 (dropped).** A tensor-core integer MMA
+prototype (weights unpacked once per tile, bit-exact against its scalar
+reference) against the vendor BF16 GEMM, per kernel, milliseconds:
+
+| Rows x in -> out | Integer MMA | Vendor BF16 GEMM |
+|------------------|-------------|------------------|
+| 2,048 x 2,560 -> 10,240 | 1.38 | 1.32 |
+| 2,048 x 10,240 -> 2,560 | 1.78 | 1.43 |
+| 2,048 x 2,560 -> 2,560 | 0.46 | 0.33 |
+| 2,048 x 1,536 -> 6,144 | 0.70 | 0.55 |
+| 2,048 x 6,144 -> 1,536 | 0.67 | 0.53 |
+| 512 x 2,560 -> 10,240 | 0.42 | 0.38 |
+| 512 x 10,240 -> 2,560 | 0.53 | 0.36 |
+
+The vendor GEMM wins every shape at both row counts, so the family is
+not wired and E2B and E4B keep the GEMM on mirrors.
+
+**Q4_0 K16 register tiles (default).** `lib/tile`
+`dense_bf16_projection.cuda_k16_tiles` describes two tiles
+(`m16n32`, `m48n32`) that read the GGUF Q4_0 blocks, convert each block
+to BF16 in registers and feed `m16n8k16` MMA directly, with the staged
+kernel's summation order. They are a standalone image
+(`dense_bf16_projection_k16.ptx`), launched by
+`ops/cuda/dense_bf16_tiles.zig` for the shapes the staged tensor-core
+kernel took, at up to 256 rows or for weights of at most 2^20 cells.
+`scripts/check_cuda_dense_bf16_k16.cpp` compares them with both staged
+kernels bit for bit: 152 cases, no mismatch. Cold-cache milliseconds per
+launch, staged against tiles: 35 x 2,816 -> 2,816 0.30 to 0.15;
+35 x 2,816 -> 704 0.30 to 0.12; 35 x 2,560 -> 10,240 0.49 to 0.28;
+35 x 10,240 -> 2,560 0.98 to 0.53; 3,481 x 256 -> 2,560 0.67 to 0.26.
+On A4B at 35 tokens the dense projections go from 59.5 to 22.4 ms of GPU
+time (175 launches) and the request from 120 to 84 ms. Ids are unchanged
+on A4B, E2B, E4B and Qwen3 at all four lengths, and the 16 short prompts
+match llama.cpp exactly as before (13 of 16 to the end, zero logit
+difference against the staged kernel).
+`ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES=0` keeps the staged kernel.
+
+**Expert block projections (fallback when planes are off).**
+`antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32` and
+`antfly_routed_down_q4_0_q8_1_mma64x32_f32` run the plane kernels'
+arithmetic on the packed GGUF expert banks the row kernels already
+read, over routes grouped by `antfly_group_routes_u32_tile16384_pad64`.
+`scripts/gemma4/check_routed_q4_mma.cpp` shows their outputs bit-identical
+to the plane kernels on the real banks, and the ids and the 13 long
+prompts are identical to planes. They are in the main image, so it was
+regenerated with CUDA 13.2.86 and the four Q4 receipts
+(`native_source_rename_{fatbin,sm89}`, `native_source_q8_1_{fatbin,sm89}`)
+were re-bound with no changed instruction or resource.
+`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS` (default 128,
+0 disables) sets where they replace the row kernels.
+
+What each resident copy buys on A4B (ReleaseFast, warm, one-token
+requests, median of five against the defaults in the same pair; device
+memory of the server process after a 3,483-token request):
+
+| Layout | Device MiB | 202 | 805 | 3,485 |
+|--------|-----------|-----|-----|-------|
+| Planes and mirrors (default) | 31,020 | 108 | 242 | 1,006 |
+| Blocks, mirrors (planes off) | 18,769 | 158 | 268 | 1,011 |
+| Row kernels, mirrors (planes and blocks off) | as above | 144 | 311 | 1,285 |
+| Planes, no mirrors | 27,940 | 136 (122) | 271 | 1,070 |
+| Neither copy (blocks) | 15,689 | 171 | 289 | 1,054 |
+
+The 35-token request is 83 to 84 ms in every layout. Planes are 12,251
+MiB and buy 50 ms at 202 tokens and 26 at 805, nothing at 3,485; mirrors
+are 3,080 MiB and buy 14, 27 and 57 ms (the default measured 122 ms at
+202 tokens in the mirrors pair). The block kernels are the one-resident-form
+layout: against llama.cpp (159 to 161, 396 to 413, 1,215 to 1,241) they
+stay ahead at 805 and 3,485 tokens and tie at 202, so planes remain
+the default and `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off`
+gives the 12 GB back at that cost. At 128 to about 600 routed rows a
+block launch is slower than a plane launch (gate/up 2.62 against 1.47 ms
+at 128 rows, 2.86 against 3.10 at 870, 3.38 against 6.22 at 2,048).
+
+Warm servers, ReleaseFast, one-token requests, GPU idle at the start of
+each model (E2B started at 9%), median of seven, first order then the
+reverse order:
+
+| Model | Prompt tokens | Antfly | llama.cpp |
+|-------|---------------|--------|-----------|
+| A4B | 35 | 87.3, 83.7 | 95.0, 94.6 |
+| A4B | 202 | 108.3, 108.8 | 160.9, 158.7 |
+| A4B | 805 | 244.2, 233.7 | 395.6, 412.9 |
+| A4B | 3,485 | 1,005, 1,008 | 1,215, 1,241 |
+| E4B | 31 | 45.1, 44.6 | 42.8, 43.3 |
+| E4B | 198 | 59.4, 59.1 | 62.2, 62.0 |
+| E4B | 801 | 130.7, 130.3 | 141.6, 143.2 |
+| E4B | 3,481 | 507.3, 509.0 | 470.3, 470.4 |
+| E2B | 31 | 19.2, 18.3 | 20.9, 20.3 |
+| E2B | 198 | 26.8, 25.6 | 30.5, 28.8 |
+| E2B | 801 | 48.8, 48.3 | 61.5, 58.0 |
+| E2B | 3,481 | 201.6, 202.7 | 177.9, 179.5 |
+
+Still behind:
+
+- **E4B and E2B at 3,481 tokens** (8% and 13%). The register tiles took
+  the 256 -> 2,560 PLE projection (E4B 532 to 507, E2B 208 to 202). E4B
+  spends 475 ms of GPU: vendor GEMM 228, GELU-gate multiply 43, flash
+  attention 41, PLE gate kernel 35, F32 to BF16 conversion 32, norms 35.
+  The measured sizes of the remaining fusions are a gate multiply that
+  writes the BF16 operand (about 14 ms on E4B, 6 on E2B, ids kept) and
+  the PLE gate on tensor cores (about 25 and 11, ids change). Together
+  they bring E4B level with llama.cpp and leave E2B about 7 ms behind;
+  the rest is the vendor GEMM, which the integer family does not beat.
+- **E4B at 31 tokens** (45 against 43 ms). 44.7 ms of GPU, 24.9 of it in
+  169 vendor GEMM launches at 0.15 ms each; the register tiles cost 0.28
+  to 0.53 ms on those shapes, so they do not replace them.
+- On A4B at 35 tokens the expert row kernels (37 ms) and the F32 router
+  projection (9.5 ms) are unchanged; the plane and block kernels are
+  slower than the row kernels below 128 routed rows.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the

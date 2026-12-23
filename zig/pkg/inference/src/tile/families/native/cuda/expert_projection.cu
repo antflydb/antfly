@@ -288,3 +288,48 @@ extern "C" __global__ void antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32(ANT
     routed_q4_q8_plane_projection<false>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0);
 }
 #endif
+
+// native-program:entry antfly_group_routes_u32_tile16384_pad64
+// The pad16 grouping over 16,384 routes, each expert's run rounded up to
+// four tiles: the slots past its last 16-route tile stay empty.
+extern "C" __global__ void antfly_group_routes_u32_tile16384_pad64(const unsigned *ids, unsigned *order,
+                                                                   unsigned count) {
+    constexpr unsigned Tile = 16384;
+    __shared__ unsigned offsets[128];
+    unsigned tid = threadIdx.x, begin = blockIdx.x * Tile;
+    const unsigned dst = blockIdx.x * (Tile + 128 * 63);
+    const unsigned cap = ((min(Tile, count - begin) + 128u * 63u + 63u) / 64u) * 64u;
+    for (unsigned j = tid; j < cap; j += blockDim.x)
+        order[dst + j] = ~0u;
+    if (tid < 128)
+        offsets[tid] = 0;
+    __syncthreads();
+    for (unsigned j = tid; j < Tile && begin + j < count; j += blockDim.x)
+        atomicAdd(offsets + ids[begin + j], 1u);
+    __syncthreads();
+    if (!tid) {
+        unsigned sum = 0;
+        for (unsigned i = 0; i < 128; i++) {
+            unsigned c = offsets[i];
+            offsets[i] = sum;
+            sum += (c + 63u) & ~63u;
+        }
+    }
+    __syncthreads();
+    for (unsigned j = tid; j < Tile && begin + j < count; j += blockDim.x)
+        order[dst + atomicAdd(offsets + ids[begin + j], 1u)] = ((begin + j) << 8) | ids[begin + j];
+}
+
+// native-program:entry antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_block_projection<true, 2>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k, gate_expert_stride, up_expert_stride, activation);
+}
+#endif
+
+// native-program:entry antfly_routed_down_q4_0_q8_1_mma64x32_f32
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_down_q4_0_q8_1_mma64x32_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_block_projection<false, 4>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0, 0);
+}
+#endif

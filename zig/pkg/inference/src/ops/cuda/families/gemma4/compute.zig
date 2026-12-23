@@ -456,6 +456,9 @@ pub const CudaA4bRuntime = struct {
     /// Packets below this many rows keep the raw GGUF layout on both
     /// projections even when packed planes are resident.
     plane_min_rows: usize = 0,
+    /// Packets from this many rows take the block projections on the GGUF
+    /// expert banks when no packed plane serves them; zero disables them.
+    block_min_rows: usize = 0,
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
     source_backing: buffer_mod.DeviceBuffer = .{},
@@ -1363,7 +1366,17 @@ pub fn loadA4bResidentFromHostStore(
     // the bit-identical tiles unless the scope was asked for explicitly.
     const plane_min_rows: usize = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES_MIN_ROWS") orelse
         if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES") == null) 128 else 0;
-    var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows, .plane_min_rows = plane_min_rows };
+    // Without planes, the same sums come from the GGUF banks: four route
+    // tiles of an expert share each weight fragment. Shorter packets keep
+    // the tiles that reproduce the row kernels.
+    // `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS=0` disables them.
+    const block_min_rows: usize = if (self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        hidden == 2816 and intermediate == 704 and config.geometry.expert_count == 128 and config.geometry.top_k == 8 and
+        self.kernels.supportsRoutedBlocks())
+        platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS") orelse 128
+    else
+        0;
+    var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows, .plane_min_rows = plane_min_rows, .block_min_rows = block_min_rows };
     self.kernels.routed_tile_min_rows = kernels_mod.routedTileMinRows();
     // The resident path attends with the Q16 flash kernels from 512 rows
     // (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the paged
@@ -1989,8 +2002,10 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
     errdefer self.allocator.free(shape);
     var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
     errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
-    var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, route_ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
-    if (request.total >= runtime.plane_min_rows) projection_routes.planes = layer.prefill_planes;
+    const planes: kernels_mod.KernelModule.RoutedPlaneBank = if (request.total >= runtime.plane_min_rows) layer.prefill_planes else .{};
+    const blocks = planes.scope == .off and runtime.block_min_rows != 0 and request.total >= runtime.block_min_rows and request.total >= self.kernels.routed_tile_min_rows;
+    var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, route_ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size, blocks);
+    projection_routes.planes = planes;
     // A short final chunk can use GGUF gate/up arithmetic while down still
     // needs the original packed bank layout and expert stride.
     var gate_routes = projection_routes;

@@ -40,6 +40,33 @@
 //! optional bias and writes F32 (with an optional `softcap * tanh(x /
 //! softcap)`) or BF16, either row-major or split into column planes of a
 //! fixed or listed width.
+//!
+//! CUDA has one schedule, `cuda_k16_source` (standalone image
+//! `dense_bf16_projection_k16`): tensor-core tiles over BF16 activations and
+//! the Q4_0 blocks of the weight, walking K sixteen inputs at a time with
+//! F32 accumulation. A lane decodes the eight weights of its fragment
+//! registers from four nibble bytes and the block scale (`float(q - 8) *
+//! scale`, rounded to BF16 nearest-even) and issues the m16n8k16 products
+//! directly, so nothing is staged and a short packet streams 4.5 bits a
+//! weight. A warp owns `16 * row_tiles` rows by `8 * column_tiles` columns
+//! and reuses each activation fragment across its column tiles and each
+//! weight fragment across its row tiles. Every output is the same chain of
+//! K16 products in K order as the staged Q4_0 BF16 tile
+//! (`antfly_linear_q4_0_f32_tc_hmma_bf16`), so the sums are bit-identical
+//! to it.
+//!
+//! | entry | warp tile | launch: grid, threads |
+//! |-------|-----------|-----------------------|
+//! | `antfly_dense_q4_0_bf16_projection_k16_m16n32` | 16 x 32 | ceil(ceil(N / 32) / 8), ceil(rows / 16); 256 |
+//! | `antfly_dense_q4_0_bf16_projection_k16_m48n32` | 48 x 32 | ceil(ceil(N / 32) / 8), ceil(rows / 48); 256 |
+//!
+//! Buffers: `dst[rows, N]` F32; `input` BF16 with `K` columns, readable
+//! through the last row tile (rows rounded up to the tile height). Block
+//! `b = column * (K / 32) + k / 32` has its F16 scale at `scales + b *
+//! scale_stride` and its sixteen nibble bytes at `nibbles + b *
+//! nibble_stride` (GGUF blocks: both strides 18 and `nibbles = scales + 2`;
+//! the split tensor-core layout: 2 and 16). `K` is a multiple of 32 and `N`
+//! at least 32; a ragged last column tile recomputes the columns before it.
 
 const std = @import("std");
 const source_template = @import("source_template.zig");
@@ -343,6 +370,149 @@ pub const metal_source = metal_single_row_and_four_row_body ++
     metal_matrix_tile_body ++
     source_template.render(metal_matrix_entry_head, .{ .name = "antfly_dense_bf16_projection_matrix16x32" }) ++ metal_matrix16x32_body ++
     source_template.render(metal_matrix_entry_head, .{ .name = "antfly_dense_bf16_projection_matrix32x32" }) ++ metal_matrix32x32_body;
+
+/// One CUDA K16 entry: a warp's tile in 16-row and 8-column units, and the
+/// warps of a block.
+pub const K16Tile = struct {
+    name: []const u8,
+    row_tiles: u32,
+    column_tiles: u32,
+    warps: u32,
+
+    pub fn rows(self: K16Tile) u32 {
+        return 16 * self.row_tiles;
+    }
+    pub fn columns(self: K16Tile) u32 {
+        return 8 * self.column_tiles;
+    }
+    pub fn threads(self: K16Tile) u32 {
+        return 32 * self.warps;
+    }
+};
+
+pub const cuda_k16_tiles = [_]K16Tile{
+    .{ .name = "antfly_dense_q4_0_bf16_projection_k16_m16n32", .row_tiles = 1, .column_tiles = 4, .warps = 8 },
+    .{ .name = "antfly_dense_q4_0_bf16_projection_k16_m48n32", .row_tiles = 3, .column_tiles = 4, .warps = 8 },
+};
+
+const cuda_k16_body =
+    \\#include <cuda_bf16.h>
+    \\#include <cuda_fp16.h>
+    \\
+    \\// One m16n8k16 BF16 product into F32 accumulators.
+    \\static __device__ __forceinline__ void antfly_dense_bf16_mma16x8x16(float (&acc)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    \\    float d0, d1, d2, d3;
+    \\    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+    \\                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+    \\                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+    \\                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(acc[0]), "f"(acc[1]), "f"(acc[2]), "f"(acc[3]));
+    \\    acc[0] = d0;
+    \\    acc[1] = d1;
+    \\    acc[2] = d2;
+    \\    acc[3] = d3;
+    \\}
+    \\
+    \\// Two decoded weights as one fragment register: the low element first.
+    \\// Finite products round to nearest even, as the mirror's values do.
+    \\static __device__ __forceinline__ unsigned antfly_dense_q4_0_bf16_pair(unsigned first, unsigned second, float scale) {
+    \\    const unsigned lo = __float_as_uint((float)((int)first - 8) * scale), hi = __float_as_uint((float)((int)second - 8) * scale);
+    \\    return ((lo + 0x7fffu + ((lo >> 16) & 1u)) >> 16) | ((hi + 0x7fffu + ((hi >> 16) & 1u)) & 0xffff0000u);
+    \\}
+    \\
+    \\// A warp owns 16R rows by 8C columns and walks K one Q4_0 block (two K16
+    \\// steps) at a time. Lane (n, s) = (lane / 4, lane % 4) holds column n of a
+    \\// fragment and inputs 2s, 2s + 1, 2s + 8 and 2s + 9 of a step.
+    \\template <unsigned R, unsigned C>
+    \\static __device__ __forceinline__ void antfly_dense_q4_0_bf16_k16_tile(
+    \\    float *dst, const __nv_bfloat16 *input, const unsigned char *scales, const unsigned char *nibbles,
+    \\    unsigned scale_stride, unsigned nibble_stride, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    \\    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane >> 2, s = lane & 3;
+    \\    const unsigned row0 = blockIdx.y * 16 * R, blocks = in_dim / 32;
+    \\    unsigned col0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 8 * C;
+    \\    if (col0 >= out_dim) return;
+    \\    // A ragged last column tile recomputes columns its neighbour also owns.
+    \\    if (col0 + 8 * C > out_dim) col0 = out_dim - 8 * C;
+    \\    float acc[R][C][4] = {};
+    \\    const unsigned *xa = reinterpret_cast<const unsigned *>(input + (size_t)(row0 + n) * in_dim) + s;
+    \\    const size_t upper = (size_t)4 * in_dim;
+    \\    for (unsigned kb = 0; kb < blocks; ++kb) {
+    \\        unsigned a[R][2][4];
+    \\#pragma unroll
+    \\        for (unsigned r = 0; r < R; ++r) {
+    \\            const unsigned *x = xa + (size_t)r * upper * 2 + kb * 16;
+    \\#pragma unroll
+    \\            for (unsigned step = 0; step < 2; ++step) {
+    \\                a[r][step][0] = x[step * 8];
+    \\                a[r][step][1] = x[upper + step * 8];
+    \\                a[r][step][2] = x[step * 8 + 4];
+    \\                a[r][step][3] = x[upper + step * 8 + 4];
+    \\            }
+    \\        }
+    \\#pragma unroll
+    \\        for (unsigned c = 0; c < C; ++c) {
+    \\            const size_t block = (size_t)(col0 + c * 8 + n) * blocks + kb;
+    \\            const float scale = __half2float(*reinterpret_cast<const __half *>(scales + block * scale_stride));
+    \\            const unsigned short *q = reinterpret_cast<const unsigned short *>(nibbles + block * nibble_stride) + s;
+    \\            const unsigned q0 = q[0], q1 = q[4];
+    \\            const unsigned b[2][2] = {
+    \\                { antfly_dense_q4_0_bf16_pair(q0 & 15u, (q0 >> 8) & 15u, scale), antfly_dense_q4_0_bf16_pair(q1 & 15u, (q1 >> 8) & 15u, scale) },
+    \\                { antfly_dense_q4_0_bf16_pair((q0 >> 4) & 15u, q0 >> 12, scale), antfly_dense_q4_0_bf16_pair((q1 >> 4) & 15u, q1 >> 12, scale) },
+    \\            };
+    \\#pragma unroll
+    \\            for (unsigned step = 0; step < 2; ++step)
+    \\#pragma unroll
+    \\                for (unsigned r = 0; r < R; ++r) antfly_dense_bf16_mma16x8x16(acc[r][c], a[r][step], b[step][0], b[step][1]);
+    \\        }
+    \\    }
+    \\#pragma unroll
+    \\    for (unsigned r = 0; r < R; ++r)
+    \\#pragma unroll
+    \\        for (unsigned half = 0; half < 2; ++half) {
+    \\            const unsigned row = row0 + r * 16 + half * 8 + n;
+    \\            if (row >= rows) continue;
+    \\#pragma unroll
+    \\            for (unsigned c = 0; c < C; ++c) {
+    \\                float *out = dst + (size_t)row * out_dim + col0 + c * 8 + 2 * s;
+    \\                out[0] = acc[r][c][half * 2];
+    \\                out[1] = acc[r][c][half * 2 + 1];
+    \\            }
+    \\        }
+    \\}
+    \\
+;
+
+const cuda_k16_entry =
+    \\extern "C" __global__ void {{name}}(
+    \\    float *dst, const __nv_bfloat16 *input, const unsigned char *scales, const unsigned char *nibbles,
+    \\    unsigned scale_stride, unsigned nibble_stride, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    \\    antfly_dense_q4_0_bf16_k16_tile<{{row_tiles}}, {{column_tiles}}>(dst, input, scales, nibbles, scale_stride, nibble_stride, rows, in_dim, out_dim);
+    \\}
+    \\
+;
+
+/// The CUDA K16 tiles (standalone image `dense_bf16_projection_k16`).
+pub const cuda_k16_source = blk: {
+    var text: []const u8 = cuda_k16_body;
+    for (cuda_k16_tiles) |tile| text = text ++ source_template.render(cuda_k16_entry, .{
+        .name = tile.name,
+        .row_tiles = std.fmt.comptimePrint("{d}", .{tile.row_tiles}),
+        .column_tiles = std.fmt.comptimePrint("{d}", .{tile.column_tiles}),
+    });
+    break :blk text;
+};
+
+test "dense bf16 projection CUDA source carries both K16 tiles" {
+    inline for (cuda_k16_tiles) |tile| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cuda_k16_source, "__global__ void " ++ tile.name ++ "("));
+        try std.testing.expect(tile.threads() <= 256);
+        try std.testing.expectEqual(@as(u32, 32), tile.columns());
+    }
+    try std.testing.expectEqual(cuda_k16_tiles.len, std.mem.count(u8, cuda_k16_source, "extern \"C\" __global__ void "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cuda_k16_source, "antfly_dense_q4_0_bf16_k16_tile("));
+    try std.testing.expect(std.mem.indexOf(u8, cuda_k16_source, "antfly_dense_q4_0_bf16_k16_tile<3, 4>(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cuda_k16_source, "{{") == null);
+    try std.testing.expect(std.mem.endsWith(u8, cuda_k16_source, "}\n"));
+}
 
 test "dense bf16 projection Metal source carries its five schedules in order" {
     const entries = [_][]const u8{

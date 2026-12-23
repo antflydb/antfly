@@ -2831,6 +2831,9 @@ pub const KernelModule = struct {
     pack_routed_q4_0_planes8: driver_mod.CUfunction = null,
     routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32: driver_mod.CUfunction = null,
     routed_down_q4_0_planes8_q8_1_mma16x16_f32: driver_mod.CUfunction = null,
+    group_routes_u32_tile16384_pad64: driver_mod.CUfunction = null,
+    routed_gate_up_q4_0_q8_1_mma64x16_f32: driver_mod.CUfunction = null,
+    routed_down_q4_0_q8_1_mma64x32_f32: driver_mod.CUfunction = null,
     routed_down_q4_0_q8_1_f32_tile2_w2: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
     moe_combine_rows_f32: driver_mod.CUfunction = null,
@@ -3289,6 +3292,9 @@ pub const KernelModule = struct {
 
     fn isRoutedPlaneSymbol(comptime field: []const u8) bool {
         return std.mem.eql(u8, field, "pack_routed_q4_0_planes8") or
+            std.mem.eql(u8, field, "group_routes_u32_tile16384_pad64") or
+            std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma64x16_f32") or
+            std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma64x32_f32") or
             std.mem.eql(u8, field, "routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32") or
             std.mem.eql(u8, field, "routed_down_q4_0_planes8_q8_1_mma16x16_f32");
     }
@@ -8362,17 +8368,38 @@ pub const KernelModule = struct {
         planes: RoutedPlaneBank = .{},
         ids: buffer_mod.DeviceBuffer,
         tile_count: ?usize = null,
+        /// Tiles are grouped four to an expert for the block projections.
+        blocks: bool = false,
     };
+
+    /// Whether the block projections on GGUF expert banks are in the image.
+    pub fn supportsRoutedBlocks(self: *const KernelModule) bool {
+        return self.group_routes_u32_tile16384_pad64 != null and self.routed_gate_up_q4_0_q8_1_mma64x16_f32 != null and
+            self.routed_down_q4_0_q8_1_mma64x32_f32 != null;
+    }
 
     /// Pack routes for both projections inside the eventual combined F32 output.
     /// The combine kernel overwrites that storage after both consumers finish.
-    pub fn prepareRoutedQ4Q8Tiles(self: *KernelModule, ctx: *context_mod.CudaContext, ids: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize, experts: usize, top_k: usize, width: usize, intermediate: usize) driver_mod.Error!RoutedQ4Q8Rows {
+    pub fn prepareRoutedQ4Q8Tiles(self: *KernelModule, ctx: *context_mod.CudaContext, ids: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize, experts: usize, top_k: usize, width: usize, intermediate: usize, blocks: bool) driver_mod.Error!RoutedQ4Q8Rows {
         if (!cuda_artifact.is_fatbin or ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or rows < self.routed_tile_min_rows or experts != 128 or top_k != 8 or width != 2816 or intermediate != 704) return .{ .ids = ids };
         const group_routes = self.group_routes_u32_tile4096_pad16 orelse return .{ .ids = ids };
         if (self.routed_gate_up_q4_0_q8_1_mma16x8_f32 == null or self.routed_down_q4_0_q8_1_mma16x8_f32 == null) return .{ .ids = ids };
         const routes = try checkedTensorElements(rows, top_k);
         // The low eight bits hold the expert. All-ones is padding.
         if (routes > 1 << 24) return .{ .ids = ids };
+        if (blocks) {
+            const group_blocks = self.group_routes_u32_tile16384_pad64 orelse return error.CudaKernelUnavailable;
+            const block_groups = std.math.divCeil(usize, routes, 16384) catch return error.InvalidCudaState;
+            const block_tiles = (routes + block_groups * 128 * 63 + 63) / 64 * 4;
+            try checkRawBytes(ids, try checkedTensorElements(routes, @sizeOf(u32)));
+            try checkRawBytes(output, try checkedTensorElements(block_tiles, 16 * @sizeOf(u32)));
+            var block_source = ids.ptr;
+            var block_routes = output.ptr;
+            var block_count = try toU32(routes);
+            var block_params = launch_abi.addresses(.{ &block_source, &block_routes, &block_count });
+            try launch2d(group_blocks, ctx, block_groups, 1, 256, &block_params);
+            return .{ .ids = output, .tile_count = block_tiles, .blocks = true };
+        }
         const groups = std.math.divCeil(usize, routes, 4096) catch return error.InvalidCudaState;
         const padded = routes + groups * 128 * 15;
         const tiles = (padded + 15) / 16;
@@ -8435,6 +8462,11 @@ pub const KernelModule = struct {
             const mma = self.routed_gate_up_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
             if (out_dim % 32 != 0) return error.InvalidCudaState;
             try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            if (layout.blocks) {
+                if (in_dim != 2816 or out_dim != 704 or top_k != 8 or tile_count % 4 != 0) return error.InvalidCudaState;
+                const block = self.routed_gate_up_q4_0_q8_1_mma64x16_f32 orelse return error.CudaKernelUnavailable;
+                return launchRoutedWarpColumns(block, ctx, tile_count / 4, out_dim / 64, &params);
+            }
             if (layout.planes.scope.gateUp()) {
                 if (in_dim != 2816 or out_dim != 704 or top_k != 8) return error.InvalidCudaState;
                 const planes = layout.planes;
@@ -8498,6 +8530,11 @@ pub const KernelModule = struct {
             const mma = self.routed_down_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
             if (out_dim % 32 != 0) return error.InvalidCudaState;
             try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            if (layout.blocks) {
+                if (in_dim != 704 or out_dim != 2816 or top_k != 8 or tile_count % 4 != 0) return error.InvalidCudaState;
+                const block = self.routed_down_q4_0_q8_1_mma64x32_f32 orelse return error.CudaKernelUnavailable;
+                return launchRoutedWarpColumns(block, ctx, tile_count / 4, out_dim / 128, &params);
+            }
             if (layout.planes.scope.downProjection()) {
                 if (in_dim != 704 or out_dim != 2816 or top_k != 8) return error.InvalidCudaState;
                 const planes = layout.planes;

@@ -88,6 +88,7 @@ const embedding_gemma2_policy_mod = @import("families/embedding_gemma2/policy.zi
 const periodic_workspace = @import("../../execution/periodic_workspace.zig");
 const kernels_mod = @import("kernels.zig");
 const quant_plane_mod = @import("quant_plane.zig");
+const dense_bf16_tiles_mod = @import("dense_bf16_tiles.zig");
 const cublaslt_mod = @import("cublaslt.zig");
 const cudnn_sdpa_mod = @import("cudnn_sdpa.zig");
 const cuda_artifact = @import("artifact.zig");
@@ -5151,6 +5152,10 @@ pub const CudaCompute = struct {
     offloaded_nf4: std.StringHashMapUnmanaged(OffloadedWeight) = .empty,
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     quant_plane: quant_plane_mod.Module = .{},
+    dense_bf16_tiles: dense_bf16_tiles_mod.Module = .{},
+    /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
+    /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
+    q4_0_k16_tiles: bool = true,
     /// Block-scaled routed experts behind `moeRoutedExperts`.
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
@@ -7363,6 +7368,7 @@ pub const CudaCompute = struct {
             .cublaslt = cublaslt,
             .q4_route_census_enabled = cudaQ4RouteCensusEnabled(),
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
+            .q4_0_k16_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES", true),
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .sm89_q4_0_ggml_q8_1_gate = sm89_q4_0_ggml_q8_1_gate,
             .generated_q4_0_gates = generated_q4_0_gates,
@@ -7517,6 +7523,7 @@ pub const CudaCompute = struct {
         var auxiliary_quotas = self.detachAuxiliaryCacheData(current) catch platform.inference_process_supervisor.restartWorker();
         self.block_scaled_weight_decoder.deinit(&self.ctx);
         self.quant_plane.deinit(&self.ctx);
+        self.dense_bf16_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
         self.residual_mix.deinit(&self.ctx);
         self.tap_conv.deinit(&self.ctx);
@@ -24980,6 +24987,31 @@ fn hasQ4_0TcPrefillWeight(self: *const CudaCompute, weight: *const CudaTensor) b
         isQ4_0TcHmmaShape(@intCast(weight.shape[1]), @intCast(weight.shape[0]));
 }
 
+/// Packets up to this many rows take the Q4_0 K16 tiles, and any packet of
+/// a weight up to this many cells, where every row tile can decode the
+/// weight again: 0.26 against 0.72 ms for 3,481 rows of 256 x 2,560 on the
+/// GB10. The staged tile keeps long packets of larger weights.
+const q4_0_k16_tile_max_rows = 256;
+const q4_0_k16_tile_small_weight_cells = 1 << 20;
+
+/// The staged Q4_0 BF16 tile's sums from tiles that decode the GGUF blocks
+/// in registers: 0.15 against 0.30 ms for 35 rows of 2,816 x 2,816 on the
+/// GB10. `ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES=0` keeps the staged tile.
+fn tryQ4_0K16Tiles(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    if (!self.q4_0_k16_tiles or self.cooperative_decode_rows != 0 or rows < 2 or !isKnownQuant(weight, .Q4_0)) return false;
+    // Only the shapes the staged tile takes: other shapes belong to kernels
+    // with different sums.
+    if (!isQ4_0TcHmmaShape(in_dim, out_dim)) return false;
+    const cells = std.math.mul(usize, in_dim, out_dim) catch return false;
+    if (rows > q4_0_k16_tile_max_rows and cells > q4_0_k16_tile_small_weight_cells) return false;
+    if (weight.elem_count != cells or weight.buffer.len < cells / 32 * 18 or !hasQ4_0TcPrefillWeight(self, weight)) return false;
+    if (!dense_bf16_tiles_mod.supportsDevice(&self.ctx.info) or !dense_bf16_tiles_mod.accepts(rows, in_dim, out_dim)) return false;
+    const activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, dense_bf16_tiles_mod.inputRows(rows)) orelse return false;
+    try convertBf16ActivationForCublasLt(self, input, activation, rows);
+    try self.dense_bf16_tiles.project(&self.ctx, dst, activation.buffer, weight.buffer, rows, in_dim, out_dim);
+    return true;
+}
+
 fn launchQ4_0TcHmmaNoBias(
     self: *CudaCompute,
     variant: kernels_mod.QMatmulVariant,
@@ -24991,6 +25023,10 @@ fn launchQ4_0TcHmmaNoBias(
     out_dim: usize,
 ) !bool {
     if (variant != .tc_hmma) return false;
+    if (try tryQ4_0K16Tiles(self, dst, input, weight, rows, in_dim, out_dim)) {
+        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
+        return true;
+    }
     if (self.gemma4.raw_q4_prefill and isKnownQuant(weight, .Q4_0) and isQ4_0TcHmmaShape(in_dim, out_dim)) {
         try self.kernels.launchLinearGemma4Q4RawBf16F32(&self.ctx, dst, input.buffer, weight.buffer, rows, in_dim, out_dim);
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
