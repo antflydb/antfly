@@ -13187,6 +13187,20 @@ fn feedForwardWithCleanup(
                     .activation = .silu,
                 })) |fused| return fused;
             }
+            // A multi-row Gemma FFN over Q4_0 weights is one CUDA program on
+            // int8 activation tiles; the backend declines every other case.
+            if (cb.kind() == .cuda and total > 1 and config.family == .gemma and config.activation != .silu) {
+                if (try cb.gatedFfnNoBias(&.{
+                    .input = input,
+                    .gate_weight = gate_w,
+                    .up_weight = up_w,
+                    .down_weight = down_w,
+                    .rows = total,
+                    .hidden_size = hidden_size,
+                    .intermediate_size = inter_size,
+                    .activation = decoderRuntimeActivationKind(config.activation),
+                })) |fused| return fused;
+            }
             debug_timing_stats.ffn_project_pair_calls += 1;
             const gate_up = try cb.linearNoBiasPair(input, gate_w, up_w, total, hidden_size, inter_size);
             const gate_proj = gate_up.first;

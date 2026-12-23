@@ -88,6 +88,7 @@ const periodic_workspace = @import("../../execution/periodic_workspace.zig");
 const kernels_mod = @import("kernels.zig");
 const quant_plane_mod = @import("quant_plane.zig");
 const dense_bf16_tiles_mod = @import("dense_bf16_tiles.zig");
+const dense_q4_0_i8_tiles_mod = @import("dense_q4_0_i8_tiles.zig");
 const cublaslt_mod = @import("cublaslt.zig");
 const cudnn_sdpa_mod = @import("cudnn_sdpa.zig");
 const cuda_artifact = @import("artifact.zig");
@@ -709,6 +710,7 @@ const CudaDispatchRoute = enum {
     dense_blas,
     dense_cuda,
     f32_cuda,
+    q4_i8_tiles,
 };
 
 const CudaDispatchEpilogue = enum {
@@ -5209,6 +5211,13 @@ pub const CudaCompute = struct {
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     quant_plane: quant_plane_mod.Module = .{},
     dense_bf16_tiles: dense_bf16_tiles_mod.Module = .{},
+    dense_q4_0_i8_tiles: dense_q4_0_i8_tiles_mod.Module = .{},
+    /// Gemma 4 runs its multi-row Q4_0 projections on int8 activation tiles
+    /// over the weights' GGUF blocks (`q4_0I8TilesEligible`), so a dense
+    /// weight has one copy on the device: no BF16 mirror and no tensor-core
+    /// pack. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies
+    /// and the vendor GEMM.
+    q4_0_i8_tiles: bool = true,
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
     q4_0_k16_tiles: bool = true,
@@ -7429,6 +7438,7 @@ pub const CudaCompute = struct {
             .q4_route_census_enabled = cudaQ4RouteCensusEnabled(),
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
             .q4_0_k16_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES", true),
+            .q4_0_i8_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES", true),
             .ple_gate_tensor_core_min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PLE_GATE_TENSOR_CORE_MIN_ROWS") orelse 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .sm89_q4_0_ggml_q8_1_gate = sm89_q4_0_ggml_q8_1_gate,
@@ -7585,6 +7595,7 @@ pub const CudaCompute = struct {
         self.block_scaled_weight_decoder.deinit(&self.ctx);
         self.quant_plane.deinit(&self.ctx);
         self.dense_bf16_tiles.deinit(&self.ctx);
+        self.dense_q4_0_i8_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
         self.residual_mix.deinit(&self.ctx);
         self.tap_conv.deinit(&self.ctx);
@@ -9091,6 +9102,9 @@ pub const CudaCompute = struct {
         const q4_0_tc = known == .Q4_0 and self.tuned_route_gates.q4_0_tc_hmma_prefill;
         if (q4_0_tc) {
             if (!isQ4_0TcHmmaShape(in_dim, out_dim)) return null;
+            // The int8 activation tiles take every multi-row packet of a
+            // weight in their contract, from the same resident bytes.
+            if (q4_0I8TilesModel(self) and dense_q4_0_i8_tiles_mod.accepts(2, in_dim, out_dim, raw_device)) return null;
             // The raw-layout kernel consumes the original resident bytes.
             // Keep the packed compatibility route when its optional symbol is absent.
             if (self.gemma4.raw_q4_prefill) return null;
@@ -11650,6 +11664,8 @@ fn cudaShouldAttachBf16MirrorToQ4Weight(
     // route prefill to the scalar BF16 fallback — slower than the retained
     // Q4 kernels — while still inflating VRAM at load admission.
     if (self.cublaslt == null) return false;
+    // The int8 activation tiles read the Q4_0 blocks in place.
+    if (q4_0I8TilesModel(self)) return false;
     if (self.gemma4.native_plan) |plan| {
         return plan.projection == .bf16_donors and plan.geometry.mirrorsWeight(name) and
             !cudaDequantizeQ4_0MatrixWeightsToBf16OnUpload() and !cudaShouldDequantizeWeightOnUpload(name, storage) and
@@ -12322,12 +12338,13 @@ fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_
             .other;
         const index = @backingInt(role);
         counts[index] += 1;
-        if (tensor.owns_buffer and !tensor.buffer.borrowed) totals[index][0] += tensor.buffer.len;
-        if (tensor.owns_bf16_mirror) totals[index][1] += tensor.bf16_mirror.len;
-        if (tensor.owns_tc_quant) if (tensor.tc_quant) |tc| {
-            totals[index][2] += tc.bytes;
-        };
-        if (tensor.owns_q8_1_mirror) totals[index][3] += tensor.q8_1_mirror.len;
+        // Prepared slots take a weight's ownership flags without moving its
+        // bytes, so the table's lengths are the inventory. The mapped host
+        // table is counted by the line above.
+        if (tensor.buffer.ptr != self.gemma4.ple_host.device_ptr or tensor.buffer.ptr == 0) totals[index][0] += tensor.buffer.len;
+        totals[index][1] += tensor.bf16_mirror.len;
+        if (tensor.tc_quant) |tc| totals[index][2] += tc.bytes;
+        totals[index][3] += tensor.q8_1_mirror.len;
         if (role == .other or role == .token_table_and_head or role == .lookup_table) if (tensor.buffer.len + tensor.bf16_mirror.len >= 16 << 20)
             std.log.info("cuda_gemma4_memory_weight name={s} dtype={s} quant={} primary={d} owns={} borrowed={} bf16={d} q8_1={d}", .{
                 name, @tagName(tensor.dtype), tensor.quant_type != null, tensor.buffer.len, tensor.owns_buffer, tensor.buffer.borrowed, tensor.bf16_mirror.len, tensor.q8_1_mirror.len,
@@ -12338,6 +12355,9 @@ fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_
             role_name, counts[index], totals[index][0], totals[index][1], totals[index][2], totals[index][3],
         });
     std.log.info("cuda_gemma4_memory_purposes live={any} peak={any} allocations={d} frees={d}", .{ physical.purpose_live, physical.purpose_peak, physical.allocations, physical.frees });
+    std.log.info("cuda_gemma4_memory_i8_tiles quantize_calls={d} projection_calls={d} gated_pair_calls={d}", .{
+        self.dense_q4_0_i8_tiles.quantize_calls, self.dense_q4_0_i8_tiles.projection_calls, self.dense_q4_0_i8_tiles.gated_pair_calls,
+    });
 }
 
 pub fn beginRequest(ctx: *anyopaque) anyerror!void {
@@ -15022,6 +15042,9 @@ fn memorillaResearchGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoB
 
 fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.pre_norm_residual == null and q4_0I8TilesModel(self)) {
+        if (try tryQ4_0I8TilesGatedFfn(self, tensorFromCt(request.input), tensorFromCt(request.gate_weight), tensorFromCt(request.up_weight), tensorFromCt(request.down_weight), request.rows, request.hidden_size, request.intermediate_size, request.activation)) |fused| return fused;
+    }
     if (self.memorilla_research_bf16_mirror) return memorillaResearchGatedFfn(self, request);
     return lightonocr_family.lightOnGatedFfnNoBias(ctx, request);
 }
@@ -25281,6 +25304,9 @@ fn launchQ4KTcHmmaNoBias(
 /// payload. Assigned programs supply their declared expansion bank; eager
 /// callers additionally require an allocation-safe execution phase.
 fn q4VendorPrefillBytes(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) ?usize {
+    // The int8 activation tiles own this projection; prepared regions then
+    // decline their vendor form and the eager adapters run the tiles.
+    if (q4_0I8TilesEligible(self, weight, rows, in_dim, out_dim)) return null;
     if (!self.tuned_route_gates.q4_0_cublas_prefill or rows < @max(@as(usize, 2), self.tuned_route_gates.q4_0_cublas_prefill_min_rows) or self.cooperative_decode_rows != 0 or
         self.kernels.attention_match_repeat or !isKnownQuant(weight, .Q4_0) or in_dim == 0 or in_dim % 32 != 0 or out_dim == 0 or
         self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.kernels.dequant_q4_0_bf16 == null) return null;
@@ -25327,6 +25353,72 @@ fn hasQ4_0TcPrefillWeight(self: *const CudaCompute, weight: *const CudaTensor) b
     return self.gemma4.raw_q4_prefill and isKnownQuant(weight, .Q4_0) and
         weight.shape.len == 2 and weight.shape[0] > 0 and weight.shape[1] > 0 and
         isQ4_0TcHmmaShape(@intCast(weight.shape[1]), @intCast(weight.shape[0]));
+}
+
+/// Whether this model's Q4_0 projections have the int8 activation tiles as
+/// their multi-row route, and so keep no second copy of a dense weight.
+fn q4_0I8TilesModel(self: *const CudaCompute) bool {
+    return self.q4_0_i8_tiles and dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info) and
+        (self.gemma4.native_plan != null or self.gemma4.a4b_inference != null);
+}
+
+/// A decode cohort keeps its singleton quantized kernels; every other
+/// packet of two or more rows over a Q4_0 weight in the tiles' contract
+/// takes them.
+fn q4_0I8TilesEligible(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (!q4_0I8TilesModel(self) or rows < 2 or self.cooperative_decode_rows != 0 or self.kernels.attention_match_repeat) return false;
+    if (!isKnownQuant(weight, .Q4_0) or weight.elem_count != (std.math.mul(usize, in_dim, out_dim) catch return false)) return false;
+    return dense_q4_0_i8_tiles_mod.accepts(rows, in_dim, out_dim, weight.buffer);
+}
+
+/// The activation tiles of `rows` F32 rows, in operation scratch the caller
+/// releases once its projections are queued.
+fn stageQ4_0I8Tiles(self: *CudaCompute, input: *const CudaTensor, rows: usize, in_dim: usize) !buffer_mod.DeviceBuffer {
+    var tiles = try allocOperationScratch(self, try dense_q4_0_i8_tiles_mod.tileBytes(rows, in_dim));
+    errdefer releaseDeviceBuffer(self, &tiles);
+    try self.dense_q4_0_i8_tiles.quantize(&self.ctx, tiles, input.buffer, rows, in_dim);
+    return tiles;
+}
+
+fn tryQ4_0I8Tiles(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    if (!q4_0I8TilesEligible(self, weight, rows, in_dim, out_dim)) return false;
+    var tiles = try stageQ4_0I8Tiles(self, input, rows, in_dim);
+    defer releaseDeviceBuffer(self, &tiles);
+    try self.dense_q4_0_i8_tiles.project(&self.ctx, dst, tiles, weight.buffer, rows, in_dim, out_dim);
+    self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_i8_tiles, .none, .none, rows, in_dim, out_dim, 0);
+    return true;
+}
+
+/// Gate and up projections of one input with `activation(gate) * up`
+/// quantized straight into the down projection's tiles, then the down
+/// projection: no F32 intermediate of the FFN width.
+fn tryQ4_0I8TilesGatedFfn(
+    self: *CudaCompute,
+    input: *const CudaTensor,
+    gate: *const CudaTensor,
+    up: *const CudaTensor,
+    down: *const CudaTensor,
+    rows: usize,
+    hidden: usize,
+    ffn: usize,
+    activation: ops.DecoderRuntimeActivationKind,
+) !?CT {
+    if (activation == .gelu_exact or ffn % 32 != 0 or
+        !q4_0I8TilesEligible(self, gate, rows, hidden, ffn) or !q4_0I8TilesEligible(self, up, rows, hidden, ffn) or
+        !q4_0I8TilesEligible(self, down, rows, ffn, hidden)) return null;
+    try ensureF32(input);
+    try ensureCount(input, try checkedMul(rows, hidden));
+    var output = try OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    defer output.deinit();
+    var tiles = try stageQ4_0I8Tiles(self, input, rows, hidden);
+    defer releaseDeviceBuffer(self, &tiles);
+    var product = try allocOperationScratch(self, try dense_q4_0_i8_tiles_mod.tileBytes(rows, ffn));
+    defer releaseDeviceBuffer(self, &product);
+    try self.dense_q4_0_i8_tiles.gatedPair(&self.ctx, product, tiles, gate.buffer, up.buffer, rows, hidden, ffn, @backingInt(activation));
+    try self.dense_q4_0_i8_tiles.project(&self.ctx, output.buffer, product, down.buffer, rows, ffn, hidden);
+    self.dispatch_stats.note(self.allocator, .linear_pair, .q4_0, .q4_i8_tiles, .none, .none, rows, hidden, ffn, 0);
+    self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_i8_tiles, .none, .none, rows, ffn, hidden, 0);
+    return output.intoTensor();
 }
 
 /// Packets up to this many rows take the Q4_0 K16 tiles, and any packet of
@@ -26496,6 +26588,10 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
         errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         try runReducedProjection(self, device, input_tensor, weight_tensor, null, rows, in_dim, out_dim, .identity);
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f16, if (rows == 1) .dense_cuda else .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
+        self.stats.launch_linear += 1;
+        return;
+    }
+    if (!primitive_training and try tryQ4_0I8Tiles(self, device, input_tensor, weight_tensor, rows, in_dim, out_dim)) {
         self.stats.launch_linear += 1;
         return;
     }
@@ -27955,6 +28051,31 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
     const k_weight_tensor = tensorFromCt(k_weight);
     const v_weight_tensor = tensorFromCt(v_weight);
     try ensureF32(input_tensor);
+    if (q4_0I8TilesEligible(self, q_weight_tensor, rows, in_dim, q_out_dim) and q4_0I8TilesEligible(self, k_weight_tensor, rows, in_dim, kv_out_dim) and
+        q4_0I8TilesEligible(self, v_weight_tensor, rows, in_dim, kv_out_dim))
+    {
+        // One quantize pass serves the three projections.
+        try ensureCount(input_tensor, try checkedMul(rows, in_dim));
+        const q_count = try checkedMul(rows, q_out_dim);
+        const kv_count = try checkedMul(rows, kv_out_dim);
+        var outputs = try OwnedF32Outputs(3).alloc2(self, rows, .{ q_out_dim, kv_out_dim, kv_out_dim }, .{ q_count, kv_count, kv_count });
+        defer outputs.deinit();
+        var prefill_profile_scope = beginPrefillProfile(self, .q4_qkv, rows);
+        defer if (prefill_profile_scope) |*scope| scope.end();
+        var tiles = try stageQ4_0I8Tiles(self, input_tensor, rows, in_dim);
+        defer releaseDeviceBuffer(self, &tiles);
+        try self.dense_q4_0_i8_tiles.project(&self.ctx, outputs.buffers[0], tiles, q_weight_tensor.buffer, rows, in_dim, q_out_dim);
+        try self.dense_q4_0_i8_tiles.project(&self.ctx, outputs.buffers[1], tiles, k_weight_tensor.buffer, rows, in_dim, kv_out_dim);
+        try self.dense_q4_0_i8_tiles.project(&self.ctx, outputs.buffers[2], tiles, v_weight_tensor.buffer, rows, in_dim, kv_out_dim);
+        self.dispatch_stats.note(self.allocator, .linear_triple, .q4_0, .q4_i8_tiles, .none, .none, rows, in_dim, q_out_dim + 2 * kv_out_dim, 0);
+        self.stats.launch_linear_qkv += 1;
+        const q = outputs.intoTensor(0);
+        errdefer freeTensor(ctx, q);
+        const k = outputs.intoTensor(1);
+        errdefer freeTensor(ctx, k);
+        const v = outputs.intoTensor(2);
+        return .{ .first = q, .second = k, .third = v };
+    }
     const q_mirror = weightBf16MirrorForRows(self, q_weight_tensor, rows);
     const k_mirror = weightBf16MirrorForRows(self, k_weight_tensor, rows);
     const v_mirror = weightBf16MirrorForRows(self, v_weight_tensor, rows);
@@ -28511,6 +28632,20 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     try ensureCount(input_tensor, try checkedMul(rows, in_dim));
     try ensureCount(weight_a_tensor, try checkedMul(out_dim, in_dim));
     try ensureCount(weight_b_tensor, try checkedMul(out_dim, in_dim));
+
+    if (q4_0I8TilesEligible(self, weight_a_tensor, rows, in_dim, out_dim) and q4_0I8TilesEligible(self, weight_b_tensor, rows, in_dim, out_dim)) {
+        const count = try checkedMul(rows, out_dim);
+        var outputs = try OwnedF32Outputs(2).alloc2(self, rows, .{ out_dim, out_dim }, .{ count, count });
+        defer outputs.deinit();
+        var tiles = try stageQ4_0I8Tiles(self, input_tensor, rows, in_dim);
+        defer releaseDeviceBuffer(self, &tiles);
+        try self.dense_q4_0_i8_tiles.project(&self.ctx, outputs.buffers[0], tiles, weight_a_tensor.buffer, rows, in_dim, out_dim);
+        try self.dense_q4_0_i8_tiles.project(&self.ctx, outputs.buffers[1], tiles, weight_b_tensor.buffer, rows, in_dim, out_dim);
+        self.dispatch_stats.note(self.allocator, .linear_pair, .q4_0, .q4_i8_tiles, .none, .none, rows, in_dim, out_dim, 0);
+        const first = outputs.intoTensor(0);
+        errdefer freeTensor(ctx, first);
+        return .{ .first = first, .second = outputs.intoTensor(1) };
+    }
 
     const mirror_a = weightBf16MirrorForRows(self, weight_a_tensor, rows);
     const mirror_b = weightBf16MirrorForRows(self, weight_b_tensor, rows);
@@ -31482,7 +31617,8 @@ fn linearNoBiasActivationSliceLastDim(
     // A prefill packet's gate is a small dense projection: the tensor-core
     // route is three times faster than the fused integer kernel there.
     if (self.ple_gate_tensor_core_min_rows != 0 and rows >= self.ple_gate_tensor_core_min_rows and self.cooperative_decode_rows == 0 and
-        (weightBf16MirrorForRows(self, weight_tensor, rows) != null or hasQ4_0TcPrefillWeight(self, weight_tensor))) return null;
+        (weightBf16MirrorForRows(self, weight_tensor, rows) != null or hasQ4_0TcPrefillWeight(self, weight_tensor) or
+            q4_0I8TilesEligible(self, weight_tensor, rows, in_dim, out_dim))) return null;
 
     // Preserve the qualified E4B hybrid prefill's BF16 GEMM. Singleton
     // decode instead uses the exact eight-warp fused projection below.
@@ -31634,7 +31770,8 @@ fn linearNoBiasGatedDown(
     // linear route for admitted prefill. Decode and compaction-repeat retain
     // their existing fused Q8_1 path; dense residency remains bounded.
     if (q4_0CublasPrefillEligible(self, weight_tensor, rows, in_dim, out_dim) or
-        weightBf16MirrorForRows(self, weight_tensor, rows) != null)
+        weightBf16MirrorForRows(self, weight_tensor, rows) != null or
+        q4_0I8TilesEligible(self, weight_tensor, rows, in_dim, out_dim))
     {
         self.stats.gated_down_fallbacks += 1;
         return null;
@@ -37177,9 +37314,27 @@ fn runGatedFfnResidualOp(ctx: *anyopaque, request: *const ops.RunGatedFfnResidua
     var current: CT = undefined;
     var current_is_down_projection = false;
 
-    if (try tryRunQ4_0Sm89GgmlQ8_1E2BFfn(ctx, request, rows)) |projected| {
-        current = projected;
+    if (request.post_gate_rms_norm_slot == null and rows > 1 and q4_0I8TilesModel(self)) i8_tiles_blk: {
+        const gate_slot = self.decoder_runtime_linear_slots.getPtr(request.gate_linear_slot) orelse break :i8_tiles_blk;
+        const up_slot = self.decoder_runtime_linear_slots.getPtr(request.up_linear_slot) orelse break :i8_tiles_blk;
+        const down_slot = self.decoder_runtime_linear_slots.getPtr(request.down_linear_slot) orelse break :i8_tiles_blk;
+        if (gate_slot.in_dim != request.hidden_size or up_slot.in_dim != request.hidden_size or
+            gate_slot.out_dim != request.intermediate_size or up_slot.out_dim != request.intermediate_size or
+            down_slot.in_dim != request.intermediate_size or down_slot.out_dim != request.hidden_size or
+            gate_slot.bias != null or up_slot.bias != null or down_slot.bias != null) break :i8_tiles_blk;
+        var profile_scope = beginDecodeProfile(self, .ffn_gate_up, rows);
+        defer if (profile_scope) |*scope| scope.end();
+        current = (try tryQ4_0I8TilesGatedFfn(self, tensorFromCt(request.input), &gate_slot.weight, &up_slot.weight, &down_slot.weight, rows, request.hidden_size, request.intermediate_size, request.activation)) orelse break :i8_tiles_blk;
+        self.stats.decoder_runtime_linear_apply_hits += 3;
+        self.stats.decoder_runtime_linear_pair_apply_hits += 1;
         current_is_down_projection = true;
+    }
+
+    if (!current_is_down_projection) {
+        if (try tryRunQ4_0Sm89GgmlQ8_1E2BFfn(ctx, request, rows)) |projected| {
+            current = projected;
+            current_is_down_projection = true;
+        }
     }
 
     if (!current_is_down_projection) {
@@ -47970,6 +48125,7 @@ const PreparedCudaProjection = struct {
             var selected: Packed = undefined;
             switch (format) {
                 .Q4_0 => {
+                    if (q4_0I8TilesEligible(self, weight, g.rows, g.width, g.columns)) return null;
                     if (q4VendorPrefillBytes(self, weight, g.rows, g.width, g.columns)) |expansion_bytes| {
                         p.family = .vendor_bf16;
                         p.dequant_weight_bytes = expansion_bytes;
