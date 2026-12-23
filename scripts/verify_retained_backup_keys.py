@@ -42,6 +42,8 @@ from recovery.evidence import canonical_json_sha256 as recovery_json_sha256
 from recovery.evidence import (
     audit_timestamp,
     enrollment_envelopes,
+    inherited_journal_marker,
+    pin_inventory_file,
     file_generation,
     unique_fields,
 )
@@ -331,6 +333,17 @@ def inventory(raw):
             "[0-9a-f]{64}", copy["sha256"]
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if "inherited_journal_marker_sha256" in copy:
+            marker_digest = copy["inherited_journal_marker_sha256"]
+            if (
+                fmt != "directory_key"
+                or "disposition" in copy
+                or "quepaxa_history" in copy
+                or not isinstance(marker_digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", marker_digest)
+            ):
+                raise ValueError("invalid inherited journal pin")
+            inherited_journal_marker(Path(copy["path"]))
         if "quepaxa_history" in copy and (
             fmt != "directory_key" or "disposition" in copy
         ):
@@ -2711,7 +2724,25 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 > args.max_input_bytes
             ):
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
+        journal_digest = copy.get("inherited_journal_marker_sha256")
+        if journal_digest is not None:
+            marker = inherited_journal_marker(source_path.absolute())
+            generation = file_generation(marker.lstat())
+            independent = marker.with_name("directory.key")
+            if (
+                marker.resolve(strict=True) != marker
+                or generation[2] != 64
+                or not path_absent(independent)
+                or pin_inventory_file(marker, generation, {})[1] != journal_digest
+            ):
+                raise ValueError("inherited journal differs from inventory")
+            observed.extend(((marker, generation), (independent, None)))
         report = native_report(command, deadline - time.monotonic())
+        if (
+            journal_digest is not None
+            and report.get("expected_inherited_journal_marker_sha256") != journal_digest
+        ):
+            raise ValueError("journal marker differs from authenticated primary")
         if history is not None:
             replay = native_report(
                 [
@@ -2877,6 +2908,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         result["documents"] = inventory["documents"]
     if (fmt == "afe" or managed) and report.get("payload_format") is not None:
         result["payload_format"] = report["payload_format"]
+    if journal_digest is not None:
+        result["inherited_journal_marker_sha256"] = journal_digest
     result.update(suites)
     return retirement_result(args, copy, result)
 
@@ -3439,11 +3472,25 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
         report["envelope_count"] = len(envelopes)
         listed = {path for path in declared if path.is_relative_to(root)}
         duplicates = {path for path in listed if len(declared[path]) != 1}
+        inherited = set()
+        for path in envelopes & listed:
+            if not any(
+                "inherited_journal_marker_sha256" in row for _, row in declared[path]
+            ):
+                continue
+            marker = inherited_journal_marker(path)
+            if marker in generations:
+                inherited.add(marker.with_name("directory.key"))
+        # A separate table enrollment always requires its own journal key.
+        if inherited:
+            for marker in generations:
+                if marker.name.endswith(".enrolled"):
+                    inherited.difference_update(enrollment_envelopes(marker))
         differences = {
             "unlisted_envelopes": envelopes - listed,
             "missing_envelopes": listed - envelopes,
             "duplicate_envelopes": duplicates,
-            "missing_enrollment_envelopes": required - envelopes,
+            "missing_enrollment_envelopes": required - envelopes - inherited,
         }
         if any(differences.values()):
             report.update(status="unverified", reason="incomplete_directory_envelopes")

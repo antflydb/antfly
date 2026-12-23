@@ -216,8 +216,7 @@ def _require_fields(report, path, **expected):
             raise ValueError(f"index member differs from native {field}: {path}")
 
 
-@_stable_index_scan
-def verify_dense_postings(binary, primary, owner, ring, name):
+def native_vector_files(primary):
     # Publication can move a generation outside indexes/<name>. Inventory
     # the whole stopped primary, including repair shadows with no CURRENT.
     files = {}
@@ -229,6 +228,12 @@ def verify_dense_postings(binary, primary, owner, ring, name):
             files[path] = identity
         elif path.suffix in {".afps", ".afpw", ".afvb", ".afvw"}:
             raise ValueError(f"unknown vector file location: {path}")
+    return files
+
+
+@_stable_index_scan
+def verify_dense_postings(binary, primary, owner, ring, name):
+    files = native_vector_files(primary)
 
     def probe(path, command, *args):
         identity = files[path]

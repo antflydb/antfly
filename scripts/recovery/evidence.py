@@ -53,6 +53,12 @@ def canonical_json_sha256(value):
     return digest.hexdigest()
 
 
+def inherited_journal_marker(envelope):
+    if envelope.name != "directory.key":
+        raise ValueError("inherited journal requires its physical primary envelope")
+    return envelope.parent / "change_journal" / "wal.protection"
+
+
 def enrollment_envelopes(marker):
     """Return independent keys required by a physical enrollment marker."""
     if marker.name == "table-directory-key.enrolled":

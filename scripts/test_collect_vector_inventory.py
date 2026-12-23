@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+
+import pytest
+
+import collect_vector_inventory as collector
+import verify_key_retirement_evidence as fleet
+import verify_retained_backup_keys as retention
+from recovery.snapshots import SnapshotPaths, verify_mounted_files
+
+
+@pytest.mark.parametrize("fault", [None, "orphan", "missing", "prefix", "changed"])
+def test_source_checkpoint_collection(tmp_path, monkeypatch, fault):
+    root = tmp_path.resolve()
+    primary = root / "table"
+    store = primary / "source-vectors"
+    store.mkdir(parents=True)
+    binary, ring = root / "antfly", root / "keyring"
+    binary.touch()
+    ring.touch()
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"envelope")
+    for name in ("CURRENT", "SOURCE_CHECKPOINT", "block-2-4.afvb", "wal-7.afvw"):
+        (store / name).write_bytes(b"physical")
+    (store / "wal-8.afvw").write_bytes(b"extra" if fault == "orphan" else b"")
+    if fault == "missing":
+        (store / "block-2-4.afvb").unlink()
+
+    def probe(cli, directory, owner, keys, index, command, path, kind, *args):
+        assert index is None and kind == "source_vector"
+        report = dict(
+            kind=kind,
+            sha256=collector.file_sha256(path).hex(),
+            envelope_sha256=collector.file_sha256(envelope).hex(),
+        )
+        if command == "index-control":
+            return dict(
+                report,
+                active_extent=dict(generation=7, committed_bytes=54),
+                sealed_extents=[],
+                segments=[
+                    dict(generation=2, shard=4, admission_checksum=2, logical_bytes=12)
+                ],
+            )
+        assert command == "index-wal" and args == ("7", "54")
+        if fault == "changed":
+            ring.write_bytes(b"replacement")
+        if fault == "prefix":
+            report["checkpoint_prefix"] = 54
+        return dict(report, generation=7, committed_bytes=54)
+
+    monkeypatch.setattr(collector, "_verify_index_file", probe)
+    if fault:
+        with pytest.raises(ValueError, match="WAL|missing vector|inputs changed"):
+            collector.collect(binary, primary, "primary", ring)
+        return
+    manifest = collector.collect(
+        binary, primary, "primary", ring, profile="recovery", ref_prefix="voter/"
+    )
+    rows = {item["ref"]: item for item in manifest["copies"]}
+    assert len(rows) == 5
+    assert all(item["recovery_profile"] == "recovery" for item in rows.values())
+    assert rows["voter/source-vectors/wal-7.afvw"]["committed_bytes"] == 54
+    for member in ("wal-7.afvw", "block-2-4.afvb"):
+        assert (
+            rows[f"voter/source-vectors/{member}"]["control_ref"]
+            == "voter/source-vectors/CURRENT"
+        )
+
+
+def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    primary = root / "primary"
+    ring = root / "ring"
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(dict(active="new", keys=[dict(id="new", key=secrets.token_hex(32))]))
+    )
+    with af.open(
+        primary,
+        storage=af.Storage.DIRECTORY,
+        directory_owner="primary",
+        directory_keyring=ring,
+    ) as db:
+        db.add_index(
+            dict(
+                name="profiles",
+                kind="dense_vector",
+                config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+            )
+        )
+        db.batch(
+            [af.WriteIntent(key="one", value=b'{"_embeddings":{"profiles":[1,0,0]}}')],
+            timestamp=1,
+        )
+        db.run_until_idle()
+    manifest = collector.collect(binary, primary, "primary", ring)
+    rows = manifest["copies"]
+    assert {"exact_vector_block", "hbc_posting_segment"} <= {
+        row.get("kind") for row in rows
+    }
+    pin = rows[0]
+    marker = primary / "change_journal/wal.protection"
+    assert (
+        pin["inherited_journal_marker_sha256"]
+        == hashlib.sha256(marker.read_bytes()).hexdigest()
+    )
+    source = root / "inventory.json"
+    source.write_text(json.dumps(manifest))
+    capsys.readouterr()
+    args = [
+        str(source),
+        "--antfly",
+        str(binary),
+        "--directory-keyring",
+        str(ring),
+        "--directory-envelope-root",
+        str(primary),
+        "--retiring-key",
+        "retired",
+    ]
+    result = retention.main(args)
+    report = json.loads(capsys.readouterr().out)
+    assert result == 0, report["directory_envelope_coverage"]
+    pins = SnapshotPaths()
+    fleet.match_local_inventory(
+        source.read_bytes(), report, inventory_dir=root, snapshot_paths=pins
+    )
+
+    def check():
+        return verify_mounted_files(
+            {primary: "restored"}, {"restored"}, pins.envelopes, inventory=pins
+        )
+
+    assert check()["verified_payloads"] == len(rows)
+    marker.write_bytes(bytes(64))
+    with pytest.raises(ValueError, match="differs from audit"):
+        check()
+    pin["inherited_journal_marker_sha256"] = hashlib.sha256(
+        marker.read_bytes()
+    ).hexdigest()
+    source.write_text(json.dumps(manifest))
+    assert retention.main(args) == 2
+    invalid = json.loads(capsys.readouterr().out)
+    assert invalid["copies"][0]["status"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "marker_changed",
+        "independent",
+        "missing_proof",
+        "replica_enrollment",
+        "invalid_digest",
+        "other_format",
+    ],
+)
+def test_inherited_journal_requires_physical_and_authenticated_agreement(
+    tmp_path, fault
+):
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    journal = primary / "change_journal"
+    journal.mkdir(parents=True)
+    marker = journal / "wal.protection"
+    marker.write_bytes(b"M" * 64)
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"primary")
+    digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+    field = "inherited_journal_marker_sha256"
+    item = dict(
+        ref="primary",
+        path=str(envelope.relative_to(root)),
+        format="directory_key",
+        owner="primary",
+        sha256=hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        inherited_journal_marker_sha256=digest,
+    )
+    row = dict(status="verified_clear", inherited_journal_marker_sha256=digest)
+    if fault in {"invalid_digest", "other_format"}:
+        if fault == "other_format":
+            item["format"] = "afe"
+        else:
+            item[field] = True
+        with pytest.raises(ValueError, match="inherited journal"):
+            retention.inventory(json.dumps(dict(version=1, copies=[item])))
+        return
+    pins = SnapshotPaths()
+    if fault == "missing_proof":
+        del row[field]
+        with pytest.raises(ValueError, match="journal"):
+            pins.register(root, item, row)
+        return
+    pins.register(root, item, row)
+    if fault == "marker_changed":
+        marker.write_bytes(b"X" * 64)
+    if fault == "independent":
+        child = journal / "directory.key"
+        child.write_bytes(b"independent")
+        pins.envelopes[child] = hashlib.sha256(child.read_bytes()).hexdigest()
+    if fault == "replica_enrollment":
+        (root / "table-directory-key.enrolled").touch()
+
+    def check():
+        return verify_mounted_files(
+            {root: "restored"}, {"restored"}, pins.envelopes, inventory=pins
+        )
+
+    if fault is None:
+        assert check()["verified_payloads"] == 1
+    else:
+        with pytest.raises(ValueError, match="enrollment|differs from audit"):
+            check()
+    if fault in (None, "replica_enrollment"):
+        result = retention.reconcile_directory_envelopes(
+            {root: retention.directory_envelope_members(root)}, [item], [row], root
+        )
+        assert result[0]["status"] == ("verified" if fault is None else "unverified")

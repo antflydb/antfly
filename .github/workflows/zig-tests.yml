@@ -447,6 +447,8 @@ jobs:
             scripts/test_collect_quepaxa_data_inventory.py \
             scripts/test_quepaxa_history.py \
             scripts/collect_raft_snapshot_inventory.py \
+            scripts/collect_vector_inventory.py \
+            scripts/test_collect_vector_inventory.py \
             scripts/test_collect_raft_snapshot_inventory.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
@@ -3128,6 +3130,16 @@ jobs:
           mkdir -p zig/zig-out
           tar -xzf "${RUNNER_TEMP}/libantfly-e2e-full/libantfly-e2e-${{ inputs.full_validation && 'base' || 'full' }}.tar.gz" -C zig/zig-out
           echo "ANTFLY_LIBRARY=${GITHUB_WORKSPACE}/zig/zig-out/lib/libantfly.so" >> "$GITHUB_ENV"
+
+      - name: Verify vector inventories with the candidate CLI and embedded library
+        if: matrix.suite == 'antfly-recovery-0'
+        env:
+          ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
+          ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
+          PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
+        run: |
+          test -f "$ANTFLY_LIBRARY"
+          uv run --project zig/e2e/antfly python -m pytest -q scripts/test_collect_vector_inventory.py
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

@@ -39,7 +39,12 @@ from recovery.key_dependency import (
     apply_group_key_path,
     checkpoint_run_ids,
 )
-from recovery.evidence import enrollment_envelopes, file_generation, string_set
+from recovery.evidence import (
+    enrollment_envelopes,
+    file_generation,
+    inherited_journal_marker,
+    string_set,
+)
 
 GCP_DISK = "gcp-disk-retirement"
 EBS = "ebs-retirement"
@@ -385,6 +390,7 @@ class SnapshotPaths:
         self.namespaces = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
+        self.inherited_journals = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -394,6 +400,7 @@ class SnapshotPaths:
         inventory.vectors.validate()
         self.vectors.members.update(inventory.vectors.members)
         for target, pins in (
+            (self.inherited_journals, inventory.inherited_journals),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
@@ -484,6 +491,16 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            if "inherited_journal_marker_sha256" in item:
+                marker = inherited_journal_marker(path)
+                digest = item["inherited_journal_marker_sha256"]
+                if (
+                    audit.get("inherited_journal_marker_sha256") != digest
+                    or self.payloads.setdefault(marker, digest) != digest
+                ):
+                    raise ValueError("conflicting inherited journal evidence")
+                self.inherited_journals[marker] = path
+                self.paths.add(marker)
             if self.envelopes.setdefault(path, item["sha256"]) != item["sha256"]:
                 raise ValueError("conflicting mounted directory envelope audits")
         else:
@@ -618,6 +635,10 @@ def verify_mounted_files(
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)
+        if path in inventory.inherited_journals:
+            if path.with_name("directory.key") in envelopes or info.st_size != 64:
+                raise ValueError("conflicting journal enrollment")
+            dependencies = (inventory.inherited_journals[path],)
         if dependencies and (
             directory or any(key not in envelopes for key in dependencies)
         ):

@@ -5187,6 +5187,17 @@ copies. Fleet-wide retirement also requires a complete inventory.
 The embedded C API test checked the journal protection markers against
 each root and named table's primary key before and after archive import.
 
+The [vector inventory collector](../scripts/collect_vector_inventory.py)
+pins the primary envelope and any inherited journal marker alongside the
+native vector control and payload files. The retained verifier derives
+the expected marker digest using the same journal scope as the writer.
+It checks for an independent journal envelope before and after verification.
+A table enrollment requiring two envelopes still needs both. In the local
+[collector test](../scripts/test_collect_vector_inventory.py), replacing the
+marker and updating its inventory digest failed authentication against
+the primary. The candidate CLI and embedded library run this check together
+in the full recovery lane.
+
 The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
 protection decision for all its files. Query operators, lake segment
 builders, distributed workers and search callers supply budgets and

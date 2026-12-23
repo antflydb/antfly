@@ -892,6 +892,30 @@ The resulting `directory_index_wal_frames` receipt includes
 `checkpoint_prefix` and conveys no commitment for later appends. It cannot
 satisfy the retirement inventory. Sealed extents require exact lengths.
 
+For one stopped table primary, generate a candidate inventory from
+authenticated vector checkpoints. Write the output outside the scanned
+tree and use its physical absolute path for `$PRIMARY`.
+
+```sh
+python3 scripts/collect_vector_inventory.py \
+  --antfly "$ANTFLY_BIN" --primary "$PRIMARY" --owner "$OWNER" \
+  --keyring "$DIRECTORY_KEYRING" --ref-prefix voter-4/ > vectors.json
+```
+
+The collector includes the primary envelope, source maintenance controls,
+vector blocks, HBC segments and committed WALs. It authenticates each
+`CURRENT` and checks the exact length of each nonempty WAL. It refuses
+to infer a commit boundary for a retained WAL without its original control.
+Supply independent evidence for those extents. The collector hashes
+blocks and segments. Run `verify_retained_backup_keys.py` to authenticate
+their contents and compare the descriptors before relying on the inventory.
+
+When combining inventories, choose distinct reference prefixes, keep one
+entry per primary envelope and include separately wrapped journals and
+other retained artifacts. Use `--recovery-profile` to assign the same
+named profile to the collected entries. Inventory generation alone
+cannot clear a retirement.
+
 For mounted inventories under `source-vectors`, `vector-blocks` and
 `posting-segments`, keep every referenced extent and segment beside its
 control under the native filename. Each scope must independently list
@@ -982,6 +1006,14 @@ with kind `lsm_run`, its run ID and logical index name, and the same
 the retained artifact. The HBC compatibility LSM scope covers that
 store's ordinary LSM files. The native HBC posting transaction log and
 exact-vector transaction log have separate formats.
+
+For an embedded primary with an inherited journal, pin the SHA-256 of
+`change_journal/wal.protection` in the primary `directory_key` entry as
+`inherited_journal_marker_sha256`. The vector collector sets it when it
+finds this layout. The verifier compares the actual 64-byte marker
+with the inventory and the expected digest derived from the authenticated
+primary key. Mounted recovery rechecks the same bytes. Independent journal
+envelopes and table enrollment markers preclude this substitution.
 
 For a change journal that inherits its primary's protection, supply the
 primary envelope and owner. Use `--lsm-scope change_journal --index-name

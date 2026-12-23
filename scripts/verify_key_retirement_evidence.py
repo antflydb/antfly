@@ -1307,6 +1307,9 @@ def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
     EnvelopeDependency.read(row, fmt, owner=item.get("owner"))
+    field = "inherited_journal_marker_sha256"
+    if (field in item) != (field in row) or item.get(field) != row.get(field):
+        raise ValueError("inherited journal differs from inventory")
     match_history_pin(item, row)
     if fmt == "raft_snapshot":
         match_raft_snapshot(item, row)

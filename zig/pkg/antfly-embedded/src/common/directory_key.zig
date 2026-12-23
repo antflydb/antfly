@@ -136,7 +136,17 @@ pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, en
     defer material.deinit();
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+    // This is an expected value, not evidence of the child's presence.
+    // Recovery must compare the actual marker in the same physical tree.
+    const wal = @import("../storage/lsm_backend/wal_cipher.zig");
+    var parent = wal.Protection.initForManaged(managed.io, &material);
+    defer parent.deinit();
+    var journal = try wal.IndexLsmScope.change_journal.deriveEnrolled(&parent, wal.IndexLsmScope.journal_name);
+    defer journal.deinit();
+    var marker_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&journal.runMarker(), &marker_digest, .{});
     return view.reportJson(alloc, .directory, .{
+        .expected_inherited_journal_marker_sha256 = std.fmt.bytesToHex(marker_digest, .lower)[0..],
         .format = "directory_key",
         .size_bytes = encoded.len,
         .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
