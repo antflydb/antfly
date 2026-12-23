@@ -519,6 +519,12 @@ external assets. Direct vector-only writes and ordinary mapped writes
 without a bound origin keep their existing formats. Native restore pages
 that carry a bound origin also require protocol 87.
 
+Unprepared ordered writes keep the original 32-byte asset marker, including
+when replayed after the upgrade. They have no version field to distinguish
+them from older log entries. Portable restore preserves the origin, but
+without a matching publication receipt or bound marker it must revalidate
+through the producer before reusing the output.
+
 The leader checks the actual effects after preparation and before append.
 If they require a newer protocol it retains the packet during negotiation,
 so the upgrade runs no additional inference. The proposal fails before

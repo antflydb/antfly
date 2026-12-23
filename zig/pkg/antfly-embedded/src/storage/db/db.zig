@@ -89366,6 +89366,40 @@ test "db portable restore retains caller-supplied chunks and their vectors acros
     }
 }
 
+test "db artifact seed replay of an unprepared ordered write keeps the legacy marker" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("unprepared-ordered-seed");
+    defer tmp.cleanup();
+    var fake = TestAssetProducer{};
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+    try db.recordOrderedApplyReceipt(.{ .term = 1, .index = 1 });
+    // A pre-upgrade entry or a proposal acknowledged before apply has
+    // no packet version. Its effects must agree with the v77 writer.
+    try db.applyOrderedCommittedMutation(.{
+        .writes = &.{.{ .key = "doc:a", .value =
+        \\{"body":"memo","_artifacts":{"summary":{"value":"accepted summary"}}}
+        }},
+        .sync_level = .write,
+    }, .{ .term = 1, .index = 2 }, true);
+    const records = @import("artifact_seed_chunks.zig");
+    const key = try records.assetKeyAlloc(a, "doc:a", "summary");
+    defer a.free(key);
+    const marker = try db.core.store.get(a, key);
+    defer a.free(marker);
+    const state_key = try assetStateKeyAlloc(a, "doc:a", "summary");
+    defer a.free(state_key);
+    const state = try db.core.store.get(a, state_key);
+    defer a.free(state);
+    try std.testing.expectEqualSlices(u8, &records.assetStateDigest(state), marker);
+    try std.testing.expectEqual(0, fake.calls);
+}
+
 test "db portable restore retains caller-supplied asset from ordered seed preparation" {
     const a = std.testing.allocator;
     var archive = std.ArrayList(u8).empty;
@@ -110295,7 +110329,7 @@ test "db document extraction skips stable unit local rewrites while replaying fu
     defer extracted[0].deinit(alloc);
     var precomputed = try prepareGeneratedEnrichments(&db, alloc, .{
         .writes = &.{.{ .key = "doc:a", .value = second_value }},
-    }, &extracted, .all, &.{}, .all, null, null);
+    }, &extracted, .all, &.{}, null, null);
     defer precomputed.deinit(alloc);
 
     const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "document:000001");
@@ -136450,7 +136484,7 @@ test "producer readiness local receipt migration keeps foreground chunks availab
     defer extracted[0].deinit(a);
     var prepared = try prepareGeneratedEnrichments(&db, a, .{
         .writes = &.{.{ .key = "doc", .value = first }},
-    }, &extracted, .all, &.{}, .all, null, null);
+    }, &extracted, .all, &.{}, null, null);
     defer prepared.deinit(a);
     for (prepared.artifact_delete_keys) |key| if (std.mem.eql(u8, key, label_key)) return error.DeletedLabelBeforeReplay;
     for (prepared.generated_enrichment_refs) |ref| {

@@ -1022,8 +1022,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             effective_req,
                             extracted_rows,
                             generatedPrecomputeMode(req),
-                            opts.force_generated_artifact_names,
-                            opts.extraction_selection,
+                            &opts,
                             &preparation.generated_plan.?,
                             generated_memo,
                         );
@@ -1120,8 +1119,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted_rows[0..extracted_rows_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -1199,7 +1197,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                 if (preparation.generated == null and preparation.document_generated == null)
-                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, .all, null, generated_memo);
+                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &opts, null, generated_memo);
                 try capturePreparedEnrichments(self, capture, effective_req, preparation.write_plan.?.plan(), if (preparation.generated) |*generated| generated else &preparation.document_generated.?);
                 errdefer if (capture.json) |json| {
                     capture.alloc.free(json);
@@ -2796,14 +2794,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // the source like any prepared producer result.
             // A durable vote can carry mapped effects even after the last
             // mapping is removed. Its source rows have no explicit seeds.
-            // Preserve the original catalog check when replaying a v1
-            // ordered vote. A peer may already have applied that log entry.
-            const retain_vote = if (decoded_prepared) |packet|
-                packet.value.mode == .seeds and (opts.ordered_apply_receipt == null or opts.transaction_resolution == null or
-                    packet.value.version == @import("artifact_seeds.zig").seed_effects_packet_version)
-            else
-                false;
-            const carries_artifact_seeds = retain_vote or
+            // Preserve the original catalog check for all v1 ordered
+            // entries. A peer may already have applied the same log entry.
+            const seed_packet = decoded_prepared != null and decoded_prepared.?.value.mode == .seeds;
+            const retain_packet = seed_packet and (opts.ordered_apply_receipt == null or
+                decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version);
+            const carries_artifact_seeds = retain_packet or
                 S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
             {
                 if (row.artifact_seeds_json != null) break true;
@@ -2869,8 +2865,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted[0..extracted_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -3129,7 +3124,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds) {
+            // Materialized split replay can consume a v1 packet even if
+            // the live catalog no longer has a mapping. Stamp it as before.
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or seed_packet) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
                     if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);

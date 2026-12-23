@@ -8061,6 +8061,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             coverage_outcomes: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome),
             policy: artifact_seeds.ConflictPolicy,
             binding: ?artifact_seeds.Source,
+            capture_packet: bool,
         ) !artifact_seeds.Result {
             try artifact_seeds.rejectSourceHash(binding);
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
@@ -8143,30 +8144,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer read.abort();
                 break :local_mode try @import("../source_authority.zig").maintenanceMode(&read) == .local;
             };
-            if (!is_local and !accepted) return decision;
+            // An unprepared log entry has no format discriminator. It can
+            // predate the upgrade or be applied by a v77 peer, so only a
+            // versioned packet may bind the ordered marker to a receipt.
+            const seed_records = @import("artifact_seed_chunks.zig");
+            if (accepted and (is_local or !capture_packet)) {
+                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(marker_key);
+                const marker = seed_records.assetStateDigest(state_value);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+            }
+            if (!is_local and (!accepted or !capture_packet)) return decision;
 
             const local = @import("artifact_local_publication.zig");
             const parent = if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text;
             const receipt = local.encode(local.requestRecipe(request), parent, value);
-            if (accepted) {
-                const seed_records = @import("artifact_seed_chunks.zig");
-                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
-                defer alloc.free(marker_key);
-                // An ordered owner cannot issue a local publication receipt.
-                // Retain only its digest so a later portable restore can verify
-                // the exact recipe, input and output before local publication.
-                if (is_local) {
-                    const marker = seed_records.assetStateDigest(state_value);
-                    try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
-                } else {
-                    const marker = seed_records.boundAssetMarker(state_value, &receipt);
-                    try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
-                }
-            }
             if (is_local) {
                 const receipt_key = try local.key(alloc, key);
                 defer alloc.free(receipt_key);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            } else {
+                // An ordered owner cannot issue a local receipt. Save only
+                // its digest for verification on a later portable restore.
+                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(marker_key);
+                const marker = seed_records.boundAssetMarker(state_value, &receipt);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
             }
             return decision;
         }

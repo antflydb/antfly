@@ -1335,11 +1335,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
             precompute_mode: GeneratedPrecomputeMode,
-            force_generated_artifact_names: []const []const u8,
-            selection: execution_resources.ExtractionSelection,
+            opts: *const execution_resources.BatchExecutionOptions,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
         ) !PrecomputedGeneratedBatch {
+            const force_generated_artifact_names = opts.force_generated_artifact_names;
+            const selection = opts.extraction_selection;
+            const capture_packet = opts.seed_preparation != null or opts.preparation_capture != null;
             if (generated_memo) |memo| if (memo.context) |context| try context.check();
             if (precompute_mode == .direct) _ = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {
@@ -1778,7 +1780,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 break :extraction producer.type == .document_extraction;
                             } else false;
                             if (seed != null and !extraction) {
-                                try seed_outcomes.add(request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source));
+                                try seed_outcomes.add(request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source, capture_packet));
                             } else {
                                 // Document extraction seeds run the native text
                                 // route in place of fetching and OCR.
