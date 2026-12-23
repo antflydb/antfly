@@ -153,26 +153,37 @@ pub const Controller = struct {
     pub fn take(self: Controller, a: A, body: [32]u8) !Loan {
         try self.check();
         var relation_owner = try self.validateConnection(a, null);
-        for (0..16) |_| {
-            var owned = try self.load(a);
-            defer owned.deinit();
-            if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
-            if (owned.value.phase == .idle and owned.value.pending == null) break;
-            if (owned.value.phase != .finishing and !(owned.value.phase == .beginning and owned.value.body_skipped) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
-            try self.check();
-            try self.advance(a, owned.value);
-            // Assisting an earlier DISCARD can advance the connection's
-            // generation. Its successor command must pin the successor owner.
-            relation_owner = try self.validateConnection(a, null);
-        }
-        var prior = try self.load(a);
-        defer prior.deinit();
         // Completion remains publishable after request/task cancellation.
         const finish_nonce = try self.nonce();
-        // Executor identifies the API process, including TEMP ownership and
-        // native lock admission. Sequence and nonce identify each command.
-        const command: authority.scopes.Command = .{ .sequence = prior.value.next_command, .nonce = try self.nonce(), .executor = self.instance };
-        const ticket = try source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, try self.nonce(), self.now(), self.port);
+        const ticket = admitted: for (0..16) |_| {
+            for (0..16) |_| {
+                var owned = try self.load(a);
+                defer owned.deinit();
+                if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
+                if (owned.value.phase == .idle and owned.value.pending == null) break;
+                if (owned.value.phase != .finishing and !(owned.value.phase == .beginning and owned.value.body_skipped) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
+                try self.check();
+                try self.advance(a, owned.value);
+                // Assisting an earlier DISCARD can advance the connection's
+                // generation. Its successor command must pin the successor owner.
+                relation_owner = try self.validateConnection(a, null);
+            }
+            var prior = try self.load(a);
+            defer prior.deinit();
+            // Executor identifies the API process, including TEMP ownership and
+            // native lock admission. Sequence and nonce identify each command.
+            const command: authority.scopes.Command = .{ .sequence = prior.value.next_command, .nonce = try self.nonce(), .executor = self.instance };
+            break :admitted source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| switch (err) {
+                // Control (registration completion or a lease renewal) won the
+                // record CAS after the load. Nothing was staged, so observe the
+                // successor record rather than report an uncertain outcome.
+                error.SqlConnectionChanged => {
+                    try self.check();
+                    continue;
+                },
+                else => return err,
+            };
+        } else return error.SqlConnectionBusy;
         errdefer self.abandon(a, ticket, finish_nonce) catch {};
         for (0..16) |_| {
             try self.check();
