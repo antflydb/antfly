@@ -52,6 +52,12 @@ const Entry = struct {
     no_policy: bool = false,
     after_generations: [4]u32 = @splat(0),
     closure_captured: bool = false,
+    /// Stages of this table by key, in staging order. Adoption inspects only
+    /// the candidates for one key instead of every stage in the broker.
+    stages_by_key: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(*Stage)) = .empty,
+    /// Some stage of this table was staged by SQL or graph preparation
+    /// rather than by adoption of a plain target.
+    explicit_staged: bool = false,
 
     // FK closure capture pins potential action targets before execution. Only
     // tables whose statement actually began participate in receipt handoff.
@@ -103,6 +109,9 @@ pub const Broker = struct {
             if (entry.*.check) |check| check.deinit();
             entry.*.owner.deinit();
             if (entry.*.settings) |settings| settings.deinit();
+            var keyed = entry.*.stages_by_key.valueIterator();
+            while (keyed.next()) |list| list.deinit(self.a);
+            entry.*.stages_by_key.deinit(self.a);
         }
         self.entries.deinit(self.a);
         self.records_by_name.deinit(self.a);
@@ -663,6 +672,7 @@ pub const Broker = struct {
         stage.* = .{ .entry = entry, .row = .{ .key = try self.a.dupe(u8, mutation.key), .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
         try self.stage_tokens.put(self.a, stage, stage);
         try self.stages.append(self.a, stage);
+        try self.indexStage(stage);
         try self.selectStage(stage);
     }
     pub fn selectSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation) !void {
@@ -671,6 +681,12 @@ pub const Broker = struct {
         const stage = self.stage_tokens.get(token) orelse return error.InvalidSqlTriggerManifest;
         if (stage.entry.binding.id != table.id or !std.mem.eql(u8, stage.row.key, mutation.key) or !std.meta.eql(stage.output_digest, try mutationDigest(self.a, mutation))) return error.InvalidSqlTriggerManifest;
         try self.selectStage(stage);
+    }
+    fn indexStage(self: *Broker, stage: *Stage) !void {
+        const slot = try stage.entry.stages_by_key.getOrPut(self.a, stage.row.key);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.a, stage);
+        if (!stage.overlay) stage.entry.explicit_staged = true;
     }
     fn mutationDigest(a: A, mutation: catalog.Mutation) !?catalog.trigger_handoff.Digest {
         const row = mutation.row orelse return null;
@@ -706,11 +722,12 @@ pub const Broker = struct {
                 const canonical = try std.json.Stringify.valueAlloc(scratch.allocator(), value.*, .{});
                 digest = try catalog.trigger_handoff.rowDigest(input.key, canonical, input.json_null_fields);
             }
-            var index = self.stages.items.len;
+            const candidates: []const *Stage = if (entry.stages_by_key.get(input.key)) |list| list.items else &.{};
+            var index = candidates.len;
             while (index != 0) {
                 index -= 1;
-                const stage = self.stages.items[index];
-                if (stage.entry != entry or !stage.selected or stage.row.skipped or stage.row.event != input.event or !std.mem.eql(u8, stage.row.key, input.key)) continue;
+                const stage = candidates[index];
+                if (!stage.selected or stage.row.skipped or stage.row.event != input.event) continue;
                 if (!std.meta.eql(stage.output_digest, digest)) continue;
                 if (input.before) |old| {
                     if (stage.physical_bound and (stage.preimage_version != old.version or !std.meta.eql(stage.preimage_digest, old.expected_content_digest))) continue;
@@ -722,7 +739,7 @@ pub const Broker = struct {
             // Re-normalization may adopt only a selected, exact current-command
             // image. An absent match is never permission to fire its VM again.
             if (entry.binding.has_triggers or entry.incoming_tables.len != 0) return error.InvalidSqlTriggerManifest;
-            for (self.stages.items) |stage| if (stage.entry == entry and !stage.overlay) return error.InvalidSqlTriggerManifest;
+            if (entry.explicit_staged) return error.InvalidSqlTriggerManifest;
         }
         try self.begin(input.table, input.event, input.update_columns);
         if (self.stages.items.len >= catalog.trigger_handoff.max_rows) return error.SqlProgramLimitExceeded;
@@ -754,6 +771,7 @@ pub const Broker = struct {
         stage.row.value = null;
         try self.stage_tokens.put(self.a, stage, stage);
         try self.stages.append(self.a, stage);
+        try self.indexStage(stage);
         return .{ .skipped = stage.row.skipped, .json_null_fields = stage.row.json_null_fields, .stage = stage };
     }
     fn after(raw: *anyopaque, token: *anyopaque) !void {
