@@ -4067,6 +4067,14 @@ pub const ProvisionedTableReadSource = struct {
             for (scans) |input| if (input.opts.cancellation) |token| try token.check();
             budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
             return openRelationalStatementOnce(ptr, alloc, bounded, consistency) catch |err| {
+                // The five-second capture budget can expire inside an owner
+                // read as well as between attempts. Only the original caller
+                // can cancel the statement. Never retry an advanced page.
+                if (err == error.Timeout or err == error.DeadlineExceeded) {
+                    for (scans) |input| if (input.opts.cancellation) |token| try token.check();
+                    if (requested_deadline) |end| if (platform_time.monotonicNs() >= end) return err;
+                    return error.SqlStatementReadUnavailable;
+                }
                 if (err != error.ReadUnavailable and err != error.SqlStatementReadUnavailable) return err;
                 // Once has unwound every view, native fence, route/admission
                 // and proof arena. Let queued apply progress before acquiring
@@ -19711,6 +19719,7 @@ fn consumerTests() type {
                 held: bool = false,
                 captures: usize = 0,
                 transient_unavailable: bool = true,
+                capture_failure: ?anyerror = null,
                 persistently_unavailable: bool = false,
                 opens: usize = 0,
                 opens_since_capture: usize = 0,
@@ -19727,6 +19736,7 @@ fn consumerTests() type {
                         try std.testing.expectEqual(@as(?u64, deadline), opts.execution_deadline_ns);
                     try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
                     self.captures += 1;
+                    if (self.capture_failure) |failure| return failure;
                     if (self.transient_unavailable or self.persistently_unavailable) {
                         self.transient_unavailable = false;
                         return error.ReadUnavailable;
@@ -19814,6 +19824,15 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 6), fixture.closes);
             try std.testing.expectEqual(@as(usize, 0), admission.active);
             try std.testing.expect(!fixture.held);
+            // A nested read attempt can time out before the SQL caller does.
+            fixture.capture_failure = error.Timeout;
+            try std.testing.expectError(error.SqlStatementReadUnavailable, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            try std.testing.expectEqual(@as(usize, 0), admission.active);
+            fixture.capture_failure = error.DeadlineExceeded;
+            try std.testing.expectError(error.SqlStatementReadUnavailable, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            fixture.capture_failure = error.Canceled;
+            try std.testing.expectError(error.Canceled, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            fixture.capture_failure = null;
             fixture.persistently_unavailable = true;
             const deadline_input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan = .{ .table = "docs", .opts = .{ .relational_query = .{ .fields = &.{} }, .include_range_proofs = true, .execution_deadline_ns = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms } };
             try std.testing.expectError(error.SqlStatementReadUnavailable, routed.source().openRelationalStatement(std.testing.allocator, &.{ deadline_input, deadline_input }, .stale));
