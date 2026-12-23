@@ -1993,9 +1993,9 @@ Each fault suppresses the reply and fences the local replica for both
 ordinary and windowed requests.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
-and payload. Sync failure, device exhaustion and torn writes interrupt
-catch-up from a compacted donor
-after the recipient has copied its first history page. After modeled power
+and payload. The same faults interrupt catch-up from a compacted donor
+after the recipient has copied its first history page. Its original WAL
+still serves the acknowledged receipt at this point. After modeled power
 loss the partial WAL still contains records, but recovery rejects it as an
 incomplete voter. The original voter recovers its acknowledged receipt and
 retries into a fresh generation. A second power loss preserves all 35 receipts. A data voter fenced by a full WAL filesystem can reopen in

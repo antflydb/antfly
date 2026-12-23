@@ -184,7 +184,7 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
     try checkCompactedCatchUp(null, true);
 }
 
-const CatchUpFault = enum { device_full, torn_write, sync_failure };
+const CatchUpFault = enum { device_full, no_space, disk_quota, torn_write, sync_failure };
 
 test "QuePaxa partial snapshot catch-up cannot displace a durable recipient after power loss" {
     for (std.enums.values(CatchUpFault)) |fault| {
@@ -258,6 +258,8 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
                     // The first page is durable. Interrupt the following append.
                     if (index == 18) switch (self.failure) {
                         .device_full => self.storage.setCapacityBytes(self.storage.usedBytes()),
+                        .no_space => self.storage.setCapacityFailure(self.storage.usedBytes(), error.NoSpaceLeft),
+                        .disk_quota => self.storage.setCapacityFailure(self.storage.usedBytes(), error.DiskQuota),
                         .torn_write => self.storage.injectPartialWrite(11),
                         .sync_failure => self.storage.injectSyncFailure(),
                     };
@@ -269,10 +271,15 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
             defer partial.abandonAfterCrash();
             const expected = switch (failure) {
                 .device_full => error.InjectedDeviceFull,
+                .no_space => error.NoSpaceLeft,
+                .disk_quota => error.DiskQuota,
                 .torn_write => error.InjectedPartialWriteFault,
                 .sync_failure => error.InjectedSyncFault,
             };
             try std.testing.expectError(expected, recipient.writeCaughtUpVoter(a, &partial, &interrupted, compaction));
+            // A failed replacement WAL must not fence the serving generation.
+            try std.testing.expectEqual(1, try recipient.readUpperBound());
+            try std.testing.expectEqual(@as(?u64, 1), try recipient.receipt(1, Log.digest(1, "data")));
             try std.testing.expect(partial.lastLsn() > 1);
         } else {
             var replacement = try WAL.open(path, options);
