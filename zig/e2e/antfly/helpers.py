@@ -117,34 +117,46 @@ def create_index_payload(payload: dict, index_name: str) -> dict:
 def create_index_with_retry(api, table_name: str, index_name: str, payload: dict):
     """Retry only the server's explicitly uncommitted table-definition CAS."""
     body = create_index_payload(payload, index_name)
-    deadline = time.monotonic() + 10.0
+    return retry_index_creation(
+        lambda _: api.post(f"/tables/{table_name}/indexes/{index_name}", body)
+    )
+
+
+def retry_index_creation(submit: Callable[[float], T], *, timeout_s: float = 10.0) -> T:
+    """Retry a proven CAS miss or a superseded proposal within one deadline."""
+    deadline = time.monotonic() + timeout_s
     delay = 0.05
+    remaining = timeout_s
     while True:
         try:
-            return api.post(f"/tables/{table_name}/indexes/{index_name}", body)
+            return submit(remaining)
         except requests.HTTPError as error:
             response = error.response
-            if response is None or response.status_code != 409:
+            if response is None or response.status_code not in (409, 503):
                 raise
-            if response.headers.get("X-Antfly-Raft-Mutation-Outcome") is not None:
-                raise
+            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
             try:
                 detail = response.json()
             except ValueError:
                 raise error
-            if (
-                not isinstance(detail, dict)
-                or detail.get("error") != "table_mutation_conflict"
-                or detail.get("retryable") is not True
-            ):
+            if not isinstance(detail, dict) or detail.get("retryable") is not True:
+                raise
+            proof = response.status_code, outcome, detail.get("error")
+            if proof == (409, None, "table_mutation_conflict"):
+                pause = delay
+                delay = min(delay * 2, 0.25)
+            elif proof == (503, "not-applied-v1", "metadata_mutation_not_applied"):
+                # The server advertises Retry-After: 1 for superseded writes.
+                pause = 1.0
+            else:
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
-            time.sleep(min(delay, remaining))
-            if time.monotonic() >= deadline:
+            time.sleep(min(pause, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise
-            delay = min(delay * 2, 0.25)
 
 
 def query_hits_total_value(hits: dict) -> int:
@@ -224,6 +236,7 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
     while True:
         result = subprocess.run(
             command,
+            check=False,
             input=input,
             timeout=max(0.001, deadline - time.monotonic()),
             capture_output=True,

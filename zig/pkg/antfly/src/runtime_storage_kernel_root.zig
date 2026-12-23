@@ -35,6 +35,14 @@ pub const lsm_backend = runtime_impl.lsm_backend;
 
 const restore_staging_exports = @import("standalone/restore_staging_exports.zig");
 
+fn recordReplication(raft: u64, checkpoint: u64, quepaxa: u64) callconv(.c) void {
+    @import("storage/wal_runtime.zig").recordReplication(raft, checkpoint, quepaxa);
+}
+
+fn processWriteTotals(out: *@import("antfly_local_sources").storage_write_amplification_trace.Process.Totals) callconv(.c) void {
+    out.* = @import("antfly_local_sources").storage_write_amplification_trace.Process.snapshot();
+}
+
 const storage_kernel_exports = @import("capi/server_owner.zig");
 comptime {
     exportInternal(&storage_kernel_exports.storageQueryExecutionIssue, "antfly_storage_query_execution_v1");
@@ -297,6 +305,9 @@ comptime {
     exportInternal(&storage_kernel_exports.storageWalTruncateSuffix, "antfly_storage_wal_truncate_suffix");
     exportInternal(&storage_kernel_exports.storageWalIterate, "antfly_storage_wal_iterate");
     exportInternal(&storage_kernel_exports.storageWalRead, "antfly_storage_wal_read");
+    exportInternal(&recordReplication, "antfly_replication_bytes_v1");
+    exportInternal(&@import("storage/wal_runtime.zig").recordRaftEvent, "antfly_raft_event_v1");
+    exportInternal(&processWriteTotals, "antfly_process_write_totals_v2");
     exportInternal(&storage_kernel_exports.storageWalStatsSnapshot, "antfly_storage_wal_stats_snapshot");
     exportInternal(&storage_kernel_exports.storageWalLastLsn, "antfly_storage_wal_last_lsn");
     exportInternal(&storage_kernel_exports.storageOwnerBufferDestroy, "antfly_storage_owner_buffer_destroy");

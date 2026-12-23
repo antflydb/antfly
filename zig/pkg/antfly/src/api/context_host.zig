@@ -337,6 +337,7 @@ pub const Host = struct {
         declared: []const ctx.DeclaredEnrichment = &.{},
         any_context_sources: bool = false,
         checked_at_ns: u64 = 0,
+        generation: u64 = 0,
 
         fn lock(self: *DeclarationCache) void {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -381,6 +382,7 @@ pub const Host = struct {
             self.declared = declared;
             self.any_context_sources = any;
             self.digest = digest;
+            self.generation +%= 1;
             self.valid = true;
         }
     };
@@ -394,16 +396,31 @@ pub const Host = struct {
         self.cache.mutex.unlock();
     }
 
-    /// Whether any table declares context sources. Re-reads the catalog at
-    /// most once per `max_age_ns`; callers use it to skip idle maintenance.
+    /// Whether any table declares context sources. Successful maintenance
+    /// probes can reuse their result for max_age_ns.
     pub fn anyContextSources(self: *Host, alloc: Allocator, now_ns: u64, max_age_ns: u64) !bool {
-        self.cache.lock();
-        defer self.cache.mutex.unlock();
-        if (self.cache.valid and now_ns -| self.cache.checked_at_ns < max_age_ns) return self.cache.any_context_sources;
+        return self.anyContextSourcesFrom(alloc, now_ns, max_age_ns, self.primitives.ptr, self.primitives.tables_fn);
+    }
+
+    /// The control loop supplies a deadline-bound catalog reader. Never hold
+    /// the declaration lock across catalog I/O. On contention or a concurrent
+    /// refresh, run the sweep conservatively without publishing stale data.
+    pub fn anyContextSourcesFrom(self: *Host, alloc: Allocator, now_ns: u64, max_age_ns: u64, source: anytype, load: anytype) !bool {
+        if (!self.cache.mutex.tryLock()) return true;
+        const generation = self.cache.generation;
+        const valid = self.cache.valid;
+        const checked = self.cache.checked_at_ns;
+        const any = self.cache.any_context_sources;
+        self.cache.mutex.unlock();
+        if (valid and now_ns -| checked < max_age_ns) return any;
+
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const p = self.primitives;
-        try self.cache.refreshLocked(cache_allocator, try p.tables_fn(p.ptr, arena.allocator()), p.collect);
+        const tables = try load(source, arena.allocator());
+        if (!self.cache.mutex.tryLock()) return true;
+        defer self.cache.mutex.unlock();
+        if (generation != self.cache.generation or checked != self.cache.checked_at_ns) return true;
+        try self.cache.refreshLocked(cache_allocator, tables, self.primitives.collect);
         self.cache.checked_at_ns = now_ns;
         return self.cache.any_context_sources;
     }
@@ -870,6 +887,32 @@ test "context host caches catalog declarations until the catalog changes" {
     // No context sources anywhere: idle maintenance can skip the sweep.
     try std.testing.expect(!try host.anyContextSources(alloc, 1, std.time.ns_per_s));
     const parsed_once = test_collect_calls;
+
+    // The maintenance probe must not hold the spin lock while the remote
+    // catalog is unavailable, or publish an older result over a topology read.
+    const Probe = struct {
+        fn unavailable(h: *Host, _: Allocator) ![]const TableInfo {
+            if (!h.cache.mutex.tryLock()) return error.CatalogLocked;
+            h.cache.mutex.unlock();
+            return error.Timeout;
+        }
+
+        fn overlap(h: *Host, a: Allocator) ![]const TableInfo {
+            if (!h.cache.mutex.tryLock()) return error.CatalogLocked;
+            defer h.cache.mutex.unlock();
+            try h.cache.refreshLocked(Host.cache_allocator, try Fake.tables(h.primitives.ptr, a), h.primitives.collect);
+            return &.{};
+        }
+    };
+    const expired = 1 + std.time.ns_per_s;
+    try std.testing.expectError(error.Timeout, host.anyContextSourcesFrom(alloc, expired, std.time.ns_per_s, &host, Probe.unavailable));
+    try std.testing.expectEqual(@as(u64, 1), host.cache.checked_at_ns);
+    {
+        try std.testing.expect(host.cache.mutex.tryLock());
+        defer host.cache.mutex.unlock();
+        try std.testing.expect(try host.anyContextSourcesFrom(alloc, expired, std.time.ns_per_s, &host, Probe.unavailable));
+    }
+
     for (0..3) |_| {
         const out = try host.call(alloc, @backingInt(host_json.Op.topology), 1, "orgs", "");
         defer alloc.free(out);
@@ -890,6 +933,9 @@ test "context host caches catalog declarations until the catalog changes" {
         \\{"org":{"document":{"table":"orgs","key_from":"/org"},"fields":["name"]}}
     , .{}), null, null);
     fake.docs_indexes = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})});
+    try std.testing.expect(try host.anyContextSourcesFrom(alloc, expired, std.time.ns_per_s, &host, Probe.overlap));
+    try std.testing.expect(host.cache.any_context_sources);
+    try std.testing.expectEqual(@as(u64, 1), host.cache.checked_at_ns);
     const out = try host.call(alloc, @backingInt(host_json.Op.topology), 1, "orgs", "");
     defer alloc.free(out);
     try std.testing.expect(test_collect_calls > parsed_once);
