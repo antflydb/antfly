@@ -123,6 +123,27 @@ def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
     assert {"exact_vector_block", "hbc_posting_segment"} <= {
         row.get("kind") for row in rows
     }
+    # A real, authenticated control for this primary still cannot commit
+    # an unrelated generation, even with independently supplied hashes.
+    control = next(
+        row
+        for row in rows
+        if row.get("kind") == "exact_vector"
+        and row["format"] == "directory_index_control"
+    )
+    archived = root / "historical-CURRENT"
+    archived.write_bytes(Path(control["path"]).read_bytes())
+    wal = Path(control["path"]).with_name("wal-999999.afvw")
+    assert not wal.exists()
+    wal.write_bytes(b"unassigned")
+    try:
+        retained = collector.RetainedWals(
+            [(wal, collector.file_sha256(wal).hex(), archived, control["sha256"])]
+        )
+        with pytest.raises(ValueError, match="historical control does not commit"):
+            collector.collect(binary, primary, "primary", ring, retained=retained)
+    finally:
+        wal.unlink()
     pin = rows[0]
     marker = primary / "change_journal/wal.protection"
     assert (
@@ -324,3 +345,70 @@ def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
         retention.check_vector_coverage(root, files, [], [], root)
     with pytest.raises(ValueError, match="unknown vector file location"):
         collector.ReplicaVectors(None, None).extend([], files, {root: {}})
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "control", "wal", "generation", "unused", "replaced", "duplicate"]
+)
+def test_retained_extent_requires_approved_historical_control(
+    tmp_path, monkeypatch, fault
+):
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    store = primary / "source-vectors"
+    store.mkdir(parents=True)
+    binary, ring = root / "antfly", root / "ring"
+    binary.touch()
+    ring.touch()
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"envelope")
+    current = store / "CURRENT"
+    current.write_bytes(b"current")
+    wal = store / "wal-7.afvw"
+    wal.write_bytes(b"retained")
+    previous = root / "prior-control"
+    previous.write_bytes(b"previous")
+
+    def digest(path):
+        return collector.file_sha256(path).hex()
+
+    pin = (wal, digest(wal), previous, digest(previous))
+    if fault == "duplicate":
+        with pytest.raises(ValueError, match="duplicate"):
+            collector.RetainedWals([pin, pin])
+        return
+    if fault == "control":
+        previous.write_bytes(b"replacement")
+    if fault == "wal":
+        wal.write_bytes(b"replacement")
+    retained = collector.RetainedWals([pin])
+
+    def probe(cli, directory, owner, keys, index, command, path, kind, *args):
+        report = dict(kind=kind, sha256=digest(path), envelope_sha256=digest(envelope))
+        if command == "index-control":
+            active = dict(generation=9, committed_bytes=0)
+            if path == previous or fault == "unused":
+                active = dict(
+                    generation=6 if fault == "generation" else 7, committed_bytes=54
+                )
+            return dict(report, active_extent=active, sealed_extents=[], segments=[])
+        assert path == wal and command == "index-wal" and args == ("7", "54")
+        if fault == "replaced":
+            previous.write_bytes(b"changed")
+        return dict(report, generation=7, committed_bytes=54)
+
+    monkeypatch.setattr(collector, "_verify_index_file", probe)
+
+    def run():
+        result = collector.collect(binary, primary, "primary", ring, retained=retained)
+        retained.finish()
+        return result
+
+    if fault:
+        with pytest.raises(
+            ValueError, match="approved digest|does not commit|unused or changed"
+        ):
+            run()
+        return
+    row = next(row for row in run()["copies"] if row["path"] == str(wal))
+    assert row["committed_bytes"] == 54 and "control_ref" not in row

@@ -914,8 +914,21 @@ The collector includes the primary envelope, source maintenance controls,
 vector blocks, HBC segments and committed WALs. It authenticates each
 `CURRENT` and checks the exact length of each nonempty WAL. It refuses
 to infer a commit boundary for a retained WAL without its original control.
-Supply independent evidence for those extents. The collector hashes
-blocks and segments. Run `verify_retained_backup_keys.py` to authenticate
+For each such WAL, add
+`--retained-vector-wal WAL WAL_SHA256 CONTROL CONTROL_SHA256` to the
+standalone, Raft or QuePaxa collector. Use the exact physical WAL path,
+the original archived `CURRENT` and their independently approved SHA-256
+digests. Keep the archived control outside the stopped primary. Preserve
+the original approvals and control for future audits. A hash computed
+from an unverified disk during collection cannot supply that approval.
+
+The collector authenticates the prior control with the table key and
+checks that it commits this generation. It verifies the WAL at that
+exact length and leaves it separate from the current checkpoint.
+Duplicate, unused or changed evidence stops collection. If the historical
+control is missing, keep the key available.
+
+The collector hashes blocks and segments. Run `verify_retained_backup_keys.py` to authenticate
 their contents and compare the descriptors before relying on the inventory.
 
 When combining inventories, choose distinct reference prefixes, keep one

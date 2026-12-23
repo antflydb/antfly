@@ -19,6 +19,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -32,6 +33,71 @@ from recovery.index_controls import checkpoint_members, native_member
 from recovery.evidence import inherited_journal_marker
 from recovery.generations import path_absent, current_generations, recovery_generation
 from verify_retained_backup_keys import inventory, load_recovery_profiles
+
+
+class RetainedWals:
+    """Resolve a detached extent only from an independently pinned older control."""
+
+    @staticmethod
+    def add_arguments(parser):
+        parser.add_argument(
+            "--retained-vector-wal",
+            action="append",
+            nargs=4,
+            default=[],
+            metavar=("WAL", "WAL_SHA256", "CONTROL", "CONTROL_SHA256"),
+            help="authenticate an unlinked WAL against its approved historical checkpoint",
+        )
+
+    def __init__(self, entries):
+        self.pending = {}
+        self.sources = {}
+        for name, digest, control, pin in entries:
+            path = Path(name).absolute()
+            checkpoint = Path(control).absolute()
+            if (
+                path in self.pending
+                or checkpoint.resolve(strict=True) != checkpoint
+                or not all(
+                    re.fullmatch("[0-9a-f]{64}", value) for value in (digest, pin)
+                )
+            ):
+                raise ValueError("invalid or duplicate retained vector WAL pin")
+            if checkpoint not in self.sources:
+                self.sources.update([recovery_generation(checkpoint)])
+            self.pending[path] = (digest, checkpoint, pin)
+
+    def boundary(self, binary, primary, owner, ring, item):
+        path = Path(item["path"])
+        if path not in self.pending:
+            raise ValueError(f"retained WAL needs independent commit evidence: {path}")
+        digest, checkpoint, pin = self.pending.pop(path)
+        if checkpoint.is_relative_to(primary):
+            raise ValueError("expected archived control outside the current primary")
+        if file_sha256(path).hex() != digest:
+            raise ValueError("retained WAL differs from approved digest")
+        report = _probe(
+            binary,
+            primary,
+            owner,
+            ring,
+            dict(item, path=str(checkpoint)),
+            "index-control",
+        )
+        if report["sha256"] != pin:
+            raise ValueError("historical vector control differs from approved digest")
+        # Resolve historical membership in the original store, independently
+        # of where the operator retained the old CURRENT file.
+        for member, descriptor in checkpoint_members(
+            path.with_name("CURRENT"), item, report
+        ):
+            if member == path:
+                return descriptor["committed_bytes"]
+        raise ValueError("historical control does not commit this WAL")
+
+    def finish(self):
+        if self.pending or not current_generations(self.sources.items()):
+            raise ValueError("unused or changed retained vector WAL evidence")
 
 
 class ReplicaVectors:
@@ -48,7 +114,10 @@ class ReplicaVectors:
             help="Named keyrings used by verify_retained_backup_keys.py",
         )
 
-    def __init__(self, binary, profiles):
+        RetainedWals.add_arguments(parser)
+
+    def __init__(self, binary, profiles, retained_wals=()):
+        self.retained = RetainedWals(retained_wals)
         if (binary is None) != (profiles is None):
             raise ValueError("supply --antfly and --keyring-profiles together")
         self.binary = binary
@@ -86,6 +155,7 @@ class ReplicaVectors:
                 primary,
                 row["owner"],
                 ring,
+                retained=self.retained,
                 profile=profile,
                 ref_prefix=row["ref"] + "/",
             )["copies"]
@@ -94,12 +164,15 @@ class ReplicaVectors:
             copies.extend(members)
 
     def finish(self):
+        self.retained.finish()
         if not current_generations(self.inputs.items()):
             raise ValueError("vector recovery inputs changed during replica collection")
 
 
 @_stable_index_scan
-def collect(binary, primary, owner, ring, *, profile=None, ref_prefix=""):
+def collect(
+    binary, primary, owner, ring, *, profile=None, ref_prefix="", retained=None
+):
     if not primary.is_absolute() or primary.resolve(strict=True) != primary:
         raise ValueError("expected a physical absolute primary path")
     envelope = primary / "directory.key"
@@ -155,11 +228,15 @@ def collect(binary, primary, owner, ring, *, profile=None, ref_prefix=""):
             if path not in linked:
                 if not path.stat().st_size:
                     continue
-                raise ValueError(
-                    f"retained WAL needs independent commit evidence: {path}"
-                )
+                if retained is None:
+                    raise ValueError(
+                        f"retained WAL needs independent commit evidence: {path}"
+                    )
+                length = retained.boundary(binary, primary, owner, ring, item)
+            else:
+                length = linked[path][1]["committed_bytes"]
             # A later append cannot acquire a commitment from a prefix scan.
-            length = item["committed_bytes"] = linked[path][1]["committed_bytes"]
+            item["committed_bytes"] = length
             report = _probe(
                 binary,
                 primary,
@@ -217,8 +294,10 @@ def main():
     parser.add_argument("--keyring", type=Path, required=True)
     parser.add_argument("--recovery-profile")
     parser.add_argument("--ref-prefix", default="")
+    RetainedWals.add_arguments(parser)
     args = parser.parse_args()
     try:
+        retained = RetainedWals(args.retained_vector_wal)
         result = collect(
             args.antfly,
             args.primary,
@@ -226,7 +305,9 @@ def main():
             args.keyring,
             profile=args.recovery_profile,
             ref_prefix=args.ref_prefix,
+            retained=retained,
         )
+        retained.finish()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     json.dump(result, sys.stdout, indent=2)

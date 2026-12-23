@@ -13452,6 +13452,11 @@ In that case the collector refused to publish an inventory. The drill
 requires that the reported path also passed the independent frame scan
 and lacks a checkpoint commitment. Cold restart succeeded for both
 backends. The refusal leaves key retirement blocked for that disk.
+When the original control and both approved file hashes are available,
+`--retained-vector-wal` supplies that evidence to any of the three
+collectors. The collector authenticates the historical control and
+checks the generation and exact committed extent independently of the
+current control. See the [preflight instructions](../docs/reference/backup-preflight.md).
 
 Six local encrypted APFS cases with a stripped Debug CLI exercised
 immediate vector admission, chunked embeddings and graph cold restart

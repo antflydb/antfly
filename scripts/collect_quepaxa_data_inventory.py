@@ -41,6 +41,7 @@ def collect(
     histories=(),
     antfly=None,
     keyring_profiles=None,
+    retained_wals=(),
 ):
     """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
@@ -97,7 +98,7 @@ def collect(
         retained,
         targets,
         validate_root=validate_data_root,
-        vectors=ReplicaVectors(antfly, keyring_profiles),
+        vectors=ReplicaVectors(antfly, keyring_profiles, retained_wals),
         retired_members=retired_members,
     )
 
@@ -150,6 +151,7 @@ def main():
             args.retained,
             antfly=args.antfly,
             keyring_profiles=args.keyring_profiles,
+            retained_wals=args.retained_vector_wal,
             disk_shards=[
                 (path, Shard(*map(int, fields))) for path, *fields in args.disk_shard
             ],

@@ -92,7 +92,13 @@ def _profiles(entries, roots, label):
 
 
 def collect(
-    voters, *, tables=(), voter_profiles=(), antfly=None, keyring_profiles=None
+    voters,
+    *,
+    tables=(),
+    voter_profiles=(),
+    antfly=None,
+    keyring_profiles=None,
+    retained_wals=(),
 ):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
     roots = {}
@@ -111,7 +117,7 @@ def collect(
     recovery = _profiles(voter_profiles, roots, "snapshot")
     if not profiles and (antfly is not None or keyring_profiles is not None):
         raise ValueError("vector verification requires --table")
-    vectors = ReplicaVectors(antfly, keyring_profiles)
+    vectors = ReplicaVectors(antfly, keyring_profiles, retained_wals)
     primaries = {}
     inputs = []
     copies = []
@@ -220,6 +226,7 @@ def main():
             voter_profiles=args.voter_profiles,
             antfly=args.antfly,
             keyring_profiles=args.keyring_profiles,
+            retained_wals=args.retained_vector_wal,
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
