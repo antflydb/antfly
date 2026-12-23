@@ -1234,8 +1234,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     test_imports.configure(b, raft_transition_runtime_docid_test_mod, true);
     raft_transition_runtime_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const statement_admission = b.step("antfly-statement-admission-test", "Verify the installed routing epoch and ordered transaction completion");
-    // The consumer build excludes transaction implementation tests.
-    inline for (.{ api_table_reads_docid_test_mod, write_implementation_module }, .{ &[_][]const u8{"authoritative write routing pins keys and identity"}, &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator" } }) |admission_module, admission_filters| {
+    // Transaction implementation and consumer tests have distinct owners.
+    inline for (.{
+        api_table_reads_docid_test_mod,
+        write_implementation_module,
+        api_transactions_docid_test_mod,
+    }, .{
+        &[_][]const u8{"authoritative write routing pins keys and identity"},
+        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator" },
+        &[_][]const u8{
+            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
+            "distributed txn retries an ambiguous coordinator decision under the same id",
+            "distributed txn bounds unresolved coordinator decision retries",
+        },
+    }) |admission_module, admission_filters| {
         const focused = b.addTest(.{
             .root_module = admission_module,
             .filters = admission_filters,

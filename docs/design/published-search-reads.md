@@ -361,6 +361,18 @@ never replay an unconfirmed mutation to collect more samples.
   sustained retirement. Upper bounds skip unrelated later tombstones.
   They do not remove earlier tombstones preceding the oldest live debt.
 
+- [x] Run 1404 passed the storage and runtime tests. Its admission audit
+  rejected a missing consumer filter. Run 1405 exposed an optional error
+  comparison in the test. Run 1406 passed all 11 admission tests with
+  the corrected test owner and assertion. A lost retry reply now triggers
+  an immediate same-ID probe. Resolve receives a shorter deadline so
+  status can use the remainder of the original five seconds. A terminal
+  record alone still does not prove the requested visibility barrier.
+- [ ] Verify that blocking local operations honor the child deadline.
+  Participant observations may wait for driver admission within their
+  budget. Frozen apply captures still fail immediately on contention.
+  Reproduce 1401 under sustained load before attributing its cause.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

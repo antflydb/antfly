@@ -4132,6 +4132,10 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     initial_resolve_error: anyerror,
     deadline_ns: u64,
 ) !DecisionRecovery {
+    // The retry can also lose its reply after publication. Leave time
+    // for an authoritative probe within the caller's original budget.
+    const remaining = deadline_ns -| platform_time.monotonicNs();
+    const resolve_deadline = deadline_ns - @min(remaining / 2, std.time.ns_per_s);
     var attempts: usize = 1;
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
@@ -4150,7 +4154,9 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             .committed, .aborted => return .{ .status = observed, .barrier_failure = last_resolve_error },
             .pending => {},
         };
-        if (platform_time.monotonicNs() >= deadline_ns) {
+        if (status != null) last_status_error = null;
+        const now = platform_time.monotonicNs();
+        if (now >= deadline_ns) {
             std.log.warn("transaction commit decision recovery exhausted table={s} group_id={} attempts={} resolve_err={s} status_err={s}", .{
                 participant.table_name,
                 participant.group_id,
@@ -4160,15 +4166,20 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             });
             return error.CommitDecisionUnknown;
         }
+        // Probe immediately after a failed retry. Back off only after
+        // checking its outcome. In the final window only poll status.
+        if (now >= resolve_deadline or attempts > 1) {
+            const next = if (now < resolve_deadline) resolve_deadline else deadline_ns;
+            sleepNs(@min(coordinator_resolution_retry_ns, next - now));
+            if (platform_time.monotonicNs() >= resolve_deadline) continue;
+        }
         attempts += 1;
         // Do not inherit request cancellation after an ambiguous submission:
         // cancellation cannot prove the first commit was not accepted. This
         // bounded recovery loop has its own deadline and repeats only the
         // exact same idempotent decision.
-        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, deadline_ns) catch |retry_err| {
+        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, resolve_deadline) catch |retry_err| {
             last_resolve_error = retry_err;
-            const now_ns = platform_time.monotonicNs();
-            if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
             continue;
         };
         return .{ .status = .committed, .barrier_failure = null };
@@ -9130,6 +9141,8 @@ fn consumerTests() type {
         test "distributed txn propagates one absolute deadline through ambiguous decision recovery" {
             const Recorder = struct {
                 expected_deadline_ns: u64,
+                lose_ack: bool = false,
+                retry_deadline_ns: u64 = 0,
                 status_until_calls: usize = 0,
                 resolve_until_calls: usize = 0,
 
@@ -9156,15 +9169,18 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_until_calls += 1;
                     try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
+                    if (self.lose_ack) return if (self.resolve_until_calls == 0) .pending else .committed;
                     return error.InjectedStatusFailure;
                 }
                 fn resolveUntil(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
                     try cancellation.check();
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.resolve_until_calls += 1;
-                    try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
+                    self.retry_deadline_ns = deadline_ns;
+                    try std.testing.expect(deadline_ns < self.expected_deadline_ns);
                     try std.testing.expectEqual(@as(u64, 42), req.topology_epoch);
                     try std.testing.expectEqual(db_mod.types.TxnStatus.committed, req.status);
+                    if (self.lose_ack) return error.ReadUnavailable;
                 }
             };
 
@@ -9182,6 +9198,22 @@ fn consumerTests() type {
             try std.testing.expect(status.barrier_failure == null);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_until_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_until_calls);
+
+            // A terminal probe proves the decision but cannot certify the barrier.
+            var lost = Recorder{ .expected_deadline_ns = deadline_ns, .lose_ack = true };
+            const recovered = try resolveCoordinatorDecisionAfterFailureUntil(
+                std.testing.allocator,
+                lost.worker(),
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 9 },
+                .{ .txn_id = try parseTxnIdHex("00112233445566778899aabbccddeeff"), .commit_version = 10_001, .status = .committed, .topology_epoch = 42, .sync_level = .write },
+                error.InjectedResolveFailure,
+                deadline_ns,
+            );
+            try std.testing.expect(lost.retry_deadline_ns < deadline_ns);
+            try std.testing.expectEqual(@as(usize, 2), lost.status_until_calls);
+            try std.testing.expectEqual(@as(usize, 1), lost.resolve_until_calls);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, recovered.status);
+            try std.testing.expect((recovered.barrier_failure orelse return error.TestUnexpectedResult) == error.ReadUnavailable);
 
             const LocalProbe = struct {
                 expected_deadline_ns: u64,

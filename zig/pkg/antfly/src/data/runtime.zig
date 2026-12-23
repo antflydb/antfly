@@ -8485,7 +8485,7 @@ pub const DataServer = struct {
             const raft = server.data_raft orelse return error.UnsupportedOperation;
             const host = raft.host.http_host.host;
             const observation = blk: {
-                if (!server.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+                if (!try statementLock(&server.data_raft_mutex, self.deadline)) return error.ReadUnavailable;
                 defer server.data_raft_mutex.unlock();
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
@@ -21733,7 +21733,9 @@ pub const DataServer = struct {
             },
             .raft => {},
         };
-        const before = try captureFrozenReadProof(self, group_id);
+        // No frozen apply lock is held here. Wait within the read budget
+        // rather than throwing away a quorum read on a transient driver miss.
+        const before = try captureStatementProof(self, group_id, deadline_ns);
         const apply = try self.readTransactionBarrier(group_id, deadline_ns);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline_ns -| platform_time.monotonicNs());
@@ -21743,11 +21745,11 @@ pub const DataServer = struct {
         try target.validate();
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
-        const sample = try captureFrozenReadProof(self, group_id);
+        const sample = try captureStatementProof(self, group_id, deadline_ns);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
         const result = (try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns)).participant orelse return error.ReadUnavailable;
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
-        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         _ = try self.statementBarrierLocked(group_id, sample);

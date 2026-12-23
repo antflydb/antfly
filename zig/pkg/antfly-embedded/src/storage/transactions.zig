@@ -4355,8 +4355,11 @@ pub const TxnManager = struct {
         var read = try self.store.beginRead();
         defer read.abort();
         const owner = try range_visibility.recoveryOwner(&read);
+        const upper = try internal_keys.nextPrefixAlloc(alloc, records_prefix);
+        defer if (upper) |end| alloc.free(end);
         var cursor = try read.openCursor();
         defer cursor.close();
+        cursor.setUpperBound(upper);
         var entry = if (after) |txn_id| blk: {
             const key = makeRecordKey(txn_id);
             const found = (try cursor.seekAtOrAfter(&key)) orelse break :blk null;
