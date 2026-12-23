@@ -342,3 +342,76 @@ def test_lite_restore_binds_cold_reads_to_private_destination(tmp_path, fault):
         expected = ["restore", "status", "lookup"]
         last = fault if fault in expected else "restore"
         assert commands == expected[: expected.index(last) + 1]
+
+
+def managed_checks(tmp_path, version, grants):
+    path = tmp_path / "checks.json"
+    probes = []
+    for i, (decrypt, public) in enumerate(grants):
+        probe = dict(
+            table="docs",
+            key="row",
+            proof_file=f"decrypt-{i}",
+            public_sha256="ab" * 32,
+            decrypted_json_sha256="cd" * 32,
+            private_columns_sha256=None,
+        )
+        (tmp_path / probe["proof_file"]).write_bytes(decrypt)
+        if version == 2:
+            probe["public_proof_file"] = f"public-{i}"
+            (tmp_path / probe["public_proof_file"]).write_bytes(public)
+        probes.append(probe)
+    path.write_text(json.dumps(dict(version=version, tables=["docs"], probes=probes)))
+    return path
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_copying_proof_files_cannot_inflate_the_managed_probe_count(tmp_path, version):
+    grants = [(b"decrypt", b"read-only")] * 2
+    path = managed_checks(tmp_path, version, grants)
+    with pytest.raises(
+        drills.VerificationError, match="duplicate managed recovery probe"
+    ):
+        drills.load_managed_recovery_checks(path, [])
+
+
+def test_managed_preflight_rejects_separate_copies_of_one_grant(tmp_path):
+    path = managed_checks(tmp_path, 2, [(b"same", b"same")])
+    with pytest.raises(drills.VerificationError, match="independent public"):
+        drills.load_managed_recovery_checks(path, [])
+
+
+@pytest.mark.parametrize("field", ["proof_file", "public_proof_file"])
+def test_worker_rechecks_grant_bytes_before_reading_the_protected_row(tmp_path, field):
+    import managed_restore_worker as worker
+
+    path = managed_checks(tmp_path, 2, [(b"decrypt", b"public")])
+    checks, _ = drills.load_managed_recovery_checks(path, [])
+    probe = checks["probes"][0]
+    (tmp_path / probe[field]).write_bytes(b"changed")
+
+    class Table:
+        def get(self, *args):
+            pytest.fail("changed proof reached the protected table")
+
+    db = SimpleNamespace(protected_table=lambda _: Table())
+    with pytest.raises(ValueError, match="proof changed"):
+        worker.check_managed_recovery_rows(db, [probe])
+
+
+@pytest.mark.parametrize("size", [0, 65536, 65537])
+def test_managed_preflight_and_cold_reader_share_proof_limits(tmp_path, size):
+    import hashlib
+    import managed_restore_worker as worker
+
+    proof = b"x" * size
+    path = managed_checks(tmp_path, 1, [(proof, None)])
+    if size != 65536:
+        with pytest.raises(
+            drills.VerificationError, match="invalid managed recovery proof"
+        ):
+            drills.load_managed_recovery_checks(path, [])
+        return
+    checks, digest = drills.load_managed_recovery_checks(path, [])
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert worker.checked_proof(checks["probes"][0], "proof_file") == proof

@@ -1428,6 +1428,29 @@ class HybridProofPolicy(unittest.TestCase):
             ack.index("ack.verifyCountersignature("), ack.index("journal.accept")
         )
 
+    def test_optional_root_verifier_cannot_admit_fresh_classical_receipts(self):
+        store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        native = ("requireHiddenFkReceiptTxn", "requireNativeFkReceiptTxn")
+        ack = "ackInitialFkRetirementTxn"
+        # Review every additional caller of the nullable verifier. Live
+        # admission normally uses requiredOwnerVerifierTxn directly.
+        method = "negotiatedRootVerifierTxn"
+        self.assertCountEqual(
+            [owner for owner, name in operations(store, {method}) if name == method],
+            [ack, *native],
+        )
+        for name in native:
+            self.assertIn(
+                "trycontract.verifyNativePq(receipt,verifierorelsereturnerror.InvalidGenerationPublication)",
+                function_flow(store, name),
+            )
+        self.assertIn(
+            "constack_verifier=if(group_work.ackedandstore_work.ackedandsigned.mldsa87==null)"
+            "tryself.negotiatedRootVerifierTxn(txn,metadata_group_id,identity,.initial_fk_retirement)"
+            "elsetryself.initialFkRetirementAckVerifierTxn(txn,metadata_group_id,identity)",
+            function_flow(store, ack),
+        )
+
     def test_fresh_replication_proofs_require_enrolled_countersignatures(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
@@ -2813,6 +2836,27 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertIn(
             "trydirectory_wal.verifyRunMarker(",
             function_flow(backup, "verifyDirectoryManifestArtifact"),
+        )
+        protected_kinds = {
+            spec[0] for spec in registry["WAL_CONTROLS"].values() if spec
+        }
+        self.assertEqual(
+            protected_kinds,
+            {name for name in registry["MANIFEST_KINDS"] if name.startswith("wal_")}
+            - {"wal_protection"},
+        )
+        self.assertEqual(
+            {name for name, spec in registry["WAL_CONTROLS"].items() if not spec},
+            {"replay-main.segments", "replay.segments"},
+        )
+        verify = function_flow(backup, "verifyDirectoryManifestArtifact")
+        self.assertIn("trycontrol.verify(&artifact.protection,raw)", verify)
+        for name in protected_kinds:
+            self.assertIn("." + name, verify)
+        replay = function_flow(wal, "iterateReplayStreaming")
+        self.assertIn("if(protection)|key|tryprotectedReplayStart(", replay)
+        self.assertIn(
+            "trycipher.openHeader(", function_flow(wal, "protectedReplayStart")
         )
         bindings = (src / "storage/lsm_backend/wal_cipher.zig").read_text()
         for owner, key in (

@@ -536,6 +536,10 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
                 path.parent.mkdir()
                 path.write_bytes(b"payload")
                 expected[str(path)] = scope
+            (store / "wal/index").write_bytes(
+                bytes(16) + (1).to_bytes(8, "little") + bytes(44)
+            )
+            expected[str(store / "wal/index")] = scope
     rotate.run([*voter.command, "--max-envelopes", "5"])
     command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
     if fault in ("marker", "unexpected", "unfinished"):

@@ -518,7 +518,7 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
 }
 
 pub const DirectoryManifestArtifact = struct {
-    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed, wal_protection };
+    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed, wal_protection, wal_current, wal_checkpoint, wal_replay };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -539,6 +539,17 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     var input = artifact.file.reader(io, &buffer);
     const size = artifact.file_stat.size;
     const evidence: manifest_set.CipherVerification = switch (request.kind) {
+        inline .wal_current, .wal_checkpoint, .wal_replay => |kind| block: {
+            if (request.lsm_scope == null or request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
+            const control = @field(directory_wal.RetainedControl, @tagName(kind));
+            if (size != control.size()) return error.CorruptLsmWalIndex;
+            const raw = buffer[0..control.size()];
+            if (try artifact.file.readPositionalAll(io, raw, 0) != raw.len) return error.SourceFileChanged;
+            try control.verify(&artifact.protection, raw);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+            break :block .{ .sha256 = digest };
+        },
         .wal_protection => block: {
             if (request.lsm_scope == null or request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
             var marker: [64]u8 = undefined;

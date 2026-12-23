@@ -655,9 +655,11 @@ pub fn resetWithProtection(storage: storage_io.Storage, allocator: Allocator, ro
         .next_sequence = 1,
         .truncated_through = 0,
     }, protection);
-    const replay_segments_path = try replaySegmentsPathAlloc(allocator, root_dir);
-    defer allocator.free(replay_segments_path);
-    try replaceFileAtomically(storage, allocator, replay_segments_path, "");
+    if (protection == null) {
+        const replay_segments_path = try replaySegmentsPathAlloc(allocator, root_dir);
+        defer allocator.free(replay_segments_path);
+        try replaceFileAtomically(storage, allocator, replay_segments_path, "");
+    }
 
     var segment: u64 = 2;
     while (segment <= current_segment) : (segment += 1) {
@@ -853,7 +855,7 @@ pub fn appendReplay(
             .truncated_through = index.truncated_through,
         }, options.protection);
     }
-    if (index.next_sequence == 1) {
+    if (options.protection == null and index.next_sequence == 1) {
         try writeDedicatedReplayMarker(storage, allocator, root_dir);
     }
 
@@ -897,7 +899,7 @@ pub fn appendReplay(
         std.mem.writeInt(u32, record[20..24], Crc32.hash(payload), .little);
         @memcpy(record[replay_record_header_len..], payload);
     }
-    try appendReplaySegmentEntryIfNeeded(storage, allocator, root_dir, segment, sequence, true);
+    if (options.protection == null) try appendReplaySegmentEntryIfNeeded(storage, allocator, root_dir, segment, sequence, true);
     try storage.appendFileAbsolute(allocator, segment_path, record, sync);
     if (sync and segment_became_nonempty) try storage.syncParentAbsolute(segment_path);
     try writeBoundReplayIndex(storage, allocator, root_dir, .{
@@ -1074,7 +1076,9 @@ fn iterateReplayStreaming(
     try scratch.path_buf.ensureTotalCapacityPrecise(scratch_allocator, max_path_len);
     try scratch.pending.ensureTotalCapacityPrecise(scratch_allocator, default_replay_scratch_retained_cap_bytes);
 
-    if (!(try replayScratchDedicatedLayoutOnly(scratch, storage, allocator, root_dir))) {
+    // Only released plaintext stores can contain a mixed changefeed. Protected
+    // streams always use the dedicated lane and never consult plaintext hints.
+    if (protection == null and !(try replayScratchDedicatedLayoutOnly(scratch, storage, allocator, root_dir))) {
         const main_wal_start_segment = try replayMainWalStartSegment(storage, allocator, root_dir, effective_from);
         const current_segment = (readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
             error.FileNotFound => CurrentSegment{ .segment = 0, .size = 0, .index_exists = false },
@@ -1091,11 +1095,45 @@ fn iterateReplayStreaming(
     }
 
     const replay_prefix_len = try appendReplaySegmentPathPrefix(&scratch.path_buf, scratch_allocator, root_dir);
-    var segment = try replayStartSegment(storage, allocator, root_dir, effective_from);
+    var cursor = ReplayCursor{ .next = @min(effective_from, index.next_sequence), .limit = index.next_sequence };
+    var segment = if (protection) |key|
+        try protectedReplayStart(storage, scratch_allocator, &scratch.path_buf, replay_prefix_len, key, index, effective_from)
+    else
+        try replayStartSegment(storage, allocator, root_dir, effective_from);
     while (segment <= index.current_segment) : (segment += 1) {
         const segment_path = try appendSegmentPathSuffix(&scratch.path_buf, scratch_allocator, replay_prefix_len, segment);
-        try replayFile(storage, allocator, &scratch.pending, segment_path, segment, segment == index.current_segment, if (segment == index.current_segment) index.committed_bytes else null, protection, effective_from, required_hint_mask, ctx, callback, stats);
+        try replayFile(storage, allocator, &scratch.pending, segment_path, segment, segment == index.current_segment, if (segment == index.current_segment) index.committed_bytes else null, protection, if (protection != null) &cursor else null, effective_from, required_hint_mask, ctx, callback, stats);
     }
+    if (protection != null and cursor.next != cursor.limit) return error.CorruptLsmWal;
+}
+
+const ReplayCursor = struct {
+    next: u64,
+    limit: u64,
+};
+
+/// Seek by the authenticated first sequence of each segment. Sealed segment
+/// numbers are contiguous, and logical truncation keeps the files in place.
+/// No auxiliary sequence list or allocation proportional to WAL size is needed.
+fn protectedReplayStart(storage: storage_io.Storage, allocator: Allocator, path: *std.ArrayListUnmanaged(u8), prefix_len: usize, key: *const Protection, index: ReadReplayIndex, from: u64) !u64 {
+    if (from <= 1) return 1;
+    var lo: u64 = 1;
+    var hi = index.current_segment;
+    while (lo < hi) {
+        const mid = hi - (hi - lo) / 2;
+        const file = try appendSegmentPathSuffix(path, allocator, prefix_len, mid);
+        var bytes: [cipher.header_len]u8 = undefined;
+        storage.readFileRangeInto(allocator, file, 0, &bytes) catch |err| switch (err) {
+            error.FileNotFound, error.EndOfStream => return error.CorruptLsmWal,
+            else => return err,
+        };
+        if (std.mem.readInt(u32, bytes[0..4], .little) != replay_record_magic) return error.CorruptLsmWal;
+        var header = (try cipher.openHeader(key, .{ .lane = .changefeed, .segment = mid, .offset = 0 }, &bytes)) orelse return error.CorruptLsmWal;
+        defer header.deinit();
+        if (header.sequence < mid or header.sequence >= index.next_sequence) return error.CorruptLsmWal;
+        if (header.sequence <= from) lo = mid else hi = mid - 1;
+    }
+    return lo;
 }
 
 fn readReplayIndexCached(
@@ -1215,6 +1253,7 @@ fn replayFile(
     active: bool,
     committed_end: ?u64,
     protection: ?*const Protection,
+    cursor: ?*ReplayCursor,
     from_sequence: u64,
     required_hint_mask: u8,
     ctx: anytype,
@@ -1252,7 +1291,7 @@ fn replayFile(
         saw_bytes = true;
         stats.bytes += read_len;
         offset += read_len;
-        consumeCompleteReplayRecords(allocator, pending, protection, .{ .lane = .changefeed, .segment = segment, .offset = offset - pending.items.len }, from_sequence, required_hint_mask, ctx, callback, stats) catch |err| switch (err) {
+        consumeCompleteReplayRecords(allocator, pending, protection, cursor, .{ .lane = .changefeed, .segment = segment, .offset = offset - pending.items.len }, from_sequence, required_hint_mask, ctx, callback, stats) catch |err| switch (err) {
             error.TruncatedLsmWalSparseHole => {
                 const retained_bytes: u64 = offset - pending.items.len;
                 repairTruncatedReplayFile(storage, allocator, wal_path, retained_bytes) catch |repair_err| {
@@ -1408,6 +1447,7 @@ fn consumeCompleteReplayRecords(
     allocator: Allocator,
     pending: *std.ArrayListUnmanaged(u8),
     protection: ?*const Protection,
+    cursor: ?*ReplayCursor,
     position: cipher.Position,
     from_sequence: u64,
     required_hint_mask: u8,
@@ -1446,6 +1486,12 @@ fn consumeCompleteReplayRecords(
         const sequence = frame.sequence;
         const total_len = frame.size;
         if (sequence >= from_sequence) {
+            // Count all frames before filtering. A complete frame removed
+            // at a closed segment boundary must not silently skip a row.
+            if (cursor) |progress| {
+                if (sequence != progress.next or sequence >= progress.limit) return error.CorruptLsmWal;
+                progress.next += 1;
+            }
             const payload = frame.payload;
             try frame.verify();
             if (required_hint_mask != 0 and !(try change_journal_mod.encodedRecordMatchesHintMask(payload, required_hint_mask))) {
@@ -2093,6 +2139,11 @@ fn readCurrentSegmentIfPresent(storage: storage_io.Storage, allocator: Allocator
     var raw: [control_pair_len + 32]u8 = undefined;
     const bytes = raw[0..@intCast(index_size)];
     try storage.readFileRangeInto(temp_allocator, index_path, 0, bytes);
+    return decodeCurrent(bytes);
+}
+
+fn decodeCurrent(bytes: []const u8) !CurrentSegment {
+    const protected = bytes.len == control_overhead + 48;
     const payload = try decodeControl(bytes, if (protected) .protected_current_segment else .current_segment, if (protected) 48 else 16);
     const segment = std.mem.readInt(u64, payload[0..8], .little);
     if (segment == 0) return error.CorruptLsmWalIndex;
@@ -2138,6 +2189,11 @@ fn readBoundCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, r
     var buffer: [control_pair_len + 32]u8 = undefined;
     const raw = buffer[0..@intCast(index_size)];
     try storage.readFileRangeInto(temp_allocator, checkpoint_path, 0, raw);
+    return decodeCheckpoint(raw, protection);
+}
+
+fn decodeCheckpoint(raw: []const u8, protection: ?*const Protection) !ReadCheckpoint {
+    const protected = raw.len == control_overhead + 48;
     const payload = try decodeControl(raw, if (protected) .protected_checkpoint else .checkpoint, if (protected) 48 else 16);
     if (protected) {
         const key = protection orelse return error.LsmWalKeyRequired;
@@ -2203,6 +2259,11 @@ fn readReplayIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: 
         error.EndOfStream => return error.CorruptLsmWalIndex,
         else => return err,
     };
+    return decodeReplayIndex(raw);
+}
+
+fn decodeReplayIndex(raw: []const u8) !ReadReplayIndex {
+    const protected = raw.len == control_overhead + 64;
     const payload = try decodeControl(raw, if (protected) .protected_replay_index else .replay_index, if (protected) 64 else 24);
     const current_segment = std.mem.readInt(u64, payload[0..8], .little);
     const next_sequence = std.mem.readInt(u64, payload[8..16], .little);
@@ -2240,12 +2301,37 @@ fn verifyReplayIndex(storage: storage_io.Storage, allocator: Allocator, root_dir
         }
         return;
     }
+    try verifyReplayTag(index, protection);
+}
+
+fn verifyReplayTag(index: ReadReplayIndex, protection: ?*const Protection) !void {
     if (index.tag) |tag| {
         const key = protection orelse return error.LsmWalKeyRequired;
         const encoded = encodeReplayIndex(.{ .current_segment = index.current_segment, .next_sequence = index.next_sequence, .truncated_through = index.truncated_through, .committed_bytes = index.committed_bytes.? });
         if (!std.crypto.timing_safe.eql([32]u8, tag, key.controlTag("antfly/directory-wal/changefeed-index/v2", &encoded))) return error.AuthenticationFailed;
+        if (index.truncated_through >= index.next_sequence or index.current_segment > index.next_sequence or
+            (index.committed_bytes.? == 0) != (index.next_sequence == 1)) return error.CorruptLsmWalIndex;
     } else if (protection != null) return error.LsmWalMigrationRequired;
 }
+
+pub const RetainedControl = enum {
+    wal_current,
+    wal_checkpoint,
+    wal_replay,
+
+    pub fn size(self: RetainedControl) usize {
+        return control_overhead + @as(usize, if (self == .wal_replay) 64 else 48);
+    }
+
+    pub fn verify(self: RetainedControl, key: *const Protection, bytes: []const u8) !void {
+        if (bytes.len != self.size()) return error.CorruptLsmWalIndex;
+        switch (self) {
+            .wal_current => try (try decodeCurrent(bytes)).verify(key),
+            .wal_checkpoint => _ = try decodeCheckpoint(bytes, key),
+            .wal_replay => try verifyReplayTag(try decodeReplayIndex(bytes), key),
+        }
+    }
+};
 
 fn writeBoundReplayIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, index: ReplayIndex, protection: ?*const Protection) !void {
     const encoded = encodeReplayIndex(index);
@@ -3481,6 +3567,23 @@ test "lsm wal protected changefeed publishes exactly the authenticated byte exte
     seen.count = 0;
     try forEachReplayWithProtection(storage, a, root, 1, 0, &key, &seen, Visitor.visit);
     try std.testing.expectEqual(@as(u64, 3), seen.count);
+    for ([_][]const u8{ root ++ "/wal/replay.segments", root ++ "/wal/replay-main.segments" }) |path| {
+        try std.testing.expectError(error.FileNotFound, storage.fileSize(path));
+        try storage.writeFileAbsolute(path, "unused");
+    }
+    for (1..5) |start| {
+        seen.count = start - 1;
+        try forEachReplayWithProtection(storage, a, root, start, 0, &key, &seen, Visitor.visit);
+        try std.testing.expectEqual(@as(u64, 3), seen.count);
+    }
+    // Removal at an exact frame boundary still leaves a valid prefix.
+    const full = try storage.readFileAlloc(a, first, 4096);
+    defer a.free(full);
+    try storage.writeFileAbsolute(first, full[0..one]);
+    seen.count = 1;
+    try std.testing.expectError(error.CorruptLsmWal, forEachReplayWithProtection(storage, a, root, 2, 0, &key, &seen, Visitor.visit));
+    try std.testing.expectEqual(@as(u64, 1), seen.count);
+    try storage.writeFileAbsolute(first, full);
     try std.testing.expectError(error.InvalidLsmWalSequence, truncateReplayUpToWithProtection(storage, a, root, std.math.maxInt(u64), &key));
     try storage.writeFileAbsolute(next, stale[0..1]);
     seen.count = 0;
@@ -3605,4 +3708,43 @@ test "lsm wal protected retirement checkpoint gates recovery retention and sync"
     try writeCheckpointIndex(storage, a, root, .{ .oldest_retained_segment = 1, .covered_through_segment = 0 });
     try std.testing.expectError(error.UnsupportedLsmWalVersion, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, .{ .protection = &key }));
     try std.testing.expectEqual(@as(usize, 0), restored.entryCount());
+}
+
+test "lsm wal protected control receipts require the original scope and seek across rotations" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/protected-seek";
+    try storage.createDirPath(root);
+    const data_key: [32]u8 = @splat(41);
+    var key = Protection.initForStore(std.testing.io, &data_key, @splat(17));
+    defer key.deinit();
+    var other = Protection.initForStore(std.testing.io, &data_key, @splat(18));
+    defer other.deinit();
+    try resetWithProtection(storage, a, root, &key);
+    for (1..14) |sequence| _ = try appendReplay(storage, a, root, sequence, "v", true, .{ .protection = &key, .segment_bytes = 2 * (cipher.overhead + 1) });
+    for ([_]RetainedControl{ .wal_current, .wal_checkpoint, .wal_replay }, [_][]const u8{ wal_index_file_name, wal_checkpoint_file_name, replay_index_file_name }) |kind, name| {
+        const path = try std.fs.path.join(a, &.{ root, wal_dir_name, name });
+        defer a.free(path);
+        const bytes = try storage.readFileAlloc(a, path, 100);
+        defer a.free(bytes);
+        try kind.verify(&key, bytes);
+        try std.testing.expectError(error.AuthenticationFailed, kind.verify(&other, bytes));
+        try std.testing.expectError(error.CorruptLsmWalIndex, kind.verify(&key, bytes[1..]));
+    }
+    const Visitor = struct {
+        next: u64,
+        fn visit(self: *@This(), sequence: u64, value: []const u8) !void {
+            try std.testing.expectEqual(self.next, sequence);
+            try std.testing.expectEqualStrings("v", value);
+            self.next += 1;
+        }
+    };
+    try truncateReplayUpToWithProtection(storage, a, root, 7, &key);
+    for (0..16) |start| {
+        var visitor = Visitor{ .next = @max(8, start) };
+        try forEachReplayWithProtection(storage, a, root, start, 0, &key, &visitor, Visitor.visit);
+        try std.testing.expectEqual(@as(u64, @max(14, start)), visitor.next);
+    }
 }

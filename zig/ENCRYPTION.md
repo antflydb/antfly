@@ -5248,18 +5248,31 @@ archives the verifier starts that worker with the remaining recovery time
 budget. It reopens the restored database read-only, checks the table list
 and reports key dependencies and any requested probe results.
 
-Each collected primary carries `secondary_index_version: 3`. Live secondary
-LSM stores include a `wal_protection` receipt for `wal.protection`. The
-native verifier checks the marker with the same key and scope as store
-open. Fleet replay requires the corresponding marker for each live
-manifest, run and WAL in its own generation. Sealed checkpoint directories
-use their checkpoint verification instead. Supply a
+Each collected primary carries `secondary_index_version: 4`. Regenerate
+earlier PR inventories and audit pins. For each live secondary LSM store,
+the native verifier uses the same control decoders and authentication
+checks as the engine. Each receipt binds the physical envelope, index
+name, storage role and file digest.
+
+| File relative to the store | Receipt kind | What it verifies |
+|---|---|---|
+| `wal.protection` | `wal_protection` | Enrolled protection mode |
+| `wal/index` | `wal_current` | Current main WAL segment |
+| `wal/checkpoint.index` | `wal_checkpoint` | Retained segment floor and checkpoint |
+| `wal/replay.index` | `wal_replay` | Changefeed position, truncation floor and committed bytes |
+
+The mounted audit checks the closed main segments above the retention
+floor and reconciles changefeed files with the authenticated record count
+and active extent. Main WAL byte counts are advisory. Fleet replay requires
+the correct lane's control for every listed segment and a marker in the
+same generation for each live manifest, control, run and WAL. Sealed
+checkpoint directories use checkpoint verification. Supply a
 `--directory-envelope-root` covering each marked primary to
 `verify_retained_backup_keys.py`. Use the profile map that resolves every
 primary and its retained generations. The verifier enumerates physical
 members again and authenticates their contents with the native CLI.
 
-Regenerate earlier PR inventories and audit pins. The new coverage digest
+The coverage digest
 includes encrypted active-root pointers and generation manifests. The
 native verifier authenticates each pointer under the logical index and
 each manifest under its repair directory and index name. The receipt
@@ -5274,14 +5287,14 @@ dense format and a verified posting authority bound to that primary's
 envelope, owner and recovery profile. A different retained generation
 cannot satisfy the pin.
 
-The stripped macOS arm64 CLI `dada74fe7340` passed the local encrypted
-graph backfill and resident vector cold restarts on both Raft and QuePaxa.
-The drills compare the set of physical secondary markers with the audit.
+The stripped macOS arm64 CLI `a91a4a46f54d` passed encrypted graph
+backfill, resident vector and chunked embedding outage drills on both
+Raft and QuePaxa. The outage drills installed replacement voters.
 The [native inventory test](../scripts/test_collect_vector_inventory.py)
-also replaced a forward graph marker with the reverse marker and updated
-the file digest. The audit rejected it and succeeded after restoration.
-These tests cover stopped local copies. Hosted recovery and retained
-cloud copies require independent qualification.
+used the embedded library `6a284af4c0b8` and swapped each forward graph
+WAL control with its reverse counterpart, updating the file digest.
+The audit rejected each swap and succeeded after restoration.
+Hosted recovery and retained cloud copies require separate qualification.
 
 The inventory includes text segments and the WAL segments and immutable
 runs of the text catalog, text WAL, graph adjacency stores, sparse
@@ -5340,8 +5353,9 @@ two unsigned numbers after the keyring. For an inherited index, include
 | `journal` | Segment ID | First sequence |
 | `next` | Source segment ID | Next segment ID |
 | `sealed` | 0 | 0 |
+| `wal_protection`, `wal_current`, `wal_checkpoint`, `wal_replay` | 0 | 0 |
 
-Descriptor and link receipts authenticate the control bytes and report
+WAL control, descriptor and link receipts authenticate the control bytes and report
 zero AES-GCM frames. Every receipt binds the physical digest and parent
 envelope. CI checks the native manifest, index, WAL and LSM scope enums
 against the retirement verifier's accepted identities.
@@ -13442,6 +13456,11 @@ above, with its own physical file IDs, keyrings and operator secret. Choose
 one table and one operation for the roster. For example, save the following
 as `fleet.json` next to the referenced paths.
 
+Pending migration and rotation checkpoints require `pending_rows`.
+Migration also requires `pending_file_id` to identify the staged file.
+Earlier PR checkpoints without these fields cannot resume. Reconcile
+staged and published files before starting a fresh plan.
+
 ```json
 {
   "version": 1,
@@ -13472,7 +13491,12 @@ can change that receipt. At each resumed migration or rotation step, the
 coordinator requires a receipt for every earlier member and none for later
 members. It pins those file identities until publication. Only the current
 member can advance ahead of the fleet cursor after a lost reply.
-The runner compares the reopened cursor with
+A pending migration pins the staged file ID and exact row count. A
+pending rotation pins the minimum acknowledged row count, including on
+cancellation. Resumption authenticates earlier members and checks their
+terminal phase. Pending checkpoints from PR builds without these pins
+are unsupported. Preserve the state for reconciliation before starting
+another operation. The runner compares the reopened cursor with
 the file identity captured on the synced descriptor before continuing.
 Preserve the state directory on an interrupted run. A retry
 reconciles the last durable cursor with the native operation. If the
@@ -15281,7 +15305,12 @@ The protected changefeed publishes its segment number, next sequence and
 committed byte offset together in an authenticated replay index. Readers
 consume only the published extent. On retry the writer discards any bytes
 beyond that extent and reuses the unpublished position with a fresh nonce.
-A short committed segment is a recovery error.
+A short committed segment is a recovery error. Protected readers binary
+search the first authenticated header of each candidate segment, binding
+the header to its lane, segment and offset. They check sequence continuity
+through the published end before filtering changefeed events. The seek
+uses logarithmically many header reads and constant extra memory. Only
+plaintext stores use the older segment lists and mixed layout lookup.
 
 On macOS arm64, six paired ReleaseFast trials alternated which format ran
 first. Each run overwrote 1,024 hot keys eight times using 4 KiB values, 64 writes per batch and a sync on each
@@ -15929,7 +15958,8 @@ A stopped secondary index inventory rejects unfinished atomic writes and
 unrecognized files under a table's live and repair-shadow index directories.
 Register new artifact formats in the collector and the independent verifier
 before enabling a new writer. The inventory checks the location and size
-of WAL controls. The engine authenticates the protected WAL during replay.
+of WAL controls before native authentication. Plaintext replay seek lists
+under a protected secondary store block clearance.
 
 For a crash before rename, reopen the store with its authorized native
 writer and then collect a fresh stopped inventory. After successful WAL
@@ -15945,6 +15975,11 @@ Managed migration checks the checkpoint and operator authority again after
 inspecting reservations, before staging or publishing. Rotation and
 cancellation repeat the check after opening the table. If a check fails,
 reconcile the checkpoint and credentials before resuming the operation.
+
+Local, GCS and S3 managed recovery drills count each table, key and
+grant combination once. Preflight compares grant contents across files.
+The cold reader checks the same contents before using them. The receipt
+omits grant bytes and their individual digests.
 
 Local, GCS and S3 Lite archive drills pin the restored file before opening
 it without a key. Both the denial and the keyed document read must use
@@ -17512,6 +17547,13 @@ exact successor key set with `voter_recovery.rolling[cluster].keyrings`
 to reject extra keys as well as missing keys. Include pending voters.
 Version 3 resume checkpoints bind retirement blockers to the evidence.
 Regenerate earlier PR checkpoints before resuming.
+
+A live Raft or QuePaxa voter must account for all current siblings in
+the same disk inventory for its known active groups, including apply,
+session, table and journal stores. Do not classify these as retained to
+omit their recovery checks. Separate retired disks and older epochs can
+remain in the retained inventory. Frozen and staged copies cannot stand
+in for an active voter.
 
 The local and fleet verifiers share directory identity checks. A single
 local audit now compares sealed QuePaxa history across voters and

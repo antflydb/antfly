@@ -19,6 +19,8 @@ import hashlib
 import os
 import re
 import stat
+import struct
+from collections import defaultdict
 from pathlib import Path
 
 from .evidence import canonical_json_sha256, file_generation, table_primary
@@ -41,18 +43,19 @@ INDEX_DIRECTORIES = {
 }
 
 
-# Protected LSM control framing. Replay segment lists contain fixed-size
-# entries. The storage owner still authenticates its journal when reopening.
+# The two plaintext seek lists are never emitted by protected writers.
 WAL_CONTROLS = {
-    "index": 68,
-    "checkpoint.index": 68,
-    "replay.index": 84,
+    "index": ("wal_current", 68),
+    "checkpoint.index": ("wal_checkpoint", 68),
+    "replay.index": ("wal_replay", 84),
     "replay-main.segments": None,
     "replay.segments": None,
 }
+WAL_RECEIPTS = {spec[0]: (name, spec[1]) for name, spec in WAL_CONTROLS.items() if spec}
+WAL_RECEIPTS["wal_protection"] = ("wal.protection", 64)
 
 
-SECONDARY_INDEX_VERSION = 3
+SECONDARY_INDEX_VERSION = 4
 ROOT_POINTER = ".antfly-active-index-root"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
@@ -68,6 +71,7 @@ LSM_SUBDIRECTORIES = {
 def secondary_candidate(name):
     return (
         name in LEANN_FILES
+        or name in WAL_CONTROLS
         or name in (ROOT_POINTER, GENERATION)
         or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
@@ -92,7 +96,7 @@ def secondary_envelopes(path):
     return ()
 
 
-def _control_prefix(path, generations):
+def _control_prefix(path, generations, length=32):
     # Interpret these bytes only as candidate identities. The native verifier
     # checks the MAC and exact file digest before any dependency can clear.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -100,7 +104,7 @@ def _control_prefix(path, generations):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or file_generation(info) != generations[path]:
             raise ValueError("changed secondary index control")
-        return stream.read(32)
+        return stream.read(length)
 
 
 def _lsm_identity(store, parts, generations):
@@ -223,26 +227,21 @@ def _secondary_control(path, parts, generations):
     """Recognize metadata owned by the LSM or separate vector verifier."""
     if native_member(path) is not None or posting_authority(path):
         return True
-    if len(parts) < 2:
+    if len(parts) < 2 or path.name not in {"writer.lock", "wal.lock"}:
         return False
-    # Limit implicit metadata to its native location. In particular a file
-    # called "index" under runs/ is not an authenticated WAL control.
-    if path.name in {"writer.lock", "wal.lock"}:
-        store = path.parent
-        prefix = parts[:-1]
-    elif path.parent.name == "wal" and path.name in WAL_CONTROLS:
-        store = path.parent.parent
-        prefix = parts[:-2]
-    else:
-        return False
-    _lsm_identity(store, prefix, generations)
-    size = generations[path][2]
-    if path.name in {"writer.lock", "wal.lock"}:
-        return size == 0
-    if store / "wal.protection" not in generations:
-        return False
-    fixed = WAL_CONTROLS[path.name]
-    return size == fixed if fixed is not None else size % 36 == 0
+    _lsm_identity(path.parent, parts[:-1], generations)
+    return generations[path][2] == 0
+
+
+def wal_store(path, kind):
+    name, _ = WAL_RECEIPTS[kind]
+    if path.name != name:
+        raise ValueError("misplaced secondary index WAL control")
+    if kind == "wal_protection":
+        return path.parent
+    if path.parent.name != "wal":
+        raise ValueError("misplaced secondary index WAL control")
+    return path.parent.parent
 
 
 def secondary_members(generations, primaries):
@@ -271,8 +270,8 @@ def secondary_members(generations, primaries):
             if path.is_dir() or _secondary_control(path, parts, generations):
                 continue
             raise ValueError(f"unrecognized secondary index file: {path}")
-        if len(parts) == 1 and path.is_dir():
-            continue  # A user-supplied index name can contain a file suffix.
+        if (len(parts) == 1 or path.name in WAL_CONTROLS) and path.is_dir():
+            continue  # A text catalog directory is also called index.
         if ".tmp-" in path.name or path.name.endswith(".tmp"):
             raise ValueError("unfinished secondary index publication")
         if path.name == GENERATION:
@@ -321,18 +320,31 @@ def secondary_members(generations, primaries):
                 ),
             )
             continue
-        if path.name == "wal.protection":
-            if generations[path][2] != 64:
-                raise ValueError("invalid secondary index protection marker")
+        if path.name == "wal.protection" or path.name in WAL_CONTROLS:
+            if path.name == "wal.protection":
+                kind, size = "wal_protection", 64
+                prefix = parts[:-1]
+            else:
+                spec = WAL_CONTROLS[path.name]
+                if spec is None or path.parent.name != "wal":
+                    raise ValueError(f"unrecognized secondary index file: {path}")
+                kind, size = spec
+                prefix = parts[:-2]
+            store = wal_store(path, kind)
+            if (
+                generations[path][2] != size
+                or store / "wal.protection" not in generations
+            ):
+                raise ValueError("invalid secondary index WAL control")
             yield (
                 primary,
                 path,
                 dict(
                     format="directory_manifest_artifact",
-                    kind="wal_protection",
+                    kind=kind,
                     manifest_id=0,
                     sequence=0,
-                    **_lsm_identity(path.parent, parts[:-1], generations),
+                    **_lsm_identity(store, prefix, generations),
                 ),
             )
             continue
@@ -340,6 +352,9 @@ def secondary_members(generations, primaries):
             group = manifests.setdefault((primary, path.parent), (parts[:-1], set()))
             group[1].add(path)
             continue
+        changefeed = parts[-3:-1] == ("wal", "replay")
+        if changefeed:
+            parts = parts[:-2] + parts[-1:]
         if len(parts) not in (3, 4) or not re.fullmatch("[0-9]+", path.stem):
             raise ValueError("unknown secondary index member")
         name, lane = parts[0], parts[-2]
@@ -358,7 +373,11 @@ def secondary_members(generations, primaries):
                 ),
             )
             continue
-        store = path.parent.parent
+        store = path.parent.parent.parent if changefeed else path.parent.parent
+        if changefeed:
+            lane = "changefeed"
+        elif lane == "changefeed":
+            raise ValueError("misplaced secondary index WAL segment")
         payloads.append((primary, store, path, parts, number, lane))
     sealed = set()
     for (primary, store), (parts, members) in manifests.items():
@@ -377,8 +396,17 @@ def secondary_members(generations, primaries):
         if store / "wal.protection" not in generations:
             raise ValueError("unenrolled secondary index store")
         scope = _lsm_identity(store, parts[:-2], generations)
-        if lane == "wal" and path.suffix == ".log" and number:
-            identity = dict(format="directory_wal_segment", lane="main", segment=number)
+        if lane in ("wal", "changefeed") and path.suffix == ".log" and number:
+            if path.name != f"{number:020d}.log":
+                raise ValueError("noncanonical secondary index WAL segment")
+            control = "index" if lane == "wal" else "replay.index"
+            if store / "wal" / control not in generations:
+                raise ValueError("missing secondary index WAL control")
+            identity = dict(
+                format="directory_wal_segment",
+                lane="main" if lane == "wal" else lane,
+                segment=number,
+            )
         elif lane == "runs" and path.suffix == ".tbl":
             if (primary, store) not in manifests:
                 raise ValueError("missing secondary index run manifest")
@@ -619,8 +647,8 @@ def secondary_commitment(root, base, copies, results):
     # auditor's working directory must not affect the commitment.
     entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
     members = {}
-    required_markers = set()
-    markers = set()
+    required_controls = set()
+    controls = set()
     published = PublishedRoots()
     for item in copies:
         if "disposition" in item:
@@ -655,17 +683,29 @@ def secondary_commitment(root, base, copies, results):
         if "indexes" in relative and "lsm_scope" in item:
             scope = (item["lsm_scope"], item["index_name"])
             if item["format"] == "directory_manifest_artifact":
-                if item["kind"] == "wal_protection":
-                    if path.name != "wal.protection":
-                        raise ValueError("misplaced secondary index protection marker")
-                    markers.add((path.parent, scope))
+                kind = item["kind"]
+                if kind in WAL_RECEIPTS:
+                    store = wal_store(path, kind)
+                    controls.add((store, scope, kind))
                 else:
-                    required_markers.add((path.parent, scope))
-            elif (
-                item["format"] == "directory_wal_segment"
-                or item.get("kind") == "lsm_run"
-            ):
-                required_markers.add((path.parent.parent, scope))
+                    store = path.parent
+            elif item["format"] == "directory_wal_segment":
+                changefeed = item["lane"] == "changefeed"
+                store = path.parents[2 if changefeed else 1]
+                expected = store / "wal"
+                if changefeed:
+                    expected /= "replay"
+                if path.parent != expected:
+                    raise ValueError("misplaced secondary index WAL segment")
+                required_controls.add(
+                    (store, scope, "wal_replay" if changefeed else "wal_current")
+                )
+            elif item.get("kind") == "lsm_run":
+                store = path.parent.parent
+            else:
+                store = None
+            if store is not None:
+                required_controls.add((store, scope, "wal_protection"))
         name = str(path.relative_to(root))
         if name in members:
             raise ValueError("duplicate physical index member")
@@ -678,8 +718,8 @@ def secondary_commitment(root, base, copies, results):
         )
         members[name] = (item, receipt)
     published.verify()
-    if required_markers - markers:
-        raise ValueError("missing secondary index protection marker")
+    if required_controls - controls:
+        raise ValueError("missing secondary index protection marker or WAL control")
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
@@ -759,6 +799,64 @@ def check_detached_indexes(root, generations):
         raise ValueError("incomplete sealed index family")
 
 
+class SecondaryWal:
+    """Reconcile authenticated controls and segment receipts on a stopped store."""
+
+    def __init__(self):
+        self.current = None
+        self.oldest = 1
+        self.replay = None
+        self.main = set()
+        self.changefeed = {}
+
+    def control(self, kind, path, generations):
+        # These controls have already passed native MAC and digest verification.
+        # Read the same pinned generation, never an unbounded segment list.
+        prefix = _control_prefix(path, generations, 48)
+        if len(prefix) != 48:
+            raise ValueError("truncated secondary index WAL control")
+        if kind == "wal_current":
+            self.current = struct.unpack_from("<Q", prefix, 16)[0]
+        elif kind == "wal_checkpoint":
+            self.oldest = struct.unpack_from("<Q", prefix, 16)[0]
+        elif kind == "wal_replay":
+            self.replay = struct.unpack_from("<QQQQ", prefix, 16)
+
+    def segment(self, identity, size, count):
+        number = identity["segment"]
+        if identity["lane"] == "changefeed":
+            if not valid_cipher_count(count):
+                raise ValueError("missing secondary index changefeed count")
+            self.changefeed[number] = (size, count)
+        else:
+            self.main.add(number)
+
+    def verify(self):
+        # Main WAL size is advisory. Only closed, unretired segments must
+        # exist. A newly selected active slot may not have been written yet.
+        if self.current is not None and (
+            not 1 <= self.oldest <= self.current
+            or sum(self.oldest <= n < self.current for n in self.main)
+            != self.current - self.oldest
+        ):
+            raise ValueError("incomplete secondary index main WAL")
+        if self.replay is None:
+            return
+        current, next_sequence, _, committed = self.replay
+        if not committed:
+            return  # Reset can leave old physical files outside the published cut.
+        # Logical truncation never removes dedicated replay files. Count only
+        # the committed prefix, while still auditing every retained file.
+        active_size, _ = self.changefeed.get(current, (None, None))
+        if (
+            active_size != committed
+            or sum(n <= current for n in self.changefeed) != current
+            or sum(count for n, (_, count) in self.changefeed.items() if n <= current)
+            != next_sequence - 1
+        ):
+            raise ValueError("incomplete secondary index changefeed")
+
+
 class SecondaryInventory:
     """Replay the same ownership and completeness rules on each mounted cut."""
 
@@ -800,6 +898,7 @@ class SecondaryInventory:
         if not self.primaries:
             return
         primaries, declared = self.primaries, self.declared
+        wals = defaultdict(SecondaryWal)
         for root, parent in primaries.items():
             if parent["path"].parent.name == "primary-lsm" and (
                 "secondary_index_version" in parent or root / "indexes" in generations
@@ -856,7 +955,20 @@ class SecondaryInventory:
             ):
                 raise ValueError("secondary index member differs from primary")
             published.record(primary, path, item, result)
+            kind = identity.get("kind")
+            if kind in WAL_RECEIPTS and kind != "wal_protection":
+                store = wal_store(path, kind)
+                wals[store].control(kind, path, generations)
+            elif identity["format"] == "directory_wal_segment":
+                store = path.parents[2 if identity["lane"] == "changefeed" else 1]
+                wals[store].segment(
+                    identity,
+                    generations[path][2],
+                    result.get("wal_cipher_counts", {}).get("aes256-gcm"),
+                )
         published.verify()
+        for wal in wals.values():
+            wal.verify()
 
 
 def posting_authority(path):

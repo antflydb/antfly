@@ -58,6 +58,7 @@ from recovery.generations import (
 )
 from recovery.index_controls import (
     SecondaryInventory,
+    WAL_RECEIPTS,
     VectorInventory,
     directory_scope_members,
     index_control_members,
@@ -506,9 +507,10 @@ def verify_directory_artifact(
                     not valid_manifest_frames(copy, counts)
                     or not initial.st_size
                     or (
-                        copy["kind"] in ("descriptor", "wal_protection")
-                        and initial.st_size != 64
+                        copy["kind"] in WAL_RECEIPTS
+                        and initial.st_size != WAL_RECEIPTS[copy["kind"]][1]
                     )
+                    or (copy["kind"] == "descriptor" and initial.st_size != 64)
                     or (copy["kind"] == "next" and initial.st_size != 56)
                 )
             )

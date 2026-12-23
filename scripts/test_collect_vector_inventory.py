@@ -497,6 +497,9 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
                 "sync_level": "full_index",
             }
         )
+    from recovery.encrypted_indexes import verify_graph_files
+
+    verify_graph_files(binary, primary, "primary", ring)
     (graph,) = primary.rglob("leann.store")
     envelope = primary / "directory.key"
     journal = primary / "change_journal/wal.protection"
@@ -593,26 +596,24 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
     assert retention.main(sealed_args) == 1
     receipt = json.loads(capsys.readouterr().out)
     fleet.match_local_inventory(source.read_bytes(), receipt, inventory_dir=root)
-    # A fresh file hash cannot authorize a marker from the other graph lane.
-    forward = next(
-        row
-        for row in copies
-        if row.get("kind") == "wal_protection" and row["lsm_scope"] == "graph_forward"
-    )
-    path = Path(forward["path"])
-    original = path.read_bytes()
-    reverse = (path.parent.parent / "reverse" / "wal.protection").read_bytes()
-    assert original != reverse
-    path.write_bytes(reverse)
-    forward["sha256"] = collector.file_sha256(path).hex()
-    status, failed = audit()
-    assert status == 2
-    assert (
-        next(r for r in failed["copies"] if r["ref"] == forward["ref"])["status"]
-        == "unverified"
-    )
-    path.write_bytes(original)
-    forward["sha256"] = collector.file_sha256(path).hex()
+    # Even a valid control with a fresh inventory hash belongs to one lane.
+    for kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay"):
+        lanes = {row["lsm_scope"]: row for row in copies if row.get("kind") == kind}
+        forward = lanes["graph_forward"]
+        path = Path(forward["path"])
+        original = path.read_bytes()
+        reverse = Path(lanes["graph_reverse"]["path"]).read_bytes()
+        assert original != reverse
+        path.write_bytes(reverse)
+        forward["sha256"] = collector.file_sha256(path).hex()
+        status, failed = audit()
+        assert status == 2
+        assert (
+            next(r for r in failed["copies"] if r["ref"] == forward["ref"])["status"]
+            == "unverified"
+        )
+        path.write_bytes(original)
+        forward["sha256"] = collector.file_sha256(path).hex()
     assert audit()[0] == 1
     member["artifact_id"] = 1
     assert audit()[0] == 2
@@ -751,6 +752,166 @@ def test_detached_posting_requires_both_control_files(tmp_path):
             check_detached_indexes(root, {current, marker} - {missing})
 
 
+@pytest.mark.parametrize("lane", ["main", "changefeed"])
+@pytest.mark.parametrize("store_path", ["links/forward", "terms", "body/wal"])
+def test_secondary_wal_requires_its_own_control(tmp_path, lane, store_path):
+    from recovery.index_controls import secondary_members, secondary_commitment
+
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    store = primary / "indexes" / store_path
+    wal = store / "wal"
+    directory = wal if lane == "main" else wal / "replay"
+    directory.mkdir(parents=True)
+    key = primary / "directory.key"
+    key.touch()
+    marker = store / "wal.protection"
+    marker.write_bytes(bytes(64))
+    current = wal / "index"
+    replay = wal / "replay.index"
+    current.write_bytes(bytes(68))
+    replay.write_bytes(bytes(84))
+    segment = directory / "00000000000000000001.log"
+    segment.touch()
+
+    def collect():
+        return list(
+            secondary_members(retention.directory_envelope_members(root)[2], {primary})
+        )
+
+    copies = [
+        dict(
+            format="directory_key",
+            path=str(key),
+            owner="table",
+            sha256="aa" * 32,
+            secondary_index_version=4,
+        )
+    ]
+    results = {}
+    for _, path, identity in collect():
+        if path == segment:
+            assert identity["lane"] == lane
+        copies.append(
+            dict(
+                identity,
+                path=str(path),
+                ref=str(path),
+                owner="table",
+                envelope=str(key),
+                envelope_sha256="aa" * 32,
+            )
+        )
+        results[str(path)] = dict(status="requires_key")
+    assert secondary_commitment(root, root, copies, results)
+    control = current if lane == "main" else replay
+    without = [item for item in copies if item["path"] != str(control)]
+    with pytest.raises(ValueError, match="WAL control"):
+        secondary_commitment(root, root, without, results)
+    control.unlink()
+    with pytest.raises(ValueError, match="WAL control"):
+        collect()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "main", "replay", "count", "extent", "retired", "oversize"]
+)
+def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
+    tmp_path, fault
+):
+    import struct
+    from recovery.index_controls import SecondaryInventory
+
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    store = primary / "indexes/links/forward"
+    wal = store / "wal"
+    (wal / "replay").mkdir(parents=True)
+    key = primary / "directory.key"
+    key.touch()
+    audit = SecondaryInventory()
+    audit.register(
+        root,
+        dict(
+            format="directory_key",
+            path=str(key),
+            owner="table",
+            sha256="aa" * 32,
+            secondary_index_version=4,
+        ),
+        {},
+    )
+
+    def register(path, data, **identity):
+        path.write_bytes(data)
+        receipt = dict(status="requires_key", wal_cipher_counts={"aes256-gcm": 1})
+        audit.register(
+            root,
+            dict(
+                path=str(path),
+                owner="table",
+                envelope=str(key),
+                envelope_sha256="aa" * 32,
+                index_name="links",
+                lsm_scope="graph_forward",
+                **identity,
+            ),
+            receipt,
+        )
+
+    def control(path, kind, data):
+        register(
+            path,
+            data,
+            format="directory_manifest_artifact",
+            kind=kind,
+            manifest_id=0,
+            sequence=0,
+        )
+
+    control(store / "wal.protection", "wal_protection", bytes(64))
+    control(
+        wal / "index",
+        "wal_current",
+        struct.pack("<16xQQ36x", 2**64 - 1 if fault == "oversize" else 3, 0),
+    )
+    control(wal / "checkpoint.index", "wal_checkpoint", struct.pack("<16xQQ36x", 2, 1))
+    control(
+        wal / "replay.index",
+        "wal_replay",
+        struct.pack(
+            "<16xQQQQ36x",
+            2,
+            4 if fault == "count" else 3,
+            1,
+            9 if fault == "extent" else 8,
+        ),
+    )
+    for n in (1, 2):
+        if not (n == 1 and fault == "retired" or n == 2 and fault == "main"):
+            register(
+                wal / f"{n:020d}.log",
+                bytes(8),
+                format="directory_wal_segment",
+                lane="main",
+                segment=n,
+            )
+        if not (n == 1 and fault == "replay"):
+            register(
+                wal / "replay" / f"{n:020d}.log",
+                bytes(8),
+                format="directory_wal_segment",
+                lane="changefeed",
+                segment=n,
+            )
+    generations = retention.directory_envelope_members(root)[2]
+    if fault in (None, "retired"):
+        audit.verify(generations)
+    else:
+        with pytest.raises(ValueError, match="incomplete secondary index"):
+            audit.verify(generations)
+
+
 @pytest.mark.parametrize("shadow", ["", ".repair-shadow-fresh-11-1"])
 @pytest.mark.parametrize(
     "unknown",
@@ -782,18 +943,20 @@ def test_live_index_disallows_unregistered_files(tmp_path, shadow, unknown):
     (store / "wal/index").write_bytes(bytes(68))
     (store / "wal/checkpoint.index").write_bytes(bytes(68))
     (store / "wal/replay.index").write_bytes(bytes(84))
-    (store / "wal/replay-main.segments").write_bytes(bytes(72))
-    (store / "wal/replay.segments").write_bytes(bytes(36))
     generations = retention.directory_envelope_members(root)[2]
-    (entry,) = secondary_members(generations, {root})
-    assert entry[2]["kind"] == "wal_protection"
+    assert {entry[2]["kind"] for entry in secondary_members(generations, {root})} == {
+        "wal_protection",
+        "wal_current",
+        "wal_checkpoint",
+        "wal_replay",
+    }
     extra = index / unknown
     extra.parent.mkdir(exist_ok=True)
     extra.write_bytes(b"unregistered")
     generations = retention.directory_envelope_members(root)[2]
     with pytest.raises(
         ValueError,
-        match="unrecognized secondary index file|invalid secondary index protection marker",
+        match="unrecognized secondary index file|invalid secondary index WAL control",
     ):
         list(secondary_members(generations, {root}))
 
@@ -848,7 +1011,7 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         table.mkdir(parents=True, exist_ok=True)
         key = table / "directory.key"
         key.touch()
-        add(key, format="directory_key", secondary_index_version=3)
+        add(key, format="directory_key", secondary_index_version=4)
     add(
         pointer,
         {}
@@ -1009,7 +1172,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         copies.append(item)
         mounted.register(root, item, receipt)
 
-    register(key, "directory_key", secondary_index_version=3)
+    register(key, "directory_key", secondary_index_version=4)
     for path, kind in (
         (parent / ".antfly-active-index-root", "active_index_root"),
         (shadow / ".antfly-index-generation", "index_generation"),
@@ -1049,6 +1212,16 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
             segment = target / "wal/00000000000000000001.log"
             segment.parent.mkdir()
             segment.touch()
+            current = segment.parent / "index"
+            current.write_bytes(bytes(68))
+            register(
+                current,
+                "directory_manifest_artifact",
+                kind="wal_current",
+                manifest_id=0,
+                sequence=0,
+                lsm_scope=scope,
+            )
             register(
                 segment,
                 "directory_wal_segment",
@@ -1112,7 +1285,7 @@ def test_posting_current_bound_to_physical_primary(tmp_path, fault):
         path="table-db/directory.key",
         owner="table",
         sha256="aa" * 32,
-        secondary_index_version=3,
+        secondary_index_version=4,
         recovery_profile="local",
     )
     item = dict(

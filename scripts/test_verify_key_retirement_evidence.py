@@ -3952,6 +3952,7 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
         "missing",
         "checks",
         "probes",
+        "overflow",
         "bool",
         "few",
         "ordinary",
@@ -4024,6 +4025,10 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
         proof["checks_sha256"] = "0" * 64
     elif fault == "probes":
         proof["verified_probe_count"] = 3
+    elif fault == "overflow":
+        first["managed_restore"]["verified_probe_count"] = proof[
+            "verified_probe_count"
+        ] = 2**64
     elif fault == "bool":
         proof["verified_probe_count"] = True
     elif fault == "few":
@@ -6271,6 +6276,10 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             tables=tables,
         )
         assert repin() == evidence.CLEAR
+        pin["probe_count"] = recovery["verified_probe_count"] = 2**64
+        with pytest.raises(ValueError, match="invalid managed recovery probe count"):
+            repin()
+        pin["probe_count"] = recovery["verified_probe_count"] = 2
         for field, value in (
             ("checks_sha256", "cd" * 32),
             ("verified_probe_count", 1),
@@ -12593,7 +12602,7 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
     inventory_path = tmp_path / scope["inventory"]
     doc = json.loads(inventory_path.read_bytes())
     (primary,) = doc["copies"]
-    primary.update(path="replica/table-db/directory.key", secondary_index_version=3)
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=4)
     raw = json.dumps(doc).encode()
     inventory_path.write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -12789,6 +12798,16 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "wal_path",
         "wal_backend_path",
         "wal_opaque_owner",
+        "retained_session",
+        "retained_apply_root",
+        "retained_group_apply",
+        "retained_table_pair",
+        "retained_group",
+        "live_frozen",
+        "live_staged_wal",
+        "wal_as_apply_owner",
+        "wal_as_session_owner",
+        "live_generation",
     ],
 )
 def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
@@ -12830,6 +12849,28 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
     elif change == "missing_journal":
         del directories[journal]
 
+    # The operator and plan agree on the reduced live set. A current
+    # sibling of the live group cannot be declared a retired copy.
+    archived = {
+        "retained_session": {"api-transaction-sessions"},
+        "retained_apply_root": {"data-apply-store"},
+        "retained_group_apply": {"data-apply-groups/group-17"},
+        "retained_table_pair": {primary, journal},
+        "retained_group": {primary, journal, "data-apply-groups/group-17"},
+    }.get(change, set())
+    if change == "wal_as_apply_owner":
+        directories["data-apply-groups/group-17"] = (
+            f"antfly/data-raft/wal/v1/{root}/18/1"
+        )
+    if change == "wal_as_session_owner":
+        directories["api-transaction-sessions"] = f"quepaxa-wal/{'61' * 32}/9/18/1/1"
+    if change == "live_generation":
+        directories[
+            f"{primary}.frozen-import-{'ac' * 32}.generation-images/{'ab' * 32}"
+        ] = "historical"
+    if change == "live_frozen":
+        directories[f"{primary}/frozen-archive-{'ac' * 32}"] = "historical"
+
     member = plan["voter_recovery"]["roster"][0]
     member["data_root_id"] = root if change != "root_pin" else "ad" * 16
     report = reports["local"]
@@ -12849,6 +12890,8 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
                 )
             if change == "wal_opaque_owner":
                 owner = "opaque"
+            if change == "live_staged_wal":
+                name += ".restore-stage-1-b"
         folder = 2 if change == "swap_disk" and name == journal else 1
         ref, digest, store = f"disk-{i}", f"{i:02x}" * 32, f"{i:02x}" * 16
         documents["copies"].append(
@@ -12871,6 +12914,9 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
             )
         )
         coverage["envelope_count"] += 1
+        if name in archived:
+            plan["voter_recovery"]["retained_directories"]["local"].append(ref)
+            continue
         member["stores"][ref] = "new"
         receipts[0]["stores"][ref] = dict(
             store_id=store, envelope_sha256=digest, wrapping_key_id="new"
@@ -12969,9 +13015,52 @@ def test_bind_live_group_backend_across_wal_and_table_only_voters(table_first):
         stores={"journal": "k", "table": "k"},
     )
     wal = dict(cluster="one", voter="6", stores={"wal": "k"})
+    # A WAL-only voter must have a separate disk from the table-only
+    # voter. On a single disk both stores belong to one live member.
+    with pytest.raises(ValueError, match="live voter directory missing"):
+        LiveReplicaOwners().bind_member(wal, paths, owners)
+    paths["wal"] = "other-disk/" + paths["wal"]
     first, second = (table, wal) if table_first else (wal, table)
     roster = LiveReplicaOwners()
     roster.bind_member(first, paths, owners)
     with pytest.raises(ValueError, match="mixed consensus backends"):
         roster.bind_member(second, paths, owners)
     roster.bind_member(dict(second, cluster="two"), paths, owners)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_live_roster_allows_historical_siblings_and_detached_copies(backend):
+    from recovery.evidence import table_owners
+    from recovery.replica_roster import LiveReplicaOwners
+
+    root = "a1" * 16
+    primary, journal = table_owners(backend, root, 7)
+    paths = {
+        "journal": "disk/group-7/table-db/change_journal/directory.key",
+        "table": "disk/group-7/table-db/directory.key",
+        "apply": "disk/data-apply-store/directory.key",
+        "removed": "disk/group-9/table-db/directory.key",
+        "old_apply": "disk/data-apply-groups/group-9/directory.key",
+        "stage": "disk/group-7/table-db.restore-stage-a-b/directory.key",
+        "frozen": f"disk/group-7/table-db/frozen-archive-{'ac' * 32}/directory.key",
+        "copy": "retained/group-7/table-db/directory.key",
+        "other_disk": "retained/data-apply-store/directory.key",
+        "old_epoch": "disk/group-7/node-5/wal/directory.key",
+    }
+    owners = {
+        "journal": journal,
+        "table": primary,
+        "apply": f"antfly/data-raft/apply/v1/{root}/root",
+    }
+    if backend == "raft":
+        paths["wal"] = "disk/group-7/node-5/raft-log/state-wal/directory.key"
+        owners["wal"] = f"antfly/data-raft/wal/v1/{root}/7/5"
+    else:
+        paths["wal"] = "disk/group-7/node-5-quepaxa-epoch-2/wal/directory.key"
+        owners["wal"] = f"quepaxa-wal/{'61' * 32}/7/7/2/5"
+    voter = dict(
+        cluster="one", scope_id="local", voter="5", stores=dict.fromkeys(owners, "key")
+    )
+    assert LiveReplicaOwners().bind_member(voter, paths, owners) == dict.fromkeys(
+        owners, 5
+    )

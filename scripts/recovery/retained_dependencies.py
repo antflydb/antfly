@@ -23,6 +23,7 @@ from .archives import (
 )
 from .index_controls import (
     validated_index_wal_counts,
+    WAL_RECEIPTS,
 )
 from .key_dependency import (
     ARCHIVE_CIPHERS,
@@ -113,7 +114,7 @@ def valid_manifest_frames(item, counts):
     frames = counts["aes256-gcm"]
     if not valid_cipher_count(frames):
         return False
-    if item["kind"] in ("descriptor", "next", "wal_protection"):
+    if item["kind"] in ("descriptor", "next") or item["kind"] in WAL_RECEIPTS:
         return frames == 0
     if item["kind"] in ("checkpoint", "sealed"):
         return frames == 1

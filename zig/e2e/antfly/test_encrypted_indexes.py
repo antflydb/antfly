@@ -226,20 +226,23 @@ def test_index_lsm_matches_receipt_to_physical_file(
     store = tmp_path / "retained/indexes/terms"
     (store / "wal").mkdir(parents=True)
     (store / "runs").mkdir()
-    (store / "wal.protection").touch()
-    (store / "wal/0002.log").touch()
+    (store / "wal.protection").write_bytes(bytes(64))
+    (store / "wal/index").write_bytes(bytes(16) + (1).to_bytes(8, "little") + bytes(44))
+    (store / "wal/00000000000000000001.log").touch()
     (store / "runs/0004.tbl").touch()
     reports = {
         "wal-segment": {
             "format": "directory_wal_segment",
             "lsm_scope": "sparse",
+            "index_name": "terms",
             "lane": "main",
-            "segment": 2,
+            "segment": 1,
             "aes256_gcm_records": 0,
         },
         "index-artifact": {
             "format": "directory_index_artifact",
             "lsm_scope": "sparse",
+            "index_name": "terms",
             "kind": "lsm_run",
             "artifact_id": 4,
             "index_cipher": "aes256-gcm",
@@ -247,6 +250,16 @@ def test_index_lsm_matches_receipt_to_physical_file(
     }
 
     def verify(binary, primary, owner, ring, name, command, path, *args):
+        if command == "manifest":
+            return dict(
+                format="directory_manifest_artifact",
+                kind=args[0],
+                index_name=name,
+                lsm_scope="sparse",
+                sequence=0,
+                manifest_id=0,
+                aes256_gcm_frames=0,
+            )
         return reports[command]
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)

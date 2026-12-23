@@ -62,6 +62,14 @@ def read_bytes(observations, *, limit=None):
         return raw
 
 
+def read_managed_proof(pins):
+    """Use the same bounded proof format in preflight and the cold reader."""
+    proof = read_bytes(pins, limit=64 * 1024)
+    if not proof:
+        raise ValueError("invalid managed recovery proof")
+    return proof
+
+
 def read_pinned(path, observed, limit=None):
     """Read metadata once and retain its mount and target until publication."""
     pins = pin_file(path)

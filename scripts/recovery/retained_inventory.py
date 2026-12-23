@@ -30,6 +30,8 @@ from recovery.evidence import (
 )
 from recovery.index_controls import (
     SECONDARY_INDEX_VERSION,
+    WAL_RECEIPTS,
+    wal_store,
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
@@ -59,6 +61,9 @@ MANIFEST_KINDS = (
     "next",
     "sealed",
     "wal_protection",
+    "wal_current",
+    "wal_checkpoint",
+    "wal_replay",
 )
 INDEX_ARTIFACT_KINDS = (
     "text_segment",
@@ -459,15 +464,9 @@ def inventory(raw):
             or type(copy.get("manifest_id")) is not int
             or not 0 <= copy["manifest_id"] < 2**64
             or (copy["manifest_id"] == 0)
-            != (copy["kind"] in ("sealed", "wal_protection"))
+            != (copy["kind"] == "sealed" or copy["kind"] in WAL_RECEIPTS)
             or (copy["manifest_id"] == 0 and copy.get("sequence") != 0)
-            or (
-                copy["kind"] == "wal_protection"
-                and (
-                    "lsm_scope" not in copy
-                    or Path(copy["path"]).name != "wal.protection"
-                )
-            )
+            or (copy["kind"] in WAL_RECEIPTS and "lsm_scope" not in copy)
             or type(copy.get("sequence")) is not int
             or not 0 <= copy["sequence"] < 2**64
             or (copy["kind"] == "next" and copy["sequence"] <= copy["manifest_id"])
@@ -476,6 +475,8 @@ def inventory(raw):
             raise ValueError(
                 f"invalid manifest identity or envelope digest at index {i}"
             )
+        if fmt == "directory_manifest_artifact" and copy["kind"] in WAL_RECEIPTS:
+            wal_store(Path(copy["path"]), copy["kind"])
         if fmt == "directory_index_artifact":
             if (
                 copy.get("kind") not in INDEX_ARTIFACT_KINDS

@@ -25,7 +25,7 @@ import time
 from copy import copy
 from pathlib import Path
 
-from recovery.authority import managed_inputs, pin_file, read_bytes
+from recovery.authority import managed_inputs, pin_file, read_bytes, read_managed_proof
 from recovery.generations import (
     current_generations,
     recovery_generation,
@@ -365,6 +365,7 @@ def load_managed_recovery_checks(path, observed):
         raise VerificationError("invalid managed recovery checks")
     tables, _ = managed_table_inventory(config)
     covered = set()
+    fingerprints = {}
     required = {
         "table",
         "key",
@@ -405,16 +406,28 @@ def load_managed_recovery_checks(path, observed):
             )
         ):
             raise VerificationError("invalid protected column digests")
-        generations = []
+        # The checks digest binds paths, so a copied grant must still count
+        # only once. Keep content pins private to this invocation and its
+        # cold reader. The public receipt contains no grant identifiers.
+        proof_pins = {}
         for field in proof_fields:
             proof = path.parent / probe[field]
             pins = pin_file(proof)
             observed.extend(pins)
-            generations.append(pins[0][1])
+            generation = pins[-1][1]
+            if generation not in fingerprints:
+                try:
+                    raw_proof = read_managed_proof(pins)
+                except ValueError as exc:
+                    raise VerificationError("invalid managed recovery proof") from exc
+                fingerprints[generation] = hashlib.sha256(raw_proof).hexdigest()
+                del raw_proof
+            proof_pins[field] = fingerprints[generation]
             probe[field] = str(pins[-1][0])
-        if len(set(generations)) != len(generations):
+        probe["proof_pins"] = proof_pins
+        if len(set(proof_pins.values())) != len(proof_fields):
             raise VerificationError("expected independent public and decrypt proofs")
-        identity = (probe["table"], probe["key"], tuple(generations))
+        identity = (probe["table"], probe["key"], tuple(proof_pins.values()))
         if identity in covered:
             raise VerificationError("duplicate managed recovery probe")
         covered.add(identity)

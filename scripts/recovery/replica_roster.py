@@ -18,7 +18,7 @@
 import re
 from pathlib import Path
 
-from .evidence import table_owners
+from .evidence import enrollment_envelopes, table_owners
 from .key_dependency import validate_wal_owner
 from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
 
@@ -39,8 +39,8 @@ def planned_node(member):
     return int(label) if numeric else None
 
 
-def _require_data_wal_owner(directory, owner):
-    """Native data WAL locations must retain their backend during voter changes."""
+def _require_data_owner(directory, owner):
+    """Native data locations must retain their roles during voter changes."""
     if directory.parts[-2:] == ("raft-log", "state-wal"):
         if not owner.startswith("antfly/data-raft/wal/"):
             raise ValueError("expected Raft data WAL owner")
@@ -51,6 +51,28 @@ def _require_data_wal_owner(directory, owner):
     ):
         if not owner.startswith("quepaxa-wal/") or int(owner.split("/")[-3]) >= 2**63:
             raise ValueError("expected QuePaxa data WAL owner")
+    elif directory.name == "data-apply-store" or (
+        directory.parent.name == "data-apply-groups"
+        and directory.name.startswith("group-")
+    ):
+        if not owner.startswith("antfly/data-raft/apply/"):
+            raise ValueError("expected data apply owner")
+    elif directory.name == "api-transaction-sessions" and not owner.startswith(
+        "antfly/data-sessions/"
+    ):
+        raise ValueError("expected data session owner")
+
+
+def _live_siblings(disk, groups):
+    """Only the active generation of each currently served group is live."""
+    yield disk / "data-apply-store"
+    yield disk / "api-transaction-sessions"
+    for group in groups:
+        name = f"group-{group}"
+        yield disk / "data-apply-groups" / name
+        primary = disk / name / "table-db"
+        yield primary
+        yield primary / "change_journal"
 
 
 class LiveReplicaOwners:
@@ -61,6 +83,27 @@ class LiveReplicaOwners:
         self.groups = {}
         self.roots = set()
         self.backends = {}
+        self._scope_directories = {}
+
+    def _check_siblings(self, member, paths, inventory_dir, disk, groups):
+        # The verifier supplies one immutable directory inventory per scope.
+        # Index it once instead of walking the fleet for every voter. Ignore
+        # absent siblings in WAL-only and table-only exports.
+        scope = member.get("scope_id")
+        directories = self._scope_directories.get(scope)
+        if directories is None:
+            directories = {}
+            for ref, path in paths.items():
+                location = inventory_dir / path
+                if location.name == "directory.key":
+                    # A duplicate path cannot establish a unique live role.
+                    directory = location.parent
+                    directories[directory] = None if directory in directories else ref
+            if scope is not None:
+                self._scope_directories[scope] = directories
+        for sibling in _live_siblings(disk, groups):
+            if sibling in directories and directories[sibling] not in member["stores"]:
+                raise ValueError("live voter directory missing from member recovery")
 
     def _bind_backend(self, cluster, group, backend):
         if self.backends.setdefault((cluster, group), backend) != backend:
@@ -72,6 +115,7 @@ class LiveReplicaOwners:
         root_id = member.get("data_root_id")
         disk = None
         tables = {}
+        groups = set()
         bound = {}
         roles = set()
 
@@ -92,8 +136,14 @@ class LiveReplicaOwners:
         for ref in member["stores"]:
             owner = owners[ref]
             directory = (inventory_dir / paths[ref]).parent
+            # Restore staging directories and sealed generation images have
+            # valid keys of their own but cannot establish a live cold reopen.
+            if re.search(
+                r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+$", directory.name
+            ) or enrollment_envelopes(directory / "manifest.bin"):
+                raise ValueError("historical directory in live voter roster")
             verified = self.record(member, owner)
-            _require_data_wal_owner(directory, owner)
+            _require_data_owner(directory, owner)
             if verified is not None:
                 bound[ref] = verified
             journal = directory.name == "change_journal"
@@ -105,6 +155,7 @@ class LiveReplicaOwners:
                 if not match or int(match[1]) >= 2**64 or primary.name != "table-db":
                     raise ValueError("invalid or historical live table path")
                 group = int(match[1])
+                groups.add(group)
                 bind_root(None, primary.parent.parent)
                 pair = tables.setdefault(group, {})
                 if journal in pair:
@@ -116,6 +167,7 @@ class LiveReplicaOwners:
                 if directory.parts[-2:] == ("raft-log", "state-wal"):
                     if directory.parts[-4:-2] != (f"group-{group}", f"node-{node}"):
                         raise ValueError("Raft WAL path differs from owner")
+                    groups.add(int(group))
                     bind_root(root, directory.parents[3])
                 else:
                     bind_root(root, None)
@@ -130,6 +182,7 @@ class LiveReplicaOwners:
                             != Path(Shard.wal_path(group, node, epoch)).parts
                         ):
                             raise ValueError("QuePaxa WAL path differs from owner")
+                        groups.add(group)
                         bind_root(None, directory.parents[2])
             elif owner.startswith(("antfly/data-raft/apply/", "antfly/data-sessions/")):
                 match = re.fullmatch(
@@ -143,6 +196,7 @@ class LiveReplicaOwners:
                     else:
                         if int(role[6:]) >= 2**64:
                             raise ValueError("invalid apply group")
+                        groups.add(int(role[6:]))
                         relative = ("data-apply-groups", role)
                 else:
                     session = re.fullmatch(
@@ -157,12 +211,9 @@ class LiveReplicaOwners:
                 roles.add(relative)
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
-            elif directory.name in ("data-apply-store", "api-transaction-sessions") or (
-                directory.parent.name == "data-apply-groups"
-                and directory.name.startswith("group-")
-            ):
-                raise ValueError("missing structured voter directory owner")
 
+        if disk is not None:
+            self._check_siblings(member, paths, inventory_dir, disk, groups)
         if root_id is not None:
             key = (member["cluster"], root_id)
             if key in self.roots:

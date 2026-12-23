@@ -20,18 +20,17 @@ import json
 import sys
 from pathlib import Path
 
-from recovery.authority import open_pinned, pin_file
+from recovery.authority import open_pinned, pin_file, read_managed_proof
 from recovery.evidence import (
     canonical_json_sha256 as recovery_json_sha256,
     unique_fields,
 )
 
 
-def read_managed_proof(path):
-    with open_pinned(pin_file(path)) as (stream, _):
-        proof = stream.read(64 * 1024 + 1)
-    if not proof or len(proof) > 64 * 1024:
-        raise ValueError("invalid managed recovery proof")
+def checked_proof(probe, field):
+    proof = read_managed_proof(pin_file(probe[field]))
+    if hashlib.sha256(proof).hexdigest() != probe["proof_pins"][field]:
+        raise ValueError("managed recovery proof changed after preflight")
     return proof
 
 
@@ -44,11 +43,11 @@ def check_public_projection(table, proof, probe):
 def check_managed_recovery_rows(db, probes):
     for probe in probes:
         table = db.protected_table(probe["table"])
-        proof = read_managed_proof(probe["proof_file"])
+        proof = checked_proof(probe, "proof_file")
         if "public_proof_file" in probe:
+            public = checked_proof(probe, "public_proof_file")
             from antfly_embedded.errors import InvalidArgumentError
 
-            public = read_managed_proof(probe["public_proof_file"])
             if public == proof:
                 raise ValueError("expected independent public and decrypt proofs")
             check_public_projection(table, public, probe)

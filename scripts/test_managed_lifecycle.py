@@ -655,6 +655,16 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
             retry()
         db.list_tables.return_value = ["docs"]
     elif kind == "rotate":
+        # Matching key labels alone cannot turn the source into a successor.
+        stale = tmp_path / "stale"
+        keys["file_id"] = plan["expected_file_id"]
+        stale.write_bytes(
+            lifecycle._checkpoint_bytes(dict(state, file_id=keys["file_id"]), secret)
+        )
+        stale.chmod(0o600)
+        with pytest.raises(ValueError, match="rotation did not publish"):
+            advance(db, plan, stale, operator_secret=secret)
+        keys["file_id"] = file_id
         keys["field_wrapping_key_id"] = "old"
         with pytest.raises(ValueError, match="unexpected successor key"):
             retry()
@@ -1323,6 +1333,143 @@ def mock_fleet(tmp_path):
     return call, rows, state
 
 
+def fleet_receipt(root, store, path, **progress):
+    from recovery import lifecycle, managed
+
+    identity = managed.store_identity(root / store, None)
+    state = lifecycle._initial(rotation(), "rotate", identity)
+    state.update(progress)
+    path.write_bytes(lifecycle._checkpoint_bytes(state, (root / "secret").read_bytes()))
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"phase": "invalid"},
+        {"phase": "running", "cursor": -1},
+        {"phase": "running", "cursor": True},
+        {"phase": "running", "cursor": 2},
+        {"phase": "running", "pending": True, "pending_rows": 0},
+        {"phase": "running", "pending": True, "pending_rows": True},
+        {"phase": "running", "pending": True, "pending_rows": 2**64},
+        {"phase": "complete", "cursor": 1},
+        {"phase": "verified"},
+        {"phase": "reclaiming"},
+        {"phase": "confirming", "cursor": 2},
+        {"phase": "cancelled", "cancelled_member": 1},
+        {"phase": "cancelled", "cancelled_member": False, "cursor": 2},
+    ],
+)
+def test_fleet_rejects_inconsistent_signed_cursor(tmp_path, monkeypatch, fault):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    preview = call("--dry-run")
+    progress = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=preview["plan_sha256"],
+        cursor=0,
+        pending=False,
+    )
+    progress.update(fault)
+    control = state / "fleet.json"
+    signed = lifecycle._checkpoint_bytes(progress, (tmp_path / "secret").read_bytes())
+    control.write_bytes(signed)
+    control.chmod(0o600)
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    for flags in ((), ("--dry-run",), ("--cancel",)):
+        with pytest.raises(ValueError, match="fleet checkpoint"):
+            call(*flags)
+    assert control.read_bytes() == signed
+    step.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, cancel):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    current = state / "members/0.json"
+
+    def copy_page(**kwargs):
+        fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
+        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
+            current
+        ).generation
+        return {"phase": "copying", "rows": 4}
+
+    step = Mock(side_effect=copy_page)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    assert call()["pending_rows"] == 4
+    prior = (state / "fleet.json").read_bytes()
+    for progress in ({"phase": "planned"}, {"phase": "copying", "rows": 2}):
+        fleet_receipt(tmp_path, "left", current, **progress)
+        with pytest.raises(ValueError, match="checkpoint regressed"):
+            call(*(["--cancel"] if cancel else []))
+        assert (state / "fleet.json").read_bytes() == prior
+    step.assert_called_once()
+
+    # A lost fleet reply leaves the member ahead. The coordinator can resume.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=6)
+    step.side_effect = None
+    step.return_value = {"phase": "cancelled"} if cancel else {"phase": "complete"}
+    resumed = call(*(["--cancel"] if cancel else []))
+    assert resumed["phase"] == ("cancelled" if cancel else "running")
+    assert "pending_rows" not in resumed
+
+
+@pytest.mark.parametrize("phase", ["staged", "complete"])
+def test_fleet_migration_resume_checks_staged_file_and_rows(phase):
+    import managed_fleet
+
+    member = Mock(plan={"operation": "migrate"})
+    progress = dict(pending_file_id="ab" * 16, pending_rows=0)
+    receipt = dict(phase=phase, file_id="ab" * 16, rows=0)
+    member.progress.return_value = receipt
+    managed_fleet._check_pending(progress, member)
+    for conflict in (dict(file_id="ff" * 16), dict(rows=1), dict(phase="planned")):
+        member.progress.return_value = dict(receipt, **conflict)
+        with pytest.raises(ValueError, match="checkpoint regressed"):
+            managed_fleet._check_pending(progress, member)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(version=True),
+        dict(operation="recover", phase="complete"),
+        dict(phase="reclaiming"),
+        dict(phase="copying", rows=False),
+        dict(phase="copying", rows=2**64),
+        dict(phase="cancelling", rows=0),
+        dict(phase="cancelled", rows=2, cancelled_version=None),
+        dict(phase="cancelled", cancelled_version="not-a-file"),
+        dict(phase="complete", file_id="ab" * 16),
+    ],
+)
+def test_rotation_rejects_inconsistent_signed_state(tmp_path, invalid):
+    from recovery import lifecycle
+
+    plan = rotation()
+    db = Mock()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    state = dict(lifecycle._initial(plan, "rotate", None), **invalid)
+    encoded = lifecycle._checkpoint_bytes(state, secret)
+    path.write_bytes(encoded)
+    path.chmod(0o600)
+    with pytest.raises(
+        ValueError, match="invalid lifecycle checkpoint|invalid identifier"
+    ):
+        advance(db, plan, path, operator_secret=secret, cancel=True)
+    assert path.read_bytes() == encoded
+    assert not db.mock_calls
+
+
 def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch):
     import managed_fleet
     from recovery.lifecycle import CheckpointPin
@@ -1354,16 +1501,19 @@ def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch
 
     # Reconcile a lost response for the active member, then resume the next
     # member in the middle of a copy without reopening the previous store.
-    first.write_bytes(b"published")
+    fleet_receipt(tmp_path, "left", first, phase="complete", rows=4, file_id="cd" * 16)
     step.side_effect = None
     step.return_value = {"phase": "complete"}
     assert call()["cursor"] == 1
     verify = Mock(return_value=(first, CheckpointPin(first).generation))
     monkeypatch.setattr(managed_fleet.Member, "verify", verify)
-    later.write_bytes(b"copy in progress")
+    fleet_receipt(tmp_path, "right", later, phase="copying", rows=2)
     step.return_value = {"phase": "copying", "rows": 2}
     assert call()["pending"]
     pending = control.read_bytes()
+    fleet_receipt(tmp_path, "left", first, phase="copying", rows=2)
+    with pytest.raises(ValueError, match="published fleet member checkpoint regressed"):
+        call()
     first.unlink()
     with pytest.raises(ValueError, match="missing published fleet member"):
         call()
@@ -1583,7 +1733,10 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
         path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
         path.chmod(0o600)
 
-    publish(dict(initial, phase="complete", file_id=file_id))
+    complete = dict(initial, phase="complete")
+    if operation in ("migrate", "rotate"):
+        complete.update(file_id=file_id, rows=6)
+    publish(complete)
 
     def inspect(**kwargs):
         if change == "rollback":

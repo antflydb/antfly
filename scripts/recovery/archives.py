@@ -242,7 +242,7 @@ def match_archive_payload(pin, report, copy):
             or archive["payload_format"] != "managed_embedded"
             or not isinstance(recovery, dict)
             or recovery["checks_sha256"] != pin["managed_checks_sha256"]
-            or type(recovery["verified_probe_count"]) is not int
+            or not valid_cipher_count(recovery["verified_probe_count"])
             or recovery["verified_probe_count"] != pin["probe_count"]
             or managed_table_inventory(
                 {
@@ -294,7 +294,7 @@ def validate_local_managed_restore(managed, inventory):
     if (
         observed != managed_table_inventory(inventory)
         or not valid_source_pin(managed["checks_sha256"])
-        or type(managed["verified_probe_count"]) is not int
+        or not valid_cipher_count(managed["verified_probe_count"])
         or managed["verified_probe_count"] < len(rows)
     ):
         raise ValueError("managed checks differ from retained inventory")
@@ -450,7 +450,9 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             scratch=scratch,
         )
     if checks is not None:
-        if dependencies["verified_probe_count"] != len(checks["probes"]):
+        if not valid_cipher_count(dependencies["verified_probe_count"]) or dependencies[
+            "verified_probe_count"
+        ] != len(checks["probes"]):
             raise ValueError("incomplete managed recovery check")
         dependencies = dependencies["tables"]
     if not isinstance(dependencies, list) or len(dependencies) != len(tables):

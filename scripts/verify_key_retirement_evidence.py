@@ -106,6 +106,7 @@ from recovery.key_dependency import (
     evidence_rows,
     native_archive_descriptors,
     require_descriptors,
+    valid_cipher_count,
     valid_transfer_scope,
 )
 from recovery.key_dependency import (
@@ -271,7 +272,10 @@ def read_archive_pins(entry, base):
             if gcs:
                 fields.update(("tables", "ordinary_tables"))
                 minimum = len(managed_table_inventory(pin)[0])
-            if type(pin.get("probe_count")) is not int or pin["probe_count"] < minimum:
+            if (
+                not valid_cipher_count(pin.get("probe_count"))
+                or pin["probe_count"] < minimum
+            ):
                 raise ValueError("invalid managed recovery probe count")
         else:
             digests.add("document_sha256")

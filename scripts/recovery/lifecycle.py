@@ -127,6 +127,42 @@ def _private_checkpoint(fd):
     return info
 
 
+def _validate_member(state, initial):
+    """Only accept states the member's operation can durably publish."""
+    kind = initial["operation"]
+    phase = state.get("phase")
+    extras = set(state) - set(initial)
+    valid = phase == "planned" and not extras
+    if kind == "migrate" and phase in ("staged", "complete"):
+        valid = extras == {"file_id", "rows"}
+    elif kind == "rotate":
+        if phase == "copying":
+            valid = extras == {"rows"}
+        elif phase == "complete":
+            valid = extras == {"file_id", "rows"}
+        elif phase == "cancelling":
+            valid = extras <= {"rows"}
+        elif phase == "cancelled":
+            valid = extras in ({"cancelled_version"}, {"cancelled_version", "rows"})
+            if state.get("cancelled_version") is None:
+                valid = valid and "rows" not in extras
+            else:
+                _hex(state["cancelled_version"], 32)
+    elif kind == "recover" and phase == "complete":
+        valid = not extras
+    elif kind == "retire" and phase in ("verified", "reclaiming", "complete"):
+        valid = not extras
+    _require(valid and set(initial) <= set(state), "invalid lifecycle checkpoint phase")
+    if "file_id" in extras:
+        _hex(state["file_id"], 32)
+    if "rows" in extras:
+        minimum = int(kind == "rotate" and phase != "complete")
+        _require(
+            type(state["rows"]) is int and minimum <= state["rows"] < 2**64,
+            "invalid lifecycle checkpoint rows",
+        )
+
+
 def _load(path, secret, initial, *, directory=None):
     if directory is not None:
         _check_directory(path, directory)
@@ -141,15 +177,26 @@ def _load(path, secret, initial, *, directory=None):
     with os.fdopen(fd, "rb") as stream:
         info = _private_checkpoint(fd)
         state = json.loads(stream.read(4097), object_pairs_hook=unique_fields)
+        _require(isinstance(state, dict), "invalid lifecycle checkpoint")
         tag = state.pop("tag", "")
         _require(
-            hmac.compare_digest(tag, _tag(state, secret)),
+            isinstance(tag, str)
+            and tag.isascii()
+            and hmac.compare_digest(tag, _tag(state, secret)),
             "unauthenticated lifecycle checkpoint",
         )
         _require(
-            state["plan_sha256"] == initial["plan_sha256"], "lifecycle plan changed"
+            state.get("plan_sha256") == initial["plan_sha256"], "lifecycle plan changed"
         )
         _require(state.get("store") == initial.get("store"), "lifecycle store changed")
+        _require(
+            type(state.get("version")) is int
+            and state["version"] == initial["version"]
+            and state.get("operation") == initial["operation"],
+            "invalid lifecycle checkpoint version or operation",
+        )
+        if initial["operation"] != "fleet":
+            _validate_member(state, initial)
         if directory is not None:
             # A lost reply may have left a synced file with an unsynced rename.
             # Confirm that rename before resuming any side effect.
@@ -355,7 +402,7 @@ def _migrate(db, plan, state, secret, check):
         _require(
             receipt["source_sha256"] == plan["source_sha256"]
             and type(receipt["rows"]) is int
-            and receipt["rows"] >= 0,
+            and 0 <= receipt["rows"] < 2**64,
             "invalid migration receipt",
         )
         file_id = _hex(receipt["file_id"], 32)
@@ -394,7 +441,7 @@ def _rotate(table, plan, state, secret, cancel):
     file_id = _hex(result["file_id"], 32)
     _require(
         type(rows) is int
-        and rows >= state.get("rows", 0)
+        and state.get("rows", 0) <= rows < 2**64
         and type(result["complete"]) is bool,
         "invalid rotation progress",
     )
@@ -404,7 +451,6 @@ def _rotate(table, plan, state, secret, cancel):
             "rotation stalled",
         )
         return dict(state, phase="copying", rows=rows)
-    _require(file_id != plan["expected_file_id"], "rotation did not publish")
     _verify_successor(table, plan, file_id, secret)
     return dict(state, phase="complete", file_id=file_id, rows=rows)
 
@@ -422,6 +468,7 @@ def _cancelled_version(table, plan, secret):
         version = _hex(_raw(item["version"]).hex(), 32)
         _require(
             found is None
+            and version != plan["expected_file_id"]
             and _raw(record["source_file_id"]).hex() == plan["expected_file_id"]
             and _raw(keys["file_id"]).hex() == version
             and keys["file_wrapping_key_id"] == plan["file_key_id"]
@@ -445,6 +492,7 @@ def _raw(value):
 
 
 def _verify_successor(table, plan, file_id, secret):
+    _require(file_id != plan["expected_file_id"], "rotation did not publish")
     keys, _ = _active(table, file_id, secret)
     for scope in ("file", "field"):
         _require(

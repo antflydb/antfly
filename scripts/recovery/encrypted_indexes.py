@@ -23,8 +23,14 @@ from functools import partial, wraps
 from pathlib import Path
 
 from .generations import current_generations, recovery_generation, root_generation
-from .index_controls import checkpoint_members, native_member, posting_authority
-from .key_dependency import EnvelopeDependency
+from .index_controls import (
+    SecondaryWal,
+    checkpoint_members,
+    native_member,
+    posting_authority,
+    secondary_members,
+)
+from .key_dependency import EnvelopeDependency, valid_cipher_count
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ def _verify_index_file(binary, primary, owner, ring, name, command, path, *args)
         )
     )
     expected = "directory_" + command.replace("-", "_")
+    if command == "manifest":
+        expected = "directory_manifest_artifact"
     if command == "index-wal" and args[2] in ("--frames-only", "--checkpoint-prefix"):
         expected += "_frames"
     EnvelopeDependency.index_probe(report, owner=owner, expected_format=expected)
@@ -157,35 +165,53 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     for store in stores:
         if not (store / "wal.protection").is_file():
             raise ValueError(f"missing WAL protection: {store}")
-        segments = sorted((store / "wal").glob("*.log"))
-        runs = sorted((store / "runs").glob("*.tbl"))
-        for path in segments:
+        # A physical probe can cover only one index. Classify its WAL with
+        # the same rules and committed extent checks used by fleet retirement.
+        files = [store / "wal.protection"]
+        files.extend(path for path in (store / "wal").rglob("*") if not path.is_dir())
+        generations = dict(recovery_generation(path) for path in files)
+        wal = SecondaryWal()
+        for _, path, identity in secondary_members(generations, {primary}):
+            if identity.get("lsm_scope") != scope or identity.get("index_name") != name:
+                raise ValueError(f"unexpected index WAL scope: {path}")
+            if identity["format"] == "directory_manifest_artifact":
+                kind = identity["kind"]
+                report = verify(
+                    "manifest",
+                    path,
+                    kind,
+                    "0",
+                    "0",
+                    "--lsm-scope",
+                    scope,
+                    "--index-name",
+                    name,
+                )
+                _require_fields(report, path, **identity, aes256_gcm_frames=0)
+                if kind != "wal_protection":
+                    wal.control(kind, path, generations)
+                continue
+            if identity["format"] != "directory_wal_segment":
+                raise ValueError(f"unexpected index WAL member: {path}")
             report = verify(
                 "wal-segment",
                 path,
-                "main",
-                str(int(path.stem)),
+                identity["lane"],
+                str(identity["segment"]),
                 "--lsm-scope",
                 scope,
                 "--index-name",
                 name,
             )
-            _require_fields(
-                report,
-                path,
-                format="directory_wal_segment",
-                lsm_scope=scope,
-                lane="main",
-                segment=int(path.stem),
-            )
+            _require_fields(report, path, **identity)
             records = report.get("aes256_gcm_records")
-            if (
-                type(records) is not int
-                or records < 0
-                or (path.stat().st_size and not records)
-            ):
+            size = generations[path][2]
+            if not valid_cipher_count(records) or bool(size) != bool(records):
                 raise ValueError(f"invalid WAL record count: {path}")
+            wal.segment(identity, size, records)
             verified += records
+        wal.verify()
+        runs = sorted((store / "runs").glob("*.tbl"))
         for path in runs:
             report = verify(
                 "index-artifact",

@@ -1023,8 +1023,18 @@ the physical digest to the trusted inventory. A partial transfer cannot
 clear retirement. Complete the transfer or account for its removal before
 retrying the audit.
 
-For each retained live manifest journal or live manifest checkpoint, run
-`antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
+For each retained manifest or WAL control, run
+`antfly storage verify-directory-manifest <file> <directory.key> <owner-id> <keyring> <kind> <id> <sequence-or-next-id>`.
+For secondary stores, append `--lsm-scope S --index-name N` with the
+enrolled role and index name. Regenerate secondary inventories and audit
+pins from earlier PR builds using `secondary_index_version: 4`.
+
+Use `0 0` for `sealed`, `wal_protection`, `wal_current`, `wal_checkpoint`
+and `wal_replay`. These controls authenticate without data frames, so
+`aes256_gcm_frames` is zero. For `descriptor`, supply the checkpoint ID
+and sequence. For `next`, supply the source and successor segment IDs.
+
+Use `journal` or `checkpoint` for the corresponding manifest data.
 A journal's sequence is the first edit sequence from its retained segment
 header. A checkpoint's sequence comes from the descriptor recorded when
 the checkpoint was published. The verifier authenticates the journal

@@ -180,6 +180,68 @@ def roster(path, state, observed, targets):
     return members
 
 
+def _validate_progress(progress, initial, kind, count):
+    """Validate the authenticated cursor before any indexing or native work."""
+    if progress == initial and type(progress.get("cursor")) is int:
+        return
+    phase = progress.get("phase")
+    cursor = progress.get("cursor")
+    pending = progress.get("pending")
+    if type(cursor) is not int or not 0 <= cursor <= count or type(pending) is not bool:
+        raise ValueError("invalid fleet checkpoint cursor")
+    fields = set(initial) | {"pending"}
+    if pending:
+        fields.add("pending_rows")
+        rows = progress.get("pending_rows")
+        if (
+            phase != "running"
+            or kind not in ("migrate", "rotate")
+            or type(rows) is not int
+            or not int(kind == "rotate") <= rows < 2**64
+        ):
+            raise ValueError("invalid pending fleet checkpoint")
+        if kind == "migrate":
+            fields.add("pending_file_id")
+            lifecycle._hex(progress.get("pending_file_id"), 32)
+    if phase == "cancelled":
+        fields.add("cancelled_member")
+        valid = (
+            kind == "rotate"
+            and cursor < count
+            and type(progress.get("cancelled_member")) is bool
+        )
+    elif phase == "running":
+        valid = cursor < count and (cursor > 0 or pending)
+    elif phase in ("verifying", "complete"):
+        valid = cursor == count
+    elif phase == "verified":
+        valid = kind == "retire" and cursor == 0
+    elif phase == "reclaiming":
+        valid = kind == "retire" and cursor < count
+    elif phase == "confirming":
+        valid = kind == "retire" and cursor == count
+    else:
+        valid = False
+    if not valid or set(progress) != fields:
+        raise ValueError("invalid fleet checkpoint phase")
+
+
+def _check_pending(progress, member):
+    # A lost response can leave the member ahead of the last published
+    # cursor. It cannot undo acknowledged rows or change a staged file.
+    receipt = member.progress()
+    if member.plan["operation"] == "migrate":
+        valid = (
+            receipt["phase"] in ("staged", "complete")
+            and receipt["file_id"] == progress["pending_file_id"]
+            and receipt["rows"] == progress["pending_rows"]
+        )
+    else:
+        valid = receipt.get("rows", 0) >= progress["pending_rows"]
+    if not valid:
+        raise ValueError("in-progress member checkpoint regressed")
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
@@ -241,6 +303,7 @@ def run(argv=None):
             control, fd, secret, initial, dry_run=args.dry_run
         )
         progress = checkpoint.state
+        _validate_progress(progress, initial, kind, len(members))
 
         def check_initial():
             check()
@@ -317,8 +380,12 @@ def run(argv=None):
                 if index == cursor:
                     continue
                 peer = lifecycle.CheckpointPin(member.checkpoint)
-                if index < cursor and peer.generation is None:
-                    raise ValueError("missing published fleet member checkpoint")
+                if index < cursor:
+                    if peer.generation is None:
+                        raise ValueError("missing published fleet member checkpoint")
+                    terminal = "verified" if kind == "retire" else "complete"
+                    if member.progress()["phase"] != terminal:
+                        raise ValueError("published fleet member checkpoint regressed")
                 if index > cursor and peer.generation is not None:
                     raise ValueError("unexpected future fleet member checkpoint")
                 peers.append(peer)
@@ -342,9 +409,14 @@ def run(argv=None):
         def publish(phase, cursor, step=None):
             check_roster()
             pending = bool(step and step["phase"] in {"copying", "staged"})
-            updated = dict(progress, phase=phase, cursor=cursor, pending=pending)
+            updated = dict(initial, phase=phase, cursor=cursor, pending=pending)
+            if pending:
+                updated["pending_rows"] = step["rows"]
+                if kind == "migrate":
+                    updated["pending_file_id"] = step["file_id"]
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None
+            _validate_progress(updated, initial, kind, len(members))
             saved = checkpoint.save(updated, before_publish=check_inputs)
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
@@ -367,8 +439,11 @@ def run(argv=None):
                 observed.append(members[cursor].verify("cancelled", check_roster))
             check_roster()
             return dict(progress, count=len(members), kind=kind)
-        if progress.get("pending") and (active is None or active.generation is None):
-            raise ValueError("missing in-progress member checkpoint")
+        if progress.get("pending"):
+            if active is None or active.generation is None:
+                raise ValueError("missing in-progress member checkpoint")
+            _check_pending(progress, members[cursor])
+            check_roster()
         if args.cancel:
             if cursor == len(members):
                 raise ValueError("cannot cancel published fleet")
