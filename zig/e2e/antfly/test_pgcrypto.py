@@ -749,6 +749,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "debug=1",
                 "s2k-digest-algo=md5",
                 "s2k-digest-algo=ripemd160",
+                "cipher-algo=bf",
+                "s2k-cipher-algo=3des",
+                "compress-algo=3",
             ):
                 with pytest.raises(psycopg.Error) as rejected:
                     antfly.execute(
@@ -841,6 +844,32 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             dst.execute(decrypt, (msg, password, "")).fetchone()[0]
                             == data
                         )
+                    # PostgreSQL validates a saved options string, then
+                    # reads the actual algorithms from the AES message.
+                    msg = src.execute(
+                        encrypt,
+                        (
+                            data,
+                            password,
+                            "cipher-algo=aes256,sess-key=1,s2k-cipher-algo=aes192,"
+                            "s2k-count=1024,compress-algo=2",
+                        ),
+                    ).fetchone()[0]
+                    for hint in ("BF", "blowfish", "3des", "cast5", "twofish"):
+                        options = (
+                            f"cipher-algo={hint},s2k-cipher-algo={hint},compress-algo=3"
+                        )
+                        assert dst.execute(
+                            decrypt, (msg, password, options), prepare=True
+                        ).fetchone() == (data,)
+                    for invalid in (
+                        "cipher-algo=cast",
+                        "s2k-cipher-algo=des3",
+                        "compress-algo=4",
+                    ):
+                        with pytest.raises(psycopg.Error) as rejected:
+                            dst.execute(decrypt, (msg, password, invalid), prepare=True)
+                        assert rejected.value.sqlstate == "39000"
                     for count, code in ((1024, 0), (1025, 1), (12345, 57)):
                         msg = src.execute(
                             encrypt, (data, password, f"s2k-count={count}")

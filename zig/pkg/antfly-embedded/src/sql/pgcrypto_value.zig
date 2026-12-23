@@ -166,6 +166,16 @@ fn isProfileDiagnostic(name: []const u8) bool {
     return false;
 }
 
+// pgcrypto validates the names in a caller's saved option string on
+// reads. Only the packet selects the actual algorithms. Keep these names
+// out of Cipher so neither a writer nor a packet can select them.
+fn isReadCipherHint(value: []const u8) bool {
+    for ([_][]const u8{ "bf", "blowfish", "3des", "cast5", "twofish" }) |hint| {
+        if (std.ascii.eqlIgnoreCase(value, hint)) return true;
+    }
+    return false;
+}
+
 pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }) !Options {
     var result: Options = .{};
     var remaining = options;
@@ -179,11 +189,11 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
         // Numeric prefixes are permitted only inside a single token.
         if (value.len == 0 or std.mem.indexOfAny(u8, value, "=" ++ spaces) != null) return error.PgpInvalidOption;
         if (std.ascii.eqlIgnoreCase(name, "cipher-algo")) {
-            result.cipher = try Cipher.parse(value);
+            if (operation == .encrypt or !isReadCipherHint(value)) result.cipher = try Cipher.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "sess-key")) {
             result.separate_session_key = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-cipher-algo")) {
-            result.s2k_cipher = try Cipher.parse(value);
+            if (operation == .encrypt or !isReadCipherHint(value)) result.s2k_cipher = try Cipher.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-digest-algo")) {
             result.s2k_hash = try S2kHash.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
@@ -209,7 +219,10 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
         } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
             result.convert_crlf = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "compress-algo")) {
-            result.compression = @fromBackingInt(@intCast(try boundedDecimal(value, 2)));
+            // BZIP2 (3) is likewise a read hint only. Keep inflate and
+            // the compression enum limited to the supported codecs.
+            const id = try boundedDecimal(value, if (operation == .decrypt) 3 else 2);
+            if (id != 3) result.compression = @fromBackingInt(@intCast(id));
         } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
             result.compression_level = @intCast(try boundedDecimal(value, 9));
         } else if (!isProfileDiagnostic(name)) return error.PgpInvalidOption;
@@ -1721,6 +1734,35 @@ test "pgcrypto profile diagnostics leave the effective options unchanged" {
         try std.testing.expectError(error.PgpInvalidOption, parseOptions(invalid));
         try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor(invalid, .decrypt));
     }
+}
+
+test "pgcrypto PostgreSQL read hints never enable unsupported writers or packet codecs" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const hints = "cipher-algo=BF,s2k-cipher-algo=twofish,compress-algo=3,convert-crlf=1";
+    const read = try parseOptionsFor(hints, .decrypt);
+    try std.testing.expectEqual(Options{ .convert_crlf = true }, read);
+    for ([_][]const u8{ "cipher-algo=bf", "cipher-algo=Blowfish", "s2k-cipher-algo=3des", "cipher-algo=cast5", "s2k-cipher-algo=twofish" }) |hint| {
+        try std.testing.expectEqual(Options{}, try parseOptionsFor(hint, .decrypt));
+        try std.testing.expectError(error.PgpUnsupportedCipher, parseOptions(hint));
+    }
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("compress-algo=3"));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor("compress-algo=4", .decrypt));
+    try std.testing.expectError(error.PgpUnsupportedCipher, parseOptionsFor("cipher-algo=cast", .decrypt));
+    try std.testing.expectError(error.PgpUnsupportedCipher, parseOptionsFor("s2k-cipher-algo=des3", .decrypt));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor(hints ++ ",disable-mdc=1", .decrypt));
+
+    const profile = try parseOptions("cipher-algo=aes256,s2k-cipher-algo=aes192,sess-key=1,compress-algo=2,s2k-count=1024");
+    const entropy: [entropy_size]u8 = @splat(7);
+    const message = try encrypt(a, profile, .text, "a\r\nb", "fixture", &entropy, 1024, &work);
+    defer a.free(message);
+    const recovered = try decryptWithOptions(a, read, .text, message, "fixture", 1024, &work);
+    defer a.free(recovered);
+    try std.testing.expectEqualStrings("a\nb", recovered);
+    try std.testing.expectError(error.InvalidPgpMessage, decryptWithOptions(a, read, .text, message, "wrong", 1024, &work));
+    // An actual Blowfish algorithm ID must still fail at packet dispatch.
+    message[3] = 4;
+    try std.testing.expectError(error.UnsupportedPgpProfile, decryptWithOptions(a, read, .binary, message, "fixture", 1024, &work));
 }
 
 test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
