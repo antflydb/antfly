@@ -166,7 +166,14 @@ def file_generation(info):
 
 
 def verify_checkpoint_publication(
-    directory, path, stream, expected, resume_from=None, *, retry=False
+    directory,
+    path,
+    stream,
+    expected,
+    resume_from=None,
+    *,
+    retry=False,
+    check_current=None,
 ):
     """Confirm the open file is still the private checkpoint at the requested path."""
     info = os.fstat(stream.fileno())
@@ -186,6 +193,9 @@ def verify_checkpoint_publication(
     if retry:
         os.fsync(stream.fileno())
     os.fsync(directory)
+    # Sync may outlast the approved evidence window or a mounted generation.
+    if check_current is not None:
+        check_current()
     # Check through the caller's path too. The open directory can outlive
     # its name, and a replacement can even contain identical progress.
     if (

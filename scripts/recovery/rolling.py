@@ -31,7 +31,7 @@ from recovery.evidence import (
 from recovery.retirement_targets import RetirementTargets
 
 
-def _confirm_checkpoint(directory, path, expected, resume_from):
+def _confirm_checkpoint(directory, path, expected, resume_from, check_current):
     """Retry an uncertain publication only after reconciling the original evidence."""
     try:
         info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
@@ -46,12 +46,20 @@ def _confirm_checkpoint(directory, path, expected, resume_from):
         if file_generation(os.fstat(fd)) != file_generation(info):
             raise ValueError("checkpoint changed before sync")
         verify_checkpoint_publication(
-            directory, path, existing, expected, resume_from, retry=True
+            directory,
+            path,
+            existing,
+            expected,
+            resume_from,
+            retry=True,
+            check_current=check_current,
         )
     return True
 
 
-def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
+def publish_checkpoint(
+    path, progress, *, retry=False, resume_from=None, check_current=None
+):
     """Durably publish one complete progress record without replacing a prior cut."""
     if progress["status"] != "rotation_progress":
         raise ValueError("only verified progress can be checkpointed")
@@ -60,7 +68,9 @@ def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
     expected = (json.dumps(progress, sort_keys=True, allow_nan=False) + "\n").encode()
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if retry and _confirm_checkpoint(directory, path, expected, resume_from):
+        if retry and _confirm_checkpoint(
+            directory, path, expected, resume_from, check_current
+        ):
             return
         # A same-directory hard link gives atomic create-if-absent semantics,
         # including when a concurrent operator publishes to the same name.
@@ -71,11 +81,19 @@ def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
                 pending.write(expected)
                 pending.flush()
                 os.fsync(fd)
+                if check_current is not None:
+                    check_current()
                 os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
             finally:
                 os.unlink(name, dir_fd=directory)
             verify_checkpoint_publication(
-                directory, path, pending, expected, resume_from, retry=False
+                directory,
+                path,
+                pending,
+                expected,
+                resume_from,
+                retry=False,
+                check_current=check_current,
             )
     finally:
         os.close(directory)

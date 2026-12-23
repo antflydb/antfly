@@ -90,43 +90,6 @@ def test_retry_preserves_verified_cut_across_reencoding():
     require_continuation(previous, current, RECOVERY)
 
 
-def test_retry_checkpoint_revalidates_ambiguous_publication(
-    tmp_path, monkeypatch, capsys
-):
-    import verify_key_retirement_evidence as cli
-    from recovery import rolling
-
-    path = tmp_path / "progress"
-    current = checkpoint(2)
-    args = ["--rotation-progress", "--checkpoint-out", str(path), "plan"]
-    monkeypatch.setattr(cli, "reconcile", lambda *a, **kw: current)
-
-    sync = rolling.os.fsync
-    synced = []
-
-    def fail_directory(fd):
-        if synced:
-            raise OSError("directory sync failed")
-        sync(fd)
-        synced.append(fd)
-
-    with monkeypatch.context() as faults:
-        faults.setattr(rolling.os, "fsync", fail_directory)
-        assert cli.main(args) == 2
-    original = path.stat()
-    capsys.readouterr()
-
-    assert cli.main(["--retry-checkpoint", *args]) == 3
-    assert capsys.readouterr().out == path.read_text()
-    assert original.st_ino == path.stat().st_ino
-    assert cli.main(args) == 2
-    assert cli.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
-    assert cli.main(["--rotation-progress", "--retry-checkpoint", "plan"]) == 2
-    current = checkpoint(3)
-    assert cli.main(["--retry-checkpoint", *args]) == 2
-    assert path.stat().st_ino == original.st_ino
-
-
 @pytest.mark.parametrize(
     "fault", ["changed", "perms", "symlink", "alias", "directory", "swap"]
 )

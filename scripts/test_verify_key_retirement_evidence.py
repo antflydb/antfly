@@ -6947,6 +6947,111 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
 
 
+def test_retry_checkpoint_revalidates_ambiguous_publication(
+    voter_plan, rolling_plan, tmp_path, monkeypatch, capsys
+):
+    from recovery import rolling
+
+    path = tmp_path / "progress"
+    _, _, document, _ = rolling_plan
+    plan = voter_plan[4](document)
+    args = ["--rotation-progress", "--checkpoint-out", str(path), str(plan)]
+
+    sync = rolling.os.fsync
+    synced = []
+
+    def fail_directory(fd):
+        if synced:
+            raise OSError("directory sync failed")
+        sync(fd)
+        synced.append(fd)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(rolling.os, "fsync", fail_directory)
+        assert evidence.main(args) == 2
+    original = path.stat()
+    capsys.readouterr()
+
+    assert evidence.main(["--retry-checkpoint", *args]) == 3
+    assert capsys.readouterr().out == path.read_text()
+    assert original.st_ino == path.stat().st_ino
+    assert evidence.main(args) == 2
+    assert evidence.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
+    assert evidence.main(["--rotation-progress", "--retry-checkpoint", str(plan)]) == 2
+    document["final"].clear()
+    voter_plan[4](document)
+    assert evidence.main(["--retry-checkpoint", *args]) == 2
+    assert path.stat().st_ino == original.st_ino
+
+
+@pytest.mark.parametrize("stage", ["file", "directory", "retry"])
+@pytest.mark.parametrize(
+    "source", ["plan", "report", "inventory", "resume", "voters", "expiry"]
+)
+def test_rotation_progress_rechecks_evidence_through_sync(
+    voter_plan, rolling_plan, tmp_path, capsys, monkeypatch, stage, source
+):
+    plan, _, document, _ = rolling_plan
+    path = voter_plan[4](document)
+    prior = tmp_path / "prior.json"
+    output = tmp_path / "next.json"
+    assert (
+        evidence.main(
+            ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
+        )
+        == 3
+    )
+    args = [
+        "--rotation-progress",
+        "--resume-from",
+        str(prior),
+        "--checkpoint-out",
+        str(output),
+        str(path),
+    ]
+    if stage == "retry":
+        assert evidence.main(args) == 3
+        args.append("--retry-checkpoint")
+    capsys.readouterr()
+    scope = next(row for row in plan["scopes"] if row["id"] == "gcs")
+    sources = {
+        "plan": path,
+        "report": tmp_path / scope["report"],
+        "inventory": tmp_path / scope["inventory"],
+        "resume": prior,
+        "voters": voter_plan[3],
+    }
+    sync = os.fsync
+    calls = 0
+
+    class Expired(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.now(tz) + timedelta(days=2)
+
+    def change(fd):
+        nonlocal calls
+        sync(fd)
+        calls += 1
+        if calls == (1 if stage == "file" else 2):
+            if source == "expiry":
+                monkeypatch.setattr(evidence, "datetime", Expired)
+            else:
+                original = sources[source]
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(original.read_bytes())
+                replacement.replace(original)
+
+    monkeypatch.setattr(os, "fsync", change)
+    assert evidence.main(args) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "clusters" not in result
+    assert ("expired" if source == "expiry" else "changed") in result["reason"]
+    assert output.exists() == (stage != "file")
+    assert not list(tmp_path.glob(".rotation-*"))
+
+
 def test_rotation_progress_publishes_only_verified_checkpoints(
     voter_plan, rolling_plan, tmp_path, capsys
 ):

@@ -2513,7 +2513,13 @@ def reconcile(
     rotation_progress=False,
     resume_from=None,
     antfly=None,
+    checkpoint_out=None,
+    retry_checkpoint=False,
 ):
+    if retry_checkpoint and checkpoint_out is None:
+        raise ValueError("--retry-checkpoint requires --checkpoint-out")
+    if checkpoint_out is not None and not rotation_progress:
+        raise ValueError("--checkpoint-out requires --rotation-progress")
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
@@ -2912,6 +2918,14 @@ def reconcile(
             if resume_from is not None:
                 require_continuation(previous, progress, recoveries["voter_recovery"])
             check_current()
+            if checkpoint_out is not None:
+                publish_checkpoint(
+                    checkpoint_out,
+                    progress,
+                    retry=retry_checkpoint,
+                    resume_from=resume_from,
+                    check_current=check_current,
+                )
             return progress
         # The ordinary verifier already required the entire roster and final
         # reads. Demand the exact completed checkpoint for this approval.
@@ -2964,10 +2978,6 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
-        if args.retry_checkpoint and args.checkpoint_out is None:
-            raise ValueError("--retry-checkpoint requires --checkpoint-out")
-        if args.checkpoint_out is not None and not args.rotation_progress:
-            raise ValueError("--checkpoint-out requires --rotation-progress")
         report = reconcile(
             args.plan,
             lambda: datetime.now(UTC),
@@ -2975,14 +2985,9 @@ def main(argv=None):
             dependency_manifest=args.dependency_manifest,
             rotation_progress=args.rotation_progress,
             resume_from=args.resume_from,
+            checkpoint_out=args.checkpoint_out,
+            retry_checkpoint=args.retry_checkpoint,
         )
-        if args.checkpoint_out is not None and report["status"] == PROGRESS:
-            publish_checkpoint(
-                args.checkpoint_out,
-                report,
-                retry=args.retry_checkpoint,
-                resume_from=args.resume_from,
-            )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
     json.dump(report, sys.stdout, sort_keys=True)

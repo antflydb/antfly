@@ -901,6 +901,10 @@ syncs its contents, publishes the new name without replacing any existing
 file and syncs the directory. Before acknowledging publication it verifies
 the private file contents and confirms that the requested path still names
 the same file, even if the containing directory moved during sync.
+The verifier rechecks the evidence window, plan, inventories, reports,
+mounted files and any resume input before linking a new checkpoint and
+after directory sync, including on retry. If a check fails after linking,
+the file may exist but exit 2 withholds the next restart decision.
 The JSON on stdout remains available.
 If the process is interrupted or the final sync fails, the new name may
 already exist. Continue from the last acknowledged checkpoint. Choose
