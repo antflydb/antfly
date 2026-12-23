@@ -157,6 +157,11 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
                 name: group["quorum"] for name, group in pin["groups"].items()
             },
         )
+        joint = {
+            name: group for name, group in pin["groups"].items() if "outgoing" in group
+        }
+        if joint:
+            step["joint_groups"] = joint
         if "initial_processes" in pin:
             step["expected_before_process"] = pin["initial_processes"][voter]
         if "keyrings" in pin:
@@ -328,18 +333,32 @@ def check_rolling_recovery(
             if (
                 not name.strip()
                 or not isinstance(group, dict)
-                or group.keys() != {"voters", "quorum"}
+                or group.keys() - {"outgoing"} != {"voters", "quorum"}
             ):
                 raise ValueError("invalid consensus group")
-            members = string_set(group["voters"])
-            quorum = group["quorum"]
-            if type(quorum) is not int or not len(members) // 2 < quorum < len(members):
-                raise ValueError("invalid quorum for one-at-a-time rotation")
-            groups.append((members, quorum))
-            covered.update(members)
+            # During joint consensus the outgoing majority is independent.
+            # A union majority can be healthy while one side has lost quorum.
+            configurations = [group]
+            if "outgoing" in group:
+                outgoing = group["outgoing"]
+                if not isinstance(outgoing, dict) or outgoing.keys() != {
+                    "voters",
+                    "quorum",
+                }:
+                    raise ValueError("invalid outgoing consensus group")
+                configurations.append(outgoing)
+            for config in configurations:
+                members = string_set(config["voters"])
+                quorum = config["quorum"]
+                if type(quorum) is not int or not len(members) // 2 < quorum < len(
+                    members
+                ):
+                    raise ValueError("invalid quorum for one-at-a-time rotation")
+                groups.append((members, quorum))
+                covered.update(members)
         if covered != voters:
             raise ValueError("consensus membership differs from voter roster")
-        group_count += len(groups)
+        group_count += len(pin["groups"])
 
         previous = None
         completed_count = 0
@@ -380,7 +399,7 @@ def check_rolling_recovery(
             started = timestamp(restart["started_at"])
             recovered = timestamp(row["recovered_at"])
             completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
-            if not completed <= started < recovered or (
+            if not completed <= started < recovered <= now or (
                 previous is not None and started <= previous
             ):
                 raise ValueError("stale, overlapping or out-of-order voter restart")

@@ -206,3 +206,56 @@ def test_rotation_checkpoint_must_survive_directory_sync(
         rolling.publish_checkpoint(output, current, retry=retry)
     assert output.exists()
     assert not list(tmp_path.rglob(".rotation-*"))
+
+
+def test_joint_membership_requires_both_majorities_before_advancing():
+    from recovery.rolling import check_rolling_recovery, timestamp
+
+    voters = list("abcde")
+    outgoing = dict(voters=list("abc"), quorum=2)
+    group = dict(voters=list("cde"), quorum=2, outgoing=outgoing)
+    pin = dict(order=voters, membership_sha256=digest(group), groups=dict(data=group))
+    planned = {
+        ("primary", v): dict(rollout="upgrade", scope_id=v, stores={v: "new"})
+        for v in voters
+    }
+    restart = dict(
+        membership_sha256=pin["membership_sha256"],
+        ready_before=voters,
+        ready_after=voters,
+        ready_during=list("bcde"),
+        started_at="2026-01-01T00:01:00Z",
+        available_keys=["new"],
+    )
+    row = dict(scope_id="a", restart=restart, recovered_at="2026-01-01T00:02:00Z")
+
+    def check():
+        return check_rolling_recovery(
+            {"primary": pin},
+            {},
+            planned,
+            {("primary", "a"): row},
+            {"a": ({}, dict(completed_at="2026-01-01T00:00:00Z"))},
+            ["old"],
+            timestamp("2026-01-01T00:03:00Z"),
+            progress=True,
+        )
+
+    summary = check()
+    assert summary["group_count"] == 1
+    step = summary["steps"]["primary"]
+    assert step["voter"] == "b" and step["joint_groups"]["data"] == group
+    restart["ready_during"] = list("bde")
+    with pytest.raises(ValueError, match="lost group quorum"):
+        check()
+    restart["ready_during"] = list("bc")
+    with pytest.raises(ValueError, match="lost group quorum"):
+        check()
+    restart["ready_during"] = list("bcde")
+    outgoing["quorum"] = 1
+    with pytest.raises(ValueError, match="invalid quorum"):
+        check()
+    outgoing["quorum"] = 2
+    row["recovered_at"] = "2026-01-01T00:04:00Z"
+    with pytest.raises(ValueError, match="out-of-order"):
+        check()

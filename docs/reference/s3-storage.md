@@ -774,6 +774,27 @@ achievable with one voter offline. Use one rollout ID per cluster.
 }
 ```
 
+When the pinned membership export records a group in joint consensus,
+put its incoming voters at the top level of that group and include the
+outgoing configuration in the same record. For example, a replacement
+of voter 4 by voter 7 uses this group.
+
+```json
+{
+  "shard-7": {
+    "voters": ["5", "6", "7"],
+    "quorum": 2,
+    "outgoing": {"voters": ["4", "5", "6"], "quorum": 2}
+  }
+}
+```
+
+Include all four voters in the roster, order and keyring inventory. Each
+restart must maintain both majorities continuously. The next restart
+checkpoint includes both configurations under `joint_groups`. This check
+qualifies evidence for one fixed membership export. A membership change
+requires a fresh plan and new evidence.
+
 Use operator report version 2 with this plan. Keep the version 1 voter
 fields and add a `restart` object to each voter. For voter 4 it might
 look like this.
