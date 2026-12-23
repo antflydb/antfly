@@ -748,8 +748,13 @@ timings. These trials start with three live voters per group. After each
 cold verification and process shutdown, `retained_storage` records logical
 file sizes under each voter's data or metadata directory, including the
 offline voter. The totals exclude process logs and symlinks. They measure
-retained files at that cut. Use the sampled disk counters below for live
-traffic. Filesystem allocation and time spent in fsync need separate measurements.
+retained files at that cut. Where the filesystem provides block counts,
+`allocated_voter_bytes` and `allocated_total_bytes` report regular-file
+allocation in bytes from `st_blocks`. A hard link counts once per inode
+within each voter and once across the role total. Separate inodes may
+share copy-on-write extents, so these figures cannot predict free space
+after deletion. Use the sampled disk counters below for live traffic.
+Time spent in fsync needs a separate measurement.
 
 #### Matched release trials on macOS arm64, December 23
 

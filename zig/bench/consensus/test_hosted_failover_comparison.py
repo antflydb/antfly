@@ -4,6 +4,7 @@
 import errno
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -142,6 +143,41 @@ class ComparisonTests(unittest.TestCase):
             (data / "snapshot").unlink()
             with self.assertRaisesRegex(ValueError, "Empty voter"):
                 retained_storage(root)
+
+    @unittest.skipUnless(hasattr(os.stat_result, "st_blocks"), "requires block counts")
+    def test_retained_storage_deduplicates_hard_links_and_measures_sparse_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for voter in range(1, 4):
+                for home in (
+                    root / str(voter) / "metadata",
+                    root / f"data-{99 + voter}" / "data",
+                ):
+                    home.mkdir(parents=True)
+                    (home / "log").write_bytes(b"x")
+            home = root / "data-100" / "data"
+            snapshot = home / "snapshot"
+            with snapshot.open("wb") as stream:
+                stream.seek(1 << 20)
+                stream.write(b"x")
+            (home / "link").hardlink_to(snapshot)
+            (root / "data-101" / "data" / "link").hardlink_to(snapshot)
+            (home / "alias").symlink_to(snapshot)
+            data = retained_storage(root)["data"]
+            logs = [
+                p.stat().st_blocks * 512 for p in sorted(root.glob("data-*/data/log"))
+            ]
+            extent = snapshot.stat().st_blocks * 512
+            self.assertEqual(data["allocated_total_bytes"], sum(logs) + extent)
+            self.assertEqual(
+                data["allocated_voter_bytes"],
+                {
+                    "data-100": logs[0] + extent,
+                    "data-101": logs[1] + extent,
+                    "data-102": logs[2],
+                },
+            )
+            self.assertEqual(data["total_bytes"], 3 + 3 * snapshot.stat().st_size)
 
     def test_only_engine_changes_within_pair(self):
         for profile in PROFILES:

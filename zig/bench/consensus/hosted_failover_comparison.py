@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import stat
 import subprocess
 import sys
 import tempfile
@@ -147,26 +148,45 @@ def verify(rows, engine, profile, pairs=25):
 
 
 def retained_storage(root):
-    """Measure logical bytes after shutdown, outside the timed workload."""
+    """Measure logical sizes and allocated regular-file blocks after shutdown."""
     result = {}
     for role, names in (
         ("metadata", ("1", "2", "3")),
         ("data", ("data-100", "data-101", "data-102")),
     ):
         sizes = {}
+        allocated = {}
+        role_blocks = {}
         for name in names:
             home = root / name / role
-            if not home.is_dir() or home.is_symlink():
+            if home.parent.is_symlink() or home.is_symlink() or not home.is_dir():
                 raise ValueError(f"Missing voter directory: {home}")
-            size = sum(
-                path.stat().st_size
-                for path in home.rglob("*")
-                if not path.is_symlink() and path.is_file()
-            )
+            size = 0
+            blocks = {}
+            # Fail the trial on an unreadable directory instead of reporting
+            # a partial size. Recursive globbing can suppress scan errors.
+            pending = list(home.iterdir())
+            while pending:
+                path = pending.pop()
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    pending.extend(path.iterdir())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size += info.st_size
+                # Snapshots may hard-link existing files. Count each inode
+                # once within a voter and once across the whole role.
+                blocks[info.st_dev, info.st_ino] = getattr(info, "st_blocks", None)
+            if None not in blocks.values():
+                allocated[name] = 512 * sum(blocks.values())
+            role_blocks.update(blocks)
             if size == 0:
                 raise ValueError(f"Empty voter directory: {home}")
             sizes[home.parent.name] = size
         result[role] = {"voters": sizes, "total_bytes": sum(sizes.values())}
+        if len(allocated) == len(sizes):
+            result[role]["allocated_voter_bytes"] = allocated
+            result[role]["allocated_total_bytes"] = 512 * sum(role_blocks.values())
     return result
 
 
