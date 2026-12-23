@@ -52,13 +52,15 @@ class Member:
         initial = lifecycle._initial(self.plan, self.plan["operation"], self.identity)
         return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
 
-    def verify(self, expected):
+    def verify(self, expected, check_current):
         if self.progress()["phase"] != expected:
             raise ValueError("unexpected fleet member checkpoint")
-        if self.step()["phase"] != expected:
+        if self.step(check_current=check_current)["phase"] != expected:
             raise ValueError("managed fleet verification failed")
 
-    def step(self, *, reclaim=False, cancel=False, before_reclaim=None):
+    def step(
+        self, *, reclaim=False, cancel=False, check_current=None, before_reclaim=None
+    ):
         import antfly_embedded as af
 
         self.check()
@@ -72,6 +74,7 @@ class Member:
                 operator_secret=secret,
                 store=self.identity,
                 reclaim=reclaim,
+                check_current=check_current,
                 before_reclaim=before_reclaim,
                 cancel=cancel,
             )
@@ -295,7 +298,7 @@ def run(argv=None):
             target = members[cursor]
             if not target.checkpoint.exists():
                 return publish("cancelled", cursor)
-            receipt = target.step(cancel=True)
+            receipt = target.step(cancel=True, check_current=check_roster)
             if receipt["phase"] != "cancelled":
                 raise ValueError("cannot cancel published member")
             return publish("cancelled", cursor, receipt)
@@ -306,9 +309,9 @@ def run(argv=None):
             # Reopen the previous member before admitting its successor,
             # without rechecking it for every page of a long copy.
             if cursor and not progress.get("pending"):
-                members[cursor - 1].verify(terminal)
+                members[cursor - 1].verify(terminal, check_roster)
                 check_roster()
-            receipt = members[cursor].step()
+            receipt = members[cursor].step(check_current=check_roster)
             if receipt["phase"] == "cancelled":
                 return publish("cancelled", cursor, receipt)
             if receipt["phase"] == terminal:
@@ -329,7 +332,7 @@ def run(argv=None):
                 and member.progress()["phase"] in {"reclaiming", "complete"}
             ):
                 continue
-            member.verify(expected)
+            member.verify(expected, check_roster)
             # Reclaim rewrites only the current member. Keep every other cold
             # verification pinned until the fleet publishes the next cursor.
             if (
@@ -359,7 +362,9 @@ def run(argv=None):
                 raise ValueError("fleet reclaim intent changed")
 
         before_reclaim()
-        receipt = members[cursor].step(reclaim=True, before_reclaim=before_reclaim)
+        receipt = members[cursor].step(
+            reclaim=True, check_current=check_roster, before_reclaim=before_reclaim
+        )
         before_reclaim()
         observed.append(recovery_generation(members[cursor].checkpoint))
         if receipt["phase"] != "complete" or members[cursor].progress() != receipt:

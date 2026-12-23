@@ -18,6 +18,8 @@ import hashlib
 import json
 import os
 import secrets
+import sys
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -283,6 +285,84 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
     assert step(retire, reclaim=True)["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
         step(verify)
+
+
+@pytest.mark.parametrize("fault", ["plan", "ring", "store", "after_page"])
+def test_managed_cli_rechecks_authority_at_durable_boundaries(
+    tmp_path, monkeypatch, fault
+):
+    import managed_lifecycle
+
+    directory = tmp_path / "db"
+    (directory / "embedded").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    ring = tmp_path / "ring"
+    ring.write_text("{}")
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation()))
+    checkpoint = tmp_path / "checkpoint"
+    db = Mock()
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    page = db.protected_table.return_value.rekey_field
+
+    def step():
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(directory),
+                "--operator-secret-file",
+                str(secret),
+                "--options",
+                str(options),
+                "advance",
+                "--plan",
+                str(plan),
+                "--checkpoint",
+                str(checkpoint),
+            ]
+        )
+
+    def copy(**kwargs):
+        if fault == "after_page":
+            ring.write_text("changed")
+        return dict(
+            rows_copied=2,
+            cancelled=False,
+            complete=False,
+            file_id=rotation()["expected_file_id"],
+        )
+
+    page.side_effect = copy
+    sync = os.fsync
+
+    def during_sync(fd):
+        sync(fd)
+        if not os.path.samestat(tmp_path.stat(), os.fstat(fd)):
+            return
+        if fault == "store":
+            directory.rename(tmp_path / "original")
+            (directory / "embedded").mkdir(parents=True)
+        elif fault in ("plan", "ring"):
+            target = tmp_path / fault
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", during_sync)
+        with pytest.raises(ValueError, match="managed (authority|store) changed"):
+            step()
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    assert page.call_count == int(fault == "after_page")
+    if fault in ("plan", "ring"):
+        assert step()["phase"] == "copying"
+        page.assert_called_once()
 
 
 def test_scope_binds_checkpoint_to_store(tmp_path):
@@ -651,6 +731,20 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     assert cancel("--cancel")["phase"] == "cancelled"
     assert cancel()["phase"] == "cancelled"
     rotate, state = campaign("rotate")
+    save = lifecycle._save
+
+    def replace_peer_plan(path, directory, progress, secret):
+        result = save(path, directory, progress, secret)
+        if progress["operation"] == "rotate" and progress["phase"] == "planned":
+            peer_plan = tmp_path / "rotate1"
+            private("replacement-plan", peer_plan.read_bytes()).replace(peer_plan)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", replace_peer_plan)
+        with pytest.raises(ValueError, match="fleet authority changed"):
+            rotate()
+    assert json.loads((state / "members/0.json").read_bytes())["phase"] == "planned"
     assert rotate()["step"]["rows"] == 2
     first = state / "members" / "0.json"
     saved = first.read_bytes()

@@ -387,6 +387,7 @@ def advance(
     cancel=False,
     reclaim=False,
     store=None,
+    check_current=None,
     before_reclaim=None,
 ):
     """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
@@ -411,10 +412,18 @@ def advance(
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = _load(path, operator_secret, initial, directory=directory)
 
+        def check():
+            if check_current is not None:
+                check_current()
+
         def save(progress):
+            # A native page may have run while an input was replaced. Leave
+            # the prior cursor intact so a retry can reconcile native progress.
+            check()
             return _save(path, directory, progress, operator_secret)
 
         def confirm_intent():
+            check()
             if before_reclaim is not None:
                 before_reclaim()
             _check_directory(path, directory)
@@ -460,6 +469,9 @@ def advance(
             )
         if state is initial or cancel:
             state = save(dict(state, phase="cancelling" if cancel else "planned"))
+        # Initial publication and resume both sync the checkpoint directory.
+        # Recheck the caller's authority after the sync, before native work.
+        check()
         if kind == "migrate":
             result = _migrate(db, plan, state, operator_secret)
         elif kind == "rotate":

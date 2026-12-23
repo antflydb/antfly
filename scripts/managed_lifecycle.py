@@ -159,7 +159,7 @@ def run(argv=None):
             plan,
             args.checkpoint,
             operator_secret=secret,
-            before_reclaim=check,
+            check_current=check,
             **flags,
         )
     return checked(result)
