@@ -17393,35 +17393,45 @@ pub const ApiHttpServer = struct {
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var snapshot_opt = try self.source.cachedAdminSnapshot();
         if (snapshot_opt == null) snapshot_opt = try self.source.adminSnapshot();
-        if (snapshot_opt == null and self.cfg.deployment_mode != .standalone)
+        // Each refresh below needs at most one linearizable catalog read.
+        var authoritative = false;
+        if (snapshot_opt == null and self.cfg.deployment_mode != .standalone) {
             snapshot_opt = try self.authoritativeIntegritySnapshot(request);
+            authoritative = true;
+        }
         var snapshot = snapshot_opt orelse {
             _ = try integrity.metadataRequiresCoordination(alloc, null, tables);
             return null;
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
-        if (triggers) |owner| if (!owner.capturedIn(snapshot.tables)) {
+        if (triggers) |owner| if (!authoritative and !owner.capturedIn(snapshot.tables)) {
             // Trigger effects cannot rebind after a PreparedGenerationChanged
             // preparation, so prepare them against the captured generation.
-            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            const fresh = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
-            snapshot = authoritative;
+            snapshot = fresh;
+            authoritative = true;
         };
         var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
-            if (err != error.PreparedGenerationChanged) return err;
-            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            if (err != error.PreparedGenerationChanged or authoritative) return err;
+            const fresh = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
-            snapshot = authoritative;
+            snapshot = fresh;
+            authoritative = true;
             break :blk try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables);
         };
-        if (!coordinated and try integrity.uncoordinatedMutationNeedsAuthority(alloc, snapshot.tables, tables)) {
+        if (!coordinated and !authoritative and try integrity.uncoordinatedMutationNeedsAuthority(alloc, snapshot.tables, tables)) {
             // A cached negative declaration cannot establish that ADD FK has
             // not installed since the cache was populated.
-            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            const fresh = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
-            snapshot = authoritative;
+            snapshot = fresh;
+            authoritative = true;
             coordinated = try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables);
         }
+        // Integrity is prepared against this snapshot. Trigger effects were
+        // captured against specific table generations and cannot rebind.
+        if (triggers) |owner| if (!owner.capturedIn(snapshot.tables)) return error.CatalogGenerationChanged;
         return .{ .snapshot = snapshot, .coordinated = coordinated };
     }
 
@@ -17843,6 +17853,7 @@ pub const ApiHttpServer = struct {
             // The dual-role FK source fence rejects an old-generation batch
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
+            error.ShardWriteIdentityMismatch => return error.ShardWriteIdentityMismatch,
             // Only the read-only planner emits this pre-decision marker.
             // A timeout from commit itself does not prove that nothing wrote.
             error.PreDecisionDeadlineExceeded => return error.DeadlineExceeded,

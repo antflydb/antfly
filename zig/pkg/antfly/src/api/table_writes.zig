@@ -23492,7 +23492,10 @@ pub const ProvisionedTableWriteSource = struct {
         };
         const fence = routing.fenceForRoute(route);
         const result = if (identity) |identified| blk: {
-            if (identified.group != route.group_id) return error.TopologyChanged;
+            // The key names the shard that owns the write. Under stable
+            // placement a different owning group never matches, so this is a
+            // terminal request error rather than a retryable topology change.
+            if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
             break :blk batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id);
         } else batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
         result catch |err| switch (err) {

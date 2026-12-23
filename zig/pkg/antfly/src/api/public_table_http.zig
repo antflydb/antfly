@@ -122,6 +122,7 @@ pub const TableApi = struct {
         NotFound,
         Conflict,
         IntegrityTopologyBusy,
+        ShardWriteIdentityMismatch,
         UniqueConstraintViolation,
         TemporalOverlapViolation,
         TemporalEmptyRange,
@@ -1933,6 +1934,11 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         },
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "batch transaction conflicted") },
+        error.ShardWriteIdentityMismatch => return .{
+            .status = 409,
+            .body = try alloc.dupe(u8, "{\"code\":\"idempotency_shard_mismatch\",\"message\":\"the Idempotency-Key names a different shard than the one that owns this batch's keys; use a key scoped to the owning shard\",\"retryable\":false}"),
+            .json = true,
+        },
         error.IntegrityTopologyBusy => return .{
             .status = 409,
             .body = try alloc.dupe(u8, "{\"code\":\"integrity_topology_busy\",\"message\":\"table integrity topology is changing; retry this batch after publication\",\"retryable\":true,\"retry_after_ms\":1000}"),
@@ -4212,6 +4218,7 @@ test "public table batch handler maps write unavailable errors" {
         .{ .err = error.ConstraintActivationUnavailable, .status = 503, .body = "{\"code\":\"constraint_activation_pending\",\"message\":\"constraint activation is not ready; no mutation was admitted\",\"retryable\":true,\"retry_after_ms\":1000}", .json = true, .retry_after_seconds = 1 },
         .{ .err = error.TransactionPrepareAbortedRowPolicyDenied, .status = 403, .body = "{\"status\":\"aborted\",\"error\":\"row_policy_denied\",\"code\":\"row_policy_denied\",\"message\":\"Row policy denied the write.\",\"retryable\":false}", .json = true },
         .{ .err = error.WriteDefinitelyAbortedUnavailable, .status = 503, .body = "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"transaction_precommit_aborted\",\"message\":\"The transaction did not commit. Retrying the batch is safe.\",\"retryable\":true,\"retry_after_ms\":1000}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.ShardWriteIdentityMismatch, .status = 409, .body = "{\"code\":\"idempotency_shard_mismatch\",\"message\":\"the Idempotency-Key names a different shard than the one that owns this batch's keys; use a key scoped to the owning shard\",\"retryable\":false}", .json = true },
         .{ .err = error.IntegrityTopologyBusy, .status = 409, .body = "{\"code\":\"integrity_topology_busy\",\"message\":\"table integrity topology is changing; retry this batch after publication\",\"retryable\":true,\"retry_after_ms\":1000}", .json = true, .retry_after_seconds = 1 },
         .{
             .err = error.OutcomeUnknown,
