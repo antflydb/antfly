@@ -79,6 +79,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     const binding = req.inference_binding;
     var execution: runtime.Runtime = .{
         .profile_allocator = scratch,
+        .derived_release = req.derived_release,
         .registry = registry,
         .provider_runtime = providers,
         .limits = providers.limits,
@@ -437,6 +438,24 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
     return output;
 }
 
+const RevokedGrant = struct {
+    after_dispatch: ?*const std.atomic.Value(usize) = null,
+
+    fn check(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.after_dispatch) |calls| {
+            if (calls.load(.monotonic) == 0) return;
+        }
+        return error.Forbidden;
+    }
+
+    fn attach(self: *@This(), request: types.SearchRequest) types.SearchRequest {
+        var guarded = request;
+        guarded.derived_release = .{ .ptr = self, .check = check };
+        return guarded;
+    }
+};
+
 test "decision functions candidate filtering sorting and aggregates reuse a named binding" {
     const a = std.testing.allocator;
     const Fake = struct {
@@ -475,6 +494,15 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
         source_table: []const u8 = "docs",
     }{ .decision_registry = &registry, .antfly_provider = .{ .ptr = &fake, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .decide_json = Fake.decide } };
     const req: types.SearchRequest = .{ .evaluation_json = definition, .evaluation_limit = 3, .limit = 1 };
+    var revoked = RevokedGrant{};
+    try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(req), &result, &meta, options));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.monotonic));
+    var during_call = RevokedGrant{ .after_dispatch = &fake.calls };
+    try std.testing.expectError(error.Forbidden, apply(a, during_call.attach(req), &result, &meta, options));
+    try std.testing.expect(fake.calls.load(.monotonic) > 0);
+    try std.testing.expect(meta.evaluation_json == null);
+    for (result.hits) |hit| try std.testing.expect(hit.computed_json == null);
+    fake.calls.store(0, .monotonic);
     try apply(a, req, &result, &meta, options);
     try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
@@ -517,6 +545,8 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     try std.testing.expect(retrieval.include_all_fields);
     try std.testing.expectEqual(@as(usize, 0), retrieval.fields.len);
     request.req.limit = 1;
+    try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(request.req), &graph_result, &meta, options));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
     try apply(a, request.req, &graph_result, &meta, options);
     try std.testing.expectEqual(@as(usize, 1), graph_result.hits.len);
     try std.testing.expectEqualStrings("base-offset-row", graph_result.hits[0].id);
@@ -652,6 +682,11 @@ test "decision functions query evaluations reuse the supplied provider transport
         var meta = struct { evaluation_json: ?[]u8 = null }{};
         defer if (meta.evaluation_json) |bytes| a.free(bytes);
         const request: types.SearchRequest = .{ .evaluation_json = definition, .evaluation_limit = 1, .limit = 1 };
+        if (iteration == 0) {
+            var revoked = RevokedGrant{};
+            try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(request), &result, &meta, options));
+            try std.testing.expect(result.hits[0].computed_json == null);
+        }
         if (iteration == 2) {
             // A per-query ManagedEmbedder with its own pool would ignore this
             // service policy and incorrectly accept the third response.

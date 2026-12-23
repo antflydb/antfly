@@ -114,6 +114,8 @@ pub const Runtime = struct {
     http: *httpx.Client,
     io: std.Io,
     context: ?execution.RequestContext = null,
+    derived_release: ?@import("../storage/db/types.zig").SearchRequest.DerivedRelease = null,
+    release_failure: ?anyerror = null,
     secret_store: ?*secrets.FileStore = null,
     antfly_provider: ?managed.AntflyProvider = null,
     provider_runtime: ?*managed.ProviderRuntime = null,
@@ -335,11 +337,13 @@ pub const Runtime = struct {
         }
         self.estimated_input_tokens = estimated;
         self.reserved_rows += requests.len;
+        try self.checkRelease();
         const result = try self.generateBatchPartial(a, cfg, requests, cfg.max_input_tokens - self.input_tokens);
         self.rows += requests.len;
         self.input_tokens +|= result.input_tokens;
         self.output_tokens +|= result.output_tokens;
         self.batches +|= result.calls;
+        try self.checkRelease();
         try checkpoint(self);
         if (self.input_tokens > cfg.max_input_tokens)
             _ = try failedPartial(.{ .values = result.values, .failures = result.failures }, error.DecisionLimitExceeded, true);
@@ -621,6 +625,17 @@ pub const Runtime = struct {
         try self.provider().validateRequests(a, requests);
         return self.evaluateCore(a, requests, true);
     }
+    // The coordinator owns the grant. Worker checkpoints can run concurrently
+    // and must never invoke its borrowed callback. Latch failures so a cascade
+    // cannot turn revocation into a retry or a fallback answer.
+    fn checkRelease(self: *Runtime) !void {
+        if (self.release_failure) |err| return err;
+        if (self.derived_release) |release| release.revalidate() catch |err| {
+            self.release_failure = err;
+            return err;
+        };
+    }
+
     fn evaluate(ptr: *anyopaque, a: std.mem.Allocator, requests: []const decisions.Request) ![]const decisions.Json {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         const result = try self.evaluateCore(a, requests, false);
@@ -632,7 +647,12 @@ pub const Runtime = struct {
         // Cascades dispatch before admission: their stages re-enter here as
         // ordinary deciders and take their own leases and quotas.
         for (requests) |request| {
-            if ((try self.registry.getDeciderConfig(request.decider)).decision_method == .cascade) return self.evaluateWithCascades(a, requests, preserve_failures);
+            if ((try self.registry.getDeciderConfig(request.decider)).decision_method == .cascade) {
+                const outcome = self.evaluateWithCascades(a, requests, preserve_failures);
+                // Partial evaluation must not turn revocation into a per-row failure.
+                if (self.release_failure) |err| return err;
+                return outcome;
+            }
         }
         if (requests.len > 0 and registry_mod.Registry.isCascadeStageName(requests[0].decider)) {
             // Only the cascade runner submits internal stages, one stage at a
@@ -697,10 +717,12 @@ pub const Runtime = struct {
                 compatible = compatible and std.mem.eql(u8, request.decider, requests[0].decider) and std.mem.eql(u8, request.source_table, requests[0].source_table) and std.mem.eql(u8, bytes, question_bytes);
             }
             if (compatible and first.embedder != null) {
+                try self.checkRelease();
                 const partial = try @import("embedding_decisions.zig").batchPartial(a, self, first, requests);
                 self.input_tokens +|= partial.input_tokens;
                 budget.input_tokens +|= partial.input_tokens;
                 self.batches += 1;
+                try self.checkRelease();
                 for (partial.values, partial.failures, out, failures, requests) |value, failure, *dest, *failed, request| {
                     if (value) |response| {
                         dest.* = response;
@@ -715,12 +737,14 @@ pub const Runtime = struct {
                 return .{ .values = out, .failures = failures };
             }
             if (compatible) {
+                try self.checkRelease();
                 const partial = try self.generateBatchPartial(a, first, requests, first.max_input_tokens - budget.input_tokens);
                 self.rows += requests.len;
                 self.input_tokens +|= partial.input_tokens;
                 budget.input_tokens +|= partial.input_tokens;
                 self.output_tokens +|= partial.output_tokens;
                 self.batches +|= partial.calls;
+                try self.checkRelease();
                 try checkpoint(ptr);
                 if (budget.input_tokens > first.max_input_tokens)
                     return failedPartial(.{ .values = out, .failures = failures, .item_usage = partial.item_usage }, error.DecisionLimitExceeded, preserve_failures);
@@ -751,6 +775,7 @@ pub const Runtime = struct {
                     return .{ .values = out, .failures = failures, .item_usage = item_usage };
                 }
             }
+            try self.checkRelease();
             const jobs = try a.alloc(Job, end - begin);
             defer a.free(jobs);
             var initialized: usize = 0;
@@ -797,6 +822,7 @@ pub const Runtime = struct {
             }
             // Account every completed sibling before any failure or budget
             // decision. Never submit another window once a limit is exceeded.
+            try self.checkRelease();
             if (fatal_failure) |err| return err;
             if (dispatch_failure) |err|
                 return failedPartial(.{ .values = out, .failures = failures, .item_usage = item_usage }, err, preserve_failures);
