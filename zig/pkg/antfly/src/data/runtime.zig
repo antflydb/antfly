@@ -30738,17 +30738,18 @@ pub const DataServer = struct {
         self.store_report_worker_future = try io.concurrent(storeReportWorkerMain, .{self});
     }
 
-    /// Join the current worker under the same lock that replaces it. The
-    /// control ticker can start the next worker from another thread, and that
-    /// path awaits and replaces this future too. An unlocked join could await
-    /// the same future twice, freeing it while the replacement is queued.
+    /// Join the current worker under the same lock that replaces it. Another
+    /// thread can start the next worker, and that path awaits and replaces
+    /// this future too. An unlocked join could await the same future twice,
+    /// freeing it while the replacement is queued. The joined future stays in
+    /// place: awaiting it again only returns its result, and deterministic
+    /// workloads read its presence as "a worker ran". Only test and VOPR
+    /// seams join here; the production control ticker only schedules, so it
+    /// never waits on this lock for a running worker.
     fn awaitStoreReportWorker(self: *DataServer) void {
         lockAtomic(&self.store_report_worker_mutex);
         defer self.store_report_worker_mutex.unlock();
-        if (self.store_report_worker_future) |*future| {
-            future.await(self.store_report_worker_lease.?.io());
-            self.store_report_worker_future = null;
-        }
+        if (self.store_report_worker_future) |*future| future.await(self.store_report_worker_lease.?.io());
     }
 
     fn stopStoreReportWorker(self: *DataServer) void {

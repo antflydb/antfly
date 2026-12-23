@@ -17647,14 +17647,18 @@ pub const ApiHttpServer = struct {
         const batch_result: anyerror!?distributed_txn.CommitOutcome = while (true) : (attempt += 1) {
             const result = self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation);
             // A moving range refuses before any commit decision and the
-            // attempt is aborted. Re-prepare against the current topology;
-            // a transition that outlasts these retries is still a definite,
-            // retryable refusal rather than a data conflict.
-            if (result) |_| break result else |err| if (err != error.TopologyChanged) break result else if (attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
-            if (retained_preparation) |*prepared| prepared.deinit();
+            // attempt is aborted. A transition that outlasts the retries is
+            // still a definite, retryable refusal rather than a data conflict.
+            // Only a retained integrity preparation is re-prepared here.
+            // Batches without one already retry inside commitBatch, and
+            // retrying them again would multiply the attempts.
+            if (result) |_| break result else |err| if (err != error.TopologyChanged) break result else if (retained_preparation == null or attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
+            retained_preparation.?.deinit();
             retained_preparation = null;
             try ensureTableOperationActive(request);
-            sleepNs(public_batch_topology_retry_ns << @intCast(attempt));
+            const backoff_ns = public_batch_topology_retry_ns << @intCast(attempt);
+            if (self.sharedApiIo()) |io| try io.sleep(.fromNanoseconds(backoff_ns), .awake) else sleepNs(backoff_ns);
+            try ensureTableOperationActive(request);
         };
         const outcome = (batch_result catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
