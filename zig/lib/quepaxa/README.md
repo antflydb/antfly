@@ -1879,6 +1879,23 @@ The 12 catalog pairs added in `e3f93ab13d` passed separately on that
 binary, along with two mixed-backend cases and six PostgreSQL cases.
 The archived report covers the 120 pairs selected at launch.
 
+The [December 23 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-23-137-debug-macos-arm64.json)
+at `6ca611ee1e` passed all 137 pairs with recovery enabled (274 cases in
+8,354.86 seconds). The metadata, data and CLI processes used SHA-256
+`47b79a7e0d8094a3e58827e22343e8e0e01d9f509d3090cc37e3bc84d73bf75c`.
+The engines succeeded on 241 shared routes. Eight additional routes
+have paired rejection coverage only.
+
+This run includes cold PDF recovery, grouped-source reordering after
+restart, schema rewrite under three delivery faults and the wide tenant
+transaction. The latter allows one replay with the same ID and payload
+after an explicit unknown outcome. It checks visibility on every table
+and verifies that the log fragments contain every inserted key exactly
+once. A passing run does not imply every request succeeded on its first
+attempt. The grouped-source regression separately exercises a sibling
+catalog change before a voter's first backfill page. The earlier timeout
+showed a pending baseline but did not establish the exact catalog ordering.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
