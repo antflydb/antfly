@@ -414,11 +414,16 @@ def test_hourly_comparison(stateful_api):
             pytest.fail(f"seed failed {failure}")
 
     workload = os.getenv("ANTFLY_COMPARISON_WORKLOAD", "concurrent")
-    assert workload in ("isolated", "concurrent")
-    isolated = workload == "isolated"
+    assert workload in ("serial", "isolated", "concurrent")
+    isolated = workload != "concurrent"
+    serial = workload == "serial"
+    assert not serial or os.environ["ANTFLY_COMPARISON_SIZE"] != "release"
     period = int(os.getenv("ANTFLY_READER_PERIOD_MS", "0")) * 1000000
     clock = []
-    ready = Barrier(5, timeout=60, action=lambda: clock.append(time.monotonic_ns()))
+    workers = 1 if serial else 4
+    ready = Barrier(
+        workers + 1, timeout=60, action=lambda: clock.append(time.monotonic_ns())
+    )
     stop = Event()
     queries = [hourly_query(hours, "h", 0, True, exact) for exact in (False, True)]
 
@@ -445,7 +450,10 @@ def test_hourly_comparison(stateful_api):
             client.auth = api.s.auth
             client.headers.update(api.s.headers)
             client.cookies.update(api.s.cookies)
-            ready.wait()
+            # Only the first wave meets the writer. Queued serial streams
+            # then reuse the same start time and keep per-route counters.
+            if index < workers:
+                ready.wait()
             slot = 0
             while not stop.is_set() and (not isolated or outcomes.total() < rounds):
                 if period:
@@ -495,7 +503,7 @@ def test_hourly_comparison(stateful_api):
     if retirement:
         require_retirement(api, len(seed_receipts))
     stopped = None
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(workers) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
         try:
             ready.wait()

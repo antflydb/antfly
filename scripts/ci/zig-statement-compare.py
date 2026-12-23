@@ -48,6 +48,15 @@ def host_sample():
     return sample
 
 
+def copy_binary(source, destination):
+    # Keep immutable artifacts for each arm without exhausting fixture space.
+    # APFS clones remain independent when Zig installs the next binary.
+    if sys.platform == "darwin":
+        if subprocess.run(["/bin/cp", "-cp", source, destination]).returncode == 0:
+            return
+    shutil.copy2(source, destination)
+
+
 def comparable(load, previous, cpus):
     loads = [*previous, load]
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
@@ -77,7 +86,14 @@ def main():
         action="store_true",
         help="diagnostic only: time fixed read-only traffic, then write-only traffic",
     )
+    parser.add_argument(
+        "--serial",
+        action="store_true",
+        help="run the isolated reader streams sequentially to measure uncontended latency",
+    )
     args = parser.parse_args()
+    if args.serial and not args.isolated:
+        parser.error("--serial requires --isolated")
     if args.isolated and (args.size == "release" or args.reader_period_ms):
         parser.error("Isolated controls are unpaced diagnostics only")
     if args.reader_period_ms < 0 or (args.size == "release" and args.reader_period_ms):
@@ -104,7 +120,11 @@ def main():
         upstream=base,
         candidate=candidate,
         size=args.size,
-        workload="isolated" if args.isolated else "concurrent",
+        workload="serial"
+        if args.serial
+        else "isolated"
+        if args.isolated
+        else "concurrent",
         host=platform.platform(),
         cpu=os.cpu_count(),
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
@@ -149,7 +169,7 @@ def main():
                 cmd.append("-Dstatement-ordered-apply=true")
         binary = dest / "antfly"
         if prior:
-            shutil.copy2(args.reuse / arm / "antfly", binary)
+            copy_binary(args.reuse / arm / "antfly", binary)
         else:
             print(arm, *cmd, flush=True)
             with (dest / "build.log").open("w") as log:
@@ -165,7 +185,7 @@ def main():
                 failed = True
                 continue
 
-            shutil.copy2(source / "zig/zig-out/bin/antfly", binary)
+            copy_binary(source / "zig/zig-out/bin/antfly", binary)
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         artifact = dict(sha256=digest, build=cmd)

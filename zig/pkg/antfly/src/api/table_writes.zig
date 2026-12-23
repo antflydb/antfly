@@ -20875,6 +20875,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .finish_bulk_ingest = finishBulkIngest,
                 .abort_bulk_ingest = abortBulkIngest,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_cancellable = batchGroupLocalCancellable,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedPolicyControlGroupLocal,
                 .txn_begin_group_local = txnBeginGroupLocal,
@@ -23544,6 +23545,15 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
         return native.batchGroupLocalRouted(alloc, group_id, table_name, req, route);
+    }
+
+    fn batchGroupLocalCancellable(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        try cancellation.check();
+        const batcher = self.raft_batcher orelse return batchGroupLocal(ptr, alloc, group_id, table_name, req);
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        try batcher.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
+        return {};
     }
 
     fn batchGroupLocal(

@@ -8190,6 +8190,7 @@ pub const DataServer = struct {
         server: *DataServer,
         slot: u64,
         decision: txn.SealedRetirement,
+        deadline_ns: u64,
 
         fn submit(ptr: *anyopaque, decision: *const txn.SealedRetirement) !void {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
@@ -8204,7 +8205,7 @@ pub const DataServer = struct {
             errdefer _ = server.timeline_recovery_slots.fetchAnd(~slot, .release);
             const job = try server.alloc.create(RetirementJob);
             errdefer server.alloc.destroy(job);
-            job.* = .{ .server = server, .slot = slot, .decision = decision.* };
+            job.* = .{ .server = server, .slot = slot, .decision = decision.*, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
             try runtime.durable_jobs.submit(.{ .owner_id = try server.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "RetirementJob.run", .run = RetirementJob.run, .deinit = RetirementJob.release });
         }
 
@@ -8220,8 +8221,18 @@ pub const DataServer = struct {
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             var hosted = server.write_source.hosted_transaction_worker;
             var local = txn.LocalTableWriteParticipantWorker.init(server.write_source.source());
-            const worker = if (hosted) |*remote| remote.worker() else local.worker();
-            try job.decision.run(server.alloc, worker, server.dataRaftIo());
+            // Include queueing, route discovery, every fanout window and
+            // rediscovery in one recovery budget. Never borrow the request.
+            const stop = antfly.db.types.CancellationToken.fromAtomic(&server.background_jobs_shutdown);
+            local.recovery_deadline_ns = job.deadline_ns;
+            local.recovery_cancellation = stop;
+            const worker = if (hosted) |*remote| blk: {
+                remote.recovery_deadline_ns = job.deadline_ns;
+                remote.recovery_cancellation = stop;
+                remote.router = remote.router.withBudget(.{ .clock = .{ .deadline_ns = job.deadline_ns }, .cancellation = stop });
+                break :blk remote.worker();
+            } else local.worker();
+            try job.decision.run(server.alloc, worker, server.dataRaftIo(), job.deadline_ns, stop);
         }
     };
 
@@ -14443,7 +14454,6 @@ pub const DataServer = struct {
     // ordered completion on the driver, including any preceding checkpoints.
     // A timed-out shutdown keeps the pool and owners alive for another pass.
     fn finishStorageWork(self: *DataServer, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) !void {
-        if (!DataServer.trace_statement_rounds) return;
         const sm = self.data_raft_apply orelse return;
         while (true) {
             if (self.data_raft_mutex.tryLock()) {

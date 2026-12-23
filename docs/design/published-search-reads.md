@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1424 passed 2,677 reads across 1,200 replacements and ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1424 passed without public failures or internal timeouts. Upstream failed 451 of 800 isolated reads. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1424 retired 1,224 decisions and overlapped 11 commits with one scan. Peak RSS was 2.23 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | Run 1432 passed 2,336 reads across 1,200 replacements and ten split cases. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1432 passed without public failures or internal timeouts. Upstream failed 451 of 800 isolated reads. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1432 retired 1,224 decisions and overlapped 14 commits with one scan. Peak RSS was 2.58 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Repeat the full ladder after the post-seal
   changes. Require real background handoff, complete retirement and no
@@ -193,6 +193,9 @@ ladder remain independently required.
   separate. Review route-specific p99, failed requests, first response
   versus confirmation and sampling cost. An isolated run cannot satisfy
   concurrent qualification. Reject incomplete or incorrect runs.
+  Add `--serial` to run each of the same four streams in turn, measuring
+  uncontended latency and distinguishing concurrent reader failures
+  from failures on a quiescent system. Release mode rejects both flags.
 - [ ] Use `--reader-period-ms 3000 --size medium` for a separate
   fixed-cadence diagnostic. Compare scheduled, completed and missed
   slots alongside writer duration. Missed slots mean actual demand
@@ -518,6 +521,22 @@ never replay an unconfirmed mutation to collect more samples.
     1431 returned 400 correct reads and both sentinel checks, retired
     all 103 decisions, and recorded 92.11 ms mean delivery. Timing
     varies with load. Require the full ladder and untraced comparison.
+
+  - Run 1432 at `065dd71ae3` passed 334 component checks and 34 fixture
+    cases including the 20/20 handoff test. Across 16 shards with 120,000
+    rows and 1,200 replacements, 2,166 materialized and 170 forced exact
+    reads passed in 583.399 s. Their p99s were 1,644 and 4,894 ms. Writer
+    p99 rose from 989 ms in 1424 to 1,088 ms. Load varied, so compare
+    untraced builds before drawing conclusions. Peak disk was 690,008 KiB.
+    Eight recovery deferrals and two topology changes occurred without
+    apply or read-index timeouts.
+  - [ ] Verify shutdown drains ordered work with tracing disabled. Include
+    queue time, routing and all acknowledgment windows in one five-second
+    retirement budget and recover interrupted decisions from durable state.
+    Run 1434 passed 128/128 build steps including 11 admission tests.
+    The untraced migration binary passed 278 reads, 20 replacements and
+    both changed-bucket checks with no admission errors. Explicitly
+    interrupt a queued job during shutdown before closing this gate.
 
 #### Native reader boundary
 
