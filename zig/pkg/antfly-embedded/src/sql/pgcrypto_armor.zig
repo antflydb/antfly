@@ -138,7 +138,7 @@ fn nextLine(lines: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
 // malformed boundary before consuming headers or looking for a later one.
 fn delimiter(line: []const u8, prefix: []const u8, work: *Context) !bool {
     if (!std.mem.startsWith(u8, line, prefix)) return false;
-    const rest = line[prefix.len..];
+    const rest = line[prefix.len .. std.mem.indexOfScalar(u8, line, '\r') orelse line.len];
     if (!std.mem.endsWith(u8, rest, "-----")) return error.InvalidPgpArmor;
     const label = rest[0 .. rest.len - 5];
     for (label, 0..) |byte, i| {
@@ -146,6 +146,22 @@ fn delimiter(line: []const u8, prefix: []const u8, work: *Context) !bool {
         if (byte < ' ' or byte == '-') return error.InvalidPgpArmor;
     }
     return true;
+}
+
+// A bare CR can end the BEGIN boundary before the first header.
+// Keep the remainder of that physical line, including another CR if
+// it separates the payload. Header values still use LF or CRLF.
+fn afterBegin(armored: []const u8, work: *Context) !std.mem.SplitIterator(u8, .scalar) {
+    var lines = std.mem.splitScalar(u8, armored, '\n');
+    while (true) {
+        const remaining = lines.rest();
+        const line = lines.next() orelse return error.InvalidPgpArmor;
+        try work.pollCheckpoint(line.len + 1);
+        if (!try delimiter(line, "-----BEGIN", work)) continue;
+        const cr = std.mem.indexOfScalar(u8, line, '\r') orelse return lines;
+        if (cr + 1 == line.len) return lines;
+        return std.mem.splitScalar(u8, remaining[cr + 1 ..], '\n');
+    }
 }
 
 // PostgreSQL ends headers when the next line starts with CR or LF.
@@ -165,11 +181,7 @@ pub const HeaderIterator = struct {
 
     pub fn init(armored: []const u8, work: *Context) !HeaderIterator {
         try work.charge(1 + armored.len / 64);
-        var lines = std.mem.splitScalar(u8, armored, '\n');
-        while (nextLine(&lines)) |line| {
-            try work.pollCheckpoint(line.len + 1);
-            if (try delimiter(line, "-----BEGIN", work)) break;
-        } else return error.InvalidPgpArmor;
+        var lines = try afterBegin(armored, work);
         var headers: HeaderIterator = .{ .lines = lines, .remaining = 0 };
         while (!atPayload(&lines)) {
             const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
@@ -207,11 +219,7 @@ test "pgcrypto armor headers preserve repeated labels and ignore the checksum" {
 
 pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(1 + armored.len / 64);
-    var lines = std.mem.splitScalar(u8, armored, '\n');
-    while (nextLine(&lines)) |line| {
-        try work.pollCheckpoint(line.len + 1);
-        if (try delimiter(line, "-----BEGIN", work)) break;
-    } else return error.InvalidPgpArmor;
+    var lines = try afterBegin(armored, work);
     // PostgreSQL dearmor skips the envelope up to the blank line.
     // Only pgp_armor_headers interprets and validates individual labels.
     while (!atPayload(&lines)) {
@@ -384,4 +392,22 @@ test "pgcrypto compact armor boundaries share validation across headers and dear
         try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(message, &work));
         try std.testing.expectError(error.InvalidPgpArmor, decode(a, message, 3, &work));
     }
+}
+
+test "pgcrypto armor accepts CR terminated boundaries without discarding the first header" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const prefix = "mail\n-----BEGIN PGP MESSAGE-----\r";
+    const payload = "YWJj\n=uhx7\n-----END PGP MESSAGE-----\rtrailer";
+    const message = prefix ++ "Comment: first\n\n" ++ payload;
+    var headers = try HeaderIterator.init(message, &work);
+    try std.testing.expectEqualStrings("first", headers.next().?.value);
+    try std.testing.expect(headers.next() == null);
+    for ([_][]const u8{ message, prefix ++ "\r\n" ++ payload }) |input| {
+        const decoded = try decode(a, input, 3, &work);
+        defer a.free(decoded);
+        try std.testing.expectEqualStrings("abc", decoded);
+    }
+    try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(prefix ++ "malformed\n\n" ++ payload, &work));
+    try std.testing.expectError(error.InvalidPgpArmor, decode(a, prefix ++ "\rComment: first\n\n" ++ payload, 3, &work));
 }

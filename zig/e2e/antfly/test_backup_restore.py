@@ -7691,31 +7691,45 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
                 owner = cluster.current_issuer()
                 assert owner is not None
 
-                def begin_if_available():
-                    with cluster.connect() as db:
-                        try:
-                            db.execute("BEGIN")
-                        except psycopg.errors.TooManyConnections:
-                            return False
-                        db.execute("ROLLBACK")
-                        return True
+                def begin_if_available(db):
+                    try:
+                        db.execute("BEGIN")
+                    except psycopg.errors.TooManyConnections:
+                        return False
+                    db.execute("ROLLBACK")
+                    return True
 
-                assert not begin_if_available(), "session limit was ignored"
+                def begin_on_new_connection():
+                    with cluster.connect() as db:
+                        return begin_if_available(db)
+
+                assert not begin_on_new_connection(), "session limit was ignored"
                 cluster.restart_cold_majority(
                     metadata=True,
                     voters=tuple(index for index in range(3) if index != owner),
                 )
             finally:
                 abandoned.close()
-            assert not begin_if_available(), "cold restart lost the occupied slot"
+            assert not begin_on_new_connection(), "cold restart lost the occupied slot"
             assert cluster.current_issuer() != owner
-            # Native connection expiry can publish an abort decision that
-            # must itself be retained for a full transaction lifetime.
-            timeout = 150 if backend == "raft" else 90
-            assert wait_until(begin_if_available, timeout_s=timeout, interval_s=2), (
-                cluster.debug_logs()
-            )
+            if backend == "raft":
+                # A native abort decision can occupy the slot for another
+                # full TTL. Use fresh clients across connection lease expiry.
+                assert wait_until(
+                    begin_on_new_connection, timeout_s=150, interval_s=2
+                ), cluster.debug_logs()
+            else:
+                # Observe the replacement owner's quota on one connection,
+                # independently of repeated authentication and discovery.
+                with cluster.connect() as probe:
+                    assert wait_until(
+                        lambda: begin_if_available(probe), timeout_s=90, interval_s=2
+                    ), cluster.debug_logs()
             assert time.monotonic() - started >= 60, "slot released before expiry"
+            if backend == "quepaxa":
+                assert begin_on_new_connection(), (
+                    "released slot unavailable to a new client"
+                )
         finally:
             cluster.stop()
     record_volume_evidence(request)

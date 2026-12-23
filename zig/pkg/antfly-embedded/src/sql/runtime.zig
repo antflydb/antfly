@@ -1271,11 +1271,20 @@ pub const Context = struct {
                 .call => return if (negative) .{} else prefixCall(ctx, expr, null),
                 .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
-                    if (list.negated != negative or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
+                    if (list.negated != negative) return .{};
+                    const direct = list.operand.* == .column and std.mem.eql(u8, list.operand.column, "_id");
+                    if (!direct and list.operand.* != .call) return .{};
+                    // Each alternative must imply its own bound. Union their
+                    // hulls and leave gaps and component boundaries to SQL.
                     var keys = none;
                     for (list.values) |item| {
                         if (item.* != .literal) return .{};
-                        keys = combine(keys, try comparison(ctx, .eq, item.literal), false);
+                        const candidate = if (direct)
+                            try comparison(ctx, .eq, item.literal)
+                        else
+                            try prefixCall(ctx, list.operand, item.literal);
+                        if (!candidate.empty and candidate.bounds.lower == null and candidate.bounds.upper == null) return .{};
+                        keys = combine(keys, candidate, false);
                     }
                     return keys;
                 },
@@ -7728,6 +7737,8 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1",
+        "SELECT _id FROM things WHERE left(_id, 1) IN ($1, '23', NULL) LIMIT 1",
+        "SELECT _id FROM things WHERE split_part(_id, ':', 1) IN ($1, $1) LIMIT 1",
         "SELECT _id FROM things WHERE left(_id, 1) = $1 LIMIT 1",
         "SELECT _id FROM things WHERE $1 = substr(_id, 1, 1) LIMIT 1",
         "SELECT _id FROM things WHERE NOT (substring(_id, 1, 1) <> $1) LIMIT 1",
@@ -7755,6 +7766,7 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
         "SELECT _id FROM things WHERE _id = '2' OR _id = '5' LIMIT 2",
         "SELECT _id FROM things WHERE _id IN ($1, $2) AND id IS NOT NULL LIMIT 2",
+        "SELECT _id FROM things WHERE substr(_id, 1, 2) IN ('5', '2', NULL) LIMIT 2",
         "SELECT _id FROM things WHERE (_id = '2' AND id IS NOT NULL) OR (_id = '5' AND id IS NOT NULL) LIMIT 2",
         "SELECT _id FROM things WHERE (_id >= '2' AND _id < '3') OR (_id > '4' AND _id <= '5') LIMIT 2",
         "SELECT _id FROM things WHERE (_id IN ('1','2') AND _id >= '2') OR (_id IN ('5','6') AND _id <= '5') LIMIT 2",
@@ -7771,6 +7783,7 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     }
     for ([_][]const u8{
         "SELECT _id FROM things WHERE left(_id, 1) = '23'",
+        "SELECT _id FROM things WHERE left(_id, 1) IN ('23', '45')",
         "SELECT _id FROM things WHERE substr(_id, 1, 1) = ''",
         "SELECT _id FROM things WHERE _id > '5' AND _id <= '5'",
         "SELECT _id FROM things WHERE _id = '2' AND _id < '2'",
@@ -7791,6 +7804,7 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id LIKE $1",
         "SELECT _id FROM things WHERE _id IN ('1','3') AND _id >= '2' AND _id <= '2'",
         "SELECT _id FROM things WHERE left(_id, 2) = '2'",
+        "SELECT _id FROM things WHERE left(_id, 2) IN ('2', NULL, '2')",
         "SELECT _id FROM things WHERE substring(_id, 1, 2) = '2'",
     }, 0..) |sql, index| {
         var prepared = try compiler.compile(a, sql, .{});
@@ -7808,6 +7822,8 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
         "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
         "SELECT _id FROM things WHERE NOT starts_with(_id, '2')",
+        "SELECT _id FROM things WHERE left(_id, 1) NOT IN ('2', '5')",
+        "SELECT _id FROM things WHERE split_part(_id, ':', 2) IN ('2', '')",
         "SELECT _id FROM things WHERE left(_id, 1) <> '2'",
         "SELECT _id FROM things WHERE substring(_id, 2, 1) = ''",
         "SELECT _id FROM things WHERE split_part(_id, ':', 2) = ''",

@@ -110,12 +110,13 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     reflowed = imported.replace("\r\n=", " =")
     compact = armored.replace(" PGP MESSAGE-----", "PGP MESSAGE-----")
     bare = armored.replace(" PGP MESSAGE-----", "-----")
-    for message in (folded, spaced, reflowed, compact, bare):
+    cr_bounds = armored.replace("\n", "\r", 1).rstrip("\n") + "\rtrailer"
+    for message in (folded, spaced, reflowed, compact, bare, cr_bounds):
         for conn in (reference, antfly):
             assert conn.execute(
                 "SELECT dearmor(%s)", (message,), prepare=True
             ).fetchone() == (ciphertext,)
-    for message in (armored, imported, compact, bare, "\n".join(body), None):
+    for message in (armored, imported, compact, bare, cr_bounds, "\n".join(body), None):
         expected_rows = reference.execute(header_query, (message,)).fetchall()
         cursor = antfly.execute(header_query, (message,), prepare=True)
         assert [col.name for col in cursor.description] == [

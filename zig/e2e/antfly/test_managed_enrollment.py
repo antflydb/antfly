@@ -7147,6 +7147,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_tokens():
+            # A public list still reveals the private delimiter and search term.
+            return reads.execute(
+                "SELECT array_position(string_to_array('a,b;c', "
+                "CASE WHEN r.notes = %s THEN ',' ELSE ';' END), "
+                "CASE WHEN l.notes = %s THEN 'a' ELSE 'c' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_phonetic():
             # A match score discloses both sides even without returning names.
             return reads.execute(
@@ -7617,6 +7630,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
             assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
+            assert protected_tokens() == [(1,), (2,), (2,)]
             assert protected_phonetic() == [("R163", 4), ("S530", 2), ("S530", 2)]
             assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
             assert conditional_values() == [
@@ -7835,6 +7849,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_tokens,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,
@@ -7957,6 +7972,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_tokens,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,
@@ -8091,6 +8107,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             for prefix in ("", "0", "0-", part(split_key), "z-", "missing"):
                 assert reads.execute(query, (prefix,), prepare=True).fetchall() == [
                     row for row in rows if part(row[0]) == prefix
+                ]
+
+            alternatives = (
+                "SELECT _id, visits, notes FROM range_records "
+                f"WHERE {expression} IN (%s, %s, NULL) ORDER BY _id"
+            )
+            for parts in (
+                (part(rows[-1][0]), part(rows[0][0])),
+                (part(split_key), part(split_key)),
+                ("missing", "other"),
+            ):
+                assert reads.execute(alternatives, parts, prepare=True).fetchall() == [
+                    row for row in rows if part(row[0]) in parts
                 ]
 
         for operator, pattern, expected in (
@@ -8690,6 +8719,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_tokens,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,

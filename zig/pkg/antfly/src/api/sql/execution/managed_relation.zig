@@ -73,9 +73,19 @@ const ScalarInputs = struct {
     // walk. Keep the allowlist closed when the SQL engine grows new calls.
     const row_functions = std.StaticStringMap(local.sql_scalar.Function).initComptime(.{
         .{ "abs", .abs },
+        .{ "array_length", .array_length },
+        .{ "array_lower", .array_lower },
+        .{ "array_ndims", .array_ndims },
+        .{ "array_position", .array_position },
+        .{ "array_positions", .array_positions },
+        .{ "array_remove", .array_remove },
+        .{ "array_replace", .array_replace },
+        .{ "array_to_string", .array_to_string },
+        .{ "array_upper", .array_upper },
         .{ "ascii", .ascii },
         .{ "bit_length", .bit_length },
         .{ "btrim", .trim },
+        .{ "cardinality", .cardinality },
         .{ "ceil", .ceil },
         .{ "char_length", .length },
         .{ "character_length", .length },
@@ -119,6 +129,7 @@ const ScalarInputs = struct {
         .{ "split_part", .split_part },
         .{ "sqrt", .sqrt },
         .{ "starts_with", .starts_with },
+        .{ "string_to_array", .string_to_array },
         .{ "strpos", .strpos },
         .{ "substr", .substring },
         .{ "substring", .substring },
@@ -1782,4 +1793,34 @@ test "managed phonetic plans bind both private inputs and preserve the closed fu
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
     const denied: Scalar = .{ .call = .{ .name = "current_setting", .args = args[0..1] } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &denied));
+}
+
+test "managed array plans bind private delimiters, null markers and lookup arguments" {
+    const Scalar = local.sql_ast.Scalar;
+    const source: Scalar = .{ .column = "tags" };
+    const delimiter: Scalar = .{ .column = "separator" };
+    const marker: Scalar = .{ .column = "marker" };
+    const needle: Scalar = .{ .column = "needle" };
+    const start: Scalar = .{ .column = "offset" };
+    const parts = [_]*const Scalar{ &source, &delimiter, &marker };
+    const split: Scalar = .{ .call = .{ .name = "string_to_array", .args = &parts } };
+    const args = [_]*const Scalar{ &split, &needle, &start };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "tags", "separator", "marker", "needle", "offset", "unused" },
+        .selected = &selected,
+    };
+    const size: Scalar = .{ .call = .{ .name = "cardinality", .args = args[0..1] } };
+    try ScalarInputs.visitProjection(inputs, &size);
+    try std.testing.expect(selected.count() == 3 and selected.isSet(0) and selected.isSet(1) and selected.isSet(2));
+    selected = .empty;
+    const position: Scalar = .{ .call = .{ .name = "array_position", .args = &args } };
+    try ScalarInputs.visitProjection(inputs, &position);
+    try std.testing.expect(selected.count() == 5 and !selected.isSet(5));
+    try std.testing.expect(!directAggregate(&position));
+    const malformed: Scalar = .{ .call = .{ .name = "string_to_array", .args = parts[0..1] } };
+    const nested: Scalar = .{ .call = .{ .name = "cardinality", .args = &.{&malformed} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
 }

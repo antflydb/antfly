@@ -45,7 +45,7 @@ pub const Backend = enum {
 
     /// Sessions and table primaries must agree on the active backend. A
     /// keyring for an inactive backend must never silently leave tables bare.
-    pub fn primaryKeyring(self: Backend, comptime lookup: anytype) !?[]const u8 {
+    fn primaryKeyring(self: Backend, comptime lookup: anytype) !?[]const u8 {
         return self.selectPrimary(
             try lookup("ANTFLY_RAFT_PRIMARY_KEYRING"),
             try lookup("ANTFLY_QUEPAXA_PRIMARY_KEYRING"),
@@ -65,7 +65,25 @@ pub const Backend = enum {
         );
     }
 
-    pub fn dataPlan(self: Backend, raft_primary: ?[]const u8, comptime lookup: anytype) !?DataPlan {
+    /// Validate the entire live configuration before session recovery or
+    /// table enrollment can mutate the replica root.
+    pub fn live(self: Backend, comptime lookup: anytype) !LivePlan {
+        const primary = try self.primaryKeyring(lookup);
+        var plan: LivePlan = .{
+            .backend = self,
+            .primary = primary,
+            .data = try self.dataPlan(if (self == .raft) primary else null, lookup),
+        };
+        if (try lookup("ANTFLY_RAFT_CHECKPOINT_ENTRIES")) |raw| {
+            if (!plan.raftTransfer()) return error.InvalidConfiguration;
+            const entries = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidConfiguration;
+            if (entries == 0) return error.InvalidConfiguration;
+            plan.checkpoint_entries = entries;
+        }
+        return plan;
+    }
+
+    fn dataPlan(self: Backend, raft_primary: ?[]const u8, comptime lookup: anytype) !?DataPlan {
         return DataPlan.init(
             self,
             raft_primary,
@@ -73,6 +91,21 @@ pub const Backend = enum {
             try lookup("ANTFLY_RAFT_WAL_KEYRING"),
             try self.transfer(lookup),
         );
+    }
+};
+
+const LivePlan = struct {
+    backend: Backend,
+    primary: ?[]const u8,
+    data: ?DataPlan,
+    checkpoint_entries: ?u64 = null,
+
+    pub fn raftPrimary(self: LivePlan) bool {
+        return self.backend == .raft and self.primary != null;
+    }
+
+    pub fn raftTransfer(self: LivePlan) bool {
+        return self.raftPrimary() and self.data != null;
     }
 };
 
@@ -549,4 +582,41 @@ test "replica protection binds sessions and tables only to the active primary ke
         try std.testing.expect(try backend.selectPrimary(null, null) == null);
         try std.testing.expectError(error.InvalidConfiguration, backend.selectPrimary("raft", "quepaxa"));
     }
+}
+
+test "replica protection validates the live plan before session recovery" {
+    const Env = struct {
+        fn valid(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_PRIMARY_KEYRING")) return "primary";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_KEYRING")) return "apply";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE")) return "01010101010101010101010101010101";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING")) return "transfer";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_CHECKPOINT_ENTRIES")) return "12";
+            return null;
+        }
+
+        fn partial(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.endsWith(u8, name, "_SCOPE")) return null;
+            return valid(name);
+        }
+
+        fn quepaxa(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_PRIMARY_KEYRING")) return "primary";
+            return null;
+        }
+
+        fn wrongCheckpoint(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_CHECKPOINT_ENTRIES")) return "12";
+            return quepaxa(name);
+        }
+    };
+    const raft = try Backend.raft.live(Env.valid);
+    try std.testing.expect(raft.raftTransfer());
+    try std.testing.expectEqual(@as(u64, 12), raft.checkpoint_entries.?);
+    try std.testing.expectError(error.InvalidConfiguration, Backend.raft.live(Env.partial));
+    const donor = try Backend.quepaxa.live(Env.quepaxa);
+    try std.testing.expectEqualStrings("primary", donor.primary.?);
+    try std.testing.expect(!donor.raftPrimary());
+    try std.testing.expect(!donor.raftTransfer());
+    try std.testing.expectError(error.InvalidConfiguration, Backend.quepaxa.live(Env.wrongCheckpoint));
 }

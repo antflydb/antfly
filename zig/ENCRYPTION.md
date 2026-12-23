@@ -8194,7 +8194,13 @@ literal width. A shorter string requires an exact key. A longer one cannot
 match. Equal lengths give a prefix scan. Equality on
 `split_part(_id, delimiter, 1)` can also restrict the prefix. The residual
 still checks the component boundary. Other field numbers retain the
-ordinary scan.
+ordinary scan. For positive `IN` lists over these expressions, the planner
+combines all candidate ranges into one enclosing interval. An unbounded
+alternative keeps the full scan. Negated lists cannot use this shortcut.
+Stripped Debug CLI `13a4b2df0c62` passed the clustered prepared-query
+tests for distinct, duplicate and missing key slices with a NULL list
+member. The same run checked independent grant revocation for a private
+delimiter and search term on opposite sides of a left join.
 
 When both inclusive bounds resolve to the same routable key, the planner
 requests a point read. It still checks the original predicate, since the
@@ -8208,6 +8214,10 @@ Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
 `character_length`, `overlay`, `repeat`, `chr`, `||`, `regexp_like`,
 `regexp_count`, `regexp_instr`, `regexp_substr` and `regexp_replace`.
+For text arrays, `string_to_array`, `array_to_string`, `array_position`,
+`array_positions`, `array_replace`, `array_remove`, `cardinality`,
+`array_length`, `array_lower`, `array_upper` and `array_ndims` check every
+input, including private delimiters, null markers and search terms.
 Phonetic comparisons with `soundex` and `difference` check the source
 columns even when the result contains only a code or score. Planning
 and grant checks share a compile-time lookup by function name length.
@@ -10238,6 +10248,10 @@ A carriage return at the start of the next line ends the headers.
 Base64 can start immediately after that carriage return. Stripped Debug
 CLI `859f914af2a0` matched PostgreSQL over pgwire for bare CR and
 CR followed by CRLF, including duplicate header order.
+A bare CR can also terminate a BEGIN or END boundary. A header immediately
+after that CR remains visible to `pgp_armor_headers`. Stripped Debug CLI
+`13a4b2df0c62` matched PostgreSQL 18.7 for these boundaries in prepared
+pgwire calls to both armor readers.
 Control bytes below ASCII space and internal dashes in a label invalidate
 the boundary. Stripped Debug CLI `d36683b6f5d0` passed the
 [pgwire comparison](e2e/antfly/test_pgcrypto.py) against PostgreSQL
@@ -10616,12 +10630,10 @@ and checkpoint to a signed grant. The recipient checks the authenticated
 checkpoint version before publishing it. Catalog-pinned bootstrap still
 requires the managed WAL path.
 
-With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
-sets both the retained entry count and minimum compaction interval to
-the same positive number. Compare the leader's
-`antfly_raft_snapshot_compaction_completions_total` with the recovering
-voter's `antfly_raft_directory_checkpoint_installs_total`. A publication
-on the leader alone gives no evidence that a voter installed the snapshot.
+Raft and QuePaxa validate primary, WAL, apply and transfer settings
+together before reconciling session storage. A checkpoint interval
+requires a protected Raft primary and transfer configuration. Setting
+it for QuePaxa fails startup.
 
 Portable restore uses the recipient's keys when building the new
 generation. For native restore, use a locally staged physical primary
@@ -11679,6 +11691,15 @@ The encrypted volume tests `test_encrypted_quepaxa_session_expiry` and
 must receive SQLSTATE `53300` on BEGIN before and after crashing all
 metadata voters. The replacement quorum excludes the original issuer and
 must admit a new transaction after expiry without operator intervention.
+
+Stripped Debug CLI `13a4b2df0c62` passed both encrypted APFS cases.
+Raft probes with fresh connections. QuePaxa polls on one connection and
+then verifies admission from a fresh client after rollback. Repeated
+QuePaxa reconnects during cleanup remain unqualified. Earlier runs saw
+a quota timeout and a pgwire startup error. A separate Raft probe held
+open across another rollback retention interval received a non-retryable
+connection scope error. The passing tests do not establish continuity
+across that second interval.
 
 A pgwire connection with native command ownership pins its active transaction.
 Creation and renewal use the shorter of the configured transaction TTL and
@@ -16055,6 +16076,10 @@ compares byte-identical local archives, native repository blobs, S3 versions
 and recovered GCS generations. Their format, stream ID, outer wrapping key,
 managed table key assignments, reported ciphers, payload type and byte count
 must agree wherever observed. Older reports can omit payload type and size.
+A local inventory applies the same checks before returning a retirement
+decision. Conflicting retained evidence blocks clearance while preserving
+each copy's known dependencies. A header rewrap can change the wrapping
+key when the complete ciphertext digest changes.
 Pinned native repository audits require one catalog and at least one shard,
 with a distinct path, authenticated stream ID and content digest per object.
 The number of descriptors must match the verified object count. An incomplete

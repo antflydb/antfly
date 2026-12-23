@@ -42975,10 +42975,8 @@ pub const DataServer = struct {
         // API request constructs the kernel owner source.
         const protection_backend: @import("../storage/replica_protection.zig").Backend = if (quepaxa_shards == null) .raft else .quepaxa;
         const settings = @import("../storage/wal_runtime.zig");
-        const primary_keyring = try protection_backend.primaryKeyring(settings.keyringPath);
-        const raft_keyring = if (protection_backend == .raft) primary_keyring else null;
-        const data_plan = try protection_backend.dataPlan(raft_keyring, settings.keyringPath);
-        if (primary_keyring) |keyring| {
+        const replica_plan = try protection_backend.live(settings.keyringPath);
+        if (replica_plan.primary) |keyring| {
             if (!linked_storage or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
             const handle = cfg.storage_kernel_context_handle orelse if (storage_kernel_context) |context| context.handle else null;
@@ -42988,7 +42986,7 @@ pub const DataServer = struct {
                 .quepaxa => try kernel_owner_client.Context.configureTableDirectoryKeys(owner, cfg.replica_root_dir, keyring),
             }
         }
-        const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (data_plan) |plan| .{
+        const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (replica_plan.data) |plan| .{
             .node_wal = if (plan.raft_wal) |path| blk_wal: {
                 const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
                 const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, io, cfg.replica_root_dir);
@@ -42998,10 +42996,7 @@ pub const DataServer = struct {
             .transfer = .{ .scope = plan.transfer.scope, .keyring_path = plan.transfer.keyring_path },
         } else null;
         var raft_runtime = dataRaftRuntimeConfig();
-        if (platform.env.getenvSlice("ANTFLY_RAFT_CHECKPOINT_ENTRIES")) |raw| {
-            if (raft_keyring == null or data_apply_protection == null) return error.InvalidConfiguration;
-            const entries = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidConfiguration;
-            if (entries == 0) return error.InvalidConfiguration;
+        if (replica_plan.checkpoint_entries) |entries| {
             raft_runtime.applied_log_retained_entries = entries;
             raft_runtime.applied_log_compaction_min_interval_entries = entries;
         }
@@ -43088,7 +43083,7 @@ pub const DataServer = struct {
                     });
                     break :blk raft;
                 };
-                initialized_data_raft.host.http_host.server.cfg.raft_directory_transfer = raft_keyring != null and data_apply_protection != null;
+                initialized_data_raft.host.http_host.server.cfg.raft_directory_transfer = replica_plan.raftTransfer();
                 data_raft = initialized_data_raft;
                 // The first placement transition must admit both the restored
                 // host roster and its successor. In particular, a merged donor
@@ -43114,8 +43109,8 @@ pub const DataServer = struct {
             .alloc = alloc,
             .remote_metadata = remote_metadata,
             .data_raft = data_raft,
-            .raft_directory_keys = raft_keyring != null,
-            .raft_directory_transfer = if (raft_keyring != null and data_apply_protection != null) data_apply_protection.?.transfer else null,
+            .raft_directory_keys = replica_plan.raftPrimary(),
+            .raft_directory_transfer = if (replica_plan.raftTransfer()) data_apply_protection.?.transfer else null,
             .quepaxa_shards = quepaxa_shards,
             .data_raft_factory = data_raft_factory,
             .data_raft_store = data_raft_store,
@@ -51524,6 +51519,8 @@ pub fn runFromIterator(
 
     // Both session layouts persist SQL intents, including row values. Bind
     // them to this physical root before either API path opens its backend.
+    const session_backend_kind: @import("../storage/replica_protection.zig").Backend = if (cli.quepaxa_data) .quepaxa else .raft;
+    const replica_plan = try session_backend_kind.live(@import("../storage/wal_runtime.zig").keyringPath);
     const sessions_path = try std.fs.path.join(alloc, &.{ resolved.replica_root_dir, session_directory.directory });
     defer alloc.free(sessions_path);
     var session_guard = try @import("antfly_local_sources").storage_db_generation_lifecycle.beginProcessExclusiveWithIo(sessions_path, setup_io.io());
@@ -51531,9 +51528,7 @@ pub fn runFromIterator(
     try session_guard.reconcilePublished();
     const SessionMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
     const session_mount: ?*SessionMount = mount: {
-        const settings = @import("../storage/wal_runtime.zig");
-        const backend: @import("../storage/replica_protection.zig").Backend = if (cli.quepaxa_data) .quepaxa else .raft;
-        const ring = try backend.primaryKeyring(settings.keyringPath) orelse break :mount null;
+        const ring = replica_plan.primary orelse break :mount null;
         const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, setup_io.io(), resolved.replica_root_dir);
         const binding = session_directory.owner(root.incarnation);
         break :mount try SessionMount.init(alloc, .{
