@@ -58,6 +58,7 @@ pub const QueuedApplyWorker = struct {
                 .drain = drain,
                 .abort = abort,
                 .is_apply_retryable = isApplyRetryable,
+                .is_apply_blocked = isApplyBlocked,
             },
         };
     }
@@ -126,6 +127,11 @@ pub const QueuedApplyWorker = struct {
     fn isApplyRetryable(ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool {
         const self: *QueuedApplyWorker = @ptrCast(@alignCast(ptr));
         return self.state_machine.isApplyRetryable(group_id, err);
+    }
+
+    fn isApplyBlocked(ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool {
+        const self: *QueuedApplyWorker = @ptrCast(@alignCast(ptr));
+        return self.state_machine.isApplyBlocked(group_id, err);
     }
 
     fn abort(ptr: *anyopaque) void {

@@ -31,6 +31,7 @@ pub const RoutedStateMachine = struct {
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
                 .is_apply_retryable = isApplyRetryable,
+                .is_apply_blocked = isApplyBlocked,
                 .retire_group = retireGroup,
             },
         };
@@ -85,6 +86,15 @@ pub const RoutedStateMachine = struct {
         else
             self.data_state_machine;
         return target.isApplyRetryable(group_id, err);
+    }
+
+    fn isApplyBlocked(ptr: *anyopaque, group_id: u64, err: anyerror) bool {
+        const self: *RoutedStateMachine = @ptrCast(@alignCast(ptr));
+        const target = if (self.metadata_group_id != null and group_id == self.metadata_group_id.?)
+            self.metadata_state_machine
+        else
+            self.data_state_machine;
+        return target.isApplyBlocked(group_id, err);
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {

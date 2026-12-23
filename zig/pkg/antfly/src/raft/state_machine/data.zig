@@ -32,6 +32,7 @@ pub const DataStateMachine = struct {
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
                 .is_apply_retryable = isApplyRetryable,
+                .is_apply_blocked = isApplyBlocked,
                 .retire_group = retireGroup,
             },
         };
@@ -119,6 +120,12 @@ pub const DataStateMachine = struct {
         // A group outside the committed placement (staged, or awaiting its
         // replica removal) keeps its Ready until placement settles.
         return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
+    }
+
+    /// Only a group outside committed placement waits on outside state
+    /// without progress; MultiRaft backs that apply off between retries.
+    fn isApplyBlocked(_: *anyopaque, _: u64, err: anyerror) bool {
+        return err == error.ApplyStoreGroupRetired;
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {

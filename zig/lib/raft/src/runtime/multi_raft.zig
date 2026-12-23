@@ -278,9 +278,9 @@ const PendingApplyTask = struct {
     // depend on these indexes surviving compaction or group retirement.
     next_in_group: ?usize = null,
     completed: bool = false,
-    /// Consecutive retryable failures, capped. A task that stays blocked
-    /// (for example a group outside committed placement) backs off
-    /// exponentially in rounds instead of re-running its apply every round.
+    /// Consecutive blocked failures, capped. A task that stays blocked (for
+    /// example a group outside committed placement) backs off exponentially
+    /// in rounds instead of re-running its apply every round.
     retry_backoff: u8 = 0,
     retry_skip_rounds: u16 = 0,
     async_storage_apply: bool = false,
@@ -2132,6 +2132,11 @@ pub const MultiRaft = struct {
         }
     }
 
+    fn applyFailureIsBlocked(self: *MultiRaft, group_id: core.types.GroupId, err: anyerror) bool {
+        if (self.hooks.apply_queue) |queue| return queue.isApplyBlocked(group_id, err);
+        return self.hooks.state_machine.?.isApplyBlocked(group_id, err);
+    }
+
     fn applyFailureIsRetryable(self: *MultiRaft, group_id: core.types.GroupId, err: anyerror) bool {
         if (self.hooks.apply_queue) |queue| return queue.isApplyRetryable(group_id, err);
         return self.hooks.state_machine.?.isApplyRetryable(group_id, err);
@@ -2174,10 +2179,15 @@ pub const MultiRaft = struct {
             next_cursor = (index + 1) % tasks.len;
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
-                    // The first retry runs next round; later ones wait 1, 3,
-                    // 7 and at most 15 rounds while healthy groups proceed.
-                    task.retry_skip_rounds = (@as(u16, 1) << @intCast(task.retry_backoff)) - 1;
-                    task.retry_backoff = @min(task.retry_backoff + 1, max_apply_retry_backoff);
+                    // A blocked task (waiting on placement or admission)
+                    // retries next round, then waits 1, 3, 7 and at most 15
+                    // rounds while healthy groups proceed. Productive
+                    // continuations, such as bounded proof pages, run again
+                    // immediately and reset the backoff.
+                    if (self.applyFailureIsBlocked(task.group_id, err)) {
+                        task.retry_skip_rounds = (@as(u16, 1) << @intCast(task.retry_backoff)) - 1;
+                        task.retry_backoff = @min(task.retry_backoff + 1, max_apply_retry_backoff);
+                    } else task.retry_backoff = 0;
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }
@@ -3831,9 +3841,12 @@ test "multi raft persistently blocked group backs off while healthy groups apply
         fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
             return err == error.ApplyStoreGroupRetired;
         }
+        fn isBlocked(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
     };
     var fixture: Fixture = .{};
-    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry } } });
+    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry, .is_apply_blocked = Fixture.isBlocked } } });
     defer runtime.deinit();
     try runtime.enqueueApply(7, null, &.{}, &.{.{ .index = 1, .request_ctx = @constCast("blocked") }}, .{});
     for (0..40) |round| {
@@ -3848,6 +3861,38 @@ test "multi raft persistently blocked group backs off while healthy groups apply
     fixture.blocked = false;
     for (0..16) |_| try runtime.flushPendingApply();
     try std.testing.expectEqual(@as(u64, 1), fixture.blocked_applied);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
+}
+
+test "multi raft productive retryable applies continue every round without backoff" {
+    const Fixture = struct {
+        remaining_pages: usize = 32,
+        attempts: usize = 0,
+        applied: u64 = 0,
+        fn apply(ptr: *anyopaque, _: u64, _: ?core.types.Snapshot, _: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            // Each attempt verifies one bounded page, then yields.
+            if (self.remaining_pages != 0) {
+                self.remaining_pages -= 1;
+                return error.CatalogPublicationProofPending;
+            }
+            self.applied = reads[0].index;
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.CatalogPublicationProofPending;
+        }
+        fn blocked(_: *anyopaque, _: u64, _: anyerror) bool {
+            return false;
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry, .is_apply_blocked = Fixture.blocked } } });
+    defer runtime.deinit();
+    try runtime.enqueueApply(7, null, &.{}, &.{.{ .index = 1, .request_ctx = @constCast("proof") }}, .{});
+    for (0..33) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(usize, 33), fixture.attempts);
+    try std.testing.expectEqual(@as(u64, 1), fixture.applied);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
 }
 

@@ -357,6 +357,11 @@ pub const StateMachine = struct {
         /// Deferral must not publish apply/read completion. Other groups and
         /// persisted transport may continue while this group's task is held.
         is_apply_retryable: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
+        /// A retryable failure that waits on outside state (for example a
+        /// group outside committed placement) and makes no progress. The host
+        /// backs such a task off. Other retryable failures, such as bounded
+        /// proof pages, continue on the very next round.
+        is_apply_blocked: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
         retire_group: ?*const fn (
             ptr: *anyopaque,
             group_id: core.types.GroupId,
@@ -389,6 +394,11 @@ pub const StateMachine = struct {
 
     pub fn isApplyRetryable(self: StateMachine, group_id: core.types.GroupId, err: anyerror) bool {
         const classify = self.vtable.is_apply_retryable orelse return false;
+        return classify(self.ptr, group_id, err);
+    }
+
+    pub fn isApplyBlocked(self: StateMachine, group_id: core.types.GroupId, err: anyerror) bool {
+        const classify = self.vtable.is_apply_blocked orelse return false;
         return classify(self.ptr, group_id, err);
     }
 
@@ -425,6 +435,8 @@ pub const ApplyQueue = struct {
         /// Opts into per-group scheduling. The host drains one task at a time
         /// so a retryable failure cannot hide another group's completion.
         is_apply_retryable: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
+        /// See StateMachine.VTable.is_apply_blocked.
+        is_apply_blocked: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
     };
 
     pub fn enqueueApply(
@@ -443,6 +455,11 @@ pub const ApplyQueue = struct {
 
     pub fn isApplyRetryable(self: ApplyQueue, group_id: core.types.GroupId, err: anyerror) bool {
         const classify = self.vtable.is_apply_retryable orelse return false;
+        return classify(self.ptr, group_id, err);
+    }
+
+    pub fn isApplyBlocked(self: ApplyQueue, group_id: core.types.GroupId, err: anyerror) bool {
+        const classify = self.vtable.is_apply_blocked orelse return false;
         return classify(self.ptr, group_id, err);
     }
 
