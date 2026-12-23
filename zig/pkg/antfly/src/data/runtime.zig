@@ -21523,11 +21523,26 @@ pub const DataServer = struct {
                 // Ordinary owner preflight uses public range routing. The
                 // private child bootstrap and verified split replication
                 // already carry their own structural admission.
-                if (req.restore_staging_scope == null and route.initial_child_bootstrap == null and
-                    storage_owner_descriptor == null and needsDenseRepairWritePreflight(req))
-                    try admission_source.preflightDenseRepairWriteAdmission(group_id, table_name);
-                if (req.restore_staging_scope == null and route.initial_child_bootstrap == null and req.merge_page == null and req.split_replication == null and req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0))
-                    try admission_source.preflightGroupedSourceWriteAdmission(alloc, group_id, table_name, req);
+                const ordinary = req.restore_staging_scope == null and route.initial_child_bootstrap == null;
+                const check_pressure = ordinary and storage_owner_descriptor == null and needsDenseRepairWritePreflight(req);
+                const check_groups = ordinary and req.merge_page == null and req.split_replication == null and
+                    req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0);
+                // The kernel checks dense pressure before inspecting grouped
+                // sources on the same lease. Carry that admission's descriptor
+                // into the log without two more catalog reads.
+                if (comptime linked_storage) {
+                    if (check_pressure and check_groups and !completion_command and route.index_owner_permission == null) {
+                        if (self.kernel_owner_source) |owners| {
+                            var admission_context = completion_context;
+                            if (route.cancellation) |signal| admission_context.cancellation = signal.token();
+                            storage_owner_descriptor = try owners.preflightDocumentProposal(alloc, admission_source.local_write_source, group_id, table_name, req, admission_context);
+                        }
+                    }
+                }
+                if (storage_owner_descriptor == null) {
+                    if (check_pressure) try admission_source.preflightDenseRepairWriteAdmission(group_id, table_name);
+                    if (check_groups) try admission_source.preflightGroupedSourceWriteAdmission(alloc, group_id, table_name, req);
+                }
                 if (comptime linked_storage) {
                     if (restore_owner_descriptor == null and storage_owner_descriptor == null) {
                         const owner_source = try self.ensureKernelOwnerSource();

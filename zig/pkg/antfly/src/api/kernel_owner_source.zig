@@ -5924,6 +5924,47 @@ pub const ProvisionedKernelOwnerSource = struct {
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
     }
 
+    /// For a paired kernel writer, return the exact descriptor that passed
+    /// pressure and grouped-source admission. Other providers and older
+    /// catalogs keep their independent preflights.
+    pub fn preflightDocumentProposal(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        source: ?table_write_source.TableWriteSource,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.BatchRequest,
+        context: request_operation.RequestContext,
+    ) !?LoadedDescriptor {
+        const local = source orelse return null;
+        if (local.ptr != @as(*anyopaque, self) or self.catalog.vtable.table_routing_snapshot == null or
+            local.vtable.preflight_write_admission_group_local != preflightWriteAdmissionGroupLocal or
+            local.vtable.preflight_grouped_source_batch_group_local != preflightGroupedSourceBatchGroupLocal) return null;
+        try context.ensureActive();
+        const controls = ReadControls{
+            .execution_deadline_ns = context.deadline_ns,
+            .execution_io = context.deadline_io,
+            .cancellation = context.cancellation,
+        };
+        const budget = controls.catalogBudget(self.catalog);
+        // Use the same applied point cut and single refresh as ordinary
+        // owner acquisition. A miss cannot authorize a fallback owner.
+        var refreshed = false;
+        while (true) {
+            var descriptor = try self.loadDescriptorForAdmission(alloc, group_id, table_name, budget, true);
+            errdefer descriptor.deinit(alloc);
+            self.preflightReplicatedWrite(alloc, group_id, table_name, &descriptor, req, context) catch |err| {
+                try context.ensureActive();
+                if (err != error.TopologyChanged or refreshed) return err;
+                descriptor.deinit(alloc);
+                refreshed = true;
+                continue;
+            };
+            try context.ensureActive();
+            return descriptor;
+        }
+    }
+
     /// Check the local storage owner for a replicated write admitted against
     /// this descriptor. Release the lease before proposing or applying it.
     pub fn preflightReplicatedWrite(
@@ -17260,6 +17301,78 @@ test "source owner target fence always schedules a status observation" {
     source.runtime_status_change_hook = .{ .ptr = &hook, .on_change = Hook.changed };
     ProvisionedKernelOwnerSource.targetAdvanced(&source, .fromSlice("docs"), 7, 4, 1, .{});
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
+}
+
+test "source owner admits a Raft document against one descriptor and releases the lease" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+
+    const Fixture = struct {
+        captures: usize = 0,
+        canceled: std.atomic.Value(bool) = .init(false),
+        cancel_on_read: bool = false,
+
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
+
+        const stale = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 8, .doc_identity_shard_id = 2, .start_key = "" }};
+
+        fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captures += 1;
+            if (self.cancel_on_read) self.canceled.store(true, .release);
+            if (self.captures == 3) return .{ .metadata_group_id = 11, .catalog_revision = 1, .tables = @constCast(&tables), .ranges = @constCast(&stale) };
+            return .{ .metadata_group_id = 11, .catalog_revision = self.captures, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedCatalogFallback;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var f: Fixture = .{};
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting } };
+    var source = ProvisionedKernelOwnerSource.init(alloc, root, catalog, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const local = source.writeSource();
+    const req: db_types.BatchRequest = .{ .writes = &.{.{ .key = "one", .value = "{}" }} };
+    const context: request_operation.RequestContext = .{ .cancellation = .fromAtomic(&f.canceled) };
+    // A foreign or overridden write source keeps its own admission callbacks.
+    var other = local;
+    other.ptr = &f;
+    try std.testing.expect(try source.preflightDocumentProposal(alloc, other, 2, "docs", req, context) == null);
+    other = local;
+    var override = local.vtable.*;
+    override.preflight_write_admission_group_local = null;
+    other.vtable = &override;
+    try std.testing.expect(try source.preflightDocumentProposal(alloc, other, 2, "docs", req, context) == null);
+    try std.testing.expectEqual(0, f.captures);
+
+    for (1..3) |revision| {
+        var descriptor = (try source.preflightDocumentProposal(alloc, local, 2, "docs", req, context)).?;
+        defer descriptor.deinit(alloc);
+        try std.testing.expectEqual(revision, f.captures);
+        try std.testing.expectEqual(revision, descriptor.catalog_observation.?.revision);
+        try std.testing.expectEqual(3, descriptor.identity.range_id);
+        try std.testing.expectEqual(0, source.entries.items[0].active_users);
+    }
+    try std.testing.expectEqual(1, source.owner_cache_misses.load(.monotonic));
+    try std.testing.expectEqual(1, source.owner_cache_hits.load(.monotonic));
+    // A delayed observation of an old range cannot supply the log
+    // descriptor. Refresh once and use the actual admitted range.
+    var refreshed = (try source.preflightDocumentProposal(alloc, local, 2, "docs", req, context)).?;
+    defer refreshed.deinit(alloc);
+    try std.testing.expectEqual(4, f.captures);
+    try std.testing.expectEqual(4, refreshed.catalog_observation.?.revision);
+    try std.testing.expectEqual(3, refreshed.identity.range_id);
+
+    f.cancel_on_read = true;
+    try std.testing.expectError(error.Canceled, source.preflightDocumentProposal(alloc, local, 2, "docs", req, context));
+    try std.testing.expectEqual(5, f.captures);
+    try std.testing.expectEqual(0, source.entries.items[0].active_users);
 }
 
 test "source owner seed mappings are observable without another catalog read" {
