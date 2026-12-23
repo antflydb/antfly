@@ -5212,6 +5212,10 @@ pub const CudaCompute = struct {
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
     q4_0_k16_tiles: bool = true,
+    /// From this many rows the per-layer input gate runs as its tensor-core
+    /// projection, slice and gate product instead of the fused Q8_1 kernel
+    /// (0 keeps the fused kernel). Requalified against llama.cpp.
+    ple_gate_tensor_core_min_rows: usize = 128,
     /// Block-scaled routed experts behind `moeRoutedExperts`.
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
@@ -7425,6 +7429,7 @@ pub const CudaCompute = struct {
             .q4_route_census_enabled = cudaQ4RouteCensusEnabled(),
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
             .q4_0_k16_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES", true),
+            .ple_gate_tensor_core_min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PLE_GATE_TENSOR_CORE_MIN_ROWS") orelse 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .sm89_q4_0_ggml_q8_1_gate = sm89_q4_0_ggml_q8_1_gate,
             .generated_q4_0_gates = generated_q4_0_gates,
@@ -15717,8 +15722,15 @@ fn cudaTempCacheConfiguredBytes(self: *const CudaCompute) usize {
     return self.runtime_policy.cacheBytes(self.resident_training_cache);
 }
 
+const gemma4_temp_cache_bytes: usize = 3072 << 20;
+
 pub fn cudaTempCacheBudgetBytes(self: *const CudaCompute) usize {
     var configured = cudaTempCacheConfiguredBytes(self);
+    // A long Gemma 4 prefill cycles about 1.5 GiB of activations. Under the
+    // general 1 GiB ceiling every request freed and reallocated them, which
+    // measured 110 ms of driver calls on a 3,481-token E4B prompt.
+    if (self.capability_profile == .gemma4 and self.runtime_policy.temp_cache_mb == null and !self.resident_training_cache)
+        configured = @max(configured, gemma4_temp_cache_bytes);
     if (self.glide.gb10_long_temp_cache and (self.resident_training_cache or self.glide.request_shape == null or self.glide.request_shape.?[2] <= 4096))
         configured = (@import("runtime_policy.zig").Policy{}).cacheBytes(self.resident_training_cache);
     if (self.capability_profile == .gemma4 and self.gemma4.projector_cache_enabled and
@@ -31431,6 +31443,11 @@ fn linearNoBiasActivationSliceLastDim(
     const source_cols: usize = @intCast(source_tensor.shape[1]);
     if (source_rows != rows or start > source_cols or out_dim > source_cols - start) return null;
     try ensureCount(source_tensor, try checkedMul(source_rows, source_cols));
+
+    // A prefill packet's gate is a small dense projection: the tensor-core
+    // route is three times faster than the fused integer kernel there.
+    if (self.ple_gate_tensor_core_min_rows != 0 and rows >= self.ple_gate_tensor_core_min_rows and self.cooperative_decode_rows == 0 and
+        (weightBf16MirrorForRows(self, weight_tensor, rows) != null or hasQ4_0TcPrefillWeight(self, weight_tensor))) return null;
 
     // Preserve the qualified E4B hybrid prefill's BF16 GEMM. Singleton
     // decode instead uses the exact eight-warp fused projection below.
