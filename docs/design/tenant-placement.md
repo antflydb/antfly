@@ -209,9 +209,9 @@ deployment controls.
    expected voter counts and the reserved node IDs. It checks exact span
    coverage across one or more groups, healthy leader and voter reports,
    matching peer lists, distinct nonzero replica IDs within each group and
-   both directions of pool membership. Missing
-   evidence prevents confirmation. Each result describes one observation.
-   Check freshness and observe again before retiring capacity.
+   both directions of pool membership. Missing evidence prevents
+   confirmation. Each result describes one observation. Check freshness
+   and observe again before retiring capacity.
 4. To move back, release node reservations with enough shared spare
    capacity, request coalescing where appropriate and verify convergence.
    A placement request leaves tenant IDs, row policies, grant versions
@@ -347,8 +347,10 @@ Antfly checks a linearizable administrative snapshot at cutover.
 For monitoring, use `sdk.CheckTenantPartitions` for Raft or
 `sdk.CheckQuePaxaTenantPartitions` for a known QuePaxa deployment.
 Pass a fresh public cluster snapshot and the entire pool inventory.
-The public API reports leaderless ranges as `unknown` and omits the
-private backend and fingerprint. Never infer QuePaxa from leader loss.
+The public API marks a pending restore, non-serving placement or learner
+as `transitioning`. Older servers may omit those signals. Otherwise a
+settled leaderless range appears as `unknown`. The backend and voter
+fingerprint remain private. Never infer QuePaxa from leader loss.
 One successful observation cannot promise future node health.
 
 For a pool with both tenant-keyed spans and complete SQL relations, fetch

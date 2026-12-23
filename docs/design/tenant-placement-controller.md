@@ -459,8 +459,9 @@ unavailable. The worker still enforces its local capacity limits.
 
 The v0.3.12 Darwin arm64 release passed the standalone reopen, crash,
 update/delete and portable/native restore controls, stopped Raft upgrade
-and restart, and both mixed RPC orders. It rejected both managed protocol
-probes. Repeat this matrix with the actual distribution before deployment.
+and restart, and both mixed RPC orders. It rejected all three managed
+protocol probes. Repeat this matrix with the actual distribution before
+deployment.
 Use a new evidence directory per command.
 
 ```sh
