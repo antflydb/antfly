@@ -20,6 +20,7 @@ import json
 import os
 import re
 import stat
+import zlib
 from datetime import UTC, datetime
 
 from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
@@ -51,6 +52,38 @@ def canonical_json_sha256(value):
             for start in range(0, len(token), chunk):
                 digest.update(token[start : start + chunk].encode("ascii"))
     return digest.hexdigest()
+
+
+def validate_data_root(root, generations, cache, root_id, *_profiles):
+    # Match storage/db/root_identity.zig. Compare against independent placement
+    # information before assigning owners to the envelopes on this disk.
+    path = root / "root_identity.checkpoint"
+    generation = generations.get(path)
+    if generation is None or generation[2] != 32:
+        raise ValueError("missing or invalid data root checkpoint")
+    raw, _ = pin_inventory_file(path, generation, cache)
+    if (
+        raw[:8] != b"AFROOTI1"
+        or int.from_bytes(raw[8:12], "little") != 1
+        or raw[12:28].hex() != root_id
+        or zlib.crc32(raw[:28]) != int.from_bytes(raw[28:], "little")
+    ):
+        raise ValueError("data root checkpoint disagrees with enrollment")
+
+
+def table_owners(backend, root, group):
+    """Mirror replica_protection.zig's backend and little-endian group binding."""
+    if backend not in ("raft", "quepaxa"):
+        raise ValueError("invalid consensus backend")
+    primary = hashlib.sha256(
+        b"antfly/embedded/directory-table-owner/v1\0"
+        + f"antfly/{backend}/table-root/v1/{root}".encode()
+        + group.to_bytes(8, "little")
+    ).hexdigest()
+    journal = hashlib.sha256(
+        f"antfly/{backend}/change-journal/v1\0".encode() + primary.encode()
+    ).hexdigest()
+    return primary, journal
 
 
 def inherited_journal_marker(envelope):

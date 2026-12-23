@@ -28,10 +28,74 @@ from recovery.encrypted_indexes import (
     file_sha256,
     native_vector_files,
 )
-from recovery.index_controls import checkpoint_members
+from recovery.index_controls import checkpoint_members, native_member
 from recovery.evidence import inherited_journal_marker
-from recovery.generations import path_absent
-from verify_retained_backup_keys import inventory
+from recovery.generations import path_absent, current_generations, recovery_generation
+from verify_retained_backup_keys import inventory, load_recovery_profiles
+
+
+class ReplicaVectors:
+    """Attach checkpoint-bound members to the physical primary of each replica."""
+
+    @staticmethod
+    def add_arguments(parser):
+        parser.add_argument(
+            "--antfly", type=Path, help="CLI for offline vector verification"
+        )
+        parser.add_argument(
+            "--keyring-profiles",
+            type=Path,
+            help="Named keyrings used by verify_retained_backup_keys.py",
+        )
+
+    def __init__(self, binary, profiles):
+        if (binary is None) != (profiles is None):
+            raise ValueError("supply --antfly and --keyring-profiles together")
+        self.binary = binary
+        self.inputs = {}
+        self.profiles = {}
+        if binary is not None:
+            self.profiles, config = load_recovery_profiles(profiles, {"keyring"})
+            self.inputs.update([recovery_generation(binary), config])
+
+    def extend(self, copies, generations, primaries):
+        selected = set()
+        for path, generation in generations.items():
+            member = native_member(path)
+            if member is None:
+                continue
+            primary = next(
+                (parent for parent in path.parents if parent in primaries), None
+            )
+            if primary is None:
+                raise ValueError(f"vector outside declared table primary: {path}")
+            if member["format"] != "directory_index_wal" or generation[2]:
+                selected.add(primary)
+        for primary in sorted(selected):
+            row = primaries[primary]
+            profile = row["recovery_profile"]
+            if profile not in self.profiles:
+                raise ValueError(
+                    f"vector inventory requires --antfly and --keyring-profiles with profile {profile}"
+                )
+            ring = self.profiles[profile]["keyring"]
+            if ring not in self.inputs:
+                self.inputs.update([recovery_generation(ring)])
+            parent, *members = collect(
+                self.binary,
+                primary,
+                row["owner"],
+                ring,
+                profile=profile,
+                ref_prefix=row["ref"] + "/",
+            )["copies"]
+            if dict(parent, ref=row["ref"]) != row:
+                raise ValueError("vector primary differs from replica enrollment")
+            copies.extend(members)
+
+    def finish(self):
+        if not current_generations(self.inputs.items()):
+            raise ValueError("vector recovery inputs changed during replica collection")
 
 
 @_stable_index_scan

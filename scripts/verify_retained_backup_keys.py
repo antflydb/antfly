@@ -58,6 +58,7 @@ from recovery.generations import (
 from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
+    VECTOR_SUFFIXES,
     VectorInventory,
     native_member,
     SOURCE_CONTROL_NAMES,
@@ -3325,6 +3326,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     snapshot_entry
                     or track_payloads
                     or directory.name in INDEX_DIRECTORIES
+                    or item.name.endswith(VECTOR_SUFFIXES)
                 ):
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
@@ -3402,8 +3404,6 @@ def check_vector_coverage(root, generations, copies, results, inventory_dir):
             inventory.register(path, identity, item, row)
     inventory.validate()
     for path, generation in generations.items():
-        if path.parent.name not in INDEX_DIRECTORIES:
-            continue
         # Whole-generation receipts already authenticate their own trees.
         if aggregates and any(parent in aggregates for parent in path.parents):
             continue

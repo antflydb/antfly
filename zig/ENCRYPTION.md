@@ -10947,6 +10947,13 @@ alone protects local directories and does not enable checkpoint transfer.
 Keep the root identity, enrollment markers and key envelopes together
 with the store. Never configure a QuePaxa primary as a Raft primary.
 
+The [enrollment test](e2e/antfly/test_sql_boot_enrollment.py) checks that
+promotion preserves the ML-DSA-87 pin across cold restart and replay of the
+original classical enrollment. An unknown mutation outcome requires a
+read-only enrollment status check. The [archive test](e2e/antfly/test_checkpoint_verifier_archive.py)
+restores the historical verifier set for each side of the promotion using
+the approved checkpoint digest, even when the classical root is unchanged.
+
 The leader can compact the log for a stable multi-voter group once
 its local projection has applied protocol 120 and each voter advertises
 support for chunked transfer. Enroll each physical store root with
@@ -11324,6 +11331,22 @@ python3.12 scripts/verify_retained_backup_keys.py "$inventory" \
   --directory-envelope-root "$node_root" --directory-keyring "$wal_ring" \
   --snapshot-transfer-keyring "$transfer_ring" --retiring-key "$old_transfer_id"
 ```
+
+This command covers the WAL and snapshot directories only. To include
+the sibling table, add `--table "$node_root" table_current` for every
+voter. The collector checks the root checkpoint against the WAL owner
+and requires the group enrollment marker and separate primary and change
+journal envelopes. Include `--antfly "$ANTFLY_BINARY" --keyring-profiles
+"$profiles"` when collecting vector tables. Pass the same profile map to
+the verifier and add each physical `group-<group>/table-db` to its
+`--directory-envelope-root` list. Audit other group directories such as
+frozen imports separately.
+
+When disks need different WAL and transfer keyrings, add
+`--voter-profiles "$node_root" wal_current transfer_current` for each disk.
+Use historical profile names for retained copies even if their voter IDs
+match active voters. The verifier uses these names in the profile map
+instead of the two default keyring flags.
 
 The collector hashes a hard-linked generation once and lists every path.
 It checks the snapshot header against the active filename, reads the cut
@@ -12247,6 +12270,7 @@ identity against the supplied root ID before assigning owners.
 ```sh
 python3.12 scripts/collect_quepaxa_data_inventory.py \
   --incarnation "$catalog_incarnation" --members 4 5 6 \
+  --antfly "$ANTFLY_BINARY" --keyring-profiles "$profiles" \
   --shard 12 91 2 --shard 13 92 1 \
   --voter 4 "$node4" "$root4" wal_current apply_current table_current \
   --voter 5 "$node5" "$root5" wal_current apply_current table_current \
@@ -12254,6 +12278,11 @@ python3.12 scripts/collect_quepaxa_data_inventory.py \
   --retained 4 "$previous" "$root4" wal_previous apply_previous table_previous \
   > "$data_inventory"
 ```
+
+The collector uses each disk's primary profile to authenticate its vector
+checkpoints and committed WAL lengths. Supply the same profile map to the
+retained verifier for independent payload authentication. Both collection
+flags can be omitted for disks without vector data.
 
 Use `--shard` only when all disks have identical placements. For different
 rosters or historical epochs, replace every `--shard` with one
@@ -12959,6 +12988,13 @@ the evidence.
 
 ### Operating on a fleet of offline managed stores
 
+The single-store and fleet runners recheck the plan, keyrings, operator
+inputs and store identity after syncing the checkpoint directory, before
+native work and before recording a step. If an input changes while a page
+runs, the runner leaves the previous cursor intact. Restore the approved
+inputs and retry to reconcile native progress. Fleet checks include the
+other members' plans even when only one member is advancing.
+
 Use [managed_fleet.py](../scripts/managed_fleet.py) when the maintenance
 host can mount every directory in the approved roster. Keep writers stopped
 for the entire operation. Each member uses the single-store plan described
@@ -13407,6 +13443,15 @@ boundary. The [shared generation checks](../scripts/recovery/generations.py)
 cover the stopped primary tree, verifier binary and keyring through each
 scan. Changes to the tree, including a new repair WAL or a replacement
 control with identical bytes, invalidate the scan.
+
+The [resident vector drill](e2e/antfly/test_backup_restore.py) ran against
+three stopped data voters for each backend on encrypted APFS. The Raft
+collector produced a candidate for the retained verifier. A QuePaxa
+repair shadow retained a posting WAL outside its current checkpoint.
+In that case the collector refused to publish an inventory. The drill
+requires that the reported path also passed the independent frame scan
+and lacks a checkpoint commitment. Cold restart succeeded for both
+backends. The refusal leaves key retirement blocked for that disk.
 
 Six local encrypted APFS cases with a stripped Debug CLI exercised
 immediate vector admission, chunked embeddings and graph cold restart

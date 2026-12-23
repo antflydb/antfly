@@ -226,8 +226,6 @@ def native_vector_files(primary):
             if not path.is_file():
                 raise ValueError("expected a regular index member")
             files[path] = identity
-        elif path.suffix in {".afps", ".afpw", ".afvb", ".afvw"}:
-            raise ValueError(f"unknown vector file location: {path}")
     return files
 
 
@@ -246,6 +244,7 @@ def verify_dense_postings(binary, primary, owner, ring, name):
         )
         return report
 
+    unbound = set()
     committed = {}
     active = set()
     descriptors = {}
@@ -311,6 +310,7 @@ def verify_dense_postings(binary, primary, owner, ring, name):
             elif length is not None:
                 boundary = (str(length),)
             else:
+                unbound.add(path)
                 boundary = ("--frames-only",)
             report = probe(
                 path,
@@ -328,6 +328,9 @@ def verify_dense_postings(binary, primary, owner, ring, name):
                 or report["aes256_gcm_records"] <= 0
             ):
                 raise ValueError(f"invalid authenticated WAL coverage: {path}")
+    # These generations authenticated through EOF but lack a CURRENT
+    # commitment. A separate retirement inventory must account for them.
+    return unbound
 
 
 @_stable_index_scan

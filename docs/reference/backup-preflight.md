@@ -902,6 +902,14 @@ python3 scripts/collect_vector_inventory.py \
   --keyring "$DIRECTORY_KEYRING" --ref-prefix voter-4/ > vectors.json
 ```
 
+For stopped consensus replicas, use `collect_quepaxa_data_inventory.py`
+or add `--table NODE_ROOT PRIMARY_PROFILE` per voter to
+`collect_raft_snapshot_inventory.py`. Supply `--antfly` and
+`--keyring-profiles` to collect vector members directly under the correct
+primary. Avoid adding a second copy of the primary from the standalone
+command. Include each Raft table root alongside the node root when verifying
+directory coverage.
+
 The collector includes the primary envelope, source maintenance controls,
 vector blocks, HBC segments and committed WALs. It authenticates each
 `CURRENT` and checks the exact length of each nonempty WAL. It refuses

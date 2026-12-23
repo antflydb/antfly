@@ -242,3 +242,85 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
             {root: retention.directory_envelope_members(root)}, [item], [row], root
         )
         assert result[0]["status"] == ("verified" if fault is None else "unverified")
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_replica_vector_collection(tmp_path, monkeypatch, backend):
+    import collect_raft_snapshot_inventory as raft
+    import collect_quepaxa_data_inventory as quepaxa
+    from test_collect_raft_snapshot_inventory import enrolled_voter
+    from test_collect_quepaxa_data_inventory import replica, SHARDS, SCOPE
+
+    root = tmp_path.resolve()
+    if backend == "raft":
+        voters = [enrolled_voter(root / disk) for disk in ("live", "old")]
+        primaries = [v[0].parent / "table-db" for v in voters]
+
+        def run(**kwargs):
+            return raft.collect(
+                voters, tables=[(v[0], "table") for v in voters], **kwargs
+            )
+    else:
+        live, old = [replica(root / disk, 4) for disk in ("live", "old")]
+        primaries = [v[1] / "group-12/table-db" for v in (live, old)]
+
+        def run(**kwargs):
+            return quepaxa.collect(SCOPE, [4], SHARDS, [live], [old], **kwargs)
+
+    for primary in primaries:
+        store = primary / "source-vectors"
+        store.mkdir()
+        for name in ("CURRENT", "block-2-4.afvb"):
+            (store / name).write_bytes(b"physical")
+    with pytest.raises(ValueError, match="keyring-profiles"):
+        run()
+    binary, ring, profiles = root / "antfly", root / "ring", root / "profiles.json"
+    binary.touch()
+    ring.touch()
+    profiles.write_text(json.dumps({"table": {"keyring": "ring"}}))
+
+    def probe(cli, directory, owner, keys, index, command, path, kind, *args):
+        assert keys == ring and command == "index-control"
+        return dict(
+            kind=kind,
+            sha256=collector.file_sha256(path).hex(),
+            envelope_sha256=collector.file_sha256(directory / "directory.key").hex(),
+            active_extent=dict(generation=7, committed_bytes=0),
+            sealed_extents=[],
+            segments=[
+                dict(generation=2, shard=4, admission_checksum=2, logical_bytes=12)
+            ],
+        )
+
+    monkeypatch.setattr(collector, "_verify_index_file", probe)
+    rows = run(antfly=binary, keyring_profiles=profiles)["copies"]
+    refs = {row["ref"]: row for row in rows}
+    blocks = [row for row in rows if row["format"] == "directory_index_artifact"]
+    assert len(blocks) == 2 and len(refs) == len(rows)
+    for row in blocks:
+        control = refs[row["control_ref"]]
+        assert Path(control["path"]).parent == Path(row["path"]).parent
+        assert row["recovery_profile"] == control["recovery_profile"] == "table"
+    original = collector.collect
+
+    def change_after_probe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[1] == primaries[0]:
+            ring.write_bytes(b"changed")
+        return result
+
+    monkeypatch.setattr(collector, "collect", change_after_probe)
+    with pytest.raises(ValueError, match="inputs changed"):
+        run(antfly=binary, keyring_profiles=profiles)
+
+
+def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
+    root = tmp_path.resolve()
+    misplaced = root / "block-2-4.afvb"
+    misplaced.write_bytes(b"unexpected")
+    _, _, files, _ = retention.directory_envelope_members(root)
+    assert misplaced in files
+    with pytest.raises(ValueError, match="unknown vector file location"):
+        retention.check_vector_coverage(root, files, [], [], root)
+    with pytest.raises(ValueError, match="unknown vector file location"):
+        collector.ReplicaVectors(None, None).extend([], files, {root: {}})

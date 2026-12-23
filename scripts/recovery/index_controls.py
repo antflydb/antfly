@@ -27,6 +27,7 @@ CONTROL_SEGMENT_KINDS = {
     "hbc_posting": "hbc_posting_segment",
 }
 
+VECTOR_SUFFIXES = (".afvw", ".afpw", ".afvb", ".afps")
 INDEX_DIRECTORIES = {
     "vector-blocks": "exact_vector",
     "source-vectors": "source_vector",
@@ -38,6 +39,8 @@ def native_member(path):
     """Return the native file identity within a vector store, independent of CURRENT."""
     kind = INDEX_DIRECTORIES.get(path.parent.name)
     if kind is None:
+        if path.name.endswith(VECTOR_SUFFIXES):
+            raise ValueError(f"unknown vector file location: {path}")
         return None
     # Stopped stores cannot attest a build spool or unfinished publication.
     # Only the storage owner may clean those up before a new audit.
@@ -47,7 +50,7 @@ def native_member(path):
         and (
             base == "CURRENT"
             or base in SOURCE_CONTROL_NAMES
-            or base.endswith((".afvw", ".afpw", ".afvb", ".afps"))
+            or base.endswith(VECTOR_SUFFIXES)
         )
     ) or (path.name.startswith(("spool-", "compact-")) and path.suffix == ".tmp"):
         raise ValueError(f"unfinished vector publication: {path}")
@@ -55,7 +58,7 @@ def native_member(path):
         return dict(format="directory_source_control", control_name=path.name)
     if path.name == "CURRENT":
         return dict(format="directory_index_control", kind=kind)
-    if path.suffix not in {".afvw", ".afpw", ".afvb", ".afps"}:
+    if not path.name.endswith(VECTOR_SUFFIXES):
         return None
     posting = kind == "hbc_posting"
     wal = r"wal-([1-9][0-9]*)\.afpw" if posting else r"wal-([1-9][0-9]*)\.afvw"

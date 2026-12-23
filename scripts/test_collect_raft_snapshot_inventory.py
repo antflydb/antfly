@@ -132,3 +132,74 @@ def test_recheck_earlier_voter_after_pinning_last(tmp_path, monkeypatch):
     monkeypatch.setattr(collector, "_pin", mutate)
     with pytest.raises(ValueError, match="layout changed"):
         collector.collect([first, last])
+
+
+def enrolled_voter(disk, root_id="af" * 16):
+    import zlib
+
+    target = voter(disk, 4)
+    group = target[0].parent
+    raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
+    (group.parent / "root_identity.checkpoint").write_bytes(
+        raw + zlib.crc32(raw).to_bytes(4, "little")
+    )
+    (group / "table-directory-key.enrolled").touch()
+    primary = group / "table-db"
+    (primary / "change_journal").mkdir(parents=True)
+    for directory in (primary, primary / "change_journal"):
+        (directory / "directory.key").write_bytes(b"fixture")
+    return target
+
+
+def test_raft_table_recovery_scope(tmp_path):
+    live = enrolled_voter(tmp_path / "live")
+    previous = enrolled_voter(tmp_path / "previous")
+    tables = [(live[0], "current"), (previous[0], "old")]
+    rows = collector.collect([live, previous], tables=tables)["copies"]
+    assert len(rows) == 10
+    primary = hashlib.sha256(
+        b"antfly/embedded/directory-table-owner/v1\0antfly/raft/table-root/v1/"
+        + b"af" * 16
+        + (17).to_bytes(8, "little")
+    ).hexdigest()
+    journal = hashlib.sha256(
+        b"antfly/raft/change-journal/v1\0" + primary.encode()
+    ).hexdigest()
+    for _, profile in tables:
+        assert [
+            row["owner"] for row in rows if row.get("recovery_profile") == profile
+        ] == [primary, journal]
+    with pytest.raises(ValueError, match="every voter"):
+        collector.collect([live, previous], tables=tables[:1])
+    (live[0].parent / "table-db/change_journal/directory.key").unlink()
+    with pytest.raises(ValueError, match="change journal"):
+        collector.collect([live, previous], tables=tables)
+    assert len(collector.collect([live])["copies"]) == 3
+
+
+def test_table_root_identity(tmp_path):
+    target = enrolled_voter(tmp_path, "ee" * 16)
+    with pytest.raises(ValueError, match="checkpoint disagrees"):
+        collector.collect([target], tables=[(target[0], "primary")])
+
+
+def test_retained_voter_profiles_are_disk_scoped(tmp_path):
+    voters = [voter(tmp_path / disk, 4) for disk in ("live", "retained")]
+    profiles = [
+        (voters[0][0], "current", "transfer"),
+        (voters[1][0], "old", "old-transfer"),
+    ]
+    rows = collector.collect(voters, voter_profiles=profiles[::-1])["copies"]
+    for root, wal, transfer in profiles:
+        disk = [row for row in rows if row["path"].startswith(str(root) + "/")]
+        assert len(disk) == 3
+        assert all(row["recovery_profile"] == wal for row in disk)
+        assert [row.get("transfer_recovery_profile") for row in disk] == [
+            None,
+            transfer,
+            transfer,
+        ]
+    with pytest.raises(ValueError, match="every voter"):
+        collector.collect(voters, voter_profiles=profiles[:1])
+    with pytest.raises(ValueError, match="duplicate"):
+        collector.collect(voters, voter_profiles=profiles * 2)

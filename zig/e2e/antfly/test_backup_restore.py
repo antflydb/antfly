@@ -4349,7 +4349,122 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
-def _restart_index_voters(cluster, group, markers, verify, *, rotate, previous):
+def _audit_vector_inventory(cluster, group, unbound):
+    """Collect from a stopped cohort, then authenticate every listed member."""
+    scripts = REPO_ROOT.parent / "scripts"
+    profiles = cluster.root / "vector-profiles.json"
+    inventory = cluster.root / "vector-inventory.json"
+    prefix = f"ANTFLY_{cluster.backend.upper()}_"
+    profiles.write_text(
+        json.dumps(
+            {
+                role: {"keyring": str(cluster.process_env[prefix + role + "_KEYRING"])}
+                for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT")
+            }
+        )
+    )
+    common = ["--antfly", cluster.cli_binary, "--keyring-profiles", profiles]
+    raft = cluster.backend == "raft"
+    if raft:
+        command = [scripts / "collect_raft_snapshot_inventory.py"]
+    else:
+        command = [
+            scripts / "collect_quepaxa_data_inventory.py",
+            "--incarnation",
+            cluster.catalog_incarnation,
+            "--members",
+            *map(str, cluster.data_node_ids),
+        ]
+    roots = []
+    primaries = set()
+    for node in cluster.data_node_ids:
+        root = cluster.root / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        voter = root / f"group-{group}/node-{node}"
+        primary = voter.parent / "table-db"
+        primaries.add(primary / "directory.key")
+        if raft:
+            _, owner = next(_raft_wal_directories(root, node, [group], identity))
+            command.extend(
+                [
+                    "--voter",
+                    voter,
+                    owner,
+                    cluster.process_env[prefix + "DATA_SNAPSHOT_SCOPE"],
+                    "--table",
+                    voter,
+                    "PRIMARY",
+                    "--voter-profiles",
+                    voter,
+                    "WAL",
+                    "DATA_SNAPSHOT",
+                ]
+            )
+            roots.extend([voter, primary])
+        else:
+            app = int.from_bytes(
+                (voter / "quepaxa-applied.v1").read_bytes()[12:20], "little"
+            )
+            command.extend(
+                [
+                    "--voter",
+                    str(node),
+                    root,
+                    identity[12:28].hex(),
+                    "WAL",
+                    "DATA",
+                    "PRIMARY",
+                    "--disk-shard",
+                    root,
+                    str(group),
+                    str(app),
+                    "1",
+                ]
+            )
+            roots.append(root)
+    candidate = subprocess.run(
+        [sys.executable, "-B", *command, *common], capture_output=True, timeout=90
+    )
+    if unbound:
+        # A crash can leave old repair WALs behind. Their independent
+        # frame scans passed, but no current control commits these bytes.
+        assert candidate.returncode == 2 and not candidate.stdout
+        assert any(
+            candidate.stderr.rstrip().endswith(
+                f"retained WAL needs independent commit evidence: {path}".encode()
+            )
+            for path in unbound
+        ), candidate.stderr
+        return
+    assert candidate.returncode == 0, candidate.stderr
+    inventory.write_bytes(candidate.stdout)
+    copies = json.loads(inventory.read_bytes())["copies"]
+    assert {
+        Path(row["envelope"])
+        for row in copies
+        if row["format"] == "directory_index_control"
+    } == primaries
+    verify = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            scripts / "verify_retained_backup_keys.py",
+            inventory,
+            *common,
+            "--require-key-descriptors",
+            "--retiring-key",
+            "unused-control",
+            *(arg for path in roots for arg in ("--directory-envelope-root", path)),
+        ],
+        capture_output=True,
+        timeout=180,
+    )
+    assert verify.returncode == 0, (verify.stderr, verify.stdout[:1500])
+
+
+def _restart_index_voters(
+    cluster, group, markers, verify, *, rotate, previous, audit_vectors=False
+):
     """Authenticate each stopped replica at the same cut as the key inventory."""
     for process in cluster.data_procs:
         process.kill()
@@ -4368,13 +4483,18 @@ def _restart_index_voters(cluster, group, markers, verify, *, rotate, previous):
         ring = Path(
             cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
         )
+    unbound = set()
     for node in cluster.data_node_ids:
         root = cluster.root / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
         primary, owner = _table_directory_stores(
             root, group, identity, cluster.backend
         )[0]
-        verify(cluster.cli_binary, primary, owner, ring)
+        result = verify(cluster.cli_binary, primary, owner, ring)
+        if audit_vectors:
+            unbound.update(result)
+    if audit_vectors:
+        _audit_vector_inventory(cluster, group, unbound)
     cluster.restart_crashed_nodes(
         metadata=False, indices=range(len(cluster.data_procs))
     )
@@ -4864,7 +4984,7 @@ def _check_vector_probes(cluster, session, table, probes, *, apis=None):
 
 def _verify_vector_files(binary, primary, owner, ring):
     verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
-    verify_dense_postings(binary, primary, owner, ring, "dense")
+    return verify_dense_postings(binary, primary, owner, ring, "dense")
 
 
 def _wait_vector_files(cluster, groups):
@@ -5066,6 +5186,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             group,
             markers,
             _verify_vector_files,
+            audit_vectors=admission == "resident" and previous is None,
             rotate=preexisting,
             previous=previous,
         )

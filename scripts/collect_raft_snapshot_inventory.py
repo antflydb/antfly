@@ -20,8 +20,16 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import subprocess
 
-from recovery.evidence import pin_inventory_file as _pin
+from collect_vector_inventory import ReplicaVectors
+from recovery.evidence import (
+    pin_inventory_file as _pin,
+    table_owners,
+    validate_data_root,
+    enrollment_envelopes,
+)
+from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
 from verify_retained_backup_keys import (
     directory_envelope_members,
@@ -30,7 +38,62 @@ from verify_retained_backup_keys import (
 )
 
 
-def collect(voters):
+def _table(root, owner, profile, position, cache, tables, inputs, vectors, copies):
+    group = root.parent
+    disk = group.parent
+    primary = group / "table-db"
+    if primary in tables:
+        raise ValueError("duplicate Raft table root")
+    marker = group / "table-directory-key.enrolled"
+    checkpoint = disk / "root_identity.checkpoint"
+    for path in (checkpoint, marker):
+        if path.is_symlink():
+            raise ValueError("expected physical Raft enrollment files")
+        inputs.append(recovery_generation(path))
+    parts = validate_wal_owner(owner)
+    validate_data_root(disk, dict(inputs[-2:]), cache, parts[1])
+    owners = table_owners("raft", parts[1], int(parts[2]))
+    expected = enrollment_envelopes(marker)
+    snapshot = directory_envelope_members(primary, track_payloads=True)
+    envelopes, required, generations, snapshots = snapshot
+    if envelopes != set(expected) or not required <= envelopes or snapshots:
+        raise ValueError("expected exactly the Raft primary and change journal")
+    tables[primary] = snapshot
+    for path, identity in zip(expected, owners, strict=True):
+        _, digest = _pin(path, generations[path], cache)
+        copies.append(
+            dict(
+                ref=f"voter-{position}/{path.relative_to(group)}",
+                path=str(path),
+                format="directory_key",
+                owner=identity,
+                sha256=digest,
+                recovery_profile=profile,
+            )
+        )
+    vectors.extend(copies, generations, {primary: copies[-2]})
+
+
+def _profiles(entries, roots, label):
+    profiles = {}
+    for path, *names in entries:
+        root = Path(path).absolute()
+        if (
+            len(names) != (1 if label == "table" else 2)
+            or root in profiles
+            or root not in roots
+            or any(not name.strip() for name in names)
+        ):
+            raise ValueError(f"invalid or duplicate Raft {label} profile")
+        profiles[root] = names
+    if profiles and profiles.keys() != roots.keys():
+        raise ValueError(f"expected a {label} profile for every voter")
+    return profiles
+
+
+def collect(
+    voters, *, tables=(), voter_profiles=(), antfly=None, keyring_profiles=None
+):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
     roots = {}
     for path, owner, scope in voters:
@@ -44,6 +107,13 @@ def collect(voters):
             raise ValueError("duplicate voter root")
         roots[root] = (owner, scope, directory_envelope_members(root))
 
+    profiles = _profiles(tables, roots, "table")
+    recovery = _profiles(voter_profiles, roots, "snapshot")
+    if not profiles and (antfly is not None or keyring_profiles is not None):
+        raise ValueError("vector verification requires --table")
+    vectors = ReplicaVectors(antfly, keyring_profiles)
+    primaries = {}
+    inputs = []
     copies = []
     cache = {}
     for position, (root, (owner, scope, snapshot)) in enumerate(roots.items()):
@@ -79,17 +149,40 @@ def collect(voters):
                     index=int.from_bytes(header[16:24], "little"),
                     term=int.from_bytes(header[24:32], "little"),
                 )
+            if recovery:
+                wal, transfer = recovery[root]
+                row["recovery_profile"] = wal
+                if path != envelope:
+                    row["transfer_recovery_profile"] = transfer
             rows.append(row)
         _, declared = raft_snapshot_members(root, rows, root)
         if set(declared) != files:
             raise ValueError("unaccounted snapshot files")
         copies.extend(rows)
+        if profiles:
+            _table(
+                root,
+                owner,
+                profiles[root][0],
+                position,
+                cache,
+                primaries,
+                inputs,
+                vectors,
+                copies,
+            )
 
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
     for root, (_, _, snapshot) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
+    for primary, snapshot in primaries.items():
+        if directory_envelope_members(primary, track_payloads=True) != snapshot:
+            raise ValueError("Raft table changed during collection")
+    if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
+        raise ValueError("Raft enrollment changed during collection")
+    vectors.finish()
     return manifest
 
 
@@ -102,10 +195,33 @@ def main():
         required=True,
         metavar=("NODE_ROOT", "WAL_OWNER", "TRANSFER_SCOPE"),
     )
+    parser.add_argument(
+        "--table",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("NODE_ROOT", "PRIMARY_PROFILE"),
+        help="include the sibling table and change journal for every voter",
+    )
+    parser.add_argument(
+        "--voter-profiles",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("NODE_ROOT", "WAL_PROFILE", "TRANSFER_PROFILE"),
+        help="select independent WAL and snapshot transfer keyrings for each disk",
+    )
+    ReplicaVectors.add_arguments(parser)
     args = parser.parse_args()
     try:
-        result = collect(args.voter)
-    except (OSError, ValueError, RuntimeError) as error:
+        result = collect(
+            args.voter,
+            tables=args.table,
+            voter_profiles=args.voter_profiles,
+            antfly=args.antfly,
+            keyring_profiles=args.keyring_profiles,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     json.dump(result, sys.stdout, sort_keys=True)
     print()

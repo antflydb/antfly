@@ -20,29 +20,13 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import zlib
+import subprocess
 
-from recovery.evidence import pin_inventory_file, unique_fields
+from collect_vector_inventory import ReplicaVectors
+from recovery.evidence import validate_data_root, unique_fields
 from recovery.quepaxa import Shard, data_directories
 from recovery.quepaxa_history import history_targets
 from recovery.quepaxa_inventory import collect_replicas
-
-
-def validate_identity(root, generations, cache, root_id, *_profiles):
-    # Match storage/db/root_identity.zig. Compare against independent placement
-    # information before assigning owners to the envelopes on this disk.
-    path = root / "root_identity.checkpoint"
-    generation = generations.get(path)
-    if generation is None or generation[2] != 32:
-        raise ValueError("missing or invalid data root checkpoint")
-    raw, _ = pin_inventory_file(path, generation, cache)
-    if (
-        raw[:8] != b"AFROOTI1"
-        or int.from_bytes(raw[8:12], "little") != 1
-        or raw[12:28].hex() != root_id
-        or zlib.crc32(raw[:28]) != int.from_bytes(raw[28:], "little")
-    ):
-        raise ValueError("data root checkpoint disagrees with enrollment")
 
 
 def collect(
@@ -55,6 +39,8 @@ def collect(
     disk_shards=(),
     retired_members=(),
     histories=(),
+    antfly=None,
+    keyring_profiles=None,
 ):
     """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
@@ -110,7 +96,8 @@ def collect(
         voters,
         retained,
         targets,
-        validate_root=validate_identity,
+        validate_root=validate_data_root,
+        vectors=ReplicaVectors(antfly, keyring_profiles),
         retired_members=retired_members,
     )
 
@@ -152,6 +139,7 @@ def main():
             default=[],
             metavar=("NODE", "ROOT", "ROOT_ID", "WAL", "DATA", "PRIMARY"),
         )
+    ReplicaVectors.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(
@@ -160,6 +148,8 @@ def main():
             [Shard(*fields) for fields in args.shard],
             args.voter,
             args.retained,
+            antfly=args.antfly,
+            keyring_profiles=args.keyring_profiles,
             disk_shards=[
                 (path, Shard(*map(int, fields))) for path, *fields in args.disk_shard
             ],
@@ -174,7 +164,7 @@ def main():
                 for root, app, profile, pin in args.history
             ],
         )
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     json.dump(result, sys.stdout, sort_keys=True)
     print()

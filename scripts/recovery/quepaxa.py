@@ -17,9 +17,10 @@
 """Active QuePaxa data directory identities shared by recovery and rotation."""
 
 from dataclasses import dataclass
-import hashlib
 import re
 from typing import NamedTuple
+
+from .evidence import table_owners
 
 
 def _positive(value, bits):
@@ -118,14 +119,7 @@ def data_directories(node, incarnation_hex, root, shards):
         prefix = f"group-{group}"
         wal = Shard.wal_path(group, node, shard.epoch)
         owner = shard.wal_owner(node, incarnation_hex)
-        primary = hashlib.sha256(
-            b"antfly/embedded/directory-table-owner/v1\0"
-            + f"antfly/quepaxa/table-root/v1/{root}".encode()
-            + group.to_bytes(8, "little")
-        ).hexdigest()
-        journal = hashlib.sha256(
-            b"antfly/quepaxa/change-journal/v1\0" + primary.encode()
-        ).hexdigest()
+        primary, journal = table_owners("quepaxa", root, group)
         targets.extend(
             [
                 Directory("wal", wal, owner),
