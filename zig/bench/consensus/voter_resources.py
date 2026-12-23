@@ -52,6 +52,8 @@ class VoterSamples:
     def __init__(self):
         self.initial = {}
         self.latest = {}
+        self.start = {}
+        self.end = {}
         self.peak = {}
         self.peak_threads = {}
         self.threads_at_peak_rss = {}
@@ -60,7 +62,14 @@ class VoterSamples:
         self.last_io = {}
         self.missing_io = set()
 
-    def record_peak(self, role, rss, threads):
+    def record_totals(self, role, rss, threads, voters):
+        # Compare the same role at both workload boundaries. A lower final
+        # RSS after a voter exits does not establish that memory was freed
+        # on the surviving processes.
+        current = {"rss_bytes": rss, "threads": threads, "live_voters": voters}
+        if not self.samples:
+            self.start[role] = current
+        self.end[role] = current
         if role not in self.peak or rss > self.peak[role]:
             self.peak[role] = rss
             self.threads_at_peak_rss[role] = threads
@@ -85,10 +94,12 @@ class VoterSamples:
                     self.last_io[key] = disk
                 rss += resident
                 threads += count
-            self.record_peak(role, rss, threads)
+            self.record_totals(role, rss, threads, len(voters))
             total_rss += rss
             total_threads += threads
-        self.record_peak("cluster", total_rss, total_threads)
+        self.record_totals(
+            "cluster", total_rss, total_threads, sum(map(len, readings.values()))
+        )
         self.samples += 1
 
     def summary(self, elapsed):
@@ -100,6 +111,8 @@ class VoterSamples:
                 if role == "cluster" or role == key[0]
             )
             result[role] = {
+                "initial": self.start.get(role),
+                "final": self.end[role],
                 "sampled_cpu_s": round(cpu, 6),
                 "sampled_peak_rss_bytes": peak,
                 "sampled_peak_threads": self.peak_threads[role],

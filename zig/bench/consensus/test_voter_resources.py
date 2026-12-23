@@ -42,6 +42,16 @@ class VoterResourceTests(unittest.TestCase):
         )
         result = samples.summary(1000)
         self.assertEqual(result["samples"], 3)
+        self.assertEqual(
+            result["cluster"]["initial"],
+            {"rss_bytes": 100, "threads": 9, "live_voters": 3},
+        )
+        self.assertEqual(
+            result["cluster"]["final"],
+            {"rss_bytes": 90, "threads": 8, "live_voters": 2},
+        )
+        self.assertEqual(result["metadata"]["initial"]["rss_bytes"], 10)
+        self.assertEqual(result["data"]["final"]["live_voters"], 1)
         self.assertEqual(result["cluster"]["sampled_peak_rss_bytes"], 100)
         self.assertEqual(result["cluster"]["threads_at_peak_rss"], 9)
         self.assertEqual(result["cluster"]["sampled_peak_threads"], 11)
@@ -103,6 +113,11 @@ class VoterResourceTests(unittest.TestCase):
                 result = metrics["voter_resources"]
                 self.assertGreaterEqual(result["samples"], 2)
                 self.assertGreater(result["elapsed_ns"], 0)
+                self.assertEqual(result["data"]["initial"]["live_voters"], 1)
+                self.assertEqual(
+                    result["data"]["final"],
+                    {"rss_bytes": 0, "threads": 0, "live_voters": 0},
+                )
                 self.assertGreater(result["cluster"]["sampled_peak_threads"], 0)
             finally:
                 child.kill()
