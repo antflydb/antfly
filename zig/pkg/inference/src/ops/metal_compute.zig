@@ -1980,6 +1980,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     boundary_linear_slots: std.AutoHashMapUnmanaged(DynamicLinearSlotKey, CachedPreparedSlot) = .empty,
     eager_quant_mirrors_preferred: bool = false,
     dynamic_layer_norm_slots: std.AutoHashMapUnmanaged(DynamicLayerNormSlotKey, CachedPreparedSlot) = .empty,
+    host_visible_layer_norm_slots: bool = false,
     /// The last segment-attention control translated for the device kernels.
     /// Every layer of a training step, forward and backward, shares one
     /// control; matching it by content (never by identity) skips its
@@ -9464,7 +9465,76 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn ensureDynamicLayerNormSlot(self: *MetalCompute, gamma: CT, beta: CT, hidden_size: usize) !?usize {
-        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, false);
+        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, self.host_visible_layer_norm_slots);
+    }
+
+    /// Inside the scope a layer norm's request slot copies its scale and
+    /// shift into host-visible storage. A private slot is filled by a blit
+    /// the caller waits for, twice per norm, and that wait also drains
+    /// whatever the open frame has already handed to the device.
+    pub const HostVisibleLayerNormScope = struct {
+        receiver: *MetalCompute,
+        previous: bool,
+
+        pub fn deinit(self: HostVisibleLayerNormScope) void {
+            self.receiver.host_visible_layer_norm_slots = self.previous;
+        }
+    };
+
+    /// Inside the scope the runtime keeps up to `megabytes` of the private
+    /// scratch its frames release and hands it to the next frame, instead
+    /// of returning it to the system. A frame that follows an awaited one
+    /// otherwise waits, with the device idle, while the system zero-fills
+    /// every buffer it allocates. An explicit
+    /// ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB wins. Leaving the scope restores
+    /// the previous bound and releases what exceeds it.
+    pub const FrameScratchScope = struct {
+        receiver: *MetalCompute,
+        previous: usize,
+
+        pub fn deinit(self: FrameScratchScope) void {
+            metal_runtime.antfly_metal_decode_runtime_end_frame_scratch_retention(self.receiver.provider_impl.raw_decode_runtime, self.previous);
+        }
+    };
+
+    pub fn beginFrameScratchScope(cb: *const ops.ComputeBackend, megabytes: usize) ?FrameScratchScope {
+        if (megabytes == 0 or !acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        return .{ .receiver = self, .previous = metal_runtime.antfly_metal_decode_runtime_begin_frame_scratch_retention(runtime, megabytes) };
+    }
+
+    /// Whether a frame begun behind a submitted one may stream: its
+    /// commands then reach the device before the caller has waited for the
+    /// submitted frame, and the queue runs them after it.
+    pub fn setFrameStreamAhead(cb: *const ops.ComputeBackend, enabled: bool) void {
+        if (!acceptsEmbeddingStage(cb)) return;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        _ = metal_runtime.antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, @intFromBool(enabled));
+    }
+
+    /// Leave the wait for the frame just submitted to the runtime: the next
+    /// frame is encoded while it runs and waits for it before its own
+    /// submit. Results stay on the device until then; a host read of them
+    /// goes through a later command buffer and so still sees them complete.
+    /// False when nothing was deferred and the caller must wait itself.
+    pub fn deferSubmittedFrameWait(cb: *const ops.ComputeBackend) bool {
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        if (metal_runtime.antfly_metal_decode_runtime_defer_submitted_frame_wait(runtime) == 0) return false;
+        // The deferred frame's wait is no longer observed here.
+        self.audio_submitted_trial = null;
+        return true;
+    }
+
+    pub fn beginHostVisibleLayerNormScope(cb: *const ops.ComputeBackend) ?HostVisibleLayerNormScope {
+        if (!acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const previous = self.host_visible_layer_norm_slots;
+        self.host_visible_layer_norm_slots = true;
+        return .{ .receiver = self, .previous = previous };
     }
 
     fn ensureDynamicLayerNormSlotForPreparation(

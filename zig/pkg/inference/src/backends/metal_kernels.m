@@ -2498,6 +2498,8 @@ typedef struct antfly_metal_decode_runtime {
     // the one being encoded; lets begin_frame accept a submitted frame
     // without the executor's pipelined-decode gate.
     BOOL whisper_pipelined_frames;
+    BOOL stream_ahead_of_submitted_frame;
+    BOOL submitted_frame_wait_deferred;
     // One Shared expert-id -> resident-slot directory per qualified A4B
     // layer. The router maps its device-selected ids through this table before
     // any future arena dispatch; UINT32_MAX is a fail-closed miss sentinel.
@@ -43107,6 +43109,8 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->whisper_stats_partials_buffer = nil;
     runtime->whisper_grammar_buffer = nil;
     runtime->whisper_pipelined_frames = NO;
+    runtime->stream_ahead_of_submitted_frame = NO;
+    runtime->submitted_frame_wait_deferred = NO;
     runtime->moe_checkpoint_layer_miss_buffer = nil;
     runtime->moe_checkpoint_layer_count = 0;
     for (size_t layer = 0; layer < ANTFLY_METAL_MOE_LAYER_SLOT_CAPACITY; ++layer) {
@@ -50919,6 +50923,17 @@ static id<MTLBuffer> antfly_metal_snapshot_linear_bias(antfly_metal_decode_runti
     if (antfly_metal_bias_is_positive_zero(bias, out_dim)) {
         id<MTLBuffer> cached = antfly_metal_decode_runtime_zero_bias_buffer(runtime, out_dim);
         if (cached != nil) return cached;
+    }
+    // A borrowed projection is prepared again for every request. On unified
+    // memory a host-visible snapshot holds the same bytes without the upload
+    // command buffer a private copy commits and waits on; kernels only read
+    // a bias. ANTFLY_METAL_DISABLE_SHARED_LINEAR_BIAS_SNAPSHOT=1 restores the
+    // private copy.
+    static int shared_snapshot = -1;
+    if (shared_snapshot < 0) shared_snapshot = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SHARED_LINEAR_BIAS_SNAPSHOT")) ? 0 : 1;
+    if (shared_snapshot != 0 && runtime->device.hasUnifiedMemory) {
+        id<MTLBuffer> shared = antfly_observe_metal_buffer_purpose([runtime->device newBufferWithBytes:bias length:bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_MODEL_CACHE);
+        if (shared != nil) return shared;
     }
     return antfly_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bytes);
 }
@@ -62214,6 +62229,31 @@ int antfly_metal_decode_runtime_write_whisper_grammar(
     if (antfly_metal_decode_runtime_ensure_whisper_grammar_buffer(runtime) != 0) return -4;
     memcpy(runtime->whisper_grammar_buffer.contents, state, count * sizeof(uint32_t));
     return 0;
+}
+
+// Let the active frame hand its encoded commands to the device while the
+// previous frame is still submitted. The queue keeps their order; the caller
+// still waits for the submitted frame before it submits this one. Returns
+// the previous setting.
+int antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(
+    antfly_metal_decode_runtime *runtime,
+    int enabled
+) {
+    if (runtime == NULL) return 0;
+    const int previous = runtime->stream_ahead_of_submitted_frame ? 1 : 0;
+    runtime->stream_ahead_of_submitted_frame = enabled != 0 ? YES : NO;
+    return previous;
+}
+
+// The owner of the submitted frame leaves its wait to the runtime: the next
+// frame may be encoded while it runs, and the next submit (or wait, or
+// destroy) waits for it first. Until then the runtime reports no submitted
+// frame. A failure of the deferred frame is returned by that later call.
+// Returns 1 when a submitted frame was deferred.
+int antfly_metal_decode_runtime_defer_submitted_frame_wait(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL || runtime->submitted_frame_cb == nil) return 0;
+    runtime->submitted_frame_wait_deferred = YES;
+    return 1;
 }
 
 int antfly_metal_decode_runtime_set_whisper_pipelined_frames(
@@ -82424,6 +82464,42 @@ static void antfly_metal_frame_scratch_clear(antfly_metal_decode_runtime *runtim
     }
 }
 
+// Raise the scratch retention bound for the caller's frames and return the
+// previous bound in bytes. An explicit ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB
+// is the operator's choice and stays.
+size_t antfly_metal_decode_runtime_begin_frame_scratch_retention(antfly_metal_decode_runtime *runtime, size_t megabytes) {
+    if (runtime == NULL) return 0;
+    const size_t previous = antfly_metal_frame_scratch_limit(runtime);
+    const char *value = getenv("ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB");
+    if (value != NULL && value[0] != '\0') return previous;
+    const size_t bytes = (megabytes < 8192u ? megabytes : 8192u) * 1024u * 1024u;
+    if (bytes > previous) runtime->frame_scratch_limit = bytes;
+    return previous;
+}
+
+// Restore the bound and release idle entries beyond it. An entry a frame
+// still fences stays until that frame retires it.
+void antfly_metal_decode_runtime_end_frame_scratch_retention(antfly_metal_decode_runtime *runtime, size_t previous_bytes) {
+    if (runtime == NULL) return;
+    (void)antfly_metal_frame_scratch_limit(runtime);
+    runtime->frame_scratch_limit = previous_bytes;
+    for (;;) {
+        id<MTLBuffer> detached[16];
+        size_t count = 0;
+        {
+            ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+            antfly_metal_retained_pool *pool = &runtime->frame_scratch_storage;
+            for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS && count < 16 && pool->bytes > previous_bytes; ++i) {
+                if (pool->buffers[i] == nil || !antfly_metal_fence_complete(pool->fences[i])) continue;
+                detached[count++] = pool->buffers[i];
+                antfly_metal_retained_detach(pool, i);
+            }
+        }
+        if (count == 0) return;
+        for (size_t i = 0; i < count; ++i) detached[i] = nil;
+    }
+}
+
 static void *antfly_metal_lighton_activation_take(antfly_metal_decode_runtime *runtime, size_t length) {
     return antfly_metal_retained_take(&runtime->activation_storage, length,
         runtime->lighton_activation_prefill, false, NULL);
@@ -82493,8 +82569,8 @@ static int antfly_metal_decode_runtime_begin_frame_internal(
     // kernels, to measure a decoder that has not moved onto plan frames.
     runtime->parallel_row_kernels_forced = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_PARALLEL_ROW_KERNELS"));
     antfly_metal_decode_runtime_reset_a4b_concurrent_ffn_scope(runtime);
-    if (runtime->submitted_frame_cb != nil && !runtime->whisper_pipelined_frames && !antfly_metal_pipelined_decode_frame_enabled(runtime)) return -4;
-    if (runtime->submitted_frame_cb != nil && !runtime->whisper_pipelined_frames && runtime->pipelined_decode_frame_reported == 0) {
+    if (runtime->submitted_frame_cb != nil && !runtime->submitted_frame_wait_deferred && !runtime->whisper_pipelined_frames && !antfly_metal_pipelined_decode_frame_enabled(runtime)) return -4;
+    if (runtime->submitted_frame_cb != nil && !runtime->submitted_frame_wait_deferred && !runtime->whisper_pipelined_frames && runtime->pipelined_decode_frame_reported == 0) {
         fprintf(
             stderr,
             "metal_pipelined_decode_frame: enabled=1 owner=executor rollback=ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME\n");
@@ -82636,7 +82712,10 @@ static uint64_t antfly_metal_active_frame_encoded_mark(const antfly_metal_decode
 int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime *runtime) {
     if (runtime == NULL) return -1;
     id<MTLCommandBuffer> cb = runtime->active_frame_cb;
-    if (cb == nil || !runtime->active_frame_streamable || runtime->submitted_frame_cb != nil) return 0;
+    // A frame begun behind a submitted one streams only for a caller that
+    // asked to run ahead of it.
+    if (cb == nil || !runtime->active_frame_streamable ||
+        (runtime->submitted_frame_cb != nil && !runtime->stream_ahead_of_submitted_frame)) return 0;
     // Prepared uses, stage samples and encoder timing each belong to the
     // frame's one command buffer.
     if (runtime->active_frame_prepared_uses != NULL || runtime->active_stage_sample.selected != 0 ||
@@ -82682,6 +82761,11 @@ int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime 
 int antfly_metal_decode_runtime_submit_frame(antfly_metal_decode_runtime *runtime) {
     if (runtime == NULL) return -1;
     if (runtime->active_frame_cb == nil) return -2;
+    if (runtime->submitted_frame_cb != nil && runtime->submitted_frame_wait_deferred) {
+        // The deferred frame's owner left its wait to this submit.
+        const int deferred_status = antfly_metal_decode_runtime_wait_frame(runtime);
+        if (deferred_status != 0) return deferred_status;
+    }
     if (runtime->submitted_frame_cb != nil) return -3;
     id<MTLCommandBuffer> cb = runtime->active_frame_cb;
     runtime->lighton_activation_capture_decode = runtime->lighton_activation_limit != 0 &&
@@ -82902,6 +82986,7 @@ int antfly_metal_decode_runtime_wait_frame(antfly_metal_decode_runtime *runtime)
     if (runtime == NULL) return -1;
     id<MTLCommandBuffer> cb = runtime->submitted_frame_cb;
     if (cb == nil) return -2;
+    runtime->submitted_frame_wait_deferred = NO;
     const bool trace_frame = runtime->submitted_frame_trace_begin != 0;
     const uint64_t trace_wait = trace_frame ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     const uint64_t wait_started = antfly_metal_clock_monotonic_nanos();
@@ -83053,7 +83138,7 @@ uint64_t antfly_metal_decode_runtime_frame_begin_count(antfly_metal_decode_runti
 
 int antfly_metal_decode_runtime_has_submitted_frame(antfly_metal_decode_runtime *runtime) {
     if (runtime == NULL) return 0;
-    return runtime->submitted_frame_cb != nil ? 1 : 0;
+    return runtime->submitted_frame_cb != nil && !runtime->submitted_frame_wait_deferred ? 1 : 0;
 }
 
 int antfly_metal_decode_runtime_concat_rows_device(

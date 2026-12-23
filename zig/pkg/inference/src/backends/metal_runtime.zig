@@ -22013,6 +22013,10 @@ pub extern fn antfly_metal_decode_runtime_write_whisper_grammar(
     state: [*c]const u32,
     count: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_begin_frame_scratch_retention(runtime: ?*RawMetalDecodeRuntime, megabytes: usize) usize;
+pub extern fn antfly_metal_decode_runtime_end_frame_scratch_retention(runtime: ?*RawMetalDecodeRuntime, previous_bytes: usize) void;
+pub extern fn antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_defer_submitted_frame_wait(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_set_whisper_pipelined_frames(
     runtime: ?*RawMetalDecodeRuntime,
     enabled: c_int,
