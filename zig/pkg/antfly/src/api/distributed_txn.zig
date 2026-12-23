@@ -4085,7 +4085,17 @@ fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64
     var retries: usize = 0;
     while (true) {
         worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation) catch |err| {
-            if (!scoped or retries == 2 or cancellation.isCancelled()) return err;
+            if (!scoped) return err;
+            // A cancelled validation slice can leave a committed coordinator
+            // and a prepared hidden participant. The next activation page
+            // cannot acquire that intent, even under a fresh attempt. Use
+            // the same bounded recovery transport as decision confirmation
+            // while the private plan is still attached. Never acknowledge
+            // an unsuccessful delivery or retry a decision conflict.
+            if (err == error.Cancelled or err == error.Canceled) {
+                return worker.resolveGroupUntil(alloc, group, table, req, platform_time.monotonicNs() +| coordinator_resolution_timeout_ns);
+            }
+            if (retries == 2 or cancellation.isCancelled()) return err;
             switch (err) {
                 error.UnexpectedHttpStatus, error.RaftBatchWriteOutcomeUnknown, error.StorageReadTemporarilyUnavailable, error.RestoreStagingProgressChanged, error.GroupLeaderUnavailable, error.ConnectionResetByPeer, error.ConnectionClosed, error.ConnectionRefused, error.Timeout => {},
                 else => return err,
@@ -8158,12 +8168,22 @@ fn consumerTests() type {
                 expected: TxnResolveRequest,
                 calls: usize = 0,
                 failure: anyerror = error.UnexpectedHttpStatus,
+                recovery_failure: ?anyerror = null,
                 fn resolveGroupWithCancellation(self: *@This(), _: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, _: db_mod.types.CancellationToken) !void {
                     try std.testing.expectEqual(@as(u64, 42), group);
                     try std.testing.expectEqualStrings("hidden", table);
                     try std.testing.expectEqualDeep(self.expected, req);
                     self.calls += 1;
                     if (self.calls != 2 or self.failure != error.UnexpectedHttpStatus) return self.failure;
+                }
+                fn resolveGroupUntil(self: *@This(), _: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                    const now = platform_time.monotonicNs();
+                    try std.testing.expect(deadline_ns > now and deadline_ns - now <= coordinator_resolution_timeout_ns);
+                    try std.testing.expectEqual(@as(u64, 42), group);
+                    try std.testing.expectEqualStrings("hidden", table);
+                    try std.testing.expectEqualDeep(self.expected, req);
+                    self.calls += 1;
+                    if (self.recovery_failure) |err| return err;
                 }
                 fn deliver(self: *@This()) !void {
                     self.calls = 0;
@@ -8182,8 +8202,22 @@ fn consumerTests() type {
             fixture.failure = error.ConnectionResetByPeer;
             try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
             try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+            for ([_]db_mod.types.TxnStatus{ .committed, .aborted }) |status| {
+                fixture.expected.status = status;
+                fixture.failure = error.Cancelled;
+                fixture.recovery_failure = null;
+                try fixture.deliver();
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+                fixture.failure = error.Canceled;
+                fixture.recovery_failure = error.CommitDecisionUnknown;
+                try std.testing.expectError(error.CommitDecisionUnknown, fixture.deliver());
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            }
             fixture.expected.restore_staging_scope = null;
             fixture.expected.restore_staging_plan_id = null;
+            try std.testing.expectError(error.Canceled, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.failure = error.ConnectionResetByPeer;
             try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
