@@ -2225,6 +2225,38 @@ fn readAndLimitAfb2Trailer(comptime RawReader: type, raw: *RawReader) !backup_bu
     @compileError("AFB2 portable reader requires a positional slice or file reader");
 }
 
+/// AFB2 can flush compact vectors before the corresponding documents. When
+/// recomputing source hashes, walk the manifest prefix through the last row
+/// twice, reading each payload once. Keep raw and compact vector writes in
+/// their original relative order, including overwrites of the same key.
+const StagedVectorOrder = struct {
+    primary: usize = 0,
+    vectors: usize = 0,
+    end: usize = 0,
+
+    fn init(objects: []const backup_bundle.ObjectDescriptor) @This() {
+        var end = objects.len;
+        while (end != 0 and !std.mem.eql(u8, objects[end - 1].role, "document_batch")) end -= 1;
+        return .{ .end = end };
+    }
+
+    fn next(self: *@This(), objects: []const backup_bundle.ObjectDescriptor, ordinal: usize) backup_bundle.ObjectDescriptor {
+        if (ordinal >= self.end) return objects[ordinal];
+        inline for (.{ false, true }) |vectors| {
+            const cursor = if (vectors) &self.vectors else &self.primary;
+            while (cursor.* < self.end) {
+                const object = objects[cursor.*];
+                cursor.* += 1;
+                const vector = std.mem.eql(u8, object.role, "embedding_batch") or
+                    std.mem.eql(u8, object.role, "sparse_batch") or
+                    std.mem.eql(u8, object.role, "artifact_batch");
+                if (vector == vectors) return object;
+            }
+        }
+        unreachable;
+    }
+};
+
 /// Presents both the released AFB1 typed stream and an AFB2 portable object
 /// bundle as the same logical sequence of portable blocks. AFB2 is verified
 /// object-by-object, so file restore retains the one-block memory bound.
@@ -2237,6 +2269,7 @@ fn PortableArchiveReader(comptime RawReader: type) type {
         manifest: ?backup_bundle.ParsedManifest = null,
         manifest_pending: bool,
         next_ordinal: u32 = 0,
+        staging_order: ?StagedVectorOrder = null,
         done: bool = false,
         indexed: bool = false,
         blob_offsets: []?backup_bundle.FooterIndexEntry = &.{},
@@ -2395,6 +2428,7 @@ fn PortableArchiveReader(comptime RawReader: type) type {
                         )) return error.BackupBaseMismatch;
                     },
                 }
+                if (self.staging_order != null) self.staging_order = .init(manifest.value.objects);
                 self.manifest = manifest;
                 self.manifest_pending = false;
                 self.observeLogicalBlock(manifest_block.block_type, manifest_block.payload);
@@ -2403,7 +2437,11 @@ fn PortableArchiveReader(comptime RawReader: type) type {
 
             const manifest = &(self.manifest orelse return error.InvalidBackupManifest).value;
             if (self.next_ordinal >= manifest.objects.len) return error.IncompleteBackupInventory;
-            const descriptor = manifest.objects[self.next_ordinal];
+            var order = self.staging_order;
+            const descriptor = if (order) |*staging|
+                staging.next(manifest.objects, self.next_ordinal)
+            else
+                manifest.objects[self.next_ordinal];
             if (descriptor.size_bytes > max_bytes) return error.BackupExpansionLimitExceeded;
             const blob_index = backup_bundle.blobIndex(manifest.blobs, descriptor.sha256) orelse
                 return error.IncompleteBackupInventory;
@@ -2419,6 +2457,7 @@ fn PortableArchiveReader(comptime RawReader: type) type {
                     return error.IncompleteBackupInventory;
                 break :blk try self.readBlobAt(alloc, blob_index, footer_entry.header_offset);
             } else try self.readBaseBlob(alloc, blob_index);
+            self.staging_order = order;
             self.next_ordinal += 1;
             if (self.next_ordinal == manifest.objects.len) self.done = true;
             self.observeLogicalBlock(block_type, payload);
@@ -3630,9 +3669,7 @@ pub fn importPortableFileWithOptions(
 
 /// AFB2 restore path for a disposable destination. Framing, manifest digests,
 /// semantic validation, canonical row validation, and store application happen
-/// block-by-block without retaining or rereading the archive. Derived objects
-/// are safe to apply inline because the exporter orders metadata and base rows
-/// before them and the generation remains unpublished until completion.
+/// block-by-block. The destination remains unpublished until completion.
 fn validateAndImportPortableStagingReader(
     alloc: Allocator,
     store: *DocStore,
@@ -3653,6 +3690,10 @@ fn validateAndImportPortableStagingReader(
         return imported_identity;
     }
 
+    // Select the same order for both passes of a legacy metadata probe.
+    // Inspection, certificates and ordinary import retain manifest order.
+    if (opts.import_derived_indexes and opts.embedding_source_fields.len != 0)
+        reader.staging_order = .{};
     return try validateAndImportPortableStagingAfterHeader(alloc, store, reader, opts, header);
 }
 
@@ -7844,6 +7885,77 @@ test "portable backup export releases partial key and value copies" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "portable backup staging binds compact dense and sparse vectors that precede documents" {
+    const a = std.testing.allocator;
+    var tmp_src = std.testing.tmpDir(.{});
+    defer tmp_src.cleanup();
+    var src = try openTestStore(a, &tmp_src);
+    defer src.close();
+    const doc = try internal_keys.documentKeyAlloc(a, "row");
+    defer a.free(doc);
+    const dense = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "row", "dense");
+    defer a.free(dense);
+    const sparse = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "row", "sparse");
+    defer a.free(sparse);
+    const vector = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 2, 3 });
+    defer a.free(vector);
+    const terms = try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(a, null, &.{3}, &.{1});
+    defer a.free(terms);
+    try src.putBatch(&.{
+        .{ .key = doc, .value = "{\"title\":\"Example\"}" },
+        .{ .key = dense, .value = vector },
+        .{ .key = sparse, .value = terms },
+    }, &.{});
+
+    // Model the independent 4 MiB flushes without a multi-megabyte fixture.
+    // Change only logical order, leaving each physical object and digest intact.
+    var bytes: ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try exportPortable(a, &src, &bytes);
+    var raw = backup_codec.SliceReader.init(bytes.items);
+    _ = try raw.readHeader();
+    const block = try raw.readBlock(a);
+    defer a.free(block.payload);
+    var manifest = try backup_bundle.parseManifest(a, block.payload);
+    defer manifest.deinit();
+    const objects = try a.dupe(backup_bundle.ObjectDescriptor, manifest.value.objects);
+    defer a.free(objects);
+    manifest.value.objects = objects;
+    const row = for (objects, 0..) |object, i| {
+        if (std.mem.eql(u8, object.role, "document_batch")) break i;
+    } else return error.MissingDocumentBatch;
+    for (row..row + 2) |i| {
+        std.mem.swap(backup_bundle.ObjectDescriptor, &objects[i], &objects[i + 1]);
+        std.mem.swap([]const u8, &objects[i].logical_path, &objects[i + 1].logical_path);
+    }
+    try std.testing.expectEqualStrings("embedding_batch", objects[row].role);
+    try std.testing.expectEqualStrings("sparse_batch", objects[row + 1].role);
+    const encoded = try backup_bundle.encodeManifestAlloc(a, manifest.value);
+    defer a.free(encoded);
+    var framing: ArrayList(u8) = .empty;
+    defer framing.deinit(a);
+    try backup_codec.writeBlock(&framing, a, .bundle_manifest, encoded);
+    try std.testing.expectEqual(raw.pos - backup_codec.header_size, framing.items.len);
+    @memcpy(bytes.items[backup_codec.header_size..raw.pos], framing.items);
+
+    var tmp_dst = std.testing.tmpDir(.{});
+    defer tmp_dst.cleanup();
+    var dst = try openTestStore(a, &tmp_dst);
+    defer dst.close();
+    try importPortableWithOptions(a, &dst, bytes.items, .{
+        .unpublished_staging = true,
+        .embedding_source_fields = &.{
+            .{ .index_name = "dense", .field_name = "title" },
+            .{ .index_name = "sparse", .field_name = "title" },
+        },
+    });
+    for ([_][]const u8{ dense, sparse }) |key| {
+        const restored = try dst.get(a, key);
+        defer a.free(restored);
+        try std.testing.expectEqual(enrichment_artifact_codec.hashSource("Example"), try enrichment_artifact_codec.sourceHash(restored));
+    }
 }
 
 test "portable embedding imports release partially prepared writes" {
