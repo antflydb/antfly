@@ -56141,6 +56141,8 @@ const MediaOutputExecution = struct {
         errdefer self.deinit(a);
         for (config.targets, 0..) |target, i| {
             try self.control.check();
+            const resolve_started = requestStageStart();
+            defer requestStageEnd("output_resolve", resolve_started);
             self.resolved[i] = self.resolve(a, target) catch |err| blk: {
                 if (chunks.abort(err) or std.mem.eql(u8, target.name, config.boundary_model) or (target.required and !allow_partial)) return err;
                 break :blk .{ .path = "", .identity = @splat(0), .revision = @splat(0), .recipe_id = if (target.hasDiarization()) try target.speakerRecipeIdentity(a, "", "", "") else try target.recipeIdentity(a, "", ""), .failure = err };
