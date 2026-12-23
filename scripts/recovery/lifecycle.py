@@ -387,6 +387,17 @@ def advance(
             _require(reclaim, "explicit reclaim required to resume")
         if state["phase"] == "cancelling":
             _require(cancel, "explicit cancellation required to resume")
+        if cancel and state["phase"] != "cancelling":
+            # Publication can commit before the final checkpoint reaches disk.
+            # Pinning cancellation then would prevent a normal retry from
+            # collecting the native completion receipt.
+            keys = db.protected_table(plan["table"]).key_dependencies(
+                operator_secret=operator_secret, include_descriptors=True
+            )
+            _require(
+                keys["file_id"] == plan["expected_file_id"],
+                "rotation source changed before cancellation",
+            )
         if state is initial or cancel:
             state = save(dict(state, phase="cancelling" if cancel else "planned"))
         if kind == "migrate":

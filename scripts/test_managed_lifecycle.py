@@ -57,6 +57,14 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         advance(db, dict(plan, max_rows=1), path, operator_secret=secret)
     with pytest.raises(ValueError, match="stalled"):
         run()
+    table.key_dependencies.return_value = dict(file_id="cc" * 16)
+    previous = path.read_bytes()
+    calls = table.rekey_field.call_count
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        run(cancel=True)
+    assert path.read_bytes() == previous
+    assert table.rekey_field.call_count == calls
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
     table.rekey_field.return_value = dict(cancelled=True, cleanup="deferred")
     with pytest.raises(ValueError, match="deferred"):
         run(cancel=True)
@@ -180,10 +188,16 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
     assert candidate["role"] == "cancelled" and candidate["presence"] == "missing"
     assert candidate["reclaim_plan_sha256"] is None
     rotate = dict(rotation(), expected_file_id=staged["file_id"])
-    for _ in range(4):
-        state = step(rotate)
-        if state["phase"] == "complete":
-            break
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with pytest.raises(OSError, match="lost reply"):
+            for _ in range(4):
+                step(rotate)
+    previous = (tmp_path / "rotate").read_bytes()
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        step(rotate, cancel=True)
+    assert (tmp_path / "rotate").read_bytes() == previous
+    state = step(rotate)
     assert state["phase"] == "complete" and state["rows"] == 5
     assert step(rotate) == state
     with pytest.raises(ValueError, match="active file changed"):
