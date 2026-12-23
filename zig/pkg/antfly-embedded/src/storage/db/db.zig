@@ -109005,6 +109005,18 @@ test "index repair advance lease covers cancellation and deletion" {
     try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
 }
 
+fn expectRepairCatalogMatchesStore(db: *DB) !void {
+    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    const inventory = @import("artifact_inventory.zig");
+    const durable = try inventory.catalogs(&txn);
+    try std.testing.expectEqualStrings(durable.indexes, plan.plan().artifact_catalogs.?.indexes);
+    try std.testing.expect(plan.plan().matchesArtifactInventory(durable));
+    try std.testing.expectEqual(durable.digest(), try plan.plan().publicationCatalogDigest(&txn));
+}
+
 test "db index repair targets one graph index per selected config" {
     const alloc = std.testing.allocator;
 
@@ -109058,6 +109070,9 @@ test "db index repair targets one graph index per selected config" {
     try std.testing.expectEqual(@as(u64, 1), repair.repaired);
     try std.testing.expectEqual(@as(u64, 1), repair.indexes_rebuilt);
 
+    // Replacing the first physical generation cannot reorder the two
+    // definitions that every ordered publication is bound to.
+    try expectRepairCatalogMatchesStore(&db);
     const repaired_graph_entry = db.core.index_manager.graphIndex("graph_a") orelse return error.TestUnexpectedResult;
     const raw_edges_a = try repaired_graph_entry.index.getEdges(alloc, "doc:a", "mentions", .out);
     defer graph_mod.GraphIndex.freeEdges(alloc, raw_edges_a);
@@ -109818,6 +109833,7 @@ test "db index repair rebuilds full text after quarantined root recreation" {
         defer db.close();
 
         try db.addIndex(text_cfg);
+        try db.addIndex(.{ .name = "sibling", .kind = .full_text, .config_json = "{}" });
         try db.batch(.{
             .writes = &.{
                 .{ .key = "doc:a", .value = "{\"body\":\"alpha durable\"}" },
@@ -109862,6 +109878,7 @@ test "db index repair rebuilds full text after quarantined root recreation" {
     try std.testing.expect(!repair.debt_remaining);
     try std.testing.expect(reopened.core.index_manager.loadFailure("ft_recreate") == null);
 
+    try expectRepairCatalogMatchesStore(&reopened);
     var after = try reopened.search(alloc, .{
         .index_name = "ft_recreate",
         .full_text = .{ .match = .{ .field = "body", .text = "alpha" } },
@@ -114416,8 +114433,8 @@ test "db targeted quarantine retry does not open unrelated failed indexes" {
         var db = try DB.open(alloc, std.mem.span(path), .{});
         defer db.close();
         try db.core.index_manager.addAllNoBackfill(db.core.store, &.{
-            .{ .name = "ft_target", .kind = .full_text, .config_json = "{}" },
             .{ .name = "ft_unrelated", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "ft_target", .kind = .full_text, .config_json = "{}" },
         });
     }
 
@@ -114437,6 +114454,128 @@ test "db targeted quarantine retry does not open unrelated failed indexes" {
     try std.testing.expect(db.core.textIndexEntry("ft_target") != null);
     try std.testing.expect(db.core.index_manager.loadFailure("ft_unrelated") != null);
     try std.testing.expect(db.core.textIndexEntry("ft_unrelated") == null);
+
+    // Retry order need not match declaration order.
+    const other = try db.retryQuarantinedIndexLoad("ft_unrelated", true);
+    try std.testing.expectEqual(@as(usize, 1), other.recovered);
+    try std.testing.expectEqual(@as(usize, 0), other.remaining);
+    try expectRepairCatalogMatchesStore(&db);
+}
+
+test "db targeted quarantine recovery preserves mixed catalog order across DDL" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const opts = OpenOptions{ .identity_namespace = .{ .table_id = 1 }, .executor = .{ .backend = .manual }, .start_optional_runtimes = false };
+    {
+        var db = try DB.open(alloc, path_tmp.path(), opts);
+        defer db.close();
+        try db.core.index_manager.addAllNoBackfill(db.core.store, &.{
+            .{ .name = "a", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "x", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "y", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "b", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "c", .kind = .full_text, .config_json = "{}" },
+        });
+    }
+    index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+    defer index_manager_mod.test_inject_index_open_error = null;
+    var db = try DB.open(alloc, path_tmp.path(), opts);
+    defer db.close();
+    index_manager_mod.test_inject_index_open_error = null;
+    for ([_][]const u8{ "c", "y", "a" }) |name| {
+        const result = try db.retryQuarantinedIndexLoad(name, true);
+        try std.testing.expectEqual(@as(usize, 1), result.recovered);
+    }
+    // An unrelated index addition must not make the physical order depend
+    // on which definitions happen to be quarantined on this replica.
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try expectRepairCatalogMatchesStore(&db);
+    const topology = @import("relational/integrity/topology.zig");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("", &digest, .{});
+    const fence = topology.Fence{ .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 1, .role = .backup_snapshot, .namespace = db.core.identity_namespace, .catalog_digest = digest };
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageBegin(&txn, fence);
+        try txn.commit();
+    }
+    // Fail at the catalog write, after the candidate order was computed.
+    const manager = db.core.index_manager;
+    try std.testing.expectError(error.IntegrityTopologyBusy, manager.remove(db.core.store, "y"));
+    try std.testing.expectEqual(3, manager.failed_index_loads.get("b").?.catalog_position);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageCancel(&txn, fence);
+        try txn.commit();
+    }
+    // Each committed removal shifts b by one, including a quarantined predecessor.
+    try std.testing.expect(try db.deleteIndex("y"));
+    try std.testing.expectEqual(2, manager.failed_index_loads.get("b").?.catalog_position);
+    try std.testing.expect(try db.deleteIndex("x"));
+    try std.testing.expectEqual(1, manager.failed_index_loads.get("b").?.catalog_position);
+    try std.testing.expect(db.core.textIndexEntry("b") == null);
+    const result = try db.retryQuarantinedIndexLoad("b", true);
+    try std.testing.expectEqual(@as(usize, 1), result.recovered);
+    try expectRepairCatalogMatchesStore(&db);
+    try std.testing.expectEqualStrings("b", db.core.index_manager.text_indexes.items[1].config.name);
+}
+
+test "db targeted quarantine restores the only generated index target" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("recover-generated-target");
+    defer tmp.cleanup();
+    const opts: OpenOptions = .{ .start_index_workers = false, .start_optional_runtime_workers = false, .enrichment = .{ .enable_without_producers = true } };
+    {
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+        try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"chunks\"}]}" });
+        try std.testing.expect(db.core.hasGeneratedEnrichmentTargets());
+    }
+    index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+    defer index_manager_mod.test_inject_index_open_error = null;
+    var db = try DB.open(a, tmp.path(), opts);
+    defer db.close();
+    index_manager_mod.test_inject_index_open_error = null;
+    try std.testing.expect(!db.core.hasGeneratedEnrichmentTargets());
+    try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("ft", true)).recovered);
+    try std.testing.expect(db.core.hasGeneratedEnrichmentTargets());
+    try db.batch(.{ .writes = &.{.{ .key = "new", .value = "{\"body\":\"jupiter\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    var result = try db.search(a, .{ .index_name = "ft", .full_text = .{ .match = .{ .field = "body", .text = "jupiter" } }, .limit = 1 });
+    defer result.deinit();
+    try std.testing.expectEqual(1, result.hits.len);
+}
+
+test "db targeted quarantine retires the old graph definition on replacement" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("graph-replacement-quarantine");
+    defer tmp.cleanup();
+    const opts: OpenOptions = .{ .executor = .{ .backend = .manual }, .start_optional_runtimes = false };
+    {
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "old", .kind = .graph, .config_json = "{}" });
+        try db.addIndex(.{ .name = "other", .kind = .graph, .config_json = "{}" });
+    }
+    index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+    defer index_manager_mod.test_inject_index_open_error = null;
+    var db = try DB.open(a, tmp.path(), opts);
+    defer db.close();
+    index_manager_mod.test_inject_index_open_error = null;
+    const manager = db.core.index_manager;
+    try std.testing.expect(manager.loadFailure("old") != null);
+    const generation = try db.replaceGraphIndex("old", .{ .name = "new", .kind = .graph, .config_json = "{}" });
+    try db.waitGraphReplacement("new", generation, 10_000);
+    try std.testing.expect(manager.get("old") == null);
+    try std.testing.expect(manager.loadFailure("old") == null);
+    try std.testing.expectEqual(.absent, (try db.retryQuarantinedIndexLoad("old", true)).target_outcome);
+    try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("other", true)).recovered);
+    try std.testing.expectEqualStrings("other", manager.graph_indexes.items[0].config.name);
+    try expectRepairCatalogMatchesStore(&db);
 }
 
 test "db read-only open propagates transient index load errors instead of quarantining" {
