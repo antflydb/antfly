@@ -2452,6 +2452,7 @@ pub const ProvisionedTableWriteCache = struct {
 
         fn detachRuntimeHooks(self: *Entry) void {
             if (comptime control_only_storage_sources) return;
+            self.runtime_hook_state.context_paused.store(true, .release);
             self.db.setCoordinatedTtl(null);
             self.db.setQueryVisibilityHook(null);
             self.db.setResolutionCandidateSource(null);
@@ -2519,7 +2520,6 @@ pub const ProvisionedTableWriteCache = struct {
             // Callback contexts are borrowed from the attached write source.
             // Establish the callback barrier before finish/close can drain any
             // worker that publishes a final visibility transition.
-            self.runtime_hook_state.context_closing.store(true, .release);
             self.detachRuntimeHooks();
             if (self.bulk_ingest_session_open) {
                 if (self.auto_bulk_ingest_session_open) {
@@ -2623,7 +2623,10 @@ pub const ProvisionedTableWriteCache = struct {
         leadership_source: ?PromotionLeadershipSourceContract = null,
         context_host: ?*@import("context_host.zig").Host = null,
         context_table_name: []const u8 = "",
-        context_closing: std.atomic.Value(bool) = .init(false),
+        // Installing a reader may wake journal work. Until the owner is
+        // published, a proposal cannot acquire it for ordered apply. Keep
+        // failed installations paused as close joins those workers.
+        context_paused: std.atomic.Value(bool) = .init(true),
         context_adapter: @import("antfly_local_sources").storage_db_context_host_json.Host = undefined,
         ttl_binding: server_coordinated_ttl.Binding = .{},
         visibility_binding: server_query_visibility.Binding = .{},
@@ -2645,7 +2648,8 @@ pub const ProvisionedTableWriteCache = struct {
         fn contextCall(ptr: *anyopaque, alloc: std.mem.Allocator, op: @import("antfly_local_sources").storage_db_context_host_json.Op, request: []const u8) anyerror![]u8 {
             const self: *RuntimeHookState = @ptrCast(@alignCast(ptr));
             const host = self.context_host orelse return error.ContextSourceTableUnavailable;
-            return host.callWithCancellation(alloc, @backingInt(op), self.group_id, self.context_table_name, request, .fromAtomic(&self.context_closing));
+            if (self.context_paused.load(.acquire)) return error.Canceled;
+            return host.callWithCancellation(alloc, @backingInt(op), self.group_id, self.context_table_name, request, .fromAtomic(&self.context_paused));
         }
 
         fn owner(self: *RuntimeHookState) ?db_mod.PromotionOwner {
@@ -3496,6 +3500,7 @@ pub const ProvisionedTableWriteCache = struct {
         try entry.db.activateResolverReplayRuntimes();
         if (args.seeded) try self.replaceTableMetadataLocked(entry.table_name, args.indexes_json.?, entry.schema_json.?);
         self.entries.appendAssumeCapacity(entry);
+        entry.runtime_hook_state.context_paused.store(false, .release);
         // Resident workers must use the stable, long-lived owner. The DB
         // gates read-only and short-lived catch-up modes itself.
         entry.db.startResidentBackgroundWorkersIfNeeded();
@@ -7961,6 +7966,7 @@ pub const ProvisionedTableWriteSource = struct {
         // as resident writers. DB.close() clears this hook with a callback
         // barrier before table_name leaves the caller's scope.
         db.setQueryVisibilityHook(self.managedDerivedVisibilityHook(&owner_state.visibility_binding, table_name, group_id, db));
+        owner_state.context_paused.store(false, .release);
     }
 
     pub fn withRaftBatcher(self: *ProvisionedTableWriteSource, batcher: ?RaftBatcher) *ProvisionedTableWriteSource {
@@ -15018,7 +15024,10 @@ pub const ProvisionedTableWriteSource = struct {
             try self.applyRuntimeHooksToUncachedDb(&uncached_db.?, table_name, group_id, &uncached_runtime_hook_state);
             break :db_blk &uncached_db.?;
         };
-        defer if (uncached_db) |*owned| owned.close();
+        defer if (uncached_db) |*owned| {
+            uncached_runtime_hook_state.context_paused.store(true, .release);
+            owned.close();
+        };
 
         // Configuration establishes capability, never ownership. Inspect the
         // exact durable shard state with workers disabled, and promote only an
@@ -54554,8 +54563,31 @@ fn implementationTests() type {
             defer alloc.free(path);
 
             // Loading local topology must succeed before any remote callback.
+            const Probe = struct {
+                calls: usize = 0,
+
+                fn isLeader(_: *anyopaque, _: u64) bool {
+                    return true;
+                }
+
+                fn propose(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, options: @import("context_host.zig").ProposalOptions) anyerror!void {
+                    try options.owner_cancellation.check();
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                }
+            };
+            var probe = Probe{};
             var host = @import("context_host.zig").Host{ .primitives = undefined };
             defer host.deinit();
+            host.primitives.ptr = &probe;
+            host.primitives.propose_fn = Probe.propose;
+            host.primitives.is_leader_fn = Probe.isLeader;
+            // Installing the reader can wake durable rebuild work before
+            // activation or schema adoption fails. It cannot propose yet.
+            const Hooks = ProvisionedTableWriteCache.RuntimeHookState;
+            var unpublished = Hooks{ .context_host = &host, .group_id = 7001, .context_table_name = "docs" };
+            try std.testing.expectError(error.Canceled, Hooks.contextCall(&unpublished, alloc, .propose, "{\"deletes\":[\"01\"]}"));
+            try std.testing.expectEqual(0, probe.calls);
             var source = ProvisionedTableWriteSource.init(path, table_catalog.emptyCatalogSource());
             defer source.deinit();
             var cache = ProvisionedTableWriteCache.init(alloc);
@@ -54589,7 +54621,10 @@ fn implementationTests() type {
             try cache.seedCreatedDbLocked(&db, 7001, 0, "docs", "{}", "{}");
             try std.testing.expectEqual(@as(usize, 1), cache.entries.items.len);
             const entry = cache.entries.items[0];
-            try std.testing.expect(entry.db.core.index_manager.context_replication != null);
+            const replication = entry.db.core.index_manager.context_replication orelse return error.MissingContextReplication;
+            try std.testing.expect(replication.isOwner());
+            try replication.propose(alloc, .{ .inbox = &.{"test"} });
+            try std.testing.expectEqual(1, probe.calls);
 
             // An unchanged route stays hot. A real change leaves a borrowed
             // owner intact until the final lease is returned.
@@ -54602,6 +54637,11 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
                 try std.testing.expect(lease.entry.?.retired);
                 try std.testing.expectEqual(&host, lease.entry.?.runtime_hook_state.context_host.?);
+                try std.testing.expect(replication.isOwner());
+                cache.detachRuntimeHooks();
+                try std.testing.expect(!replication.isOwner());
+                try std.testing.expectError(error.Canceled, replication.propose(alloc, .{ .inbox = &.{"test"} }));
+                try std.testing.expectEqual(1, probe.calls);
             }
             cache.drainPendingCloses();
             try std.testing.expectEqual(@as(usize, 0), cache.closing_entries.items.len);
