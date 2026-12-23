@@ -155,6 +155,7 @@ def _verify_group(group, roster, key, envelopes):
                 "before_process",
                 "after_process",
                 "envelope_sha256",
+                "reopened_envelope_sha256",
                 "wrapping_key_id",
                 "before_sha256",
                 "after_sha256",
@@ -165,6 +166,7 @@ def _verify_group(group, roster, key, envelopes):
             or member["voter"] not in roster
             or member["voter"] in pairs
             or not valid_source_pin(member["envelope_sha256"])
+            or member["reopened_envelope_sha256"] != member["envelope_sha256"]
             or member["wrapping_key_id"] != key
             or not valid_name(member["before_process"])
             or not valid_name(member["after_process"])

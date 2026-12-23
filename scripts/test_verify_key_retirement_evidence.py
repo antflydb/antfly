@@ -3565,6 +3565,8 @@ def backup_plan(voter_plan, tmp_path):
         "extra_pin",
         "other_group",
         "old_envelope",
+        "replaced_after_restart",
+        "missing_after_restart",
         "other_source_envelope",
         "source_family",
         "source_alias",
@@ -3659,6 +3661,7 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
                         before_process="prior",
                         after_process="next",
                         envelope_sha256=("dd" if not index else "ee") * 32,
+                        reopened_envelope_sha256=("dd" if not index else "ee") * 32,
                         wrapping_key_id=dest,
                         before_sha256="ab" * 32,
                         after_sha256="ab" * 32,
@@ -3690,8 +3693,16 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
         pins["unused"] = pins["daily"]
     elif fault == "other_group":
         proof["source_groups"] = [8]
+    elif fault == "replaced_after_restart":
+        proof["destination_groups"][0]["voters"][0]["reopened_envelope_sha256"] = (
+            "fa" * 32
+        )
+    elif fault == "missing_after_restart":
+        del proof["destination_groups"][0]["voters"][0]["reopened_envelope_sha256"]
     elif fault == "old_envelope":
-        proof["destination_groups"][0]["voters"][0]["envelope_sha256"] = "cd34" * 16
+        proof["destination_groups"][0]["voters"][0].update(
+            envelope_sha256="cd34" * 16, reopened_envelope_sha256="cd34" * 16
+        )
     elif fault == "reused_drill":
         second["native_primary_restore"] = first["native_primary_restore"]
     elif fault == "retiring_key":

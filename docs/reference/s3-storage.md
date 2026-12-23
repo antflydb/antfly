@@ -1095,10 +1095,18 @@ and `report_sha256` for the controller observation file. The file has
 - `destination_groups` contains one record per range with `group_id`,
   `row_count`, `rows_sha256` and `voters`. Group IDs are positive integers.
 - Each group's `voters` contains one record per pinned voter with `voter`,
-  `before_process`, `after_process`, `envelope_sha256`, `wrapping_key_id`,
+  `before_process`, `after_process`, `envelope_sha256`,
+  `reopened_envelope_sha256`, `wrapping_key_id`,
   `before_count`, `after_count`, `before_sha256` and `after_sha256`.
   Process identities must distinguish hosts and restarts. A voter must
   report the same process pair for every group it hosts.
+
+Authenticate the directory key with only the replacement keyring while
+the voter is stopped. After the voter reopens and completes its range scan,
+authenticate the serving primary again with the same owner and keyring.
+Record both envelope digests, including for empty ranges. If the digests
+differ or either observation is missing, repeat the drill with a stable
+generation before retiring any key.
 
 The local verifier replays the pinned observations offline. The fleet
 verifier compares the receipt with the audited source groups, keys and

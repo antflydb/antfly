@@ -10207,9 +10207,11 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
     # envelope. Even a matching row digest and roster cannot prove rekeying.
     reused = json.loads(receipts.read_bytes())
     destination = reused["copies"][0]["native_primary_restore"]["destination_groups"]
-    destination[-1]["voters"][0]["envelope_sha256"] = report["copies"][0][
-        "native_primaries"
-    ][0]["envelope_sha256"]
+    voter = destination[-1]["voters"][0]
+    voter["envelope_sha256"] = report["copies"][0]["native_primaries"][0][
+        "envelope_sha256"
+    ]
+    voter["reopened_envelope_sha256"] = voter["envelope_sha256"]
     receipts.write_text(json.dumps(reused))
     plan["backup_recovery"]["sha256"] = file_sha256(receipts).hex()
     rejected = verify(2)
@@ -10484,6 +10486,14 @@ def _recover_retained_native(
         )
         assert _restore_rosters(target, topology[1], 3) == rosters
         reopened = scan()
+        # Confirm the same enrolled envelope still protects each serving
+        # primary after replay, including ranges with no rows to hydrate.
+        serving = {}
+        for pair, (path, owner) in primary_paths.items():
+            serving[pair] = _verify_directory_key(
+                binary, path, owner, ring, active["id"]
+            )
+            assert serving[pair] == opened[pair], pair
         destination_groups = [
             {
                 "group_id": group,
@@ -10494,6 +10504,7 @@ def _recover_retained_native(
                         "before_process": prior,
                         "after_process": str(process.pid),
                         "envelope_sha256": opened[group, node]["sha256"],
+                        "reopened_envelope_sha256": serving[group, node]["sha256"],
                         "wrapping_key_id": opened[group, node]["wrapping_key_id"],
                         "before_count": original[group][node]["row_count"],
                         "before_sha256": original[group][node]["rows_sha256"],
@@ -10786,6 +10797,19 @@ def _roll_recovered_voters(
             map(str, _scan_restored_rows(cluster, topology, documents, expected))
         )
 
+    def verify_stores(node, receipt):
+        assert receipt["voter"] == str(node)
+        assert stores[node].keys() == receipt["stores"].keys()
+        for ref, (path, owner) in stores[node].items():
+            verified = _verify_directory_key(
+                cluster.cli_binary, path, owner, ring, "table-next"
+            )
+            assert receipt["stores"][ref] == {
+                "store_id": verified["store_id"],
+                "envelope_sha256": verified["sha256"],
+                "wrapping_key_id": verified["wrapping_key_id"],
+            }, ref
+
     def available():
         ids = []
         for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
@@ -10865,16 +10889,14 @@ def _roll_recovered_voters(
             voters=set(range(len(nodes))) - {index},
             consistency="read_index",
         )
-        for ref, (path, owner) in stores[node].items():
-            verified = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "table-next"
-            )
-            assert verified["sha256"] == receipt["stores"][ref]["envelope_sha256"]
+        verify_stores(node, receipt)
         keys = available()
         assert keys == step["expected_available_keys"]
         cluster.assert_processes_alive(offline_data=(index,))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
+        verify_stores(node, receipt)
+        assert available() == keys
         previous = later(started)
         report["voters"].append(
             dict(
@@ -10894,6 +10916,9 @@ def _roll_recovered_voters(
         )
     assert advance()["next_check"] == "final_local_reads"
     reads = scan()
+    for node, receipt in zip(nodes, recovered, strict=True):
+        verify_stores(node, receipt)
+        assert available() == voter_plan["rolling"][name]["keyrings"][str(node)]
     report["final"][name] = dict(
         membership_sha256=membership,
         rollout=str(group),

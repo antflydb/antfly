@@ -237,6 +237,15 @@ from a 90-second observation window after an uncertain response. Every
 expected document must match in one complete read pass. The fixture
 never repeats the uncertain transaction.
 
+The macOS arm64 package `b3534d78db02` passed the four native recovery
+cases on separate encrypted APFS source and restore volumes. Both six-voter
+cases verified each replacement primary envelope while stopped and again
+after remount, cold restart and a full range scan. Local and fleet verifiers
+require both observations in new recovery evidence. Regenerate receipts
+that lack `reopened_envelope_sha256`. The document and relational rolling
+drills also checked table, change journal and session store identities and
+envelopes after each voter rejoined and at the final read.
+
 On Linux ARM64, stripped Debug CLI `c070d910ca2f` passed all four
 LUKS2/ext4 cases together in 259.23 seconds on LinuxKit 7.0.14. The report
 confirmed four destination remounts across document and relational key

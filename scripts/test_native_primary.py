@@ -60,6 +60,7 @@ def proof(probe):
                         "before_process": "old-" + name,
                         "after_process": "new-" + name,
                         "envelope_sha256": f"{group}{name}" * 32,
+                        "reopened_envelope_sha256": f"{group}{name}" * 32,
                         "wrapping_key_id": "new",
                         "before_sha256": digest,
                         "after_sha256": digest,
@@ -235,7 +236,8 @@ def test_invalid_group(proof, probe, bad):
         {"before_process": "other"},
         {"after_process": "other"},
         {"before_process": "old-b", "after_process": "new-b"},
-        {"envelope_sha256": "3b" * 32},
+        {"envelope_sha256": "3b" * 32, "reopened_envelope_sha256": "3b" * 32},
+        {"reopened_envelope_sha256": "ab" * 32},
         {"before_count": False},
         {"after_count": 0.0},
     ],
@@ -329,13 +331,16 @@ def test_empty_group_digest_must_match_count():
 def test_envelope_reservations_are_atomic_across_multiple_ranges(probe, proof):
     first, last = proof["destination_groups"]
     # Voters of a single restored group may use the same physical envelope.
-    first["voters"][1]["envelope_sha256"] = first["voters"][0]["envelope_sha256"]
+    for field in ("envelope_sha256", "reopened_envelope_sha256"):
+        first["voters"][1][field] = first["voters"][0][field]
     retained = last["voters"][1]["envelope_sha256"]
     reserved = {retained}
     with pytest.raises(ValueError, match="reused native primary restore envelope"):
         verify_primary_restore(proof, probe, [1, 2], reserved)
     assert reserved == {retained}
-    last["voters"][1]["envelope_sha256"] = "ff" * 32
+    last["voters"][1].update(
+        envelope_sha256="ff" * 32, reopened_envelope_sha256="ff" * 32
+    )
     verify_primary_restore(proof, probe, [1, 2], reserved)
     assert reserved == {
         retained,

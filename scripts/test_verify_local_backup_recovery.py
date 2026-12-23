@@ -304,6 +304,8 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         "before_count",
         "after_count",
         "duplicate_destination",
+        "changed_envelope",
+        "missing_reopen",
         "replaced",
     ],
 )
@@ -329,6 +331,7 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
             before_process=f"old-{voter}",
             after_process=f"new-{voter}",
             envelope_sha256=voter * 64,
+            reopened_envelope_sha256=voter * 64,
             wrapping_key_id=probe["destination_key"],
             before_sha256=group["rows_sha256"],
             after_sha256=group["rows_sha256"],
@@ -355,7 +358,11 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
         recovered_at="2025-01-01T00:00:00Z",
         native_primary_restore=proof,
     )
-    if fault == "duplicate_destination":
+    if fault == "changed_envelope":
+        group["voters"][1]["reopened_envelope_sha256"] = "b" * 64
+    elif fault == "missing_reopen":
+        del group["voters"][1]["reopened_envelope_sha256"]
+    elif fault == "duplicate_destination":
         mirror = dict(row, ref="two", path="mirror.afe")
         pin = scope["inventory_sha256"] = write(
             inventory, {"version": 1, "copies": [row, mirror]}
@@ -412,7 +419,9 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
         if fault == "duplicate_destination":
             # The same two pinned copies succeed with independent envelopes.
             for voter in group["voters"]:
-                voter["envelope_sha256"] = "c" * 64
+                voter.update(
+                    envelope_sha256="c" * 64, reopened_envelope_sha256="c" * 64
+                )
             scope["probes"]["two"]["report_sha256"] = write(
                 other, dict(report, ref="two")
             )
