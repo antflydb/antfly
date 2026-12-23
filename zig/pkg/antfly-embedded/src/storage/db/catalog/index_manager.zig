@@ -27422,17 +27422,17 @@ pub const IndexManager = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
+        var table: u128 = if (namespace) |value| value.table_id else 0;
+        if (table == 0) {
+            const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
+                error.NotFound => "",
+                else => return err,
+            };
+            if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
+        }
         if (txn.get(enrichment_catalog_key)) |previous| {
             const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
-            const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
-            var table: u128 = if (namespace) |value| value.table_id else 0;
-            if (table == 0) {
-                const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
-                    error.NotFound => "",
-                    else => return err,
-                };
-                if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
-            }
             if (table != 0) for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
@@ -27445,6 +27445,12 @@ pub const IndexManager = struct {
             };
         } else |err| if (err != error.NotFound) return err;
         try @import("../group_source_retirement.zig").invalidate(a, &txn);
+        if (table != 0) for (self.enrichments.items) |cfg| {
+            if (cfg.group_source_json.len == 0) continue;
+            const groups = @import("../group_sources.zig");
+            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
+        };
         try txn.put(enrichment_catalog_key, data);
         const resolvers = try self.serializeResolverDefinitionsForMutation(self.alloc);
         defer self.alloc.free(resolvers);
