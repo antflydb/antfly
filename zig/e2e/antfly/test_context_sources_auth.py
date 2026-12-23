@@ -3048,6 +3048,24 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         )
     reader = "generated_reader"
     _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    inherited = api.post(keys, {"name": "inherit-source"})
+    output_only = api.post(
+        keys,
+        {
+            "name": "output-only",
+            "permissions": [
+                {"resource": "edge_outputs", "resource_type": "table", "type": "read"}
+            ],
+        },
+    )
+    filtered_source = api.post(
+        keys,
+        {
+            "name": "filtered-source",
+            "row_filter": {"edge_inputs": {"term": {"org": "allowed"}}},
+        },
+    )
     api.batch_write(
         "edge_outputs",
         {
@@ -3400,8 +3418,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             api.post(query_path, count)["responses"][0]["hits"]["total"]["value"] == 1
         )
 
-    def denied():
-        _as(api, reader, reader)
+    def denied(key=None):
+        if key is None:
+            _as(api, reader, reader)
+        else:
+            api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
         public = api.post(query_path, manual_public)["responses"][0]["graph_results"][
             "walk"
         ]
@@ -3442,6 +3463,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             )
         ), key
     visible()
+
+    # The same owner can alternate keys on a warm connection. A key
+    # restricted to the output or one source row cannot read the corpus.
+    def inherited_visible():
+        api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        result = api.post(query_path, ranked_walk)
+        _assert_artifact_highlight(result, "origin", "brief", "classified")
+        walk = result["responses"][0]["graph_results"]["walk"]
+        assert [node["key"] for node in walk["nodes"]] == ["fact"]
+
+    inherited_visible()
+    denied(output_only)
+    denied(filtered_source)
+    inherited_visible()
+    _as(api, reader, reader)
     # Supply query text for the reranker but no lexical hits in the
     # vector cases. Only the generated edge depends on edge_inputs.
     # Reverse the dependency for the last case. The generated text
@@ -3482,14 +3518,19 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     assert removed.status_code == 204, removed.text
     denied()
     assert "brief" not in api.get(path).get("_artifacts", {})
+    denied(inherited)
     api._server.restart()
     denied()
+    denied(inherited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
         permissions,
         {"resource": "edge_inputs", "resource_type": "table", "type": "read"},
     )
     visible()
+    inherited_visible()
+    denied(output_only)
+    denied(filtered_source)
 
     # Matching the one recorded row cannot authorize a whole corpus or adjacency.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)

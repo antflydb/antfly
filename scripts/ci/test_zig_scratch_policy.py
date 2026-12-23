@@ -694,16 +694,161 @@ class HybridProofPolicy(unittest.TestCase):
 
     def test_consensus_receipts_require_shared_hybrid_proofs(self):
         root = ROOT / "antfly/src"
-        for module in (
-            "metadata/quepaxa_split_cutover.zig",
-            "metadata/quepaxa_successor_plan.zig",
-            "replication/return_readiness.zig",
+        for module, family, failure in (
+            ("metadata/quepaxa_split_cutover.zig", ".quepaxa_split_cutover", None),
+            (
+                "metadata/quepaxa_successor_plan.zig",
+                ".quepaxa_successor_readiness",
+                "InvalidSuccessorReadiness",
+            ),
+            (
+                "replication/return_readiness.zig",
+                "family",
+                "InvalidReturnReadinessSignature",
+            ),
         ):
             with self.subTest(module=module):
                 source = (root / module).read_text()
                 self.assertRegex(source, r"proof: [^?\n]*ConsensusProof,")
-                self.assertIn("ConsensusProof.sign(", source)
-                self.assertIn("self.proof.verify(", source)
+                self.assertIn(
+                    f"ConsensusProof.sign({family},", function_flow(source, "sign")
+                )
+                verify = function_flow(source, "verify")
+                if family == "family":
+                    self.assertIn(
+                        "const family = detached.Family.raft_return_readiness;", source
+                    )
+                    self.assertIn("destination.pq_key_idorelsereturnerror.", verify)
+                    self.assertIn(
+                        "if(!std.mem.eql(u8,&pin,&actual))returnerror.", verify
+                    )
+                call = f"self.proof.verify({family},"
+                if failure:
+                    self.assertIn(call, verify)
+                    self.assertTrue(verify.endswith(f"catchreturnerror.{failure};}}"))
+                else:
+                    self.assertIn("try" + call, verify)
+
+    def test_consensus_proof_authenticates_both_keys_and_the_same_transcript(self):
+        source = (ROOT / "antfly/src/metadata/detached_proof.zig").read_text()
+        codec = source.split("pub const ConsensusProof = struct {", 1)[1]
+        self.assertIn(
+            "mldsa87:EncodedSignature,", "".join(t.value for t in tokens(codec))
+        )
+        self.assertIn(
+            "hash.update(family.context());hash.update(&pubkey);"
+            "hash.update(&pin);hash.update(&digest);",
+            function_flow(codec, "transcript"),
+        )
+        # An approved primitive inventory alone cannot detect a dropped second
+        # check, an ignored failure, or a key omitted from the transcript.
+        self.assertTrue(
+            function_flow(codec, "verify").endswith(
+                "if(!self.matchesEnrollment(&public))returnerror.Forbidden;"
+                "constmessage=transcript(family,classical_public,signing.pqKeyId(&public),digest);"
+                "signing.verify(classical_public,&message,self.signature)catchreturnerror.Forbidden;"
+                "tryfamily.bind(&public,&self.mldsa87).verify(&message);}"
+            )
+        )
+        evidence = source.split("pub const Evidence = struct {", 1)[1]
+        self.assertIn(
+            "tryself.family.verifyRaw(self.public,message,&trydecodeSignature(self.encoded));",
+            function_flow(evidence, "verify"),
+        )
+        self.assertIn(
+            "signing.verifyPq(public,message,self.context(),raw)catchreturnerror.Forbidden;",
+            function_flow(source, "verifyRaw"),
+        )
+
+    def test_consensus_placement_checks_enrollment_before_mutation(self):
+        store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        # Carried public keys demonstrate possession. Their authority comes
+        # from the catalog at both recording and activation time.
+        self.assertIn(
+            "constpublic=(tryself.storeRootPqKeyTxn(txn,group,enrolled))orelsereturnfalse;"
+            "returnproof.matchesEnrollment(public);",
+            function_flow(store, "consensusProofEnrolledTxn"),
+        )
+        for name, scope in (
+            ("verifySuccessorEnrollmentTxn", "plan"),
+            ("verifyQuePaxaSplitQuorumTxn", "scope"),
+        ):
+            flow = function_flow(store, name)
+            check = (
+                f"if(!tryself.consensusProofEnrolledTxn(txn,{scope}.metadata_group,"
+                f"{scope}.metadata_incarnation,member,&receipt.proof))returnfalse;"
+            )
+            self.assertIn(check, flow)
+            if scope == "scope":
+                self.assertLess(
+                    flow.index(
+                        "receipt.verify(scope,role,quorum.cut,member)catchreturnfalse;"
+                    ),
+                    flow.index(check),
+                )
+        remove = "tryself.applyPlacementRemoveIfVersionTxn("
+        for name, checks, mutation in (
+            (
+                "recordQuePaxaSuccessorReadinessTxn",
+                "evidence.verify(plan.value)catchreturn;"
+                "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan.value,evidence))return;",
+                "trytxn.put(",
+            ),
+            (
+                "activateQuePaxaSuccessorTxn",
+                "evidence.value.verify(plan)catchreturn;"
+                "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan,evidence.value))return;",
+                remove,
+            ),
+            (
+                "applyNativeReturnCutoverTxn",
+                "native_return_cutover.readiness.verifyAll(plan,scope,enrolled,command.ready)catchreturn;",
+                remove,
+            ),
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(store, name)
+                self.assertLess(flow.index(checks), flow.index(mutation))
+                if name == "applyNativeReturnCutoverTxn":
+                    self.assertLess(
+                        flow.index(
+                            "constverifier=(tryself.storeRootPqKeyTxn(txn,metadata_group,registered))orelsereturn;"
+                            "if(!receipt.proof.matchesEnrollment(verifier))return;"
+                        ),
+                        flow.index(checks),
+                    )
+
+    def test_only_retained_installations_can_omit_countersignatures(self):
+        root = ROOT / "antfly/src/metadata"
+        codec = (root / "detached_proof.zig").read_text()
+        self.assertTrue(
+            function_flow(codec, "admitInstallation").endswith(
+                "{if(mode==.retainedandencoded.*==null)returnnull;"
+                "returnFamily.install.admit(publicorelsereturnerror.Forbidden,encoded);}"
+            )
+        )
+        self.assertIn(
+            "if(public)|key|returntryself.require(key,encoded);",
+            function_flow(codec, "admit"),
+        )
+        self.assertTrue(
+            function_flow(codec, "require").endswith(
+                "{if(encoded.*)|*signature|returnself.bind(public,signature);returnerror.Forbidden;}"
+            )
+        )
+        managed = (root / "managed_table_file.zig").read_text()
+        self.assertIn(
+            "tryself.root.verify(digest);"
+            "constevidence=tryproofs.admitInstallation(mode,public,&self.mldsa87)orelsereturn;"
+            "tryevidence.verify(&tryself.root.commitment(digest));",
+            function_flow(managed, "verifyEnrollment"),
+        )
+        store = (root / "storage/apply_store.zig").read_text()
+        self.assertIn(
+            "constverifier=tryself.storeRootPqKeyTxn(txn,group_id,enrolled);"
+            "trycommand.acknowledge.installed.verifyEnrollment(verifier,if(observe).retainedelse.fresh);",
+            function_flow(store, "checkManagedTableFileTxn"),
+        )
 
     def test_native_restore_requires_enrollment_before_opening_owner(self):
         root = ROOT / "antfly/src"
