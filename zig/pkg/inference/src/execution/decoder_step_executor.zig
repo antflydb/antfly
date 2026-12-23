@@ -17,6 +17,15 @@
 //! completion; tokenization, stopping and task publication stay with adapters.
 const std = @import("std");
 const platform = @import("antfly_platform");
+
+/// A resident page has no host fallback for this operation.
+/// ANTFLY_BENCH_LIGHTONOCR3=1 prints which site declined; sites are numbered
+/// in source order.
+fn residentOperationUnavailable(comptime site: u32) error{ResidentImageOperationUnavailable} {
+    if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 resident_operation_unavailable site=decoder_step_executor.{d}\n", .{site});
+    return error.ResidentImageOperationUnavailable;
+}
 const build_options = @import("build_options");
 const execution_control = @import("../execution_control.zig");
 const runtime = @import("../runtime/root.zig");
@@ -1695,7 +1704,11 @@ pub const Executor = struct {
         const Submission = @import("submission.zig").Scope;
         var input_frame = if (cuda_packed) null else try Submission.begin(cb);
         defer if (input_frame) |*frame| frame.deinit();
-        if (input_frame) |frame| if (!frame.owns) return error.ResidentImageOperationUnavailable;
+        if (input_frame) |frame| if (!frame.owns) {
+            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+                std.debug.print("LIGHTONOCR3 input_frame foreign={} active={} submitted={}\n", .{ frame.foreign, cb.decoderRuntimeHasActiveFrame(), cb.decoderRuntimeHasSubmittedFrame() });
+            return residentOperationUnavailable(1);
+        };
         try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         const combined = (try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(cfg.hidden_size) })) orelse return error.UnsupportedTensorType;
         var consumed = false;
@@ -1765,7 +1778,7 @@ pub const Executor = struct {
                 input_frame = null;
             } else {
                 head_frame = try Submission.begin(cb);
-                if (!head_frame.?.owns) return error.ResidentImageOperationUnavailable;
+                if (!head_frame.?.owns) return residentOperationUnavailable(2);
             }
             try cb.decoderRuntimeSetActiveFrameRegime(.decode);
         }
@@ -1800,16 +1813,16 @@ pub const Executor = struct {
         if (comptime build_options.enable_metal) {
             if (gpu_choices and !cuda_packed) {
                 try @import("../ops/metal_compute.zig").MetalCompute.ensureFrameArgmaxScope(cb);
-                const compact = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
+                const compact = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return residentOperationUnavailable(3);
                 tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
-                if (cb.decoderRuntimeHasActiveFrame()) return error.ResidentImageOperationUnavailable;
+                if (cb.decoderRuntimeHasActiveFrame()) return residentOperationUnavailable(4);
                 head_frame = null;
             }
         }
         if (cuda_packed and gpu_choices) {
             // Greedy prefix and decode rows share the existing suppressed
             // device argmax. Sampled prefixes retain admitted F32 logits.
-            const compact = try cb.argmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
+            const compact = try cb.argmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return residentOperationUnavailable(5);
             tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
         }
         // A fully device-greedy packet has no vocabulary rows for the CPU.
@@ -1893,7 +1906,9 @@ pub const Executor = struct {
     /// wait one command buffer each (1,156 for a 3,000-token Qwen3 prompt,
     /// with the device idle half the time). Inner frame scopes join an
     /// active frame (`submission.zig`), so model-specific framing nests
-    /// under this one. `ANTFLY_METAL_PREFILL_FRAME=0` turns it off.
+    /// under this one. `ANTFLY_METAL_PREFILL_FRAME=0` turns it off. The
+    /// packed scheduled step is left out: it must own the frame its input
+    /// rows, forward and head share, and declines a frame it did not open.
     pub fn forward(
         self: *Executor,
         claimed: []const runtime.scheduler.native_generate.StepItem,
@@ -1901,7 +1916,7 @@ pub const Executor = struct {
         var prefill_only = claimed.len != 0;
         for (claimed) |item| prefill_only = prefill_only and item.phase == .prefill;
         const cb = self.context.cb;
-        const framed = prefill_only and cb.traits().command_frames and
+        const framed = prefill_only and !self.packedQwenStepSelected(claimed) and cb.traits().command_frames and
             platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true) and
             (cb.decoderRuntimeBeginFrame() catch false);
         if (!framed) return self.forwardStep(claimed);
@@ -2174,9 +2189,9 @@ pub const Executor = struct {
                         try M.ensureFrameArgmaxScope(self.context.cb);
                         // Never replay a forward after it has updated recurrent/KV
                         // state. A failure must fail this claimed step instead.
-                        const tokens = try self.context.cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return error.ResidentImageOperationUnavailable;
+                        const tokens = try self.context.cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return residentOperationUnavailable(6);
                         errdefer self.context.allocator.free(tokens);
-                        if (self.context.cb.decoderRuntimeHasActiveFrame()) return error.ResidentImageOperationUnavailable;
+                        if (self.context.cb.decoderRuntimeHasActiveFrame()) return residentOperationUnavailable(7);
                         frame.owns = false;
                         if (tokens.len != claimed.len) return error.InvalidBatchDecodeState;
                         const after = M.decodeFrameCounts(self.context.cb);
@@ -2215,8 +2230,8 @@ pub const Executor = struct {
             const choices = if (cuda_lighton) blk: {
                 const logits = try self.context.cb.linearNoBias(hidden, weight, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
                 defer self.context.cb.free(logits);
-                break :blk try self.context.cb.argmaxRowsSuppress(logits, 0, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return error.ResidentImageOperationUnavailable;
-            } else try self.context.cb.linearNoBiasArgmaxRowsSuppress(hidden, weight, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return error.ResidentImageOperationUnavailable;
+                break :blk try self.context.cb.argmaxRowsSuppress(logits, 0, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return residentOperationUnavailable(8);
+            } else try self.context.cb.linearNoBiasArgmaxRowsSuppress(hidden, weight, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return residentOperationUnavailable(9);
             if (choices.len != claimed.len) {
                 self.context.allocator.free(choices);
                 return error.InvalidBatchDecodeState;

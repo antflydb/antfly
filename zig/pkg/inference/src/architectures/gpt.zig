@@ -10945,7 +10945,12 @@ fn qwen35ProjectedCore(
     // A resident page has no host matrices to fall back to. Never restart its
     // history from zero, or allocate unadmitted host state after a GPU decline.
     if (config.recurrent_device_only_state or
-        (maybe_state != null and maybe_state.?.device_only)) return error.ResidentImageOperationUnavailable;
+        (maybe_state != null and maybe_state.?.device_only))
+    {
+        if (getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 recurrent_core_declined backend={s} direct_metal={} state={} rows={d} key_dim={d} value_dim={d} conv_kernel={d} eps={e}\n", .{ @tagName(cb.kind()), cb.isDirect(.metal), maybe_state != null, seq_len, key_head_dim, value_head_dim, conv_kernel, config.norm_eps });
+        return error.ResidentImageOperationUnavailable;
+    }
 
     // Decode rows are small: collect the four projection results on-device
     // and read them in one transfer. Prefill keeps separate dense host views
