@@ -60,6 +60,7 @@ for required in \
     "placement planner counts established voters outside an incremental planning pass" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \
+    "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \

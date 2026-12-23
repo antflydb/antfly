@@ -216,9 +216,13 @@ def test_hourly_comparison(stateful_api):
         assert active and state == "legacy" and time.monotonic() < deadline, state
         time.sleep(0.25)
 
-    def write(ids, shift):
+    def write(ids, shift, on_ack=None):
         confirm_batch(
-            api, name, hourly_documents(hours, prefixes, ids, shift), indexed=True
+            api,
+            name,
+            hourly_documents(hours, prefixes, ids, shift),
+            indexed=True,
+            on_ack=on_ack,
         )
 
     for start in range(0, rows, 5000):
@@ -283,6 +287,18 @@ def test_hourly_comparison(stateful_api):
     loads, rss, disk, available = [], [], [], []
     sample(0)
     batches = Counter()
+    receipts = []
+
+    def acknowledged(status):
+        receipts.append(
+            dict(
+                batch=i + 1,
+                rows=count,
+                status=status,
+                ack_ns=time.monotonic_ns() - before,
+            )
+        )
+
     stopped = None
     with ThreadPoolExecutor(4) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
@@ -290,9 +306,10 @@ def test_hourly_comparison(stateful_api):
             ready.wait()
             start = time.monotonic()
             for i in range(rounds):
+                count = 120 if i % 2 else 24
                 before = time.monotonic_ns()
                 try:
-                    write(range(120 if i % 2 else 24), i + 1)
+                    write(range(count), i + 1, acknowledged)
                 except (requests.RequestException, AssertionError) as exc:
                     # A pending write may already be durable. Do not retry it
                     # or overwrite its keys after an unknown confirmation.
@@ -304,7 +321,9 @@ def test_hourly_comparison(stateful_api):
                         elapsed_ms=(time.monotonic_ns() - before) // 1000000,
                     )
                     break
-                batches[(time.monotonic_ns() - before + 999999) // 1000000] += 1
+                elapsed = time.monotonic_ns() - before
+                receipts[-1]["confirmed_ns"] = elapsed
+                batches[(elapsed + 999999) // 1000000] += 1
                 if (i + 1) % 10 == 0:
                     sample(i + 1)
         finally:
@@ -329,6 +348,7 @@ def test_hourly_comparison(stateful_api):
         rows=rows,
         shards=shards,
         batches=sum(batches.values()),
+        receipts=receipts,
         requested=rounds,
         startup_failure=startup_failure,
         visibility_ms=ready_ms,

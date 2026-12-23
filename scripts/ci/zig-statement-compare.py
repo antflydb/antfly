@@ -235,7 +235,10 @@ def main():
         if report.exists():
             metrics = json.loads(report.read_text())
             run["metrics"] = metrics
-            print({k: v for k, v in metrics.items() if k != "load1"}, flush=True)
+            print(
+                {k: v for k, v in metrics.items() if k not in ("load1", "receipts")},
+                flush=True,
+            )
         if proc.returncode or not report.exists():
             failed = True
         manifest["runs"].append(run)

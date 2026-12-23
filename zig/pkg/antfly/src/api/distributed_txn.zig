@@ -6864,29 +6864,62 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
         pending.* = i;
         return error.IncompleteDelivery;
     };
-    const send = worker.vtable.acknowledge_many_group orelse return error.TimelineDecisionRequired;
-    for (0..participants.len + 1) |step| {
-        const i = if (step == participants.len) 0 else step;
-        pending.* = i;
-        const member = participants[i];
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        // First ask the coordinator to certify delivery. The full roster
-        // identifies a retirement request on every subsequent call.
-        const req = TxnAcknowledgeManyRequest{ .txn_id = txn_id, .participants = if (step == 0) ids[0..1] else ids };
-        send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req) catch |err| {
-            // Resolve the leader again for just this idempotent seal or
-            // retirement. Never repeat BEGIN, a mutation or the decision.
-            // Each independently routed step may rediscover its own leader once.
-            // Local Raft dispatch returns LeaderUnavailable directly. The
-            // routed HTTP handler maps it to GroupLeaderUnavailable.
-            if (!retryStatementDelivery(err)) return err;
-            try allowStatementRediscovery(options);
-            _ = arena.reset(.free_all);
-            try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req);
+    if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
+    const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id };
+    try delivery.ordered(participants[0], ids[0..1], options);
+    // The seal certifies the entire roster. A follower can retire without
+    // observing another follower's retirement. Join every dispatched RPC
+    // before examining errors or letting the coordinator retire.
+    const width = fanoutWidth(options, participants.len - 1);
+    var start: usize = 1;
+    while (start < participants.len) : (start += width) {
+        const end = @min(start + width, participants.len);
+        var failures: [64]?anyerror = @splat(null);
+        var group: std.Io.Group = .init;
+        for (start..end) |i| {
+            if (end - start > 1) {
+                group.concurrent(options.fanout_io.?, StatementDelivery.task, .{ delivery, &participants[i], ids, &failures[i] }) catch
+                    delivery.task(&participants[i], ids, &failures[i]);
+            } else delivery.task(&participants[i], ids, &failures[i]);
+        }
+        if (end - start > 1) awaitFanout(&group, options.fanout_io.?);
+        // Preserve deterministic attribution and serialize rediscovery
+        // against the caller's cancellation and deadline context.
+        for (start..end) |i| if (failures[i]) |err| {
+            pending.* = i;
+            try delivery.rediscover(participants[i], ids, options, err);
         };
     }
+    pending.* = 0;
+    try delivery.ordered(participants[0], ids, options);
 }
+
+const StatementDelivery = struct {
+    worker: ParticipantWorker,
+    txn_id: db_mod.types.TxnId,
+
+    fn send(self: @This(), member: ParticipantTxn, ids: []const []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        try self.worker.vtable.acknowledge_many_group.?(self.worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .txn_id = self.txn_id, .participants = ids });
+    }
+
+    fn task(self: @This(), member: *const ParticipantTxn, ids: []const []const u8, failure: *?anyerror) void {
+        self.send(member.*, ids) catch |err| {
+            failure.* = err;
+        };
+    }
+
+    fn rediscover(self: @This(), member: ParticipantTxn, ids: []const []const u8, options: ExecuteOptions, err: anyerror) !void {
+        if (!retryStatementDelivery(err)) return err;
+        try allowStatementRediscovery(options);
+        try self.send(member, ids);
+    }
+
+    fn ordered(self: @This(), member: ParticipantTxn, ids: []const []const u8, options: ExecuteOptions) !void {
+        self.send(member, ids) catch |err| try self.rediscover(member, ids, options, err);
+    }
+};
 
 fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []ParticipantFanoutSlot, end: usize, committed: bool, options: ExecuteOptions) bool {
     if (participants.len == 0 or participants[0].route_fence == null or participants[0].route_fence.?.statement_timeline == null) return false;
@@ -7400,7 +7433,35 @@ fn implementationTests() type {
         }
 
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
+            const Parallel = struct {
+                io: std.Io,
+                lose_reply: bool,
+                sealed: bool = false,
+                retired: bool = false,
+                arrived: std.atomic.Value(u8) = .init(0),
+                paired: std.Io.Event = .unset,
+                done: [2]bool = @splat(false),
+
+                fn send(self: *@This(), group: u64, count: usize) !void {
+                    if (group == 7) {
+                        if (count == 1) {
+                            try std.testing.expect(!self.sealed);
+                            self.sealed = true;
+                        } else {
+                            try std.testing.expect(self.done[0] and self.done[1]);
+                            self.retired = true;
+                        }
+                        return;
+                    }
+                    try std.testing.expect(self.sealed and !self.retired and count == 3);
+                    if (self.arrived.fetchAdd(1, .acq_rel) == 1) self.paired.set(self.io);
+                    try self.paired.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+                    self.done[@intCast(group - 8)] = true;
+                    if (self.lose_reply and group == 8) return error.ConnectionRefused;
+                }
+            };
             const Recorder = struct {
+                parallel: ?*Parallel = null,
                 order: [6]u64 = @splat(0),
                 unavailable: u8 = 0,
                 other_unavailable: bool = false,
@@ -7424,6 +7485,7 @@ fn implementationTests() type {
                 }
                 fn many(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.parallel) |parallel| return parallel.send(group, req.participants.len);
                     if (self.batches < self.order.len) self.order[self.batches] = group;
                     self.batches += 1;
                     if (group == 9 and self.other_unavailable) {
@@ -7458,6 +7520,19 @@ fn implementationTests() type {
             const ready: [3]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
             try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
+            var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(2) });
+            defer threaded.deinit();
+            for ([_]bool{ false, true }) |lose| {
+                var parallel: Parallel = .{ .io = threaded.io(), .lose_reply = lose };
+                var peer = Recorder{ .parallel = &parallel };
+                const result = finishStatementParticipants(peer.worker(), txn, &ordered_members, &roster, &ready, .{ .fanout_io = parallel.io, .max_parallel_participants = 2 }, &pending);
+                if (lose) {
+                    try std.testing.expectError(error.ConnectionRefused, result);
+                    try std.testing.expectEqual(1, pending);
+                } else try result;
+                try std.testing.expect(parallel.done[0] and parallel.done[1]);
+                try std.testing.expectEqual(!lose, parallel.retired);
+            }
             var transient = Recorder{ .unavailable = 1 };
             try finishStatementParticipants(transient.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, transient.order[0..transient.batches]);

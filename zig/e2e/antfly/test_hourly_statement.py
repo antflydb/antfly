@@ -116,12 +116,14 @@ def pending_primary_rows(api, name, docs, deadline):
     return remaining
 
 
-def confirm_batch(api, name, docs, *, indexed, wait_for_index=True):
+def confirm_batch(api, name, docs, *, indexed, wait_for_index=True, on_ack=None):
     result = api.batch_write(
         name, inserts=docs, sync_level="full_index" if wait_for_index else "write"
     )
     assert result["status"] in ("committed", "committed_pending"), result
     assert result["inserted"] == len(docs) and not result.get("failure"), result
+    if on_ack is not None:
+        on_ack(result["status"])
     if result["status"] == "committed":
         return
     # A durable 202 cannot be retried. Check every affected primary before
@@ -213,7 +215,15 @@ def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
             }
 
     api = Pending()
-    confirm_batch(api, "docs", {"a": {"at": "a"}, "b": {"at": "b"}}, indexed=True)
+    seen = []
+    confirm_batch(
+        api,
+        "docs",
+        {"a": {"at": "a"}, "b": {"at": "b"}},
+        indexed=True,
+        on_ack=lambda status: seen.append((status, api.lookups, api.checks)),
+    )
+    assert seen == [("committed_pending", 0, 0)]
     assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
 
 

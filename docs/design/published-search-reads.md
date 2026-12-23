@@ -190,6 +190,27 @@ ladder remain independently required.
 - [ ] Repeat with the buildable current main and fresh candidate binaries.
   Account for upstream correctness separately from candidate write cost.
 
+#### Current-main comparison and retirement
+
+- [ ] Run 1375 built upstream `cb0ed1c534` and both configurations of
+  `92e6aa2b84`. Exclude it from performance qualification. On a 14-CPU
+  host, pre-run loads ranged from 22 to 91. Main exceeded its 30 s seed
+  request timeout. Both reverse candidates encountered the 20 GiB disk
+  guard and the last upstream run never started.
+- [ ] Forward medium, 12,000 rows and 100 rotations each. Timeline off
+  yielded 225 exact reads, four HTTP 504s and one 503. Write p99 was
+  2,085 ms. Migration yielded 960 exact reads and zero errors with
+  6,560 ms write p99. Both final routes passed. Investigate the failures
+  and repeat under equivalent conditions before drawing conclusions.
+- [x] Run 1376 passed six admission tests. Fifty standalone repeats
+  passed the overlapping retirement and lost-reply regression. The
+  coordinator seals before any independent follower retirement, joins
+  each bounded window and retires last. Any unresolved reply leaves
+  the coordinator recoverable. The ordering holds for commit and abort.
+- [ ] Compare before and after retirement fanout. Report per-batch
+  response and confirmation time for both rotation sizes. Keep pending
+  confirmation work separate from RPC duration and never resubmit a write.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and
