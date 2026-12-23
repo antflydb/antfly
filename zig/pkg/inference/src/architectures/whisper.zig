@@ -197,7 +197,14 @@ fn encoderForwardOutput(
     defer if (comptime @import("build_options").enable_metal) {
         if (linear_scope) |scope| scope.deinit();
     };
+    const norm_scope = if (comptime @import("build_options").enable_metal)
+        if (frame.owns and !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_ENCODER_HOST_NORM_SLOTS")) MetalCompute.beginHostVisibleLayerNormScope(cb) else null
+    else {};
+    defer if (comptime @import("build_options").enable_metal) {
+        if (norm_scope) |scope| scope.deinit();
+    };
     var profile = EncoderProfile{ .enabled = frame.owns and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
+    const stream_layers: usize = if (frame.owns and !profile.enabled) whisperMetalEncoderStreamLayers() else 0;
     profile.start();
     defer profile.finish();
     // Inside the scope the projections alias the model slots that
@@ -330,6 +337,7 @@ fn encoderForwardOutput(
         stream.sum = after_attn.sum;
         after_attn_sum_live = false;
         stream.pending = fc2_out;
+        if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
     }
 
     // 4. Final layer norm, then read the hidden states back.
@@ -341,8 +349,18 @@ fn encoderForwardOutput(
     defer if (comptime !resident) cb.free(normed);
     errdefer if (comptime resident) cb.free(normed);
     profile.mark(cb, "final_norm");
+    if (comptime resident) {
+        // The hidden states stay on the device, so nothing here needs the
+        // frame complete: the decoder's host setup runs while the encoder
+        // does, and its first frame waits for this one.
+        if (frame.owns and !profile.enabled and whisperMetalDeferEncoderWait()) {
+            var pending = @import("../execution/submission.zig").Pending{ .backend = cb };
+            try frame.submitInto(&pending);
+            if (!deferSubmittedFrameWait(cb)) try pending.wait();
+        } else try frame.finish();
+        return normed;
+    }
     try frame.finish();
-    if (comptime resident) return normed;
     const result = try cb.toFloat32(normed, allocator);
     profile.mark(cb, "readback");
     return result;
@@ -752,6 +770,25 @@ fn whisperMetalStreamLayers() usize {
     const default_layers: usize = 2;
     const value = platform.env.getenv("ANTFLY_WHISPER_METAL_STREAM_LAYERS") orelse return default_layers;
     return std.fmt.parseInt(usize, value, 10) catch default_layers;
+}
+
+/// Layers the encoder frame encodes between hand-offs to the device, so the
+/// device works while the host encodes the rest.
+/// `ANTFLY_WHISPER_METAL_ENCODER_STREAM_LAYERS` overrides it; 0 hands the
+/// frame over whole.
+/// The resident encoder leaves its frame running when it returns
+/// (`ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT=1` waits for it).
+fn whisperMetalDeferEncoderWait() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT");
+}
+
+fn deferSubmittedFrameWait(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
+}
+
+fn whisperMetalEncoderStreamLayers() usize {
+    return platform.env.getenvUsize("ANTFLY_WHISPER_METAL_ENCODER_STREAM_LAYERS") orelse 1;
 }
 
 /// `ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS=1` keeps the ordered
@@ -1888,6 +1925,14 @@ pub const DecodeCache = struct {
             built += 1;
         }
         try cb.checkExecutionControl();
+        // Behind an encoder frame whose wait was deferred, hand the
+        // projections over now: the device prepares their fresh destination
+        // buffers while the encoder still runs.
+        if (frame.owns and whisperMetalDeferEncoderWait() and whisperPipelinedStreamAhead()) {
+            setStreamAhead(cb, true);
+            cb.decoderRuntimeStreamFrame();
+            setStreamAhead(cb, false);
+        }
         try frame.finish();
 
         // Preallocated self-cache slabs, when the backend supports them.
@@ -2006,12 +2051,27 @@ pub const StepResult = union(enum) {
     encoded,
 };
 
-/// Encode-ahead decoding is opt-in: with one frame in flight the backend
-/// hides only the host encode, which is not on the critical path (whisper
-/// tiny: 2.2 ms/token either way, 1.8 ms of it GPU time), so the proven
-/// synchronous path stays the default.
+/// Encode-ahead decoding: step p+1 is encoded while step p runs, with the
+/// token chosen on the device. On its own this hides only the host encode;
+/// together with stream-ahead (below) it removes the host turnaround between
+/// tokens. `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` restores the
+/// synchronous step.
 fn whisperPipelinedDecodeEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_WHISPER_ENABLE_PIPELINED_DECODE");
+    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE");
+}
+
+/// A pipelined step is handed to the device as soon as it is encoded,
+/// behind the step still running, so the device goes from one token to the
+/// next without waiting for the host to collect the first.
+/// `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1` holds each step until
+/// the host has awaited its predecessor.
+fn whisperPipelinedStreamAhead() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD");
+}
+
+fn setStreamAhead(cb: *const ComputeBackend, enabled: bool) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    @import("../ops/metal_compute.zig").MetalCompute.setFrameStreamAhead(cb, enabled);
 }
 
 fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
@@ -2023,10 +2083,15 @@ fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
 /// cannot pipeline; the cache must own preallocated slabs so no step
 /// reallocates while another is in flight.
 pub fn setPipelinedDecode(cb: *const ComputeBackend, cache: *const DecodeCache, enabled: bool) bool {
-    if (!enabled) return cb.decoderRuntimeSetPipelinedFrames(false);
+    if (!enabled) {
+        setStreamAhead(cb, false);
+        return cb.decoderRuntimeSetPipelinedFrames(false);
+    }
     if (cb.kind() != .metal or !whisperMetalFramesEnabled() or !whisperPipelinedDecodeEnabled()) return false;
     if (!cache.preallocated() or whisperMetalProfileEnabled()) return false;
-    return cb.decoderRuntimeSetPipelinedFrames(true);
+    if (!cb.decoderRuntimeSetPipelinedFrames(true)) return false;
+    setStreamAhead(cb, whisperPipelinedStreamAhead());
+    return true;
 }
 
 /// Decode `tokens` at positions `[cache.positions, cache.positions + len)`.
@@ -2346,6 +2411,8 @@ fn decodeBlockCached(
         }
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
+        // Its commands go to the device now.
+        if (whisperPipelinedStreamAhead()) cb.decoderRuntimeStreamFrame();
         try frame.handoff();
         return .encoded;
     }
