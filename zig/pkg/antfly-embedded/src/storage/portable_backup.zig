@@ -1994,10 +1994,10 @@ fn collectEmbedding(
     key: []const u8,
     value: []const u8,
 ) !bool {
-    // Compact vector batches have no origin field. Preserve explicit authored
-    // metadata via the existing binary artifact envelope, even offline.
+    // Compact vector batches have no origin field. Preserve external and
+    // seeded vectors in the binary envelope, including the seed's binding.
     if (enrichment_artifact_codec.decodeHeader(value)) |header| {
-        if (header.flags.authored) return false;
+        if (header.flags.authored or header.flags.seeded) return false;
         // A transient LEANN stub has no vector to batch. Keep its envelope
         // (source hash, digest) so a restore re-embeds it on demand instead
         // of silently losing the embedding.
@@ -5693,32 +5693,7 @@ fn importEmbeddingBatch(
         alloc.free(result.entries);
     }
 
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (result.entries) |e| {
-        const store_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, e.doc_key, result.index_name);
-        try owned_keys.append(alloc, store_key);
-
-        const source_hash = try embeddingSourceHashForDocument(alloc, store, e.doc_key, result.index_name, source_fields);
-        const artifact_value = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, source_hash, e.vector);
-        try owned_vals.append(alloc, artifact_value);
-        try writes.append(alloc, .{ .key = store_key, .value = artifact_value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    try importVectorEntries(alloc, store, result.index_name, result.entries, source_fields);
 }
 
 fn importSparseBatch(
@@ -5738,50 +5713,50 @@ fn importSparseBatch(
         alloc.free(result.entries);
     }
 
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
+    try importVectorEntries(alloc, store, result.index_name, result.entries, source_fields);
+}
 
-    for (result.entries) |e| {
-        const store_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, e.doc_key, result.index_name);
-        try owned_keys.append(alloc, store_key);
-
-        const source_hash = try embeddingSourceHashForDocument(alloc, store, e.doc_key, result.index_name, source_fields);
-        const artifact_value = try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, source_hash, e.indices, e.values);
-        try owned_vals.append(alloc, artifact_value);
-        try writes.append(alloc, .{ .key = store_key, .value = artifact_value });
+fn importVectorEntries(
+    alloc: Allocator,
+    store: *DocStore,
+    index_name: []const u8,
+    entries: anytype,
+    source_fields: []const ImportOptions.EmbeddingSourceField,
+) !void {
+    if (entries.len == 0) return;
+    const writes = try alloc.alloc(KVPair, entries.len);
+    defer alloc.free(writes);
+    var initialized: usize = 0;
+    defer for (writes[0..initialized]) |kv| {
+        alloc.free(kv.key);
+        alloc.free(kv.value);
+    };
+    const field_name = for (source_fields) |field| {
+        if (std.mem.eql(u8, field.index_name, index_name)) break field.field_name;
+    } else null;
+    for (entries, writes) |entry, *write| {
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, entry.doc_key, index_name);
+        errdefer alloc.free(key);
+        const hash = if (field_name) |field|
+            try embeddingSourceHashForDocument(alloc, store, entry.doc_key, field)
+        else
+            null;
+        const value = if (@TypeOf(entry) == backup_codec.EmbeddingEntry)
+            try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, hash, entry.vector)
+        else
+            try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, hash, entry.indices, entry.values);
+        write.* = .{ .key = key, .value = value };
+        initialized += 1;
     }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    try store.putBatch(writes, &.{});
 }
 
 fn embeddingSourceHashForDocument(
     alloc: Allocator,
     store: *DocStore,
     doc_key: []const u8,
-    index_name: []const u8,
-    source_fields: []const ImportOptions.EmbeddingSourceField,
+    field: []const u8,
 ) !?u64 {
-    var field_name: ?[]const u8 = null;
-    for (source_fields) |field| {
-        if (std.mem.eql(u8, field.index_name, index_name)) {
-            field_name = field.field_name;
-            break;
-        }
-    }
-    const field = field_name orelse return null;
-
     const store_key = try internal_keys.documentKeyAlloc(alloc, doc_key);
     defer alloc.free(store_key);
     const raw_doc = store.get(alloc, store_key) catch |err| switch (err) {
@@ -5791,18 +5766,20 @@ fn embeddingSourceHashForDocument(
     };
     defer alloc.free(raw_doc);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_doc, .{}) catch return null;
-    defer parsed.deinit();
-    const root = switch (parsed.value) {
-        .object => |object| object,
+    // The archive can contain arbitrary document bytes. Validate the
+    // skipped fields too, without materializing a DOM for the entire row.
+    var values: [1]?[]const u8 = undefined;
+    @import("antfly-json").objectFields(alloc, raw_doc, &.{field}, &values) catch |err| switch (err) {
+        error.OutOfMemory => return err,
         else => return null,
     };
-    const source_value = root.get(field) orelse return null;
-    const source_text = switch (source_value) {
-        .string => |text| text,
-        else => return null,
-    };
-    return enrichment_artifact_codec.hashSource(source_text);
+    const source = values[0] orelse return null;
+    if (source.len < 2 or source[0] != '"') return null;
+    if (std.mem.indexOfScalar(u8, source, '\\') == null)
+        return enrichment_artifact_codec.hashSource(source[1 .. source.len - 1]);
+    var text = try std.json.parseFromSlice([]const u8, alloc, source, .{});
+    defer text.deinit();
+    return enrichment_artifact_codec.hashSource(text.value);
 }
 
 fn validateRelationshipBatchPayload(alloc: Allocator, payload: []const u8, include_relationships: bool) !void {
@@ -7560,7 +7537,7 @@ test "online direct vector portable fallback preserves dense dimensions above u1
     try std.testing.expectEqualSlices(u8, value, restored);
 }
 
-test "ordered artifact inventory portable backup preserves authored dense and sparse origin" {
+test "ordered artifact inventory portable backup preserves authored dense and sparse origin and seeded vectors" {
     const alloc = std.testing.allocator;
     var tmp_src = std.testing.tmpDir(.{});
     defer tmp_src.cleanup();
@@ -7574,7 +7551,15 @@ test "ordered artifact inventory portable backup preserves authored dense and sp
     defer alloc.free(dense);
     const sparse = try enrichment_artifact_codec.encodeAuthoredSparseEmbeddingAlloc(alloc, &.{ 3, 8 }, &.{ 1, 2 });
     defer alloc.free(sparse);
-    try src.putBatch(&.{ .{ .key = dense_key, .value = dense }, .{ .key = sparse_key, .value = sparse } }, &.{});
+    const seeded_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "row", "seeded");
+    defer alloc.free(seeded_key);
+    const seeded = try enrichment_artifact_codec.encodeSeededDenseEmbeddingAlloc(alloc, 42, &.{ 3, 4 });
+    defer alloc.free(seeded);
+    try src.putBatch(&.{
+        .{ .key = dense_key, .value = dense },
+        .{ .key = sparse_key, .value = sparse },
+        .{ .key = seeded_key, .value = seeded },
+    }, &.{});
     var archive: ArrayList(u8) = .empty;
     defer archive.deinit(alloc);
     try exportPortable(alloc, &src, &archive);
@@ -7583,10 +7568,53 @@ test "ordered artifact inventory portable backup preserves authored dense and sp
     var dst = try openTestStore(alloc, &tmp_dst);
     defer dst.close();
     try importPortable(alloc, &dst, archive.items);
-    for ([_][]const u8{ dense_key, sparse_key }, [_][]const u8{ dense, sparse }) |key, expected| {
+    for ([_][]const u8{ dense_key, sparse_key, seeded_key }, [_][]const u8{ dense, sparse, seeded }) |key, expected| {
         const restored = try dst.get(alloc, key);
         defer alloc.free(restored);
         try std.testing.expectEqualSlices(u8, expected, restored);
+    }
+}
+
+test "portable embedding imports release partially prepared writes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(a, &tmp);
+    defer store.close();
+    const dense = try backup_codec.encodeEmbeddingBatch(a, "dense", 2, &.{
+        .{ .doc_key = "first", .hash_id = 1, .vector = &.{ 1, 2 } },
+        .{ .doc_key = "last", .hash_id = 2, .vector = &.{ 3, 4 } },
+    });
+    defer a.free(dense);
+    const sparse = try backup_codec.encodeSparseBatch(a, "sparse", &.{
+        .{ .doc_key = "first", .hash_id = 1, .indices = &.{2}, .values = &.{1} },
+        .{ .doc_key = "last", .hash_id = 2, .indices = &.{ 1, 4 }, .values = &.{ 2, 3 } },
+    });
+    defer a.free(sparse);
+    const key = try internal_keys.documentKeyAlloc(a, "first");
+    defer a.free(key);
+    try store.put(key,
+        \\{"unrelated":[{"text":"ignore"}],"ti\u0074le":"a\nb"}
+    );
+    const last = try internal_keys.documentKeyAlloc(a, "last");
+    defer a.free(last);
+    try store.put(last,
+        \\{"title":"plain","unrelated":[1,2,3]}
+    );
+    const fields = [_]ImportOptions.EmbeddingSourceField{
+        .{ .index_name = "dense", .field_name = "title" },
+        .{ .index_name = "sparse", .field_name = "title" },
+    };
+    try std.testing.checkAllAllocationFailures(a, importEmbeddingBatch, .{ &store, dense, &fields });
+    try std.testing.checkAllAllocationFailures(a, importSparseBatch, .{ &store, sparse, &fields });
+    for (fields) |field| {
+        for ([_][]const u8{ "first", "last" }, [_][]const u8{ "a\nb", "plain" }) |doc, text| {
+            const artifact = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, doc, field.index_name);
+            defer a.free(artifact);
+            const raw = try store.get(a, artifact);
+            defer a.free(raw);
+            try std.testing.expectEqual(@as(?u64, enrichment_artifact_codec.hashSource(text)), try enrichment_artifact_codec.sourceHash(raw));
+        }
     }
 }
 
