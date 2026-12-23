@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Run alternating, serial Raft migration controls on an idle host."""
 
 import argparse

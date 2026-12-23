@@ -1043,14 +1043,34 @@ const GrantCampaign = struct {
                 .environ_map = &probe_env,
                 .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
             });
-            std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
-            if (port != null and std.mem.indexOf(u8, run.stdout, "tenant_external_acl batches=2") == null)
-                return error.TenantExternalACLProbeFailed;
-            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_live_scale rows=10000") == null)
-                return error.TenantIndexProbeFailed;
+            std.debug.print("tenant SDK probe {any}\n{s}{s}", .{ run.term, run.stdout, run.stderr });
+            try checkTenantSDKProbe(run.term, run.stdout, port != null);
         }
     }
 };
+
+fn checkTenantSDKProbe(term: std.process.Child.Term, stdout: []const u8, external_acl: bool) !void {
+    // The SDK stops at the first failed subtest. Migration runs before the optional ACL probe.
+    if (!term.success()) return error.TenantSDKProbeFailed;
+    for ([_][]const u8{ "tenant_index rows=10000", "tenant_acl rows=10000", "tenant_live_scale rows=10000" }) |marker| {
+        if (std.mem.indexOf(u8, stdout, marker) == null) return error.TenantIndexProbeFailed;
+    }
+    if (external_acl and std.mem.indexOf(u8, stdout, "tenant_external_acl batches=2") == null)
+        return error.TenantExternalACLProbeFailed;
+}
+
+test "mounted SQL original joins report SDK termination before missing ACL output" {
+    const required = "tenant_index rows=10000\ntenant_acl rows=10000\ntenant_live_scale rows=10000\n";
+    const complete = required ++ "tenant_external_acl batches=2\n";
+    const ok: std.process.Child.Term = .{ .exited = 0 };
+    try std.testing.expectError(error.TenantSDKProbeFailed, checkTenantSDKProbe(.{ .exited = 1 }, "--- FAIL: TestTenantNativeIndex/migration", true));
+    try std.testing.expectError(error.TenantSDKProbeFailed, checkTenantSDKProbe(.{ .signal = .TERM }, complete, true));
+    try std.testing.expectError(error.TenantIndexProbeFailed, checkTenantSDKProbe(ok, "", true));
+    try std.testing.expectError(error.TenantExternalACLProbeFailed, checkTenantSDKProbe(ok, required, true));
+    try std.testing.expectError(error.TenantIndexProbeFailed, checkTenantSDKProbe(ok, "tenant_external_acl batches=2", true));
+    try checkTenantSDKProbe(ok, required, false);
+    try checkTenantSDKProbe(ok, complete, true);
+}
 
 test "mounted SQL original joins revoke signed grants and partition graph evidence before retrieval" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
