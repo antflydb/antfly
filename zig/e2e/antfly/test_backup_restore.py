@@ -7658,7 +7658,21 @@ def test_encrypted_raft_session_expiry(monkeypatch, request):
     _check_encrypted_session_expiry(monkeypatch, request, "raft")
 
 
-def _check_encrypted_session_expiry(monkeypatch, request, backend):
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_encrypted_quepaxa_session_reconnect(monkeypatch, request):
+    _check_encrypted_session_expiry(monkeypatch, request, "quepaxa", continuity=True)
+
+
+@e2e_resource("antfly_process")
+def test_encrypted_raft_session_rollback_retention(monkeypatch, request):
+    _check_encrypted_session_expiry(monkeypatch, request, "raft", continuity=True)
+
+
+def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity=False):
     from encrypted_volumes import encrypted_image
 
     psycopg = pytest.importorskip("psycopg")
@@ -7723,11 +7737,13 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
             replacement = cluster.current_issuer()
             assert replacement is not None and replacement != owner
             polling = time.monotonic_ns() - started
-            if backend == "raft":
-                # A native abort decision can occupy the slot for another
-                # full TTL. Use fresh clients across connection lease expiry.
+            if backend == "raft" or continuity:
+                # Raft can retain the abort decision for another TTL. In
+                # the QuePaxa reconnect drill each poll authenticates anew.
                 assert wait_until(
-                    begin_on_new_connection, timeout_s=150, interval_s=2
+                    begin_on_new_connection,
+                    timeout_s=150 if backend == "raft" else 90,
+                    interval_s=2,
                 ), cluster.debug_logs()
             else:
                 # Observe the replacement owner's quota on one connection,
@@ -7737,12 +7753,30 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
                         lambda: begin_if_available(probe), timeout_s=90, interval_s=2
                     ), cluster.debug_logs()
             released, issuer = admissions[0]
+            initial_denials = len(denials)
             assert issuer != owner
             assert released >= 60_000_000_000, "slot released before expiry"
             if backend == "quepaxa":
+                if continuity:
+                    assert initial_denials > 2, (
+                        "no repeated reconnects before admission"
+                    )
                 assert begin_on_new_connection(), (
                     "released slot unavailable to a new client"
                 )
+            elif continuity:
+                # Keep one new socket through the successful probe's rollback
+                # retention. Only SQLSTATE 53300 is pollable. Never replay a
+                # statement after a connection, scope or uncertain outcome error.
+                with cluster.connect() as second:
+                    second_start = time.monotonic_ns() - started
+                    assert wait_until(
+                        lambda: begin_if_available(second), timeout_s=90, interval_s=2
+                    ), cluster.debug_logs()
+                    assert len(denials) > initial_denials, (
+                        "rollback retention was not exercised"
+                    )
+                    assert admissions[1][0] - released >= 60_000_000_000
         finally:
             cluster.stop()
     observations = {
@@ -7752,11 +7786,15 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
         "restart_denial_ns": denials[1],
         "poll_start_ns": polling,
         "admitted_ns": released,
-        "quota_denials": len(denials),
-        "probe": "fresh" if backend == "raft" else "persistent",
+        "quota_denials": initial_denials,
+        "probe": "fresh" if backend == "raft" or continuity else "persistent",
     }
     if backend == "quepaxa":
         observations["fresh_admitted_ns"] = admissions[1][0]
+    elif continuity:
+        observations["second_quota_denials"] = len(denials) - initial_denials
+        observations["second_poll_start_ns"] = second_start
+        observations["persistent_admitted_ns"] = admissions[1][0]
     for key, value in observations.items():
         request.node.user_properties.append(("session_expiry_" + key, value))
     record_volume_evidence(request)

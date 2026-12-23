@@ -1271,6 +1271,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native supervisor uses existing authenticated transport without executing abandoned SQL",
         "SQL command producer native outbox aborts every staged write before WAL publication",
         "SQL command producer native providers must prove transaction-wide shared writer serialization",
+        "SQL command producer native idle renewal during observation preserves one execution permit",
         "SQL command producer native idle facade handoff stages one command and cannot adopt ready or executing SQL",
         "SQL command producer native restarted process adopts a durable connection with its open transaction",
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",

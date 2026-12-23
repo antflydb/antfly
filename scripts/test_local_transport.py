@@ -46,6 +46,18 @@ def expiry_metrics(backend):
     )
 
 
+def continuity_metrics(backend):
+    values = expiry_metrics(backend)
+    values.update(probe="fresh", quota_denials=4)
+    if backend == "raft":
+        values.update(
+            second_quota_denials=5,
+            second_poll_start_ns=61_000_000_000,
+            persistent_admitted_ns=120_000_000_000,
+        )
+    return values
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -63,8 +75,13 @@ def results(path, names, *, volume=False):
                 ),
                 value=local.volume_profile(),
             )
-        if name in local.SESSION_BACKENDS:
-            for key, value in expiry_metrics(local.SESSION_BACKENDS[name]).items():
+        if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
+            metrics = (
+                expiry_metrics(local.SESSION_BACKENDS[name])
+                if name in local.SESSION_BACKENDS
+                else continuity_metrics(local.CONTINUITY_BACKENDS[name])
+            )
+            for key, value in metrics.items():
                 ET.SubElement(
                     case.find("properties"),
                     "property",
@@ -349,6 +366,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-replica-recovery", 37, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
+        ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
@@ -412,6 +430,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
             local.SESSION_FOCUS,
+            local.CONTINUITY_FOCUS,
             local.NATIVE_FOCUS,
             local.TENANT_FOCUS,
             local.OWNER_FOCUS,
@@ -422,6 +441,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             in (
                 local.REPLICA_FOCUS,
                 local.SESSION_FOCUS,
+                local.CONTINUITY_FOCUS,
                 local.NATIVE_FOCUS,
                 local.PEER_FOCUS,
                 local.OWNER_FOCUS,
@@ -478,6 +498,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }
     else:
         assert "tenant_restore" not in report
+    if focus == local.CONTINUITY_FOCUS:
+        assert report["raft_session_continuity"] == continuity_metrics("raft")
+        assert report["quepaxa_session_continuity"] == continuity_metrics("quepaxa")
+        assert "signed_recovery" not in report
     if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
         assert report["raft_session_expiry"] == expiry_metrics("raft")
         assert report["quepaxa_session_expiry"] == expiry_metrics("quepaxa")
@@ -721,6 +745,34 @@ def test_expiry_evidence_must_come_from_a_session_case(tmp_path):
         "./testcase[@name='test_encrypted_quepaxa_metadata_sessions']/properties"
     )
     ET.SubElement(props, "property", name="session_expiry_probe", value="fresh")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "backend,field,value",
+    [
+        ("raft", "second_poll_start_ns", "60000000000"),
+        ("raft", "persistent_admitted_ns", "119999999999"),
+        ("raft", "persistent_admitted_ns", "151000000001"),
+        ("raft", "second_quota_denials", "0"),
+        ("quepaxa", "quota_denials", "2"),
+        ("quepaxa", "probe", "persistent"),
+        ("quepaxa", "fresh_admitted_ns", "60000000000"),
+    ],
+)
+def test_session_continuity_requires_both_intervals(tmp_path, backend, field, value):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.CONTINUITY_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(
+        name for name, owner in local.CONTINUITY_CASES.items() if owner == backend
+    )
+    node = suite.find(
+        f"./testcase[@name='{case}']/properties/property[@name='session_expiry_{field}']"
+    )
+    node.set("value", value)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="session expiry"):
         local.verify_results(path, matrix)

@@ -11714,11 +11714,41 @@ Raft probed with fresh connections and moved from voter 2 to voter 3,
 admitting a transaction at 124.72 seconds after 33 quota denials.
 QuePaxa moved from voter 1 to voter 2, admitting the persistent probe at
 61.93 seconds after 30 denials and a fresh client at 62.19 seconds.
-Repeated QuePaxa reconnects during cleanup remain unqualified. Earlier runs saw
-a quota timeout and a pgwire startup error. A separate Raft probe held
-open across another rollback retention interval received a non-retryable
-connection scope error. The passing tests do not establish continuity
-across that second interval.
+Earlier QuePaxa reconnect runs saw a quota timeout and a pgwire startup
+error. A Raft client held open across another rollback retention interval
+received a connection scope error. The expiry checks above cover different
+client lifetimes. Exercise the two additional cases separately.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-session-continuity --binary zig/zig-out/bin/antfly
+```
+
+The reconnect case authenticates a new QuePaxa client on every poll.
+The Raft case opens a client after the first probe rolls back and keeps
+that socket through another retention interval. Both cases poll only
+after SQLSTATE `53300`. Startup failures, changed scopes and uncertain
+outcomes fail the run. The JSON report separates `raft_session_continuity`
+and `quepaxa_session_continuity` from the ordinary expiry measurements.
+
+During command admission, native lease renewal can race a scope read or
+the subsequent local write. The controller checks that only renewal state,
+expiry and revision changed on the idle source. It can help finish that
+renewal and repeat admission once using the original command identity.
+No SQL has executed at that point. A native extension without a matching
+local renewal, a changed owner or a transition to recovery cannot grant
+a permit. The `antfly-sql-command-producer-test` suite forces both race
+windows and checks the number of issued permits.
+
+Stripped Debug CLI `55d7a117d8ff` passed both APFS continuity cases.
+Raft admitted the first probe at 121.43 seconds and the persistent
+client at 182.90 seconds after 25 more quota denials. QuePaxa admitted
+two fresh clients at 62.10 and 62.32 seconds. A second run on fresh
+volumes admitted the Raft probes at 123.59 and 185.80 seconds and
+the QuePaxa clients at 61.18 and 61.45 seconds. The same binary passed
+the original expiry checks at 121.62 seconds for Raft and 60.35 seconds
+for QuePaxa. The deterministic race test establishes the renewal behavior. The earlier pgwire startup
+failure did not identify its cause.
 
 A pgwire connection with native command ownership pins its active transaction.
 Creation and renewal use the shorter of the configured transaction TTL and

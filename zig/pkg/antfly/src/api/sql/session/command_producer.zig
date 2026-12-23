@@ -598,6 +598,23 @@ fn digest(a: A, record: Record) ![32]u8 {
     std.crypto.hash.Blake3.hash(bytes, &result, .{});
     return result;
 }
+/// A foreground observation may have raced idle lease maintenance. Compare
+/// the full durable source, including TEMP ownership, command sequence and
+/// process identity. Only renewal staging and acknowledgement may differ.
+pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
+    if (prior.phase != .idle or prior.recovery or prior.pending != null or current.revision <= prior.revision) return false;
+    const expiry = prior.registration.lease.expires_at_ms;
+    if (current.pending) |pending| {
+        if (pending.operation != .renew or pending.operation.renew.expected_expiry != expiry or
+            current.registration.lease.expires_at_ms != expiry) return false;
+    } else if (current.registration.lease.expires_at_ms <= expiry) return false;
+    var normalized = current;
+    normalized.pending = null;
+    normalized.revision = prior.revision;
+    normalized.registration.lease.expires_at_ms = expiry;
+    return std.mem.eql(u8, &try digest(a, prior), &try digest(a, normalized));
+}
+
 fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
@@ -641,7 +658,7 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     if (prior.phase != .idle or prior.pending != null or prior.recovery or prior.registration.lease.expires_at_ms <= now_ms or command.sequence != prior.next_command) return error.SqlConnectionBusy;
     const ticket: Ticket = .{ .instance = instance, .command = command, .body = body };
     try ticket.validate();
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotFor(a, prior, .begin);
     defer observed.deinit();
     const scope = observed.value.scope orelse return error.SqlConnectionBusy;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
@@ -802,6 +819,9 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
+        return self.snapshotFor(a, value, .control);
+    }
+    fn snapshotFor(self: Port, a: A, value: Record, comptime purpose: enum { control, begin }) !std.json.Parsed(authority.Snapshot) {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
@@ -812,10 +832,6 @@ pub const Port = struct {
             try scope.validate(.{ .home = .metadata, .group = value.registration.group, .incarnation = parsed.value.incarnation });
             if (!sameRegistration(scope.registration, value.registration)) return error.InvalidSqlBackendResponse;
             if (scope.registration.lease.expires_at_ms < value.registration.lease.expires_at_ms) return error.InvalidSqlBackendResponse;
-            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
-                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
-                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
-            }
             // Recovery is irreversible. A renewal that was already in flight
             // may win after its pending delivery was replaced by closure. Its
             // observed expiry changes no backend identity and cannot strand
@@ -825,6 +841,16 @@ pub const Port = struct {
             if (!std.meta.eql(owner.lease, scope.registration.lease)) return error.InvalidSqlBackendResponse;
         } else if (parsed.value.owner != null) return error.InvalidSqlBackendResponse;
         if (parsed.value.next_work != null) return error.InvalidSqlBackendResponse;
+        if (parsed.value.scope) |scope| {
+            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
+                // A renewal can commit before the native read as well as
+                // before the local CAS. Reject this snapshot in both cases.
+                // BEGIN can reobserve only after proving the local renewal.
+                if (purpose == .begin) return error.SqlConnectionChanged;
+                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
+                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
+            }
+        }
         return parsed;
     }
     pub fn submit(self: Port, a: A, request: authority.Request) !authority.outcomes.Result {

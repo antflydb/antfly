@@ -172,7 +172,25 @@ pub const Controller = struct {
         // Executor identifies the API process, including TEMP ownership and
         // native lock admission. Sequence and nonce identify each command.
         const command: authority.scopes.Command = .{ .sequence = prior.value.next_command, .nonce = try self.nonce(), .executor = self.instance };
-        const ticket = try source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, try self.nonce(), self.now(), self.port);
+        const begin_nonce = try self.nonce();
+        const ticket = source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, begin_nonce, self.now(), self.port) catch |err| retry: {
+            // A failed local compare-and-swap staged no command. Only assist
+            // the same idle lease renewal, before issuing any execution permit.
+            if (err != error.SqlConnectionChanged) return err;
+            for (0..4) |_| {
+                try self.check();
+                var refreshed = try self.load(a);
+                defer refreshed.deinit();
+                if (!try source.idleRenewalOf(a, prior.value, refreshed.value)) return err;
+                if (refreshed.value.pending != null) {
+                    try self.advance(a, refreshed.value);
+                    continue;
+                }
+                relation_owner = try self.validateConnection(a, null);
+                break :retry try source.beginObserved(self.store, a, self.principal, refreshed.value, self.instance, command, body, begin_nonce, self.now(), self.port);
+            }
+            return error.SqlConnectionBusy;
+        };
         errdefer self.abandon(a, ticket, finish_nonce) catch {};
         for (0..16) |_| {
             try self.check();
