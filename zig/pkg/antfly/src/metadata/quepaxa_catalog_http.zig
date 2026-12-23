@@ -83,6 +83,13 @@ fn retryUnapplied(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
+
+    pub fn journaledAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+        var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
+        mutation.cut = cut;
+        return mutation.proposeJournaledCatalogWithReceipt(command, request.sql_completion_submission);
+    }
+
     pub const retirement = @import("relational_retirement.zig");
     pub const sessionRecord = @import("transaction_session_record.zig");
     pub const sessionWire = transaction_sessions;
@@ -636,6 +643,12 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn proposeJournaledCatalogWithReceipt(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
                 if (self.catalog_worker != null) return self.proposeTransitionCommandWithReceiptObserved(command, submitted);
+                // A competing writer can win between preflight and the catalog
+                // gate. Recapture before decoder validation, encoding or dispatch.
+                try self.request.ensureActive();
+                if (self.cut) |prior| {
+                    if (self.group.journaledCutSuperseded(prior)) return error.MetadataMutationNotApplied;
+                }
                 const cut = try self.admittedCut(command);
                 if (submitted) |observed| observed.* = true;
                 return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfter, .{ self.group, cut, command }) catch |err| return proposalError(err);

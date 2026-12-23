@@ -202,6 +202,21 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } };
     const later = try second.proposeAfter(before_retry, 2, command);
     _ = try second.waitForApplied(later);
+    // Another local writer won while our preflight waited for the catalog
+    // gate. This invocation has never reached consensus.
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationNotApplied, adapter.TestDriver.journaledAt(&second, context, before_retry, command));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(later.index, cluster.logs[1].committed);
+    var foreign = before_retry;
+    foreign.incarnation[0] ^= 1;
+    try std.testing.expect(!second.journaledCutSuperseded(foreign));
+    try std.testing.expect(!second.journaledCutSuperseded(try second.readCut()));
+    {
+        try second.peer.mutex.lock(second.peer.io);
+        defer second.peer.mutex.unlock(second.peer.io);
+        try std.testing.expect(!second.journaledCutSuperseded(before_retry));
+    }
     const snapshot_bytes = try second.exportSnapshot(tmp);
     const path = try std.fmt.allocPrintSentinel(tmp, ".zig-cache/tmp/{s}/compact", .{cluster.dir.sub_path}, 0);
     var journal = try antfly.wal.WAL.open(path.ptr, .{ .backend = .lsm });

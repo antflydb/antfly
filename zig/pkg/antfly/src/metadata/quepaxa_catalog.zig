@@ -1192,6 +1192,19 @@ pub fn Group(comptime Peer: type) type {
             return self.peer.submitSlotBoundAfter(prefix, random.int(u64), encoded, random, self.max_rounds);
         }
 
+        /// A journaled proposal generates a new nonce on every invocation.
+        /// A locally committed successor therefore rules out this attempt.
+        /// A busy voter or a negative answer proves nothing. Submission must
+        /// still check the prefix under the mutation lock. Identified retries
+        /// must instead consult the original consensus receipt.
+        pub fn journaledCutSuperseded(self: *Self, cut: ReadCut) bool {
+            if (!self.peer.mutex.tryLock()) return false;
+            defer self.peer.mutex.unlock(self.peer.io);
+            const log = self.peer.log;
+            return cut.index != 0 and cut.index < log.committed and cut.group == log.config.group and
+                std.meta.eql(log.config.incarnation, @as(?[32]u8, cut.incarnation));
+        }
+
         /// The state machine journals the public operation's identity and
         /// outcome. The consensus receipt only identifies its executing slot.
         pub fn proposeJournaledAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !CommittedReceipt {
