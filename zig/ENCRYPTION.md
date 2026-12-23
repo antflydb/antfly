@@ -13955,7 +13955,12 @@ and inventory collector derive each posting file's index name from
 retained repair generations. The verifier authenticates every discovered
 posting store and requires a checkpoint for each requested index. Local
 and mounted retirement checks reject a checkpoint, segment or WAL whose
-inventory name differs from its directory.
+inventory name differs from its directory. Offline replay also checks
+native exact-vector, source-vector and posting inventories against
+`CURRENT`. Each committed WAL and segment must have one receipt under
+its expected filename in the same directory. Separately archived copies
+may use detached names. Replay checks the supplied inventory. Only a
+mounted walk can discover files omitted from it.
 
 The expanded encrypted APFS backfill drill exposed intermittent stale
 rankings on CLI `4f817abe02fd`. The shared exact-vector WAL can already

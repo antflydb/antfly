@@ -19,13 +19,20 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from .archives import retained_archive_bindings
 from .authority import open_pinned, pin_file, read_bytes
 from .evidence import unique_fields
 from .generations import current_generations, recovery_generation
-from .index_controls import CONTROL_SEGMENT_KINDS, wal_member_path
+from .index_controls import (
+    CONTROL_SEGMENT_KINDS,
+    INDEX_DIRECTORIES,
+    VectorInventory,
+    native_member,
+    wal_member_path,
+)
 from .key_dependency import (
     ARCHIVE_CIPHERS,
     BACKUP_FORMATS,
@@ -481,6 +488,37 @@ def reconcile_index_control_members(copies, results, inventory_dir=None):
 
     linked = {}
     physical_wals = {}
+    physical_counts = Counter(
+        physical_path(item)
+        for item in copies
+        if item["format"]
+        in (
+            "directory_index_control",
+            "directory_index_wal",
+            "directory_index_artifact",
+        )
+        and "disposition" not in item
+    )
+
+    def validate_native(control_path, entries):
+        if (
+            control_path.name != "CURRENT"
+            or control_path.parent.name not in INDEX_DIRECTORIES
+        ):
+            return  # Detached archives may rename files.
+        inventory = VectorInventory()
+        for entry, audit in entries:
+            path = physical_path(entry)
+            identity = native_member(path)
+            if (
+                identity is None
+                or path.parent != control_path.parent
+                or physical_counts[path] != 1
+            ):
+                raise ValueError("ambiguous or displaced native index member")
+            inventory.register(path, identity, entry, audit)
+        inventory.validate()
+
     for copy, result in zip(copies, results, strict=True):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
@@ -575,9 +613,14 @@ def reconcile_index_control_members(copies, results, inventory_dir=None):
             ):
                 mark_unverified(control, "index_control_segment_mismatch")
             else:
-                for _, member in members:
-                    member["control_ref"] = copy["ref"]
-                continue
+                try:
+                    validate_native(physical_path(copy), [(copy, control), *members])
+                except ValueError:
+                    mark_unverified(control, "index_control_path_mismatch")
+                else:
+                    for _, member in members:
+                        member["control_ref"] = copy["ref"]
+                    continue
         for _, member in members:
             if member["status"] != "unverified":
                 mark_unverified(member, "index_control_unverified")

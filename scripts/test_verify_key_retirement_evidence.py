@@ -1879,6 +1879,11 @@ def test_identical_directory_artifacts_across_rewraps(
         "boolean_records",
         "physical_prefix",
         "active_as_retained",
+        "different_wal_directory",
+        "different_block_directory",
+        "different_block_filename",
+        "wrong_store_directory",
+        "duplicate_physical_block",
     ],
 )
 def test_replay_control_against_retained_members(change):
@@ -1939,8 +1944,27 @@ def test_replay_control_against_retained_members(change):
         raw = json.dumps(dict(version=1, copies=copies)).encode()
         evidence.match_local_inventory(raw, {"copies": rows[::-1]})
 
+    # Detached archives can rename their members. Native CURRENT files
+    # additionally identify the location of every live member.
     verify()
-    if change == "extent":
+    copies[0]["path"] = "vector-blocks/CURRENT"
+    copies[1]["path"] = "vector-blocks/wal-1.afvw"
+    copies[2]["path"] = "vector-blocks/block-2-0.afvb"
+    verify()
+    if change == "different_wal_directory":
+        copies[1]["path"] = "old/vector-blocks/wal-1.afvw"
+    elif change == "different_block_directory":
+        copies[2]["path"] = "old/vector-blocks/block-2-0.afvb"
+    elif change == "different_block_filename":
+        copies[2]["path"] = "vector-blocks/block-2-1.afvb"
+    elif change == "wrong_store_directory":
+        for item in copies:
+            item["path"] = item["path"].replace("vector-blocks", "source-vectors")
+    elif change == "duplicate_physical_block":
+        copies.append(dict(copies[2], ref="detached"))
+        rows.append(dict(block, ref="detached"))
+        del copies[-1]["control_ref"], rows[-1]["control_ref"]
+    elif change == "extent":
         control["active_extent"]["committed_bytes"] += 1
     elif change == "control":
         wal["control_ref"] = "other"

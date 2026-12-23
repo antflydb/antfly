@@ -1462,6 +1462,10 @@ def test_directory_source_control_requires_original_name(
     [
         ("complete", None),
         ("legacy_posting_checksum", None),
+        ("native_complete", None),
+        ("native_displaced_wal", "index_control_path_mismatch"),
+        ("native_displaced_segment", "index_control_path_mismatch"),
+        ("native_swapped_wals", "index_control_path_mismatch"),
         ("relabel_active", "index_control_wal_path_mismatch"),
         ("relabel_sealed", "index_control_wal_path_mismatch"),
         ("empty_active", None),
@@ -1488,7 +1492,16 @@ def test_directory_source_control_requires_original_name(
 def test_index_control_requires_authenticated_member_inventory(
     tmp_path, monkeypatch, capsys, kind, mode, failure
 ):
-    control = tmp_path / "CURRENT"
+    native = mode.startswith("native_")
+    root = tmp_path
+    if native:
+        root /= {
+            "exact_vector": "vector-blocks",
+            "source_vector": "source-vectors",
+            "hbc_posting": "indexes/profiles/posting-segments",
+        }[kind]
+        root.mkdir(parents=True)
+    control = root / "CURRENT"
     envelope = tmp_path / "directory.key"
     keyring = tmp_path / "keyring"
     for path in (control, envelope, keyring):
@@ -1504,7 +1517,10 @@ def test_index_control_requires_authenticated_member_inventory(
     }
     copies = [
         dict(
-            identity, ref="control", path=control.name, format="directory_index_control"
+            identity,
+            ref="control",
+            path=str(control.relative_to(tmp_path)),
+            format="directory_index_control",
         )
     ]
     sealed = {
@@ -1530,12 +1546,19 @@ def test_index_control_requires_authenticated_member_inventory(
             if relabel
             else tmp_path / f"{number}.log"
         )
+        if native:
+            filename_generation = (
+                7 - generation if mode == "native_swapped_wals" else generation
+            )
+            segment = index_controls.wal_member_path(control, kind, filename_generation)
+            if mode == "native_displaced_wal":
+                segment = tmp_path / segment.name
         segment.write_bytes(f"wal-{number:04}".encode())
         copy = dict(
             identity,
             ref=f"wal-{number}",
             sha256=hashlib.sha256(segment.read_bytes()).hexdigest(),
-            path=segment.name,
+            path=str(segment.relative_to(tmp_path)),
             format="directory_index_wal",
             generation=generation,
             committed_bytes=committed_bytes,
@@ -1565,12 +1588,20 @@ def test_index_control_requires_authenticated_member_inventory(
         segment_ids = [10]
     for number, segment_id in enumerate(segment_ids):
         path = tmp_path / f"{number}.segment"
+        if native:
+            path = root / (
+                f"block-{segment_id}-2.afvb"
+                if sharded
+                else f"segment-{segment_id}.afps"
+            )
+            if mode == "native_displaced_segment":
+                path = tmp_path / path.name
         path.write_bytes(f"seg-{number:04}".encode())
         entry = dict(
             identity,
             ref=f"segment-{number}",
             sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-            path=path.name,
+            path=str(path.relative_to(tmp_path)),
             format="directory_index_artifact",
             kind=index_controls.CONTROL_SEGMENT_KINDS[kind],
             artifact_id=segment_id,

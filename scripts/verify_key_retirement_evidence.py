@@ -1550,7 +1550,12 @@ def match_local_inventory(
             if directory_owners is not None:
                 directory_owners[item["ref"]] = item["owner"]
         if (
-            item["format"] in ("directory_index_control", "directory_index_wal")
+            item["format"]
+            in (
+                "directory_index_control",
+                "directory_index_wal",
+                "directory_index_artifact",
+            )
             or "control_ref" in item
         ):
             controls.append(item)
