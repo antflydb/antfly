@@ -49314,6 +49314,7 @@ const RuntimeLeaseHeartbeatGuard = struct {
     owner_id: []u8 = &.{},
     epoch: u64 = 0,
     ttl_ms: u64 = 0,
+    expires_at_ms: u64 = 0,
 
     fn init(runtime: *EnrichmentRuntime) @This() {
         return .{ .runtime = runtime };
@@ -49332,10 +49333,16 @@ const RuntimeLeaseHeartbeatGuard = struct {
             @import("antfly_platform").allocator.concurrentFallback().free(self.owner_id);
             self.owner_id = &.{};
         }
-        self.epoch = self.runtime.ownership.lease_epoch;
-        self.ttl_ms = self.runtime.ownership.lease_ttl_ms;
-        if (!self.runtime.ownership.has_lease or self.epoch == 0)
-            return error.EnrichmentLeaseFenceLost;
+        {
+            const io = io_impl.io();
+            self.runtime.mutex.lockUncancelable(io);
+            defer self.runtime.mutex.unlock(io);
+            const ownership = &self.runtime.ownership;
+            if (!ownership.has_lease or ownership.lease_epoch == 0) return error.EnrichmentLeaseFenceLost;
+            self.epoch = ownership.lease_epoch;
+            self.ttl_ms = ownership.lease_ttl_ms;
+            self.expires_at_ms = ownership.lease_expires_at_ms;
+        }
         self.lease = try lease_mod.Lease.init(
             @import("antfly_platform").allocator.concurrentFallback(),
             self.runtime.store,
@@ -49366,12 +49373,21 @@ const RuntimeLeaseHeartbeatGuard = struct {
         if (self.renewal_failed.load(.acquire)) return error.EnrichmentLeaseFenceLost;
     }
 
+    // The lease may already be partly spent when a replay pass starts.
+    // Anchor each wakeup to the clock sample used for the durable lease,
+    // including time spent waiting for the writer or the runtime mutex.
+    fn delayMs(ttl_ms: u64, expires_at_ms: u64, now_ms: u64) u64 {
+        const interval = @max(@as(u64, 1), ttl_ms / 4);
+        const due = expires_at_ms -| (ttl_ms -| interval);
+        return @min(interval, due -| now_ms);
+    }
+
     fn run(self: *@This()) void {
         const io = self.runtime.io_impl.?.io();
         const interval_ms = @max(@as(u64, 1), self.ttl_ms / 4);
-        var wait_ms = interval_ms;
+        var wait_ms = delayMs(self.ttl_ms, self.expires_at_ms, self.runtime.clock.nowRealtimeMs());
         while (!self.done.isSet()) {
-            self.done.waitTimeout(io, .{ .duration = .{
+            if (wait_ms != 0) self.done.waitTimeout(io, .{ .duration = .{
                 .raw = Io.Duration.fromMilliseconds(@intCast(wait_ms)),
                 .clock = .awake,
             } }) catch |err| switch (err) {
@@ -49410,11 +49426,24 @@ const RuntimeLeaseHeartbeatGuard = struct {
                 self.renewal_failed.store(true, .release);
                 return;
             }
+            const expires_at_ms = self.runtime.ownership.lease_expires_at_ms;
             self.runtime.mutex.unlock(io);
-            wait_ms = interval_ms;
+            wait_ms = delayMs(self.ttl_ms, expires_at_ms, self.runtime.clock.nowRealtimeMs());
         }
     }
 };
+
+test "durable enrichment scoped retry schedules heartbeats from the existing tenure" {
+    const delay = RuntimeLeaseHeartbeatGuard.delayMs;
+    try std.testing.expectEqual(250, delay(1000, 2000, 1000));
+    try std.testing.expectEqual(50, delay(1000, 2000, 1200));
+    try std.testing.expectEqual(0, delay(1000, 2000, 1600));
+    // A slow commit must not add another interval before the next attempt.
+    try std.testing.expectEqual(0, delay(1000, 2600, 1900));
+    // A clock reversal or a newer concurrent renewal cannot extend the poll.
+    try std.testing.expectEqual(250, delay(1000, 3000, 1500));
+    try std.testing.expectEqual(0, delay(1000, 2000, 2000));
+}
 
 fn currentGeneratedWriteFence(runtime: *EnrichmentRuntime) ?GeneratedWriteFence {
     if (comptime builtin.os.tag == .freestanding) return null;
