@@ -36,7 +36,7 @@ from recovery.evidence import unique_fields
 from recovery.retained_inventory import (
     inventory,
 )
-from verify_retained_backup_keys import (
+from recovery.repository import (
     MAX_REPOSITORY_MANIFEST_BYTES,
     native_objects,
     verify_native_repository,

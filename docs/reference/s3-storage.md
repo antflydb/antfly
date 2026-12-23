@@ -355,8 +355,11 @@ the provider event checks when collecting post-quantum transport evidence.
 
 For S3 and GCS archive restores, `--timeout-seconds` covers provider
 checks, download and local recovery together. Size the budget for the
-largest archive and its verification probes. S3 retirement starts a fresh
-budget for each retained version. Blocking calls can delay timeout
+largest archive and its verification probes. For S3, EBS and AWS Backup retirement,
+the default 900 seconds covers the entire inventory, including the final
+provider and identity checks. If you previously budgeted for one S3
+version, increase `--timeout-seconds` to cover all versions in the prefix.
+Blocking calls can delay timeout
 reporting, but the verifier rejects results returned after the deadline.
 
 ### Recovering managed rows from a retained S3 archive

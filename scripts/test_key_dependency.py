@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import verify_key_retirement_evidence as retirement
 import verify_retained_backup_keys as local
+from recovery import retained_dependencies as retained_model
 from recovery import drills
 from recovery.evidence import RecoveryReceiptIndex
 from recovery.key_dependency import (
@@ -181,9 +182,9 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
     row = archive()
     row["key_dependency"].update(change)
     with pytest.raises(ValueError):
-        local.retained_dependencies(row, False)
+        retained_model.retained_dependencies(row, False)
     with pytest.raises(ValueError):
-        local.s3_dependencies(
+        retained_model.s3_dependencies(
             dict(row, object_id=STREAM, version_id="1", kms_key_arn="provider"), False
         )
 
@@ -252,10 +253,10 @@ def test_repository_optional_descriptors_are_all_or_none(missing):
     repository = native_repository()
     del repository["wrappers"][missing]["key_dependency"]
     with pytest.raises(ValueError):
-        local.retained_dependencies(repository, False)
+        retained_model.retained_dependencies(repository, False)
 
     del repository["wrappers"][1 - missing]["key_dependency"]
-    components = local.retained_dependencies(repository, False).components
+    components = retained_model.retained_dependencies(repository, False).components
     assert [(c.role, c.member, c.envelope) for c in components] == [
         ("catalog", "catalog.afe", None),
         ("encrypted_shard", "shard-42.afe", None),
@@ -276,7 +277,7 @@ def test_repository_descriptors_require_a_complete_cut(count):
 
 def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cipher():
     row = archive()
-    archive_key, kms = local.s3_dependencies(
+    archive_key, kms = retained_model.s3_dependencies(
         dict(row, object_id=STREAM, version_id="99", kms_key_arn="provider"), True
     ).components
     assert isinstance(archive_key, KeyDependency)
@@ -287,7 +288,9 @@ def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cip
     assert drills.lite_archive_evidence(row)["key_dependency"] == envelope()
     repository = native_repository()
     require_descriptors(repository)
-    dependency, shard = local.retained_dependencies(repository, True).components
+    dependency, shard = retained_model.retained_dependencies(
+        repository, True
+    ).components
     assert shard.envelope.member == "cd" * 16
     assert dependency.envelope == archive_key.envelope
     assert dependency.member == "catalog.afe" and dependency.role == "catalog"
@@ -799,12 +802,12 @@ def cohort_snapshot():
 def test_cohort_members_bound_to_pinned_snapshot(field, replacement):
     row = cohort_snapshot()
     require_descriptors(row)
-    keys = local.retained_dependencies(row, True)
+    keys = retained_model.retained_dependencies(row, True)
     assert all(component.envelope is not None for component in keys.components)
     assert keys.ciphers == {"aes256-gcm"}
     row[field] = replacement
     with pytest.raises(ValueError):
-        local.retained_dependencies(row, False)
+        retained_model.retained_dependencies(row, False)
 
 
 @pytest.mark.parametrize(
@@ -822,7 +825,7 @@ def test_nested_descriptor_rejects_inconsistent_projection(field, replacement):
     row = cohort_snapshot()
     row["wrappers"][2]["key_dependency"][field] = replacement
     with pytest.raises(ValueError):
-        local.retained_dependencies(row, False)
+        retained_model.retained_dependencies(row, False)
 
 
 @pytest.mark.parametrize(
@@ -848,11 +851,11 @@ def test_ordinary_raft_snapshot_pins_outer_envelope_but_needs_transfer_audit(
     )
     del row["role"]
     require_descriptors(row)
-    observed = local.retained_dependencies(row, True)
+    observed = retained_model.retained_dependencies(row, True)
     assert observed.cipher_scope_complete is False
     assert observed.components[0].envelope.role == "raft_snapshot"
     with pytest.raises(ValueError):
-        local.retained_dependencies({**row, field: wrong}, False)
+        retained_model.retained_dependencies({**row, field: wrong}, False)
     del row["key_dependency"]
     with pytest.raises(ValueError):
         require_descriptors(row)
@@ -961,20 +964,20 @@ def physical_fixture(ordinary=False, relational=False):
 def test_retained_generation_requires_complete_authenticated_members(ordinary):
     copy = physical_fixture(ordinary)
     require_descriptors(copy)
-    components = local.retained_dependencies(copy, False).components
+    components = retained_model.retained_dependencies(copy, False).components
     assert len(components) == (7 if ordinary else 10)
     assert all(dep.envelope for dep in components)
     for wrapper in copy["wrappers"]:
         dep = wrapper.pop("key_dependency")
         with pytest.raises(ValueError):
-            local.retained_dependencies(copy, False)
+            retained_model.retained_dependencies(copy, False)
         wrapper["key_dependency"] = dict(dep, member="wrong")
         with pytest.raises(ValueError):
             require_descriptors(copy)
         wrapper["key_dependency"] = dep
     for row in copy["wrappers"]:
         del row["key_dependency"]
-    local.retained_dependencies(copy, False)
+    retained_model.retained_dependencies(copy, False)
     with pytest.raises(ValueError):
         require_descriptors(copy)
 
@@ -990,7 +993,7 @@ def test_managed_primary_descriptor_tracks_inner_provider(relational, change):
         copy["descriptor"], format="raft_managed_primary", wrappers=[file, field]
     )
     require_descriptors(primary)
-    disk, values = local.retained_dependencies(primary, True).components
+    disk, values = retained_model.retained_dependencies(primary, True).components
     assert disk.envelope.cipher == file["scope_cipher"] and disk.envelope.revision == 2
     assert values.envelope.cipher == field["cipher"]
     if change == "revision":
@@ -1008,7 +1011,7 @@ def test_managed_primary_descriptor_tracks_inner_provider(relational, change):
     elif change == "field":
         field["key_dependency"]["cipher"] = "unsupported"
     with pytest.raises(ValueError):
-        local.retained_dependencies(primary, False)
+        retained_model.retained_dependencies(primary, False)
 
 
 @pytest.mark.parametrize(
@@ -1075,7 +1078,7 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
         recovery="cold_reopen_and_read",
     )
     require_descriptors(row)
-    dependencies = local.retained_dependencies(row, True)
+    dependencies = retained_model.retained_dependencies(row, True)
     assert dependencies.keys == {"historical-9"}
     assert dependencies.ciphers == {suite, "aes256-gcm"}
     assert dependencies.components[0].envelope.member == STREAM
@@ -1088,7 +1091,7 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
         {"cipher": "unsupported"},
     ):
         with pytest.raises(ValueError):
-            local.retained_dependencies(
+            retained_model.retained_dependencies(
                 dict(row, key_dependency={**row["key_dependency"], **change}), False
             )
 
@@ -1137,16 +1140,16 @@ def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, su
     # The local replica need not be the donor.
     bind_owner("ab" * 16 + "/12345/3")
     require_descriptors(row)
-    local.retained_dependencies(row, False)
+    retained_model.retained_dependencies(row, False)
     bind_owner(suffix)
     with pytest.raises(ValueError, match="WAL owner"):
         require_descriptors(row)
     with pytest.raises(ValueError, match="WAL owner"):
-        local.retained_dependencies(row, False)
+        retained_model.retained_dependencies(row, False)
     for wrapper in row["wrappers"]:
         del wrapper["key_dependency"]
     with pytest.raises(ValueError, match="WAL owner"):
-        local.retained_dependencies(row, False)
+        retained_model.retained_dependencies(row, False)
 
 
 @pytest.mark.parametrize(
@@ -1170,4 +1173,4 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
     for item in copy["wrappers"]:
         del item["key_dependency"]
     with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
-        local.retained_dependencies(copy, False)
+        retained_model.retained_dependencies(copy, False)

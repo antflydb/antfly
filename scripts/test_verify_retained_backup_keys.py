@@ -25,6 +25,15 @@ from types import SimpleNamespace
 import pytest
 import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as retention
+from recovery import (
+    artifact_roots,
+    generations,
+    repository,
+    index_controls,
+    retained_bindings,
+)
+from recovery.key_dependency import require_descriptors
+from recovery import retained_dependencies as retained_model
 from recovery.index_controls import SOURCE_CONTROL_NAMES
 from recovery.key_dependency import cohort_identity, snapshot_identity
 
@@ -170,6 +179,60 @@ def test_native_rechecks_trust_inputs_after_coverage(
     assert report["status"] == "unverified"
     assert report["copies"][0]["reason"] == "source_changed"
     assert report["repository_coverage"][0]["status"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ambiguous",
+        "replaced",
+        "duplicate_blob",
+        "wrong_path",
+        "wrong_size",
+        "bool_size",
+        "bool_shard",
+    ],
+)
+def test_native_repository_requires_unambiguous_pinned_manifest(
+    native_inventory, monkeypatch, capsys, change
+):
+    inventory, _, calls, _ = native_inventory
+    doc = json.loads(inventory.read_bytes())
+    item = doc["copies"][0]
+    manifest = inventory.parent / item["path"] / "manifests" / item["sha256"]
+    if change != "replaced":
+        data = json.loads(manifest.read_bytes())
+        if change == "duplicate_blob":
+            data["blobs"].append(data["blobs"][0])
+        elif change == "wrong_path":
+            data["blobs"][0]["representative_object_path"] = "shard-4.afe"
+        elif change == "wrong_size":
+            data["blobs"][0]["logical_size_bytes"] = 99
+        elif change == "bool_size":
+            data["objects"][0]["logical_size_bytes"] = True
+            data["blobs"][0]["stored_size_bytes"] = 1
+        elif change == "bool_shard":
+            data["shards"][0].update(group_id=True, object_paths=["shard-True.afe"])
+            data["objects"][1]["logical_path"] = "shard-True.afe"
+        raw = json.dumps(data).encode()
+        if change == "ambiguous":
+            raw = b'{"backup_id":"other",' + raw[1:]
+        item["sha256"] = hashlib.sha256(raw).hexdigest()
+        manifest.with_name(item["sha256"]).write_bytes(raw)
+        inventory.write_text(json.dumps(doc))
+    else:
+        opened = repository.open_pinned
+
+        def replace_before_open(observed):
+            replacement = manifest.with_suffix(".new")
+            replacement.write_bytes(manifest.read_bytes())
+            replacement.replace(manifest)
+            return opened(observed)
+
+        monkeypatch.setattr(repository, "open_pinned", replace_before_open)
+    assert retention.main(native_audit_args(inventory, "retiring")) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "unverified"
+    assert not calls
 
 
 def test_pinned_native_repository_reconciles_independently_verified_streams(
@@ -1039,12 +1102,12 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     assert entry["archive_cipher"] == "aes256-gcm"
     assert entry["matched_archive_ciphers"] == ["aes256-gcm"]
     assert entry["status"] == "uses_retiring_archive_cipher"
-    assert retention.local_dependencies(entry, True)[1] == {
+    assert retained_model.local_dependencies(entry, True)[1] == {
         "aes256-gcm",
     }
     del entry["envelope_cipher"]
     with pytest.raises(ValueError):
-        retention.local_dependencies(entry, True)
+        retained_model.local_dependencies(entry, True)
     del lite_cipher["envelope_cipher"]
     assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
     assert (
@@ -1070,13 +1133,15 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     blocked = json.loads(capsys.readouterr().out)["copies"][0]
     assert blocked["matched_archive_ciphers"] == ["aes256-gcm"]
     assert blocked["cipher_scope_complete"] is False
-    assert retention.local_dependencies(blocked, True) == (
+    assert retained_model.local_dependencies(blocked, True) == (
         {"active-key"},
         {"aes256-gcm"},
         False,
     )
     with pytest.raises(ValueError):
-        retention.local_dependencies({**blocked, "cipher_scope_complete": True}, True)
+        retained_model.local_dependencies(
+            {**blocked, "cipher_scope_complete": True}, True
+        )
 
 
 def _directory_envelope_fields(mode):
@@ -1288,7 +1353,7 @@ def test_directory_source_control_requires_original_name(
     if same_name:
         assert report["status"] == "uses_retiring_archive_cipher"
         assert report["control_name"] == name
-        assert retention.local_dependencies(report, True)[1] == {
+        assert retained_model.local_dependencies(report, True)[1] == {
             "aes256-gcm",
             "aes256-gcm",
         }
@@ -1366,7 +1431,7 @@ def test_index_control_requires_authenticated_member_inventory(
     for number, (generation, committed_bytes) in enumerate(entries):
         relabel = (mode, generation) in (("relabel_active", 4), ("relabel_sealed", 3))
         segment = (
-            retention.wal_member_path(control, kind, generation)
+            index_controls.wal_member_path(control, kind, generation)
             if relabel
             else tmp_path / f"{number}.log"
         )
@@ -1412,7 +1477,7 @@ def test_index_control_requires_authenticated_member_inventory(
             sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             path=path.name,
             format="directory_index_artifact",
-            kind=retention.CONTROL_SEGMENT_KINDS[kind],
+            kind=index_controls.CONTROL_SEGMENT_KINDS[kind],
             artifact_id=segment_id,
             control_ref="control",
         )
@@ -1868,7 +1933,7 @@ def test_directory_index_audit_requires_the_format_specific_scope(
         assert "index_cipher" not in result
     else:
         assert result["index_cipher"] == cipher
-        assert retention.local_dependencies(result, True)[1] == {
+        assert retained_model.local_dependencies(result, True)[1] == {
             cipher,
             "aes256-gcm",
         }
@@ -2000,7 +2065,9 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
         assert result["lsm_scope"] == scope and result["index_name"] == name
         assert result["matched_archive_ciphers"] == ["aes256-gcm"]
         if scope in ("graph_forward", "graph_reverse", "change_journal"):
-            (dependency,) = retention.retained_dependencies(result, True).components
+            (dependency,) = retained_model.retained_dependencies(
+                result, True
+            ).components
             assert dependency.role == scope
             assert dependency.member == name
             assert dependency.key_reference == "key"
@@ -2011,7 +2078,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
                 retention.inventory(json.dumps({"version": 1, "copies": [bad]}))
             for invalid in ({"format": "directory_key"}, {"index_name": "some-index"}):
                 with pytest.raises(ValueError, match="invalid index LSM scope"):
-                    retention.retained_dependencies({**result, **invalid}, True)
+                    retained_model.retained_dependencies({**result, **invalid}, True)
     else:
         assert result["reason"] == "invalid_identity"
         assert "lsm_scope" not in result
@@ -3471,7 +3538,7 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
             wrappers = {w["role"]: w for w in result["wrappers"]}
             for role, field in PRIMARY_SUITES.values():
                 assert wrappers[role][field] == report[role][field]
-            dependencies = retention.retained_dependencies(result, True)
+            dependencies = retained_model.retained_dependencies(result, True)
             for component in dependencies.components:
                 assert component.ciphers == {
                     report[role][field]
@@ -3819,7 +3886,9 @@ def test_native_primary_archive_checks_inner_keys(
     if receipt_change is None:
         for invalid in (None, True, -1, 2**64):
             with pytest.raises(ValueError, match="native primary archive row count"):
-                retention.retained_dependencies(dict(copy, row_count=invalid), False)
+                retained_model.retained_dependencies(
+                    dict(copy, row_count=invalid), False
+                )
     if cipher_audit:
         assert copy["cipher_scope_complete"] is (
             receipt_change
@@ -4515,7 +4584,7 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
         fleet.match_local_inventory(inventory.read_bytes(), report)
         references, _, _ = fleet.local_dependencies(row, False)
         if change == "shared":
-            assert retention.raft_transfer_keys(row) == ("new", "old")
+            assert retained_bindings.raft_transfer_keys(row) == ("new", "old")
         assert (
             references
             == {
@@ -4674,16 +4743,16 @@ def test_raft_snapshot_cipher_retirement(
         )
     if layer != "wal":
         assert row["transfer_dependencies"] == evidence
-        retention.require_descriptors(row)
+        require_descriptors(row)
         legacy = dict(row)
         del legacy["transfer_dependencies"], legacy["transfer_materialization"]
         with pytest.raises(ValueError):
-            retention.require_descriptors(legacy)
+            require_descriptors(legacy)
         with pytest.raises(ValueError, match="missing required transfer"):
-            retention.retained_dependencies(legacy, False)
+            retained_model.retained_dependencies(legacy, False)
         del legacy["key_dependency"]
-        assert retention.retained_dependencies(legacy, False).keys == (
-            retention.retained_dependencies(row, False).keys
+        assert retained_model.retained_dependencies(legacy, False).keys == (
+            retained_model.retained_dependencies(row, False).keys
         )
         for field in (
             "transfer_dependencies",
@@ -4694,7 +4763,7 @@ def test_raft_snapshot_cipher_retirement(
             incomplete = dict(row)
             del incomplete[field]
             with pytest.raises(ValueError):
-                retention.retained_dependencies(incomplete, False)
+                retained_model.retained_dependencies(incomplete, False)
         for role, descriptor in evidence.items():
             if descriptor is None:
                 continue
@@ -4714,12 +4783,12 @@ def test_raft_snapshot_cipher_retirement(
                     )
     if layer == "native":
         with pytest.raises(ValueError):
-            retention.retained_dependencies(
+            retained_model.retained_dependencies(
                 dict(row, transfer_materialization="bc" * 16), False
             )
         assert {
             item.role: item.envelope.role
-            for item in retention.retained_dependencies(row, True).components
+            for item in retained_model.retained_dependencies(row, True).components
         } == {
             "wal": "raft_snapshot",
             **{role: "raft_transfer_" + role for role in evidence},
@@ -4742,11 +4811,11 @@ def test_raft_snapshot_cipher_retirement(
         assert not fleet.fleet_status(targets, reports, results)["unverified_scopes"]
         mirror["transfer_materialization"] = "bc" * 16
         mirror["transfer_dependencies"]["witness"]["member"] = f"{cut}/{'bc' * 16}"
-        retention.require_descriptors(mirror)
+        require_descriptors(mirror)
         assert set(
             fleet.fleet_status(targets, reports, results)["unverified_scopes"]
         ) == set(rows)
-        dependencies = retention.retained_dependencies(row, True)
+        dependencies = retained_model.retained_dependencies(row, True)
         assert {entry.role: entry.ciphers for entry in dependencies.components} == {
             "wal": {"aes256-gcm"},
             "payload": {"aes256-gcm"},
@@ -4835,7 +4904,7 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
         del checkpoint["aes256_gcm_runs"]
     for check in (True, False):
         with pytest.raises(ValueError):
-            retention.retained_dependencies(row, check)
+            retained_model.retained_dependencies(row, check)
 
 
 def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
@@ -4887,8 +4956,8 @@ def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
         kms_key_arn="provider",
         version_id="object-version",
     )
-    dependencies = retention.retained_dependencies(local, True)
-    uploaded = retention.s3_dependencies(cloud, True)
+    dependencies = retained_model.retained_dependencies(local, True)
+    uploaded = retained_model.s3_dependencies(cloud, True)
     assert uploaded.components[:-1] == dependencies.components
     assert uploaded.keys == {"provider", "shared", "archive-v12"}
     archive, file, field, provider = uploaded.components
@@ -4931,7 +5000,7 @@ def test_snapshot_role_bindings_survive_key_deduplication():
         frozen_key_id=None,
         primary_key_id="shared",
     )
-    deps = retention.retained_dependencies(receipt, False)
+    deps = retained_model.retained_dependencies(receipt, False)
     assert deps.keys == {"wal", "shared"}
     assert deps.cipher_scope_complete is None
     wal, *inner = deps.components
@@ -4940,7 +5009,7 @@ def test_snapshot_role_bindings_survive_key_deduplication():
     assert all(item.member == receipt["transfer_scope"] for item in inner)
     assert all(not item.ciphers and not item.recovery_checks for item in inner)
     with pytest.raises(ValueError, match="cannot establish cipher coverage"):
-        retention.retained_dependencies(receipt, True)
+        retained_model.retained_dependencies(receipt, True)
 
 
 def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
@@ -4959,9 +5028,9 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
             dict(group_id=5, wrapping_key_id="key-b"),
         ],
     )
-    deps = retention.retained_dependencies(evidence, True)
+    deps = retained_model.retained_dependencies(evidence, True)
     with pytest.raises(ValueError):
-        retention.retained_dependencies(
+        retained_model.retained_dependencies(
             {k: v for k, v in evidence.items() if k != "envelope_cipher"}, True
         )
     _, first, second = deps.components
@@ -5042,7 +5111,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         ]
         return report
 
-    monkeypatch.setattr(retention, "native_report", native)
+    monkeypatch.setattr(artifact_roots, "native_report", native)
     sources = {}
     row = {
         **copy,
@@ -5098,7 +5167,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     verdict = fleet.fleet_status({"unrelated"}, reports, results)
     assert set(verdict["unverified_scopes"]) == set(reports)
     assert verdict["keys"][0]["status"] == fleet.UNVERIFIED
-    deps = retention.retained_dependencies(row, True)
+    deps = retained_model.retained_dependencies(row, True)
     assert {dep.role: dep.ciphers for dep in deps.components} == {
         "root_envelope": {"aes256-gcm"},
         "root_data": {"aes256-gcm"},
@@ -5135,7 +5204,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         (root / "payload").write_bytes(b"changed")
         return report
 
-    monkeypatch.setattr(retention, "native_report", mutate)
+    monkeypatch.setattr(artifact_roots, "native_report", mutate)
     assert retention.verify(copy, args, {})["reason"] == "source_changed"
     (root / "link").symlink_to(ring)
     assert retention.verify(copy, args, {})["status"] == "unverified"
@@ -5149,13 +5218,13 @@ def test_root_generation_nested_members_and_limits(tmp_path):
     (root / "lock").touch()
     payload = nested / "payload"
     payload.write_bytes(b"old")
-    pin = retention.root_generation(root, 3, 2)
+    pin = generations.root_generation(root, 3, 2)
     assert (pin.files, pin.size) == (2, 3)
     assert pin.matches(root)
     with pytest.raises(ValueError, match="scan limits"):
-        retention.root_generation(root, 2, 2)
+        generations.root_generation(root, 2, 2)
     with pytest.raises(ValueError, match="scan limits"):
-        retention.root_generation(root, 3, 1)
+        generations.root_generation(root, 3, 1)
     # Preserve the length and mtime. A replacement still changes the generation.
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b"new")
@@ -5163,14 +5232,14 @@ def test_root_generation_nested_members_and_limits(tmp_path):
     os.utime(replacement, ns=(stamp, stamp))
     replacement.replace(payload)
     assert not pin.matches(root)
-    pin = retention.root_generation(root, 3)
+    pin = generations.root_generation(root, 3)
     (root / "empty").rmdir()
     assert not pin.matches(root)
-    pin = retention.root_generation(root, 3)
+    pin = generations.root_generation(root, 3)
     (nested / "alias").symlink_to(payload)
     assert not retention.current_generations([(root, pin)])
     with pytest.raises(ValueError, match="unexpected artifact"):
-        retention.root_generation(root, 3)
+        generations.root_generation(root, 3)
     alias = tmp_path / "alias"
     alias.symlink_to(root, target_is_directory=True)
     assert not pin.matches(alias)
@@ -5189,7 +5258,7 @@ def test_root_generation_detects_mutation_during_enumeration(tmp_path, monkeypat
 
     monkeypatch.setattr(retention.os, "scandir", change_directory)
     with pytest.raises(ValueError, match="directory changed"):
-        retention.root_generation(root, 100)
+        generations.root_generation(root, 100)
 
 
 def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
@@ -5390,7 +5459,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             "sha256": hashlib.sha256(blob.read_bytes()).hexdigest(),
         }
 
-    monkeypatch.setattr(retention, "native_report", verify)
+    monkeypatch.setattr(repository, "native_report", verify)
     pin = hashlib.sha256(inventory.read_bytes()).hexdigest()
     if case == "wrong_digest":
         (root / "manifests" / digest).write_bytes(b"{}")
@@ -5540,7 +5609,7 @@ def test_stage_native_set_publishes_only_complete_selection(
         scans.append(blob.name)
         return reports[root / "blobs/sha256" / blob.name]
 
-    monkeypatch.setattr(retention, "native_report", verify)
+    monkeypatch.setattr(repository, "native_report", verify)
     other = {"duplicate": first["ref"], "unknown": "absent"}.get(case, second["ref"])
     args = [
         str(inventory),
@@ -5736,7 +5805,7 @@ def test_directory_source_artifact_binds_pages_and_envelope(
         assert row["status"] == "unverified"
     else:
         assert row["status"] == "uses_retiring_archive_cipher"
-        (component,) = retention.local_components(row, True).components
+        (component,) = retained_model.local_components(row, True).components
         assert component.member == item["source_pin"]
         assert component.envelope.member == "primary"
         assert component.key_reference == "wrapping"
@@ -5834,20 +5903,25 @@ def test_managed_checks_count_distinct_grant_pairs_once(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "fields", [retention.RUN_CIPHERS, retention.WAL_CIPHERS, retention.MANIFEST_CIPHERS]
+    "fields",
+    [
+        retention.RUN_CIPHERS,
+        retained_model.WAL_CIPHERS,
+        retained_model.MANIFEST_CIPHERS,
+    ],
 )
 def test_directory_counters_require_exact_suite_inventory(fields):
     (field,) = fields
     report = {field: 1, "size_bytes": 100}
-    assert retention.directory_cipher_counts(report, fields) == {"aes256-gcm": 1}
+    assert retained_model.directory_cipher_counts(report, fields) == {"aes256-gcm": 1}
     for suffix in ("runs", "records", "frames"):
         for count in (0, 1):
             with pytest.raises(ValueError):
-                retention.directory_cipher_counts(
+                retained_model.directory_cipher_counts(
                     {**report, f"unknown_{suffix}": count}, fields
                 )
     with pytest.raises(ValueError):
-        retention.directory_cipher_counts({}, fields)
+        retained_model.directory_cipher_counts({}, fields)
 
 
 @pytest.mark.parametrize("change", [None, "key", "stream", "size", "rewrap"])

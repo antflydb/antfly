@@ -25,20 +25,30 @@ import subprocess
 import sys
 import tempfile
 import time
+from copy import copy as copy_args
 from pathlib import Path
 
-from recovery.authority import PinnedInventory, load_recovery_profiles
+from recovery.aws_inventory import (
+    S3_KMS_ALGORITHMS,
+    BACKUP_VAULT_ARN,
+    RECOVERY_POINT_ARN,
+    backup_vault_inventory,
+    s3_retirement_inventory,
+    s3_version_ref,
+)
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
-    managed_table_inventory,
     managed_dependencies,
 )
+from recovery.authority import PinnedInventory, load_recovery_profiles
+from recovery.aws import aws, bounded_request
 from recovery.drills import (
     ArchiveRecovery,
+    VerificationError,
     archive_authority,
     private_download,
-    VerificationError,
     recovery_cli,
+    recovery_deadline,
     remaining_seconds,
     verify_recovery_archive,
 )
@@ -46,46 +56,34 @@ from recovery.ebs import (
     associated_snapshot_keys,
     ebs_inventory_entries,
     ebs_retirement_inventory,
+)
+from recovery.ebs import (
     retirement_report as ebs_retirement_report,
 )
+from recovery.evidence import audit_timestamp
+from recovery.generations import current_generations
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
-    archive_ciphers as authenticated_suites,
     descriptor_fields,
+)
+from recovery.key_dependency import (
+    archive_ciphers as authenticated_suites,
+)
+from recovery.retained_dependencies import (
+    s3_dependencies,
 )
 from recovery.retirement_targets import (
     KMS_KEY_ARN,
-    RetirementTargets,
     S3,
+    RetirementTargets,
     provider_dependencies,
 )
 from recovery.snapshots import VAULTS
-from recovery.generations import current_generations
-from recovery.evidence import audit_timestamp, unique_fields
-from verify_retained_backup_keys import (
-    s3_dependencies,
-)
 
 HYBRID_GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
     "require_mlkem1024": {"SecP384r1MLKEM1024"},
 }
-
-
-def aws(region, profile, service, operation, *arguments, timeout=90):
-    command = ["aws", "--region", region, "--output", "json", "--no-cli-pager"]
-    if profile:
-        command.extend(["--profile", profile])
-    result = subprocess.run(
-        [*command, service, operation, *arguments],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
-    if result.returncode:
-        raise VerificationError(f"AWS {service} {operation} failed")
-    return json.loads(result.stdout)
 
 
 def running_instance(request, instance_id):
@@ -220,9 +218,6 @@ def verify_restored_volume(
         "snapshot_owner": owner,
         "snapshot_key_arn": snapshot_key,
     }
-
-
-S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
 
 
 def complete_aws_listing(report, *fields):
@@ -374,78 +369,6 @@ def verify_ebs_retirement(request, args):
         "audit_principal": identity["Arn"],
         "inventory_sha256": source.sha256,
     }
-
-
-BACKUP_VAULT_ARN = re.compile(
-    r"arn:[^:\s]+:backup:([^:\s]+):([0-9]{12}):backup-vault:([a-zA-Z0-9_-]{2,50})"
-)
-RECOVERY_POINT_ARN = re.compile(r"arn:[^:\s]+:[^:\s]+:[^:\s]*:[^:\s]*:[^\s]+")
-
-
-def backup_vault_inventory(raw, account, region):
-    document = json.loads(raw, object_pairs_hook=unique_fields)
-    if (
-        not isinstance(document, dict)
-        or document.keys() != {"version", "account_id", "region", "vaults"}
-        or type(document["version"]) is not int
-        or document["version"] != 1
-        or (document["account_id"], document["region"]) != (account, region)
-        or not isinstance(document["vaults"], list)
-    ):
-        raise VerificationError(
-            "expected a version 1 vault inventory for the exact account and Region"
-        )
-
-    def key_arn(key):
-        return key is None or isinstance(key, str) and KMS_KEY_ARN.fullmatch(key)
-
-    vaults = {}
-    for vault in document["vaults"]:
-        required = {"vault_arn", "kms_key_arn", "recovery_points"}
-        if not isinstance(vault, dict) or not required <= vault.keys() <= required | {
-            "source_vault_arn"
-        }:
-            raise VerificationError("invalid backup vault inventory entry")
-        arn = vault["vault_arn"]
-        scope = BACKUP_VAULT_ARN.fullmatch(arn)
-        source = vault.get("source_vault_arn")
-        if (
-            not scope
-            or scope.groups()[:2] != (region, account)
-            or arn in vaults
-            or not key_arn(vault["kms_key_arn"])
-            or not isinstance(vault["recovery_points"], list)
-            or (
-                source is not None
-                and (
-                    not BACKUP_VAULT_ARN.fullmatch(source)
-                    or source == arn
-                    or vault["recovery_points"]
-                )
-            )
-        ):
-            raise VerificationError(
-                "invalid or duplicate backup vault scope or inventory"
-            )
-        points = {}
-        for entry in vault["recovery_points"]:
-            if not isinstance(entry, dict) or entry.keys() != {
-                "recovery_point_arn",
-                "kms_key_arn",
-            }:
-                raise VerificationError("invalid recovery point inventory entry")
-            point = entry["recovery_point_arn"]
-            if (
-                not RECOVERY_POINT_ARN.fullmatch(point)
-                or point in points
-                or not key_arn(entry["kms_key_arn"])
-            ):
-                raise VerificationError(
-                    "invalid or duplicate recovery point ARN or key"
-                )
-            points[point] = entry["kms_key_arn"]
-        vaults[arn] = (vault["kms_key_arn"], source, points)
-    return vaults
 
 
 def backup_encryption_key(row, encrypted):
@@ -908,58 +831,6 @@ def verify_s3_restore(audit, recover, args, *, managed):
     return recovery.restore_download(prefix, fetch, confirm_provider)
 
 
-def s3_version_ref(prefix, key, version):
-    if not isinstance(key, str) or not key.startswith(prefix) or "\0" in key:
-        raise VerificationError("invalid object key in S3 retirement scope")
-    if not isinstance(version, str) or version in ("", "null") or "\0" in version:
-        raise VerificationError("expected a non-null S3 version ID")
-    return key, version
-
-
-def s3_retirement_inventory(raw, args):
-    inventory = json.loads(raw, object_pairs_hook=unique_fields)
-    if not isinstance(inventory, dict) or (
-        set(inventory) != {"version", "bucket", "bucket_owner", "prefix", "copies"}
-        or type(inventory["version"]) is not int
-        or inventory["version"] != 1
-        or (inventory["bucket"], inventory["bucket_owner"], inventory["prefix"])
-        != (args.bucket, args.bucket_owner, args.prefix)
-        or not isinstance(inventory["copies"], list)
-    ):
-        raise VerificationError("expected a version 1 inventory for the exact S3 scope")
-    copies = {}
-    for copy in inventory["copies"]:
-        required = {"object_key", "version_id", "size_bytes", "sha256", "kms_key_arn"}
-        if not isinstance(copy, dict) or not required <= copy.keys():
-            raise VerificationError("invalid S3 retirement inventory entry")
-        fmt = copy.get("format", "afe")
-        if fmt == "managed_afe":
-            required |= {"format", "tables", "recovery_profile"}
-            if not required <= copy.keys() <= required | {"ordinary_tables"} or (
-                not isinstance(copy["recovery_profile"], str)
-                or not copy["recovery_profile"].strip()
-            ):
-                raise VerificationError("invalid S3 managed archive inventory entry")
-            managed_table_inventory(copy)
-        elif fmt != "afe" or not copy.keys() <= required | {"format"}:
-            raise VerificationError("invalid S3 retirement inventory entry")
-        ref = s3_version_ref(args.prefix, copy["object_key"], copy["version_id"])
-        if (
-            ref in copies
-            or type(copy["size_bytes"]) is not int
-            or copy["size_bytes"] <= 0
-            or not isinstance(copy["sha256"], str)
-            or not re.fullmatch(r"[0-9a-f]{64}", copy["sha256"])
-            or not isinstance(copy["kms_key_arn"], str)
-            or not KMS_KEY_ARN.fullmatch(copy["kms_key_arn"])
-        ):
-            raise VerificationError(
-                "invalid or duplicate S3 retirement inventory entry"
-            )
-        copies[ref] = copy
-    return copies
-
-
 def list_s3_retirement_versions(audit, scope, prefix):
     # Leave AWS CLI pagination enabled. A limiting --max-items or a delimiter
     # would make a historical copy disappear from the result.
@@ -1014,6 +885,9 @@ def list_s3_retirement_versions(audit, scope, prefix):
 
 
 def verify_s3_retirement(audit, recover, args):
+    args = copy_args(args)
+    args.deadline = recovery_deadline(args)
+    remaining_seconds(args.deadline)
     if not args.prefix.endswith("/") or args.timeout_seconds <= 0:
         raise VerificationError(
             "expected a dedicated S3 prefix ending in / and a positive timeout"
@@ -1086,7 +960,6 @@ def verify_s3_retirement(audit, recover, args):
         work = Path(directory)
         archive = work / "retained.afe"
         for (key, version), (_, size, etag) in sorted(versions.items()):
-            args.deadline = time.monotonic() + args.timeout_seconds
             antfly = recovery_cli(args, work)
             copy = copies[key, version]
             if size != copy["size_bytes"]:
@@ -1191,7 +1064,6 @@ def verify_s3_retirement(audit, recover, args):
                 )
             archive.unlink()
             remaining_seconds(args.deadline)
-            args.deadline = None
             try:
                 required_keys = sorted(targets.required_keys(retained.components))
             except ValueError as exc:
@@ -1213,6 +1085,7 @@ def verify_s3_retirement(audit, recover, args):
         raise VerificationError(
             "S3 inventory or recovery credentials changed during verification"
         )
+    remaining_seconds(args.deadline)
     return {
         "status": "retirement_dependency" if in_use else "verified_clear",
         "bucket": args.bucket,
@@ -1643,12 +1516,13 @@ def main(argv=None):
         action="append",
         default=[],
     )
-    retirement.add_argument(
-        "--timeout-seconds",
-        type=int,
-        default=900,
-        help="Time budget for each retained version, including download",
-    )
+    for mode in (retirement, ebs_retirement, vault_retirement):
+        mode.add_argument(
+            "--timeout-seconds",
+            type=int,
+            default=900,
+            help="Total audit budget including all retained copies and final inventory checks",
+        )
     kms_tls = modes.add_parser(
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
     )
@@ -1688,10 +1562,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     def audit(*operation):
-        timeout = args.timeout_seconds if args.mode == "s3-retirement" else 90
-        if restore_mode:
-            timeout = min(timeout, remaining_seconds(args.deadline))
-        return aws(args.region, args.profile, *operation, timeout=timeout)
+        return aws(args.region, args.profile, *operation)
 
     retirement_mode = args.mode in (
         "backup-vault-retirement",
@@ -1701,6 +1572,17 @@ def main(argv=None):
     restore_mode = args.mode in ("s3-restore", "s3-managed-restore")
     started_at = audit_timestamp() if retirement_mode or restore_mode else None
     try:
+        if retirement_mode or restore_mode:
+            if args.timeout_seconds <= 0:
+                raise VerificationError("expected a positive recovery timeout")
+            args.deadline = time.monotonic() + args.timeout_seconds
+            audit = bounded_request(
+                aws,
+                args.region,
+                args.profile,
+                args.deadline,
+                limit=None if args.mode == "s3-retirement" else 90,
+            )
         if args.mode == "ebs":
             report = verify_node(audit, args.instance_id, set(args.key_arn))
         elif args.mode == "ebs-restore":
@@ -1718,26 +1600,13 @@ def main(argv=None):
         elif args.mode == "backup-vault-retirement":
             report = verify_backup_vault_retirement(audit, args)
         elif args.mode in ("s3-restore", "s3-managed-restore", "s3-retirement"):
-            args.deadline = (
-                time.monotonic() + args.timeout_seconds if restore_mode else None
-            )
-
-            def recover(*operation):
-                timeout = (
-                    remaining_seconds(args.deadline)
-                    if args.deadline is not None
-                    else args.timeout_seconds
-                )
-                return aws(args.region, None, *operation, timeout=timeout)
-
+            recover = bounded_request(aws, args.region, None, args.deadline)
             verify = {
                 "s3-restore": verify_s3_lite_restore,
                 "s3-managed-restore": verify_s3_managed_restore,
                 "s3-retirement": verify_s3_retirement,
             }[args.mode]
             report = verify(audit, recover, args)
-            if restore_mode:
-                remaining_seconds(args.deadline)
         elif args.mode == "kms-tls":
             report = verify_kms_tls(
                 audit,
@@ -1780,6 +1649,8 @@ def main(argv=None):
                 args.object_key_arn,
                 role_id=args.recovery_role_id,
             )
+        if retirement_mode or restore_mode:
+            remaining_seconds(args.deadline)
     except (
         VerificationError,
         KeyError,
@@ -1788,7 +1659,9 @@ def main(argv=None):
         OSError,
         subprocess.TimeoutExpired,
     ) as error:
-        if restore_mode and not isinstance(error, VerificationError):
+        if (restore_mode or retirement_mode) and not isinstance(
+            error, VerificationError
+        ):
             # Subprocess errors can include private document keys and paths.
             error = "recovery evidence unavailable or invalid"
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)

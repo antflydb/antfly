@@ -60,7 +60,6 @@ from itertools import chain
 from pathlib import Path
 
 from recovery import gcs_native, managed, tenant_backups
-from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
@@ -71,6 +70,8 @@ from recovery.archives import (
     recovery_bindings,
     retained_archive_bindings,
 )
+from recovery.authority import pin_file, read_bytes
+from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     RecoveryReceiptIndex,
     archive_cipher_index,
@@ -80,13 +81,83 @@ from recovery.evidence import (
     unique_fields,
     voter_key_index,
 )
-from recovery.ebs import ebs_retirement_inventory, validate_default_key
+from recovery.generations import (
+    current_generations,
+    recovery_generation,
+    root_generation,
+)
+from recovery.index_controls import (
+    directory_scope_members,
+    index_control_members,
+    require_secondary_roots,
+    secondary_commitment,
+    validated_index_wal_counts,
+)
+from recovery.key_dependency import (
+    ARCHIVE_CIPHERS,
+    BACKUP_FORMATS,
+    BACKUP_RECOVERY_CHECKS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_DIRECTORY_FORMATS,
+    EnvelopeDependency,
+    RetainedDependencies,
+    descriptor_fields,
+    evidence_rows,
+    native_archive_descriptors,
+    require_descriptors,
+    valid_transfer_scope,
+)
+from recovery.key_dependency import (
+    physical_wrapper_locations as physical_wrapper_locations,
+)
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
+from recovery.retained_dependencies import (
+    local_components,
+    local_dependencies,
+    s3_dependencies,
+    valid_manifest_frames,
+    validate_root_evidence,
+)
+from recovery.retained_inventory import (
+    ARTIFACT_ROOTS,
+    LAKE_CACHE_FORMAT,
+    match_history_pin,
+    native_primary_owner_groups,
+    raft_snapshot_members,
+)
+from recovery.retained_inventory import (
+    inventory as local_inventory,
+)
+from recovery.retirement_targets import (
+    KMS_KEY as GCS_KMS_KEY,
+)
+from recovery.retirement_targets import (
+    KMS_KEY_ARN,
+    S3,
+    RetirementTargets,
+    application_dependencies,
+    provider_dependencies,
+)
+from recovery.retirement_targets import (
+    NUMBER as GCS_NUMBER,
+)
+from recovery.rolling import (
+    check_rolling_recovery,
+    publish_checkpoint,
+    require_continuation,
+    rotation_blockers,
+    rotation_digest,
+    voter_rows,
+)
+from recovery.rolling import (
+    digest as checkpoint_digest,
+)
 from recovery.snapshots import (
     EBS,
-    VAULTS,
     GCP_DISK,
+    VAULTS,
     MountedGenerations,
     SnapshotPaths,
     check_mounts,
@@ -97,97 +168,47 @@ from recovery.snapshots import (
     snapshot_observation,
     verify_mounted_files,
 )
-from recovery.rolling import (
-    check_rolling_recovery,
-    digest as checkpoint_digest,
-    publish_checkpoint,
-    require_continuation,
-    rotation_blockers,
-    rotation_digest,
-    voter_rows,
-)
-from recovery.index_controls import index_control_members, validated_index_wal_counts
-from recovery.key_dependency import (
-    ARCHIVE_CIPHERS,
-    BACKUP_FORMATS,
-    BACKUP_RECOVERY_CHECKS,
-    NATIVE_PRIMARY_AFE_FORMAT,
-    ORDINARY_STATE_FORMAT,
-    RAFT_DIRECTORY_FORMATS,
-    evidence_rows,
-    physical_wrapper_locations as physical_wrapper_locations,
-    valid_transfer_scope,
-    RetainedDependencies,
-    EnvelopeDependency,
-    descriptor_fields,
-    require_descriptors,
-    native_archive_descriptors,
-)
-from recovery.retirement_targets import (
-    RetirementTargets,
-    KMS_KEY as GCS_KMS_KEY,
-    KMS_KEY_ARN,
-    NUMBER as GCS_NUMBER,
-    provider_dependencies,
-    application_dependencies,
-    S3,
-)
-from verify_aws_storage_encryption import (
-    VerificationError,
+from recovery.standby import validate_pin as validate_standby_pin
+from recovery.standby import verify_standby
+from recovery.evidence import VerificationError
+from recovery.aws_inventory import (
+    S3_KMS_ALGORITHMS,
     backup_vault_inventory,
     s3_retirement_inventory,
     s3_version_ref,
-    S3_KMS_ALGORITHMS,
 )
-from verify_gcp_disk_retirement import (
+from recovery.compute_inventory import (
     NAME as COMPUTE_NAME,
+)
+from recovery.compute_inventory import (
     inventory_copies as compute_inventory,
 )
-from verify_gcs_retirement import (
-    AUDIT as GCS,
+from recovery.retirement_targets import GCS
+from recovery.gcs_inventory import (
     SCOPE as GCS_SCOPE,
+)
+from recovery.gcs_inventory import (
     generation_identities as gcs_generation_identities,
+)
+from recovery.gcs_inventory import (
     identity as gcs_identity,
+)
+from recovery.gcs_inventory import (
     inventory_copies as gcs_inventory,
 )
-from recovery.authority import pin_file, read_bytes
-from recovery.generations import (
-    current_generations,
-    root_generation,
-    recovery_generation,
-)
-from recovery.index_controls import (
-    directory_scope_members,
-    require_secondary_roots,
-    secondary_commitment,
-)
-from recovery.retained_inventory import (
-    ARTIFACT_ROOTS,
-    LAKE_CACHE_FORMAT,
-    inventory as local_inventory,
-    match_history_pin,
-    native_primary_owner_groups,
-    raft_snapshot_members,
-)
-from verify_retained_backup_keys import (
-    ROOT_EVIDENCE,
+from recovery.retained_bindings import (
+    EMPTY_SHA256,
     RAFT_ARTIFACT_FIELDS,
-    RAFT_WRAPPER_ROLES as RAFT_WRAPPER_ROLES,
     RETIREMENT_CIPHERS,
+    ROOT_EVIDENCE,
     destruction_receipt_digest,
     directory_artifact_identity,
     directory_bindings,
-    local_copy_bindings,
-    EMPTY_SHA256,
     history_bindings,
     load_destruction_records,
-    local_dependencies,
-    local_components,
+    local_copy_bindings,
     match_raft_snapshot,
     reconcile_index_control_members,
-    s3_dependencies,
-    validate_root_evidence,
-    valid_manifest_frames,
 )
 
 LOCAL = "retained-backup-keys"

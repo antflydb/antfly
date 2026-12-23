@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from recovery.aws import aws, bounded_request
 from verify_aws_storage_encryption import (
     VerificationError,
     archive_ciphers,
@@ -41,6 +42,80 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_aws_adapter_rejects_ambiguous_responses_and_redacts_timeouts(self):
+        for body in (b'{"keys":[{"id":"a","id":"b"}]}', b"[]"):
+            with patch(
+                "recovery.aws.subprocess.run",
+                return_value=SimpleNamespace(returncode=0, stdout=body),
+            ):
+                with self.assertRaises((VerificationError, ValueError)):
+                    aws("region", "profile", "s3api", "list-object-versions")
+        request = Mock(side_effect=subprocess.TimeoutExpired("private object", 2))
+        with self.assertRaises(VerificationError) as caught:
+            bounded_request(request, "region", None, float("inf"))(
+                "s3api", "get-object"
+            )
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_retirement_rejects_late_provider_or_final_evidence(self):
+        for mode in ("ebs-retirement", "backup-vault-retirement", "s3-retirement"):
+            argv = [
+                "--region",
+                "local",
+                mode,
+                "--inventory",
+                "fixture",
+                "--retiring-key",
+                "key",
+                "--timeout-seconds",
+                "4",
+            ]
+            if mode == "s3-retirement":
+                for flag in (
+                    "bucket",
+                    "bucket-owner",
+                    "prefix",
+                    "bucket-key-arn",
+                    "recovery-role-id",
+                    "antfly",
+                    "scratch-dir",
+                ):
+                    argv.extend(["--" + flag, "fixture"])
+            else:
+                argv.extend(["--account-id", "fixture"])
+            for late_provider in (True, False):
+                now = 100
+                timeouts = []
+
+                def call(*args, timeout):
+                    nonlocal now
+                    timeouts.append(timeout)
+                    now += 2 if late_provider else 1
+                    return {}
+
+                def audit(request, *inputs):
+                    nonlocal now
+                    request("sts", "get-caller-identity")
+                    second = inputs[0] if mode == "s3-retirement" else request
+                    second("sts", "get-caller-identity")
+                    self.assertFalse(late_provider)
+                    now += 2
+                    return {"status": "verified_clear"}
+
+                name = "verify_aws_storage_encryption.verify_" + mode.replace("-", "_")
+                with (
+                    self.subTest(mode=mode, late=late_provider),
+                    patch("verify_aws_storage_encryption.time.monotonic", lambda: now),
+                    patch("verify_aws_storage_encryption.aws", side_effect=call),
+                    patch(name, audit),
+                    patch("builtins.print") as output,
+                ):
+                    self.assertEqual(main(argv), 2)
+                self.assertEqual(timeouts, [4, 2 if late_provider else 3])
+                self.assertEqual(
+                    json.loads(output.call_args.args[0]), {"status": "unverified"}
+                )
+
     def test_local_cli_discards_late_results_and_stops_launching_commands(self):
         args = SimpleNamespace(antfly="antfly", timeout_seconds=5)
         with (
@@ -1951,6 +2026,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 final_identity=identity,
                 payload_override=None,
                 omit_stream=False,
+                verification_seconds=0,
             ):
                 inventory.write_text(
                     json.dumps(
@@ -2028,8 +2104,12 @@ class AwsEncryptionTest(unittest.TestCase):
                         self.assertEqual(operation, "head-object")
                     return transfer
 
+                now = 100
+
                 def check_archive(*args):
+                    nonlocal now
                     report = verify_recovery_archive(*args)
+                    now += verification_seconds
                     if omit_stream:
                         del report["stream_id"]
                     if payload_override is not None:
@@ -2037,6 +2117,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     return report
 
                 with (
+                    patch("verify_aws_storage_encryption.time.monotonic", lambda: now),
                     patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
                     patch(
                         "verify_aws_storage_encryption.verify_recovery_archive",
@@ -2049,6 +2130,13 @@ class AwsEncryptionTest(unittest.TestCase):
                 message = output.call_args.args[0]
                 self.assertNotIn(marker, message)
                 return status, json.loads(message), downloads
+
+            # Each retained version fits separately, but the pair exceeds the audit budget.
+            status, report, downloads = retire(
+                "--retiring-key", historical_key, verification_seconds=500
+            )
+            self.assertEqual((status, report), (2, {"status": "unverified"}))
+            self.assertEqual(downloads, ["v/1+", "v2"])
 
             status, report, downloads = retire("--retiring-key", historical_key)
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))

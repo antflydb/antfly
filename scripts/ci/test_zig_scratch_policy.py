@@ -2626,12 +2626,27 @@ class StorageKeyPolicy(unittest.TestCase):
     def test_shared_recovery_modules_do_not_import_verifier_commands(self):
         package = ROOT.parents[1] / "scripts/recovery"
         direct = []
-        for path in package.rglob("*.py"):
+        commands = [
+            "stage_native_recovery.py",
+            "verify_artifact_recovery.py",
+            "verify_aws_storage_encryption.py",
+            "verify_gcp_disk_retirement.py",
+            "verify_gcs_backup_recovery.py",
+            "verify_gcs_native_copies.py",
+            "verify_gcs_retirement.py",
+            "verify_key_retirement_evidence.py",
+            "verify_local_backup_recovery.py",
+            "verify_retained_backup_keys.py",
+        ]
+        paths = [*package.rglob("*.py"), *(package.parent / name for name in commands)]
+        for path in paths:
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Import):
                     modules = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom):
                     modules = [node.module or ""]
+                    if node.module in (None, "scripts"):
+                        modules.extend(alias.name for alias in node.names)
                 else:
                     continue
                 for module in modules:

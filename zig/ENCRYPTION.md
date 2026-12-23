@@ -5228,6 +5228,20 @@ The Raft table collector, QuePaxa data collector and stopped-voter rewrap
 export use the same [replica index collector](../scripts/collect_vector_inventory.py).
 The collectors and retirement audit share the
 [retained inventory reader](../scripts/recovery/retained_inventory.py).
+The local, S3 and fleet audits use the same
+[dependency calculation](../scripts/recovery/retained_dependencies.py).
+The [binding checks](../scripts/recovery/retained_bindings.py) compare
+observations of the same retained object across inventories. Fleet replay
+uses the same AWS, Compute Engine and GCS inventory parsers as the online
+audits. It can validate submitted evidence offline, but cannot discover
+copies omitted from the supplied scope.
+
+Native staging and retirement both use the
+[repository verifier](../scripts/recovery/repository.py). It pins the
+manifest before reading it, requires unique JSON fields and blob digests,
+and checks the catalog and shard paths and sizes before asking the CLI to
+verify the signed manifest and encrypted objects.
+
 Keep the [managed restore worker](../scripts/managed_restore_worker.py)
 alongside the recovery package when distributing the scripts. For managed
 archives the verifier starts that worker with the remaining recovery time

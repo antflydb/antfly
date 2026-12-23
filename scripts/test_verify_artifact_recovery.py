@@ -21,7 +21,7 @@ import subprocess
 import pytest
 
 import verify_artifact_recovery as recovery
-import verify_retained_backup_keys as retention
+from recovery import artifact_roots as retention, generations
 
 
 @pytest.fixture
@@ -254,8 +254,10 @@ def test_restore_rechecks_links_without_dropping_retained_dependencies(
     member.write_bytes(b"data")
     # Even on filesystems where ctime granularity hides the link creation,
     # a later check must still enforce the restore's isolation requirement.
-    original = retention.file_generation
-    monkeypatch.setattr(retention, "file_generation", lambda info: original(info)[:-1])
+    original = generations.file_generation
+    monkeypatch.setattr(
+        generations, "file_generation", lambda info: original(info)[:-1]
+    )
     restored = retention.root_generation(root, 4, independent=True)
     (tmp_path / "mirror").hardlink_to(member)
     assert not restored.matches(root)

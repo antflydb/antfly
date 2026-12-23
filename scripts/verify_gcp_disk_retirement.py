@@ -24,6 +24,11 @@ import subprocess
 import time
 from pathlib import Path
 
+from recovery.compute_inventory import (
+    NAME,
+    RESOURCE,
+    inventory_copies,
+)
 from recovery.snapshots import GCP_DISK as AUDIT
 from recovery.retirement_targets import (
     KMS_KEY,
@@ -35,10 +40,6 @@ from recovery.authority import PinnedInventory
 from recovery.gcp import GoogleReader
 from recovery.evidence import VerificationError, audit_timestamp
 
-NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
-RESOURCE = re.compile(
-    rf"(?:(?:zones|regions)/{NAME}/(?:disks|instantSnapshots)|(?:global|regions/{NAME})/snapshots)/{NAME}"
-)
 ERRORS = (OSError, ValueError, TypeError, KeyError, http.client.HTTPException)
 LIST_KINDS = {
     "disks": "compute#diskAggregatedList",
@@ -47,30 +48,6 @@ LIST_KINDS = {
     "snapshots": "compute#snapshotList",
 }
 KEY_FIELDS = {"disks": "diskEncryptionKey", "snapshots": "snapshotEncryptionKey"}
-
-
-def inventory_copies(inventory):
-    if (
-        not isinstance(inventory, dict)
-        or inventory.keys() != {"version", "project", "copies"}
-        or type(inventory["version"]) is not int
-        or inventory["version"] != 1
-        or not re.fullmatch(r"[a-z][-a-z0-9]{4,28}[a-z0-9]", inventory["project"])
-        or not isinstance(inventory["copies"], list)
-    ):
-        raise ValueError("invalid Compute Engine inventory")
-    expected = {}
-    for row in inventory["copies"]:
-        if (
-            not isinstance(row, dict)
-            or row.keys() != {"resource", "id"}
-            or not RESOURCE.fullmatch(row["resource"])
-            or not NUMBER.fullmatch(row["id"])
-            or row["resource"] in expected
-        ):
-            raise ValueError("invalid or duplicate Compute Engine resource")
-        expected[row["resource"]] = row["id"]
-    return expected
 
 
 def check_listing(payload):

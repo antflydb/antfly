@@ -29,10 +29,8 @@ from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     inventory,
 )
-from verify_retained_backup_keys import (
-    authenticate_artifact_root,
-    file_generation,
-)
+from recovery.artifact_roots import authenticate_artifact_root
+from recovery.evidence import file_generation
 
 
 def require_text(value):

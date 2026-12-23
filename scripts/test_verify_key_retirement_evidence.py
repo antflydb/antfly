@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import verify_key_retirement_evidence as evidence
+from recovery import retained_dependencies as retained_model
 
 
 @pytest.fixture
@@ -526,7 +527,7 @@ def test_raft_stream_envelopes_are_recomputed(retirement, fmt):
     ] = [target]
     wrappers = [
         dict(role=role, wrapping_key_id="current", cipher="aes256-gcm")
-        for role in evidence.RAFT_WRAPPER_ROLES[fmt]
+        for role in retained_model.RAFT_WRAPPER_ROLES[fmt]
     ]
     copy = dict(
         ref="retained",
@@ -2021,7 +2022,7 @@ def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
     row = dict(**identity, status="verified_other_key", expected_sha256="ab" * 32)
     row["wrappers"] = [
         dict(role=role, wrapping_key_id="current", cipher="aes256-gcm")
-        for role in evidence.RAFT_WRAPPER_ROLES[fmt]
+        for role in retained_model.RAFT_WRAPPER_ROLES[fmt]
     ]
     if fmt == "raft_cohort_selection":
         row["phase"] = "selected"
@@ -2891,7 +2892,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         }[fmt]
         wrappers = [
             dict(role=role, wrapping_key_id=role, cipher="aes256-gcm")
-            for role in sorted(evidence.RAFT_WRAPPER_ROLES[fmt])
+            for role in sorted(retained_model.RAFT_WRAPPER_ROLES[fmt])
         ]
     if change == "stream_envelope":
         for wrapper in wrappers:
@@ -5149,9 +5150,9 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
             if conflict == "envelope":
                 row["envelope_cipher"] = "unsupported"
             with pytest.raises(ValueError):
-                evidence.local_dependencies(row, True)
+                retained_model.local_dependencies(row, True)
             return
-        _, suites, complete = evidence.local_dependencies(row, True)
+        _, suites, complete = retained_model.local_dependencies(row, True)
         assert complete and suites == {"aes256-gcm"}
         reports[name] = (
             {"audit": evidence.LOCAL, "inventory": name},
@@ -8295,7 +8296,7 @@ def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_ve
 @pytest.mark.parametrize("count", [True, -1, 1.5, "1", None])
 def test_retained_lite_counts_require_nonnegative_integers(count):
     with pytest.raises(ValueError, match="document count"):
-        evidence.local_components(dict(format="aflite", documents=count), False)
+        retained_model.local_components(dict(format="aflite", documents=count), False)
 
 
 def test_retained_lite_and_cloud_recovery_agree_on_identical_bytes(
@@ -11312,7 +11313,7 @@ def test_gcs_native_zip_inherits_managed_field_keys_without_s3_storage_key(
 def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
     from recovery import gcs_native
 
-    components = evidence.local_components(
+    components = retained_model.local_components(
         dict(
             format="native_repository",
             verified_object_count=2,
