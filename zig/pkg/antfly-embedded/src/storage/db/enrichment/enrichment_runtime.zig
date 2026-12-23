@@ -3020,7 +3020,7 @@ const EnrichmentErrorDisposition = enum {
 fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
     // No position in a malformed reader envelope can be trusted. Split
     // multi-page calls below. A malformed singleton is already isolated.
-    if (err == error.InvalidReadResultCount or err == error.ExtractionReprocessRequired) return .terminal_request;
+    if (err == error.InvalidReadResultCount or err == error.ExtractionReprocessRequired or err == error.OcrEvidenceRegression) return .terminal_request;
     if (!@import("antfly_readers").document_failure.fromError(err).retryable) return .terminal_request;
     if (document_extraction_mod.remoteContentErrorIsPermanent(err)) return .terminal_request;
     // These stages describe deterministic failures of the fetched PDF bytes.
@@ -23636,6 +23636,12 @@ fn processDocumentExtractionAsset(
     // failure manifest, or implicitly turn a recipe change into a full rerun.
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and (!published.canRepairDigests() or reprocess.review_only or config.ocr_mode == .visual_descriptions)) return error.OcrResumeRequiresFullReprocess;
+    // A full OCR rerun under the same name can otherwise erase the
+    // published pages before a migration client ever gets to compare them.
+    const preserve_publication = force_reprocess and !reprocess.only_incomplete and
+        config.content_aware and config.ocr_mode == .auto and config.ocr_enabled and
+        published.generation != 0 and prior.unit_count != 0 and
+        std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
     const protect_ocr = reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
@@ -23746,7 +23752,7 @@ fn processDocumentExtractionAsset(
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
         if (pending_repair or try scope.shouldYield(runtime, err)) return err;
-        if (protect_ocr) return err;
+        if (protect_ocr or preserve_publication) return err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -23775,7 +23781,7 @@ fn processDocumentExtractionAsset(
             if (pending_repair) return error.RemoteDocumentFetchFailed;
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
-            if (protect_ocr) return error.RemoteDocumentFetchFailed;
+            if (protect_ocr or preserve_publication) return error.RemoteDocumentFetchFailed;
             try writeDocumentExtractionFailureManifest(
                 &reuse,
                 &source_guard,
@@ -23805,7 +23811,7 @@ fn processDocumentExtractionAsset(
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
         if (pending_repair) return raw_err;
-        if (protect_ocr) return raw_err;
+        if (protect_ocr or preserve_publication) return raw_err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -23906,7 +23912,7 @@ fn processDocumentExtractionAsset(
         ) catch |raw_err| {
             const err = providerInvocationFailure(runtime, raw_err);
             if (try scope.shouldYield(runtime, err)) return err;
-            if (protect_ocr) return err;
+            if (protect_ocr or preserve_publication) return err;
             try writeDocumentExtractionFailureManifest(
                 &reuse,
                 &source_guard,
@@ -24013,7 +24019,12 @@ fn processDocumentExtractionAsset(
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
-    if (resume_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
+    const compare_pdf = preserve_publication and same_pdf;
+    if (compare_pdf and (!source_is_pdf or published.pdf_sha256 == null or existing_state == null or
+        !std.mem.eql(u8, prior._parent_doc_key, request.doc_key) or !std.mem.eql(u8, prior._artifact_name, artifact_name) or
+        !try resumablePdfState(collection_alloc, existing_state.?, prior.source_fingerprint))) return error.OcrEvidenceRegression;
+    if (resume_pdf or compare_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
+    if (compare_pdf and (previous_state.recovered_from_store_scan or previous_state.unit_descriptors.len != prior.unit_count)) return error.OcrEvidenceRegression;
     if (protect_ocr and !resume_pdf) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
     if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
@@ -24026,7 +24037,8 @@ fn processDocumentExtractionAsset(
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableHeader(collection_alloc, prior, existing_manifest.?, source_fingerprint, request.execution_json),
         .expected_failed_pages = if (resume_pdf) published.failed_ocr else 0,
-        .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
+        .resume_units = if (resume_pdf and !previous_state.recovered_from_store_scan) previous_state.unit_descriptors else &.{},
+        .comparison_units = if (compare_pdf) previous_state.unit_descriptors else &.{},
         .retain_published_units = repair_retained,
         .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) pdf_sha256 else null,
         .runtime = runtime,
@@ -24129,7 +24141,7 @@ fn processDocumentExtractionAsset(
             }) catch unreachable
         else
             "document extraction failed";
-        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
+        if (protect_ocr or preserve_publication or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -24195,7 +24207,7 @@ fn processDocumentExtractionAsset(
         deletes.deinit(runtime.alloc);
     }
 
-    if (!resume_pdf) {
+    if (!resume_pdf and !compare_pdf) {
         if (existing_state) |state| {
             previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, state);
         } else if (existing_manifest != null) {
@@ -24276,7 +24288,7 @@ fn processDocumentExtractionAsset(
         else
             raw_err;
         if (repair_retained or try scope.shouldYield(runtime, err)) return err;
-        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
+        if (protect_ocr or preserve_publication or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
             &reuse,
             &source_guard,
@@ -26489,22 +26501,39 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     if (config.ocr_mode == .visual_descriptions) return;
     if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
         for (units) |*unit| {
+            var offset: u8 = 0;
+            // Only an explicit review of a verified saved page can resume.
+            if (reuse == .recovery_only and unit.ocr_recovery != null) {
+                const receipt = unit.ocr_recovery.?;
+                const warning = unit.extraction_warning orelse continue;
+                offset = retryRegion(warning, receipt.calls) orelse continue;
+                const marker = std.mem.lastIndexOf(u8, warning, "; region_recovery=").?;
+                unit.extraction_warning = if (marker == 0) null else try alloc.dupe(u8, warning[0..marker]);
+                alloc.free(warning);
+                unit.ocr_recovery = null;
+            }
             var route = recoveryRoute(config, unit.*) orelse continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
             var calls: u8 = 0;
             const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (needsRecoveryReference(route, unit.*)) .missing_reference else outcome: {
-                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, &calls, &route) catch |err| {
+                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &calls, &route) catch |err| {
                     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
                     const cause = if (err == error.OutOfMemory) cause: {
                         if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
                             break :cause documentExtractionBudgetDenialError(budgeted);
                         break :cause coordinator.allocationDeniedError() orelse err;
                     } else err;
+                    // A cold alternate must not cause an already completed
+                    // primary to run again. Leave it eligible for explicit review.
+                    if ((route == .detected or plainReview(config, unit.*)) and
+                        (readerHasRetryAfter(cause) or cause == error.ReadModelLoadTimeout))
+                        break :outcome .{ .failed = cause };
                     if (shouldYieldRequestError(runtime, cause)) return cause;
                     break :outcome .{ .failed = cause };
                 };
             };
             if (calls != 0) {
+                calls += offset;
                 const model = if (config.ocr_recovery_model.len != 0) config.ocr_recovery_model else config.ocr_model;
                 unit.ocr_recovery = document_extraction_mod.Recovery.init(model, calls, route, switch (outcome) {
                     .failed => .failed,
@@ -26600,21 +26629,46 @@ fn contactImproved(old: document_extraction_mod.Unit, candidate: document_extrac
     return document_extraction_mod.contactLabelsAdded(old.text, candidate.text);
 }
 
-// Resume only an explicitly requested repair of a proven, unchanged single
-// alternate read. Multi-band plans need their earlier bands to corroborate text.
+// A review may resume independent crops or a single full-page suggestion.
+// Never reuse a candidate as corroboration for a different page or model.
 fn canReviewDetected(config: document_extraction_mod.Config, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, digest: ?[64]u8) bool {
     if (!config.pinned_ocr_reader or saved.page_bbox == null or saved.page_number == null or
         !std.mem.eql(u8, saved.source_sha256 orelse return false, &(digest orelse return false)) or
         saved.page_number != native.page_number or saved.page_rotation != native.page_rotation or
         !std.meta.eql(saved.page_bbox, native.page_bbox)) return false;
-    if (std.mem.indexOf(u8, saved.grounded_page_json orelse return false, "\"candidates\":[{") != null) return false;
-    return recoveryRoute(config, saved) == .detected;
+    const raw = saved.grounded_page_json orelse return false;
+    var primary = saved;
+    if (saved.ocr_recovery) |receipt| {
+        if (receipt.route != .detected and receipt.route != .quality_retry) return false;
+        if (receipt.calls == 0 or receipt.calls > @min(config.max_ocr_recovery_regions orelse 0, @import("ocr_region_recovery.zig").max_regions) or
+            !std.meta.eql(receipt, document_extraction_mod.Recovery.init(config.ocr_recovery_model, receipt.calls, receipt.route, .failed)) or
+            retryRegion(saved.extraction_warning orelse return false, receipt.calls) == null) return false;
+        primary.ocr_recovery = null;
+    } else if (std.mem.indexOf(u8, raw, "\"candidates\":[{") != null) return false;
+    const route = recoveryRoute(config, primary) orelse return false;
+    if (saved.ocr_recovery) |receipt| if (receipt.route != route) return false;
+    return route == .detected or (route == .quality_retry and plainReview(config, primary));
+}
+
+// A failed invocation consumed its slot. Expiry between invocations
+// leaves the next slot untouched. The receipt counts logical crop slots
+// across attempts so repeated retries never shift a later box back to zero.
+fn retryRegion(warning: []const u8, calls: u8) ?u8 {
+    if (calls == 0 or calls > @import("ocr_region_recovery.zig").max_regions) return null;
+    const prefix = "; region_recovery=";
+    const start = std.mem.lastIndexOf(u8, warning, prefix) orelse return null;
+    const tail = warning[start + prefix.len ..];
+    const mark = std.mem.indexOf(u8, tail, "; region_calls=") orelse return null;
+    const count = tail[mark + "; region_calls=".len ..];
+    if (count.len != 1 or count[0] != '0' + calls) return null;
+    if (std.mem.eql(u8, tail[0..mark], "RecoveryWindowElapsed")) return calls;
+    inline for (.{ error.Timeout, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }) |err|
+        if (std.mem.eql(u8, tail[0..mark], @errorName(err))) return calls - 1;
+    return null;
 }
 
 fn singleRecoveryDeadline(warning: []const u8) bool {
-    inline for (.{ error.Timeout, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err|
-        if (std.mem.endsWith(u8, warning, "; region_recovery=" ++ @errorName(err) ++ "; region_calls=1")) return true;
-    return false;
+    return retryRegion(warning, 1) == 0;
 }
 
 fn canResumeRecovery(config: document_extraction_mod.Config, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, digest: ?[64]u8) bool {
@@ -26659,6 +26713,21 @@ fn needsRecoveryReference(route: @FieldType(document_extraction_mod.Recovery, "r
     return route != .detected and !document_extraction_mod.hasMeaningfulOcrContent(unit.text);
 }
 
+// A description does not corroborate a transcript. Request one full
+// literal read for a suspicious grounded projection, preserving its original
+// text, caption and geometry and exposing additions only for human review.
+fn plainReview(config: document_extraction_mod.Config, page: document_extraction_mod.Unit) bool {
+    if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
+        config.ocr_recovery_model.len == 0 or page.grounded_page_json == null or
+        !std.mem.eql(u8, document_extraction_mod.effectiveOcrPrompt(config), "grounding") or
+        document_extraction_mod.hasUncoveredDetection(page)) return false;
+    if (@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") and config.ocr_recovery_generator_json.len != 0) return false;
+    return switch (document_extraction_mod.pageQuality(page).retryReason(page) orelse return false) {
+        .footer_only, .garbled_text, .table_fragment => true,
+        else => false,
+    };
+}
+
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
     if ((config.max_ocr_recovery_regions orelse 0) == 0 or unit.ocr_recovery != null) return null;
     if (std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
@@ -26679,6 +26748,7 @@ fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extracti
     // and the description, even when the projection has no literal text.
     if (document_extraction_mod.hasLocalizedOmission(unit)) return .detected;
     if (document_extraction_mod.hasUncoveredDetection(unit)) return null;
+    if (plainReview(config, unit)) return .quality_retry;
     // Other recovery routes can replace the only quarantined description.
     if (std.mem.indexOf(u8, unit.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return null;
     if (quality.retryReason(unit) == .uncovered_text_regions and document_extraction_mod.hasMissingContactLabels(unit) and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
@@ -26735,6 +26805,32 @@ const RegionRecoveryOutcome = union(enum) {
     failed: anyerror,
 };
 
+fn validPlainSource(work: Allocator, config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) !bool {
+    const raw = unit.grounded_page_json orelse return false;
+    if (raw.len > 2 * 1024 * 1024 or config.ocr_model.len == 0) return false;
+    var decoded = std.json.parseFromSlice(grounded_page.Page, work, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer decoded.deinit();
+    const page = decoded.value;
+    return page.version == 1 and page.width > 0 and page.height > 0 and
+        page.width == unit.ocr_rendered_width and page.height == unit.ocr_rendered_height and
+        std.mem.eql(u8, page.reader, config.ocr_model) and page.candidates.len == 0 and page.recovery_reader.len == 0;
+}
+
+fn retainPlainReview(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, model: []const u8) !RegionRecoveryOutcome {
+    if (line.len > 8192) return .output_limit;
+    const before = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
+    if (!document_extraction_mod.hasMeaningfulOcrContent(line) or std.mem.eql(u8, line, before) or
+        document_extraction_mod.footerIdentifier(line) or pdf_evidence.hasFigure(line) or
+        document_extraction_mod.identifiersConflict(pdf_evidence.nativeStamp(before) orelse before, line)) return .reference_mismatch;
+    const width = unit.ocr_rendered_width orelse return .unsupported_geometry;
+    const height = unit.ocr_rendered_height orelse return .unsupported_geometry;
+    try grounded_page.addReview(alloc, work, unit, .{ 0, 0, @floatFromInt(width), @floatFromInt(height) }, line, model);
+    return .review_only;
+}
+
 fn detailRecipeAlloc(a: Allocator, config: document_extraction_mod.Config, route: @FieldType(document_extraction_mod.Recovery, "route")) !?[]u8 {
     if (!config.content_aware or (route != .detected and route != .photo)) return null;
     return document_extraction_mod.recoveryInvocationConfigAlloc(a, config, true);
@@ -26769,11 +26865,14 @@ fn recoverTruncatedPdfPage(
     content_type: []const u8,
     unit: *document_extraction_mod.Unit,
     limit: u8,
+    offset: u8,
     calls: *u8,
     route: *@FieldType(document_extraction_mod.Recovery, "route"),
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
-    const alternate = try document_extraction_mod.recoveryReaderConfigAlloc(work, config);
+    const plain = route.* == .quality_retry and plainReview(config, unit.*);
+    if (plain and !try validPlainSource(work, config, unit.*)) return .unsupported_geometry;
+    const alternate = try document_extraction_mod.alternateReaderAlloc(work, config, false, plain);
     defer if (alternate) |owned| work.free(owned);
     const recipe = alternate orelse document_extraction_mod.effectiveOcrConfigJson(config);
     var cancellation: AssetInvocationCancellation = undefined;
@@ -26790,6 +26889,10 @@ fn recoverTruncatedPdfPage(
     policy.min_pdf_output_dimension = 1;
     var recovery_config = config;
     recovery_config.ocr_config_json = recipe;
+    if (plain) {
+        recovery_config.ocr_prompt_policy = .plain;
+        recovery_config.ocr_prompt = "";
+    }
     if (alternate != null) recovery_config.ocr_model = config.ocr_recovery_model;
     if (config.ocr_recovery_generator_json.len != 0) {
         recovery_config.ocr_executor = .generator;
@@ -26859,8 +26962,9 @@ fn recoverTruncatedPdfPage(
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
+    if (plain and (page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height)) return .unsupported_geometry;
     var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.plan(work, unit.*, page.width, page.height, limit)) orelse return .unsupported_geometry else null;
-    const detail = if (route.* == .quality_retry and config.ocr_mode == .auto)
+    const detail = if (!plain and route.* == .quality_retry and config.ocr_mode == .auto)
         try recovery.photoDetail(page.bytes, page.width, page.height, stride, owner)
     else
         null;
@@ -26933,10 +27037,11 @@ fn recoverTruncatedPdfPage(
     var crop_context = scoped.invocation_context;
     if (detail_deadline) |deadline| crop_context.deadline_ns = @min(crop_context.deadline_ns orelse deadline, deadline);
     const crop_producer = scoped.withInvocationContext(crop_context);
-    for (plan.boxes[0..plan.count], 0..) |evidence_box, index| {
+    if (offset >= plan.count or (offset != 0 and detected == null)) return .unsupported_geometry;
+    for (plan.boxes[offset..plan.count], offset..) |evidence_box, index| {
         const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
-        if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) return .{ .failed = error.ReadRequestTimeout };
+        if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) return .{ .failed = error.RecoveryWindowElapsed };
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
@@ -27028,6 +27133,9 @@ fn recoverTruncatedPdfPage(
         if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
         if (full_page and std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
             return try retainAlternateEvidence(alloc, unit, .page, line, config.ocr_quality);
+        }
+        if (plain) {
+            return try retainPlainReview(alloc, work, unit, line, config.ocr_recovery_model);
         }
         if (detected != null) {
             if (line.len > 8192) return .output_limit;
@@ -31901,6 +32009,50 @@ fn repairablePage(a: Allocator, saved: document_extraction_mod.Unit, native: doc
     return std.mem.eql(u8, status, "skipped_blank") or std.mem.eql(u8, status, "skipped_covered");
 }
 
+// This is an in-place publication guard, independent of routing and
+// reader confidence. Generated descriptions are not protected as literal
+// text. Compare one page at a time, with no document-sized token map.
+fn preservesTranscript(a: Allocator, before: document_extraction_mod.Unit, after: document_extraction_mod.Unit) !bool {
+    if (!std.mem.eql(u8, before.unit_type, "page") or !std.mem.eql(u8, after.unit_type, "page")) return false;
+    if (!std.mem.eql(u8, before.extraction_status orelse "", "failed_ocr") and std.mem.eql(u8, after.extraction_status orelse "", "failed_ocr")) return false;
+    if (before.tables_json) |grid| if (!std.mem.eql(u8, grid, after.tables_json orelse return false)) return false;
+    if (std.mem.eql(u8, before.text, after.text)) return true;
+    const projection = if (before.ocr_used) try pdf_evidence.project(a, "", before.text) else null;
+    defer if (projection) |p| a.free(p.literal);
+    const text = if (projection) |p| p.literal else before.text;
+    if (pdf_evidence.hasFigure(after.text)) return false;
+    if (pdf_evidence.nativeStamp(text)) |id| if (document_extraction_mod.identifiersConflict(id, after.text)) return false;
+    // A token subsequence does not preserve row/column identity. Require
+    // the same non-whitespace sequence when table markup is present.
+    const grid = std.ascii.findIgnoreCase(text, "<table") != null or std.mem.count(u8, text, "|") >= 2;
+    var saved = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
+    var next = std.mem.tokenizeAny(u8, after.text, &std.ascii.whitespace);
+    while (saved.next()) |word| {
+        while (next.next()) |candidate| {
+            if (std.mem.eql(u8, word, candidate)) break;
+            if (grid) return false;
+        } else return false;
+    }
+    return !grid or next.next() == null;
+}
+
+test "content aware OCR in-place evidence guard refuses missing text, cells and failed replacements" {
+    const a = std.testing.allocator;
+    var old = document_extraction_mod.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .method = @constCast("ocr_text"), .ocr_used = true, .text = @constCast("ticket number\nABCD00000012") };
+    var next = old;
+    next.text = @constCast("ABCD00000012");
+    try std.testing.expect(!try preservesTranscript(a, old, next));
+    next.text = @constCast("ticket number 9\nABCD00000012");
+    try std.testing.expect(try preservesTranscript(a, old, next));
+    next.extraction_status = @constCast("failed_ocr");
+    try std.testing.expect(!try preservesTranscript(a, old, next));
+    next.extraction_status = null;
+    old.text = @constCast("| 12 | 25 |");
+    next.text = @constCast("| 12 | 4 | 25 |");
+    try std.testing.expect(!try preservesTranscript(a, old, next));
+    try std.testing.expect(enrichmentErrorDisposition(error.OcrEvidenceRegression) == .terminal_request);
+}
+
 fn resumableOcrPage(a: Allocator, page: document_extraction_mod.Unit) !bool {
     if (!page.ocr_attempted or page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
     const status = page.extraction_status orelse return false;
@@ -31954,6 +32106,8 @@ const RuntimeDocumentExtractionCollectContext = struct {
     reconciled_failed_pages: u64 = 0,
     resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
+    comparison_units: []const DocumentExtractionUnitDescriptor = &.{},
+    compared: usize = 0,
     retain_published_units: bool = false,
     fresh_pdf_sha256: ?[64]u8 = null,
     runtime: *EnrichmentRuntime,
@@ -32048,6 +32202,30 @@ const RuntimeDocumentExtractionCollectContext = struct {
         return self.acceptUnit(unit, generated_kind);
     }
 
+    fn previousPage(self: *@This(), descriptor: DocumentExtractionUnitDescriptor, unit: *const document_extraction_mod.Unit, bind_url: bool) !?@import("document_unit_payload.zig").Owned {
+        const a = self.alloc;
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return null;
+        defer ref.deinit(a);
+        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
+            !std.mem.eql(u8, ref.unit_id orelse return null, unit.unit_id)) return null;
+        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return null;
+        defer a.free(bytes);
+        return @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint, .source_url = if (bind_url) self.source_url else null }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+    }
+
+    fn comparePage(self: *@This(), candidate: *const document_extraction_mod.Unit) !void {
+        if (self.compared >= self.comparison_units.len or (candidate.page_number orelse return error.OcrEvidenceRegression) != self.compared + 1) return error.OcrEvidenceRegression;
+        var saved = try self.previousPage(self.comparison_units[self.compared], candidate, true) orelse return error.OcrEvidenceRegression;
+        defer saved.deinit();
+        if (saved.unit.page_number != candidate.page_number or
+            !std.mem.eql(u8, saved.unit.source_sha256 orelse return error.OcrEvidenceRegression, &(self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression)) or
+            !try preservesTranscript(self.alloc, saved.unit, candidate.*)) return error.OcrEvidenceRegression;
+        self.compared += 1;
+    }
+
     // Load one page at a time. Never trust ordinal alone or carry forward
     // missing, damaged, incomplete, or ambiguous output.
     fn resumePage(self: *@This(), unit: *document_extraction_mod.Unit) !bool {
@@ -32055,16 +32233,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         if (number == 0 or number > self.resume_units.len) return self.unverifiedPage();
         const descriptor = self.resume_units[number - 1];
         const a = self.alloc;
-        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return self.unverifiedPage();
-        defer ref.deinit(a);
-        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
-            !std.mem.eql(u8, ref.unit_id orelse return self.unverifiedPage(), unit.unit_id)) return self.unverifiedPage();
-        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return self.unverifiedPage();
-        defer a.free(bytes);
-        var saved = @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint, .source_url = if (self.digest_only) self.source_url else null }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return self.unverifiedPage(),
-        };
+        var saved = try self.previousPage(descriptor, unit, self.digest_only) orelse return self.unverifiedPage();
         defer saved.deinit();
         if (saved.unit.page_number != number) return self.unverifiedPage();
         if (self.fresh_pdf_sha256) |*digest| {
@@ -32135,7 +32304,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         // A new full-page read cannot supersede localized evidence. A
         // review-only retry may add candidates to the saved transcript
         // once, using the original geometry and verified source bytes.
-        if (document_extraction_mod.hasUncoveredDetection(old.*)) {
+        if (document_extraction_mod.hasUncoveredDetection(old.*) or plainReview(self.config, old.*)) {
             if (!canReviewDetected(self.config, old.*, native, self.fresh_pdf_sha256)) return self.acceptUnit(old, null);
             var retained = try cloneDocumentExtractionUnit(a, old.*);
             defer retained.deinit(a);
@@ -32410,6 +32579,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
             // and abstentions to the same source proof as failures.
             resolved.source_sha256 = digest;
         }
+        if (self.comparison_units.len != 0) try self.comparePage(&resolved);
         self.quality_counts.record(unit.*);
         try self.recordOcrSummary(resolved);
         if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
@@ -32421,6 +32591,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         if ((self.digest_only and self.verified_pages != self.resume_units.len) or self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages or self.remaining_review != 0)
             return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
+        if (self.compared != self.comparison_units.len) return error.OcrEvidenceRegression;
         // The coordinator borrows the prepared document's immutable metadata.
         self.releasePdfCoordinator();
     }
@@ -64418,6 +64589,54 @@ test "content aware OCR contact sheets retain distinct boxes and enforce aggrega
     }
 }
 
+test "content aware OCR replays full page and interrupted crop review decisions" {
+    const a = std.testing.allocator;
+    const path = platform.env.getenv("ANTFLY_TEST_GROUNDED_REVIEW") orelse return error.SkipZigTest;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct {
+        primary: []const u8,
+        alternate: []const u8,
+        unit: document_extraction_mod.Unit,
+        expected: enum { plain, retry_crop, retain },
+    };
+    var parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.len > 0);
+    for (parsed.value) |item| {
+        const config = document_extraction_mod.Config{
+            .ocr_mode = .auto,
+            .content_aware = true,
+            .pinned_ocr_reader = true,
+            .ocr_model = item.primary,
+            .ocr_prompt = "grounding",
+            .ocr_recovery_model = item.alternate,
+            .max_ocr_recovery_regions = 4,
+        };
+        const unit = item.unit;
+        const source = unit.source_sha256 orelse return error.TestUnexpectedResult;
+        try std.testing.expect(source.len == 64);
+        const digest = source[0..64].*;
+        switch (item.expected) {
+            .retain => try std.testing.expect(recoveryRoute(config, unit) == null),
+            .plain, .retry_crop => {
+                try std.testing.expect(try resumableOcrPage(a, unit));
+                try std.testing.expect(canReviewDetected(config, unit, unit, digest));
+                try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
+                if (item.expected == .plain) {
+                    try std.testing.expect(recoveryRoute(config, unit) == .quality_retry);
+                    try std.testing.expect(try validPlainSource(a, config, unit));
+                } else {
+                    const receipt = unit.ocr_recovery orelse return error.TestUnexpectedResult;
+                    const offset = retryRegion(unit.extraction_warning.?, receipt.calls) orelse return error.TestUnexpectedResult;
+                    const plan = (try grounded_page.plan(a, unit, unit.ocr_rendered_width.?, unit.ocr_rendered_height.?, 4)) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(offset < plan.count);
+                }
+            },
+        }
+    }
+}
+
 test "content aware OCR replays paired detector and grounded reader evidence" {
     const a = std.testing.allocator;
     const path = platform.env.getenv("ANTFLY_TEST_PAIRED_GROUNDING") orelse return error.SkipZigTest;
@@ -64683,6 +64902,47 @@ test "content aware OCR locates omitted lettering in a generated figure without 
     try std.testing.expect(recoveryRoute(config, unit) == null);
 }
 
+test "content aware OCR grounded footer admits a plain page for review only" {
+    const a = std.testing.allocator;
+    var config = document_extraction_mod.Config{ .ocr_mode = .auto, .content_aware = true, .pinned_ocr_reader = true, .ocr_model = "primary", .ocr_prompt = "grounding", .ocr_recovery_model = "alternate", .max_ocr_recovery_regions = 2, .ocr_config_json = "{\"model\":\"primary\",\"prompt\":\"grounding\",\"max_tokens\":8192}" };
+    var unit = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:1"),
+        .page_number = 1,
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = @constCast("ABCD00000012"),
+        .native_text_diagnostics = .{ .has_nontext_visual = true },
+        .ocr_output_quality = @constCast("{}"),
+        .extraction_status = @constCast("completed_embedded_preferred"),
+        .ocr_attempted = true,
+        .ocr_rendered_width = 400,
+        .ocr_rendered_height = 800,
+    };
+    try std.testing.expect(recoveryRoute(config, unit) == null);
+    try grounded_page.save(a, &unit, .{ .width = 400, .height = 800, .reader = "primary" });
+    defer a.free(unit.grounded_page_json.?);
+    try std.testing.expect(recoveryRoute(config, unit) == .quality_retry);
+    try std.testing.expect(try validPlainSource(a, config, unit));
+    var stale = unit;
+    stale.ocr_rendered_width = 399;
+    try std.testing.expect(!try validPlainSource(a, config, stale));
+    var drift = config;
+    drift.ocr_model = "other";
+    try std.testing.expect(!try validPlainSource(a, drift, unit));
+    const recipe = (try document_extraction_mod.alternateReaderAlloc(a, config, false, true)).?;
+    defer a.free(recipe);
+    try std.testing.expect(std.mem.indexOf(u8, recipe, "grounding") == null);
+    try std.testing.expect(std.mem.indexOf(u8, recipe, "8192") != null);
+    try std.testing.expect((try retainPlainReview(a, a, &unit, "label ABCD00000013", "alternate")) == .reference_mismatch);
+    try std.testing.expect((try retainPlainReview(a, a, &unit, "label ABCD00000012", "alternate")) == .review_only);
+    try std.testing.expect(!try validPlainSource(a, config, unit));
+    try std.testing.expectEqualStrings("ABCD00000012", unit.text);
+    try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "label ABCD00000012") != null);
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
+    config.content_aware = false;
+    try std.testing.expect(!plainReview(config, unit));
+}
+
 test "content aware OCR quoted lettering without detection stays partial through review" {
     const a = std.testing.allocator;
     const config = document_extraction_mod.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "example/alternate", .max_ocr_recovery_regions = 1 };
@@ -64715,6 +64975,20 @@ test "content aware OCR quoted lettering without detection stays partial through
     var changed = unit;
     changed.page_number = 2;
     try std.testing.expect(!canReviewDetected(config, unit, changed, digest));
+    unit.ocr_recovery = document_extraction_mod.Recovery.init(config.ocr_recovery_model, 1, .detected, .failed);
+    unit.extraction_warning = @constCast("retained; region_recovery=ReadRequestTimeout; region_calls=1");
+    try std.testing.expect(canReviewDetected(config, unit, unit, digest));
+    var drift = config;
+    drift.ocr_recovery_model = "other";
+    try std.testing.expect(!canReviewDetected(drift, unit, unit, digest));
+    try std.testing.expect(!canReviewDetected(config, unit, changed, digest));
+    unit.extraction_warning = @constCast("; region_recovery=ReadOutputTruncated; region_calls=1");
+    try std.testing.expect(!canReviewDetected(config, unit, unit, digest));
+    unit.extraction_warning = null;
+    unit.ocr_recovery = null;
+    try std.testing.expectEqual(@as(?u8, 1), retryRegion("; region_recovery=ReadModelLoadTimeout; region_calls=2", 2));
+    try std.testing.expectEqual(@as(?u8, 2), retryRegion("; region_recovery=RecoveryWindowElapsed; region_calls=2", 2));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion("; region_recovery=ReadRequestTimeout; region_calls=1", 2));
     const plan = (try grounded_page.plan(a, unit, 500, 1000, 1)).?;
     try std.testing.expectEqual(@as(u32, 84), plan.boxes[0].top);
     try grounded_page.addReview(a, a, &unit, plan.boxes[0].rasterBbox(), "Try it.", "example/alternate");

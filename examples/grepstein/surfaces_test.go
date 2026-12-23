@@ -260,7 +260,7 @@ func TestOperatorIsolation(t *testing.T) {
 }
 
 func TestPlatformFollowsServingAlias(t *testing.T) {
-	for _, suffix := range []string{"v1", "v2", "unapproved"} {
+	for _, suffix := range []string{"v1", "v2", "v3", "unapproved"} {
 		p, _ := selectPipeline(suffix)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/tables/corpus/index-aliases/document_search" {
@@ -339,12 +339,16 @@ func TestSelectiveRetryScope(t *testing.T) {
 			t.Error("wrong scope")
 		}
 		switch r.Method + " " + r.URL.Path {
-		case "POST /tables/docs/artifacts/document_units_v2/reprocess":
+		case "POST /tables/docs/artifacts/document_units_v2/reprocess", "POST /tables/docs/artifacts/document_units_v3/reprocess":
 			var body map[string]any
 			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["selection"] != "needs_review" || body["exact_key"] != "doc:b" || body["limit"] != float64(1) {
 				t.Error(body)
 			}
-			fmt.Fprint(w, `{"artifact_name":"document_units_v2","reprocess_status":"complete","scanned":1,"skipped":1}`)
+			artifact := "document_units_v2"
+			if strings.Contains(r.URL.Path, "document_units_v3") {
+				artifact = "document_units_v3"
+			}
+			fmt.Fprintf(w, `{"artifact_name":%q,"reprocess_status":"complete","scanned":1,"skipped":1}`, artifact)
 		case "GET /tables/docs/artifacts/document_units_v2/reprocess-jobs/2":
 			fmt.Fprint(w, `{"job_id":2,"selection":"all","table_name":"docs","artifact_name":"document_units_v2","limit":1,"to_key":"b"}`)
 		default:
@@ -361,7 +365,11 @@ func TestSelectiveRetryScope(t *testing.T) {
 	if _, err := o.execute(t.Context(), retry, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []operation{{Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {
+	retry.Pipeline = "v3"
+	if _, err := o.execute(t.Context(), retry, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []operation{{Action: "promote", Pipeline: "v3"}, {Action: "retry", Pipeline: "v4", Selection: "needs_review", ID: "doc:b"}, {Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {
 		if _, err := o.execute(t.Context(), cmd, true); err != errOperation {
 			t.Fatal(err)
 		}
@@ -576,7 +584,7 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}, operator: "restricted"}
 	result, err := o.execute(t.Context(), operation{Action: "compare", ID: "doc:1"}, false)
 	b, _ := json.Marshal(result)
-	if err != nil || !strings.Contains(string(b), `"publication":"failed"`) || !strings.Contains(string(b), `"publication":"readable"`) {
+	if err != nil || !strings.Contains(string(b), `"publication":"failed"`) || !strings.Contains(string(b), `"publication":"readable"`) || !strings.Contains(string(b), `"v3"`) {
 		t.Fatal(err, string(b))
 	}
 	p, _ := selectPipeline("v1")

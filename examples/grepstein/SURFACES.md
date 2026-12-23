@@ -44,7 +44,7 @@ grepaf --source grepstein --json -F 'search phrase'
   with `collection=all` or the public media ID to include transcripts or
   image descriptions. It accepts native index probes and bounded query shapes. It rebuilds requests and filters results. Arbitrary
   queries, user filters, writes and reviewer routes are unavailable. With the
-  `document_search` alias the adapter resolves v1 or v2 for each request.
+  `document_search` alias the adapter resolves v1, v2 or v3 for each request.
   Refresh grep.json and restart after promotion, rollback or snapshot expiry.
 * Back off on 429. The service limits each replica to four simultaneous requests
   and 30 requests per second with a burst of 60. Cloud Armor meters client IPs.
@@ -63,7 +63,7 @@ up to three additional collections), `GREPSTEIN_BUCKET` and separate read-only
 `ANTFLY_API_KEY` values. Set `GREPSTEIN_PRIVATE_NETWORK=true` in Cloud Run.
 This requires HTTPS with a private IPv4 address on port 443. Storage and Google
 identity clients use separate transports. Platform takes `GREPSTEIN_GREP_PIPELINE`
-for a physical v1 or v2 deployment and optional `GREPSTEIN_CACHE_ORIGINALS=true`
+for a physical v1, v2 or v3 deployment and optional `GREPSTEIN_CACHE_ORIGINALS=true`
 for version-checked, generation-pinned originals only.
 
 Admin verifies the signed IAP assertion against `GREPSTEIN_IAP_AUDIENCE` and
@@ -87,6 +87,12 @@ The dashboard never falls back to forced regeneration. A backfill starts paused,
 key and up to 20 records per shard per advance. Check job status after an
 ambiguous response before retrying. Cloud usage, daily cost and import views
 require the optional scoped Cloud credential and instance binding.
+
+The private reviewer can select v1, v2 or v3 for discovery, page inspection
+and exact-key retry. A full-page suggestion and a localized crop both need
+source verification before any correction. Public callers cannot select a
+staged generation. Use the migration CLI with an explicit expected index
+to validate or promote v3. The sealed Cloud Run jobs still target v2.
 
 Stage producers using the existing migration command. The admin service can
 invoke fixed jobs without supplying overrides. Attach creates missing indexes,

@@ -210,7 +210,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 }
 
 func TestOCRFailureGuidance(t *testing.T) {
-	for outcome, want := range map[string]string{"missing_reference": "retained text", "footer_echo": "repeated the footer", "generated_description": "described a figure", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
+	for outcome, want := range map[string]string{"ReadModelLoadTimeout": "readiness", "InferenceCapacityUnavailable": "capacity", "ReadRequestTimeout": "timed out", "ReadExecutionTimeout": "timed out", "missing_reference": "retained text", "footer_echo": "repeated the footer", "generated_description": "described a figure", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
 		f := ocrFailure{Code: "ReadOutputTruncated", Message: "private; region_recovery=" + outcome + "; region_calls=2"}
 		if got := f.guidance(); !strings.Contains(got, want) || strings.Contains(got, "private") {
 			t.Fatalf("bad recovery guidance %q", got)
@@ -219,7 +219,7 @@ func TestOCRFailureGuidance(t *testing.T) {
 	if got := (ocrFailure{Message: "pdf_ocr failed: PdfRenderTimeout; private"}).guidance(); !strings.Contains(got, "PdfRenderTimeout") || strings.Contains(got, "private") {
 		t.Fatalf("missing legacy PDF guidance %q", got)
 	}
-	for _, code := range []string{"InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
+	for _, code := range []string{"OcrEvidenceRegression", "InferenceCapacityUnavailable", "ReadModelLoadTimeout", "ReadRequestTimeout", "ReadExecutionTimeout", "InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
 		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
 		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {
 			t.Fatalf("unexpected guidance %q", got)

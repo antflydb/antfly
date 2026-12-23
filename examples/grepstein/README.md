@@ -1605,11 +1605,30 @@ manual inspection. An interrupted attach can be rerun.
 
 ```bash
 migrate_pdf v2 attach
+migrate_pdf v2 validate --expected-index document_text
 ./grepstein qualify --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE" --output v2.json
 ./grepstein grep --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE"
 # Compare grep-v2.json and grep.json, search results, page order and citations.
 migrate_pdf v2 promote --expected-index document_text --idempotency-key promote-v2
 ```
+
+Use `validate --expected-index` to compare each literal page to the producer
+behind the specified index. Promotion repeats this comparison, using v1 for
+first creation. A physical baseline such as `document_text_v2` must match its
+chunk and unit producers. The report includes `compared_pages`,
+`baseline_failed_pages` and `still_failed_pages` when nonzero. Standalone
+`qualify` checks one pipeline.
+
+Even with `--coverage available`, a new failed page, missing stamp, lost or
+reordered words, changed table cells or a moving generation blocks the
+switch. The comparison treats repeated words separately and can flag valid
+corrections. Inspect the original, verified transcript and citations before
+resolving a difference. A generated description or a pending reviewer
+suggestion cannot replace literal evidence. The check bounds each page at
+2 MiB and the retained baseline per worker at 8 MiB per source window.
+Only legacy v1 comparison pages may lack a page hash, and only when the
+manifest digest matches the pinned source. Repair missing candidate hashes
+before promotion. Keep the old physical indexes for rollback.
 
 The explorer's text alias and unit requests using `index_alias: document_search`
 follow the switch. Update pinned grep bindings separately. Graph reconciliation
@@ -1826,7 +1845,7 @@ migration helper above and inspect the returned counts.
 ~~~bash
 migrate_pdf v2 attach --coverage available
 # After both candidate indexes catch up
-migrate_pdf v2 validate --coverage available
+migrate_pdf v2 validate --coverage available --expected-index document_text
 ~~~
 
 Only repeat the flag on promotion after reviewing the gaps and comparing
