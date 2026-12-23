@@ -410,7 +410,9 @@ seeded pages. The record stands until a complete seed or `null`
 replaces it, so later regenerations keep the seeded pages. Unit-scoped chunk
 and vector seeds cannot bind in a partial write (`ArtifactSeedNotAccepted`):
 the units they name do not exist yet. Pages the source does not have are
-ignored.
+ignored. A partial seed with `commit_requires: direct_enrichments` rejects
+the entire batch before proposal because the required extraction would
+finish only during replay.
 
 Chunks of an extraction's chunk consumers are unit-scoped: each names its
 unit (`_parent_unit_id`) and may carry its speaker (`_speaker`). They are

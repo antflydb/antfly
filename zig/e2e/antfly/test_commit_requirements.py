@@ -131,6 +131,37 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
     assert first["status"].startswith("committed"), first
     assert_extracted("doc")
 
+    # A partial seed leaves extraction to replay. Admitting it would commit
+    # the other changes before this required producer had succeeded.
+    partial = stateful_api.s.post(
+        f"{stateful_api.url}/tables/{table}/batch",
+        json={
+            "commit_requires": "direct_enrichments",
+            "sync_level": "write",
+            "inserts": {
+                "deferred": {
+                    "url": "gs://bucket/report.pdf",
+                    "_artifacts": {
+                        "extraction": {
+                            "value": {
+                                "partial": True,
+                                "units": [{"page_number": 2, "text": "seeded"}],
+                            }
+                        }
+                    },
+                }
+            },
+            "deletes": ["victim"],
+        },
+        timeout=15,
+    )
+    assert partial.status_code == 400, partial.text
+    assert stateful_api.lookup_key(table, "victim")["counter"] == 1
+    absent = stateful_api.s.get(
+        f"{stateful_api.url}/tables/{table}/documents/deferred", timeout=15
+    )
+    assert absent.status_code == 404, absent.text
+
     changed = stateful_api.post(
         f"/tables/{table}/batch",
         {

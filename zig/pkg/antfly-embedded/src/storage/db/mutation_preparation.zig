@@ -1789,6 +1789,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 // canonical value is their identity.
                                 const extraction_units: []artifact_seeds.ExtractionUnit = if (seed) |entry| try artifact_seeds.decodeExtractionUnitsAlloc(alloc, entry.artifact.value) else &.{};
                                 defer artifact_seeds.freeExtractionUnits(alloc, extraction_units);
+                                const partial = if (seed) |entry| artifact_seeds.extractionSeedPartial(entry.artifact.value) else false;
+                                const repair = if (seed) |entry| try artifact_seeds.extractionRepair(entry.artifact.value) else null;
+                                // Both records leave the required extraction to replay.
+                                // Do not count a deferred request as a prepared producer.
+                                if (precompute_mode == .direct and (partial or repair != null)) return error.CommitRequirementFailed;
                                 const extraction_identity: ?[]u8 = if (extraction_units.len > 0) try std.json.Stringify.valueAlloc(alloc, seed.?.artifact.value, .{}) else null;
                                 defer if (extraction_identity) |bytes| alloc.free(bytes);
                                 var unit_vector_results = std.StringArrayHashMapUnmanaged(artifact_seeds.Result).empty;
@@ -1796,9 +1801,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     for (unit_vector_results.keys()) |name| alloc.free(name);
                                     unit_vector_results.deinit(alloc);
                                 }
-                                const repair = if (seed) |entry| try artifact_seeds.extractionRepair(entry.artifact.value) else null;
                                 if (repair != null) {
-                                    if (precompute_mode == .direct) return error.CommitRequirementFailed;
                                     if (versioned_documents.count() == 0) {
                                         for (req.predicates) |predicate| try versioned_documents.put(alloc, predicate.key, {});
                                     }
@@ -1806,7 +1809,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 }
                                 var extraction_deferred = false;
                                 const extraction_seed: ?S.ExtractionSeed = if (seed) |entry| .{
-                                    .partial = artifact_seeds.extractionSeedPartial(entry.artifact.value),
+                                    .partial = partial,
                                     .repair = repair,
                                     .deferred = &extraction_deferred,
                                     .text = extraction_identity orelse try artifact_seeds.assetText(entry.artifact.value),

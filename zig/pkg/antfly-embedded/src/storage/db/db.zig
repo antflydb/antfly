@@ -116070,6 +116070,23 @@ test "db artifact partial extraction seeds record their pages and defer extracti
     const partial =
         \\{"url":"gs://bucket/report.pdf","_artifacts":{"extracted":{"value":{"partial":true,"units":[{"text":"Seeded second page.","page_number":2,"page_label":"ii"}]}}}}
     ;
+    // Recording a few pages leaves the required producer pending. Both
+    // leader preparation and a local write must decline before admission.
+    const direct = types.BatchRequest{
+        .writes = &.{.{ .key = "doc:a", .value = partial }},
+        .sync_level = .propose,
+        .commit_requires = .direct_enrichments,
+    };
+    if (db.prepareDirectEnrichments(alloc, direct)) |packet| {
+        defer alloc.free(packet);
+        return error.UnsatisfiedPacket;
+    } else |err| try std.testing.expectEqual(error.CommitRequirementFailed, err);
+    var committed = false;
+    try std.testing.expectError(error.CommitRequirementFailed, db.batchTracked(direct, &committed));
+    try std.testing.expect(!committed);
+    try std.testing.expect(try db.get(alloc, "doc:a") == null);
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, partial_key));
+
     const before = db.pendingWorkStats().enrichment.target_sequence;
     const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = partial }}, .sync_level = .write })).?;
     defer alloc.free(report);
