@@ -1190,6 +1190,12 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try source.cancelNodeShutdown(roots[2].node_id);
     try std.testing.expectEqualStrings(candidate, try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup));
 
+    // The serving roster still matches while the current epoch is
+    // reserved. Check the donor at this cut before resolving the missing
+    // peer. A historical reservation must stop blocking after activation.
+    mounted.allow_online_merge_admissions = true;
+    try std.testing.expectError(error.TableTransitionActive, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
+
     const readiness = metadata.quepaxa_successor;
     const ready = try readiness.ReadyCut.init(plan, .{ .index = 55, .hash = @splat(7) });
     const first = try readiness.ReadyReceipt.sign(ready, roots[0], signers[0]);
@@ -1239,6 +1245,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(ready, try readiness.ReadyCut.decode(tmp, active));
     const completed_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
     try std.testing.expect(completed_page.plan == null);
+    try std.testing.expectError(error.UnsupportedOperation, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const active_committed = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.activateSuccessor(ready));
     try std.testing.expectEqual(active_committed.index, (try mounted.readCut()).index);
@@ -1303,6 +1310,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const repair_cut = try mounted.readWorkCut(work);
     const fresh_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     try mounted.reserveRepairAt(repair_cut, fresh_page.plan orelse return error.MissingSuccessorPlan);
+    try std.testing.expectError(error.TableTransitionActive, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const reserved_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     try std.testing.expect(reserved_page.plan == null);
 
@@ -1325,6 +1333,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .receipts = &.{ next_first, next_second },
     }));
     try std.testing.expectEqual(next_cut, try mounted.activateSuccessor(next_cut));
+    try std.testing.expectError(error.UnsupportedOperation, source.requestMerge(tmp, table_name, .{ .donor_group_id = shard, .receiver_group_id = shard + 1 }));
     const latest = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.activateSuccessor(ready));
     try std.testing.expectEqual(latest.index, (try mounted.readCut()).index);

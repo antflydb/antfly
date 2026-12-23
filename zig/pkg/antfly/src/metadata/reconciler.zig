@@ -112,8 +112,30 @@ pub const TopologyGuard = struct {
     }
 };
 
+/// Resolve the current QuePaxa roster before reserving a transition slot.
+/// Explicit boundaries need the same admission as median-based splits.
+pub const QuePaxaGuard = struct {
+    ptr: *anyopaque,
+    can_merge: *const fn (*anyopaque, []const raft_reconciler.PlacementIntent) anyerror!bool,
+    split_key: *const fn (*anyopaque, std.mem.Allocator, []const raft_reconciler.PlacementIntent, ?[]const u8) anyerror!?[]u8,
+
+    fn members(evidence: *const StoreEvidenceIndex, group: u64) ?[3]raft_reconciler.PlacementIntent {
+        const topology = evidence.placement_topology_by_group.get(group) orelse return null;
+        var intents: [3]raft_reconciler.PlacementIntent = undefined;
+        for (topology.quepaxa_nodes, &intents) |node, *intent|
+            intent.* = evidence.placementForMember(group, node) orelse return null;
+        return intents;
+    }
+
+    fn canMerge(self: QuePaxaGuard, evidence: *const StoreEvidenceIndex, group: u64) !bool {
+        const intents = members(evidence, group) orelse return false;
+        return self.can_merge(self.ptr, &intents);
+    }
+};
+
 pub const CurrentMetadataState = struct {
     topology_guard: ?TopologyGuard = null,
+    quepaxa_guard: ?QuePaxaGuard = null,
     placement_intents: []const raft_reconciler.PlacementIntent = &.{},
     /// Durable per-placement generations, including keys whose current intent
     /// is absent. This is control-loop-only CAS state and is never serialized
@@ -1219,6 +1241,9 @@ pub const Reconciler = struct {
                         guard = null;
                     }
 
+                    if (current.quepaxa_guard) |q| {
+                        if (!try q.canMerge(evidence, left.group_id) or !try q.canMerge(evidence, right.group_id)) continue;
+                    }
                     const transition_id = deriveAutomaticTransitionId("merge", left.group_id, right.group_id, null);
                     const intent: table_manager.MergeIntent = .{
                         .transition_id = transition_id,
@@ -1301,7 +1326,10 @@ pub const Reconciler = struct {
                     if (!try g.allows(table.table_id)) continue :table_loop;
                     guard = null;
                 }
-                var owned_split_key = if (boundary) |key| try self.alloc.dupe(u8, key) else median: {
+                var owned_split_key = if (current.quepaxa_guard) |q| key: {
+                    const intents = QuePaxaGuard.members(evidence, range.group_id) orelse continue;
+                    break :key (try q.split_key(q.ptr, self.alloc, &intents, boundary)) orelse continue;
+                } else if (boundary) |key| try self.alloc.dupe(u8, key) else median: {
                     const lookup = self.config.median_key_lookup orelse {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
@@ -7424,6 +7452,64 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
         var plan = try planner.computePlan(&manager, &.{}, &.{}, .{ .tables = &tables, .ranges = &ranges, .placement_intents = &placements, .stores = &voters });
         defer plan.deinit(a);
         try std.testing.expectEqual(@as(usize, @intFromBool(case == .coalesce)), plan.merge_upserts.len);
+    }
+
+    const Guard = struct {
+        busy: u64,
+        fn check(raw: *anyopaque, intents: []const raft_reconciler.PlacementIntent) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(3, intents.len);
+            for (intents) |intent| try std.testing.expectEqual(intents[0].record.group_id, intent.record.group_id);
+            return intents[0].record.group_id != self.busy;
+        }
+
+        fn splitKey(raw: *anyopaque, alloc: std.mem.Allocator, intents: []const raft_reconciler.PlacementIntent, boundary: ?[]const u8) !?[]u8 {
+            if (!try check(raw, intents)) return null;
+            return try alloc.dupe(u8, boundary orelse return error.MissingTenantBoundary);
+        }
+    };
+    // A reserved successor on either side rules out the merge. A blocked
+    // boundary must leave the single cluster slot available to its neighbor.
+    for ([_]u64{ 401, 402 }) |busy| {
+        var guard: Guard = .{ .busy = busy };
+        var state: CurrentMetadataState = .{
+            .tables = &tables,
+            .ranges = &ranges,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .quepaxa_guard = .{ .ptr = &guard, .can_merge = Guard.check, .split_key = Guard.splitKey },
+        };
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.replaceTopology(&tables, &ranges);
+        var planner = Reconciler.initWithConfig(a, .{
+            .max_shard_size_bytes = 100,
+            .automatic_split_backend = .quepaxa,
+            .tenant_isolation = .{
+                .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 1, .catalog_epoch = 1 }},
+                .placement = .{ .overrides = &.{.{ .tenant_id = "a", .consensus_groups = .coalesce }} },
+            },
+        });
+        defer planner.deinit();
+        var blocked = try planner.computePlan(&manager, &.{}, &.{}, state);
+        defer blocked.deinit(a);
+        try std.testing.expectEqual(0, blocked.merge_upserts.len);
+
+        var adjacent = ranges;
+        adjacent[0].end_key = "t/Yg/";
+        adjacent[1].start_key = "t/Yg/";
+        adjacent[1].end_key = null;
+        state.ranges = &adjacent;
+        try manager.replaceTopology(&tables, &adjacent);
+        planner.config.max_shard_size_bytes = 0;
+        planner.config.tenant_isolation.?.placement.overrides = &.{
+            .{ .tenant_id = "a", .consensus_groups = .dedicated },
+            .{ .tenant_id = "c", .consensus_groups = .dedicated },
+        };
+        var split = try planner.computePlan(&manager, &.{}, &.{}, state);
+        defer split.deinit(a);
+        try std.testing.expectEqual(1, split.split_admissions.len);
+        try std.testing.expectEqual(@as(u64, if (busy == 401) 402 else 401), split.split_admissions[0].record.source_group_id);
     }
 }
 

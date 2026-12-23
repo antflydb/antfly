@@ -3129,6 +3129,11 @@ pub fn metadataApplyStoreProjection(
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
                 },
+                .quepaxa_has_pending_successor => |group| {
+                    const value = handle.store.hasPendingQuePaxaSuccessor(group_id, group) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .quepaxa_successor_plan => |input| {
                     var found = (handle.store.getQuePaxaSuccessorPlan(a, group_id, input.group, input.predecessor_epoch) catch |err|
                         break :blk storageOwnerStatusFromError(err)) orelse

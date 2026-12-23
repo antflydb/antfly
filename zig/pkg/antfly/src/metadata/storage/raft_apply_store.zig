@@ -55730,6 +55730,17 @@ pub const RaftApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, page, .{});
     }
 
+    /// Historical plans remain queryable. Only a reservation made
+    /// against the currently serving epoch can block a range transition.
+    pub fn hasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const current = try self.latestQuePaxaSuccessorCutTxn(&txn, metadata_group, group);
+        const epoch = if (current) |cut| cut.predecessor_epoch + 1 else 1;
+        var key: [192]u8 = undefined;
+        return try stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null;
+    }
+
     pub fn getQuePaxaSuccessorPlan(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(successor_plan.Plan) {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();

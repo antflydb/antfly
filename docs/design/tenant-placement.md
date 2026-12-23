@@ -155,8 +155,13 @@ promises immediate consolidation.
 
 Raft uses the existing transition state machine. QuePaxa requires fresh
 matching voter reports and catalog ownership. A split starts with the
-source roster. Online demotion also requires enabled merge admission,
-serving placements, a clear table fence and no successor reservation.
+source roster. Check the current epoch for a reserved successor before
+admitting a size split, a tenant boundary or either side of a merge.
+The same check applies to operator-requested merges.
+A reservation can seal its source before the new placement is visible.
+Blocked groups leave the transition budget available to other ranges.
+Online demotion also requires enabled merge admission, serving placements
+and a clear table fence.
 Publish at the observed catalog cut. The online controller owns replay
 and recovery. Keep placement repair enabled for subsequent voter moves.
 Followers apply committed membership changes without consulting their

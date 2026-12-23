@@ -974,6 +974,7 @@ fn AdapterFor(comptime Group: type) type {
                 for (admin_view.placement_intents) |intent| {
                     if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving) break;
                 } else return error.UnsupportedOperation;
+                if (try store.hasPendingQuePaxaSuccessor(session.metadata_group_id, group_id)) return error.TableTransitionActive;
             }
 
             var planner = manager.TableManager.init(a);
