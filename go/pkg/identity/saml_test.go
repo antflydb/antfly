@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"encoding/xml"
 	"math/big"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,9 +55,36 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 	if origin == "" {
 		origin = "https://id.example"
 	}
-	s, err := New(t.Context(), Config{Issuer: origin, Audience: "antfly", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}, Issuer{Key: issuerKey}, secret, "")
-	if err != nil {
-		t.Fatal(err)
+	cfg := Config{Issuer: origin, Audience: "antfly", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}
+	var s, peer *Service
+	if endpoint := os.Getenv("ANTFLY_TEST_NATIVE_ORIGIN"); endpoint != "" {
+		// Production requires TLS. Terminate it in the test process in front
+		// of the isolated native loopback listener.
+		target, err := url.Parse(endpoint)
+		if err != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" {
+			t.Fatal("expected loopback fixture")
+		}
+		tls := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(target))
+		defer tls.Close()
+		native := NativeConfig{Origin: tls.URL, Directory: os.Getenv("ANTFLY_TEST_DIRECTORY"), ServiceToken: os.Getenv("ANTFLY_TEST_SERVICE"), EncryptionKey: digest(RandomID())}
+		cfg.DirectoryFile = ""
+		open := func() *Service {
+			srv, err := NewWithAdapters(t.Context(), cfg, Adapters{Tokens: Issuer{Key: issuerKey, URL: origin, Audience: "antfly"}, OpenStorage: func(ctx context.Context, scope StorageScope) (Storage, error) {
+				return native.open(ctx, scope, tls.Client().Transport)
+			}}, secret, "")
+			if err != nil {
+				t.Fatal("open replica", err)
+			}
+			return srv
+		}
+		s, peer = open(), open()
+		defer peer.Close()
+	} else {
+		s, err = New(t.Context(), cfg, Issuer{Key: issuerKey}, secret, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer = s
 	}
 	defer s.Close()
 	post := func(path string, values url.Values, output any) {
@@ -73,12 +102,15 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		UserCode string `json:"user_code"`
 	}
 	post("/device", url.Values{"client_id": {client}}, &device)
-	d := s.credentials.(*FileStorage).sessions.(*memorySessions).items[digest(device.Code)]
+	var d *Device
+	if files, ok := s.credentials.(*FileStorage); ok {
+		d = files.sessions.(*memorySessions).items[digest(device.Code)]
+	}
 	r := httptest.NewRequest("POST", "/activate", strings.NewReader("code="+device.UserCode))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Origin", s.url)
 	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
+	peer.ServeHTTP(w, r)
 	if w.Code != 303 {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -105,7 +137,7 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		r := httptest.NewRequest("POST", "/scim/v2/"+path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+secret)
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
+		peer.ServeHTTP(w, r)
 		var res Resource
 		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &res) != nil {
 			t.Fatalf("SCIM %s returned %d", path, w.Code)
@@ -124,6 +156,14 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		if response.Code != expected {
 			t.Fatalf("want %d, got %d %s", expected, response.Code, response.Body)
 		}
+	}
+	if d == nil {
+		who, version, ok := peer.dir.Lookup(t.Context(), session.NameID)
+		if !ok || who.Subject != user.ID || who.Directory == "" {
+			t.Fatal("missing managed identity")
+		}
+		d = &Device{Subject: session.NameID, UserID: who.Subject, Version: version}
+		s, peer = peer, s
 	}
 	if d.Subject != session.NameID {
 		t.Fatal("subject mismatch")

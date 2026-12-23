@@ -59,6 +59,10 @@ func run() error {
 		if dec.Decode(&c) != nil || dec.Decode(&struct{}{}) != io.EOF {
 			return errors.New("invalid identity config")
 		}
+		if c.Native != nil {
+			c.Native.ServiceToken = os.Getenv("ANTFLY_IDENTITY_SERVICE_TOKEN")
+			c.Native.EncryptionKey = os.Getenv("ANTFLY_IDENTITY_ENCRYPTION_KEY")
+		}
 		keyFile, err := os.Open(c.SigningKeyFile)
 		if err != nil {
 			return err

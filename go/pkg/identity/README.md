@@ -56,9 +56,26 @@ With `NewWithAdapters`, set `Adapters.OpenStorage` to open a scoped [Storage](st
 
 The default `OpenFileStorage` implementation supports one process. It keeps pending devices in memory and writes directory and grant snapshots under exclusive file locks. Earlier partial adapters still require a grant file. A custom issuer owns key overlap and publication and must issue the configured audience.
 
-See the [native catalog and provisioning contract](../../../docs/design/enterprise-identity.md) for planned replicated storage, service credential boundaries and live revocation. That backend is a separate implementation.
+In file mode each exchange checks the directory again and emits a five-minute RS256 access token. Previously issued tokens remain usable until expiry at the database. This file store targets small single-process deployments. It rewrites an atomic snapshot on each mutation. Run `go test -race ./...` for local signed SAML, OIDC, device login, SCIM and credential tests.
 
-Each exchange checks the directory again and emits a five-minute RS256 access token. Previously issued tokens remain usable until expiry at the database. This file store targets small single-process deployments. It rewrites an atomic snapshot on each mutation. Run `go test -race ./...` for local signed SAML, OIDC, device login, SCIM and credential tests.
+## Replicated native storage
+
+Configure the [protected native catalog](../../../docs/design/enterprise-identity.md) with the exact upstream realm and set the database OAuth verifier's `managed_directory` to the same directory ID. Use `managed_subject` set to `principal`. Replace both file settings in the service configuration with the following entry.
+
+```json
+{
+  "Native": {
+    "Origin": "https://metadata-leader.example.com",
+    "Directory": "10000000000000000000000000000001"
+  }
+}
+```
+
+Supply `ANTFLY_IDENTITY_SERVICE_TOKEN` and `ANTFLY_IDENTITY_ENCRYPTION_KEY` from the secret store. The encryption key is 32 random bytes encoded as 64 hex digits. Use distinct values for the inbound SCIM credential, native bearer, encryption key and signing key. Mount the signing key read-only. All issuer replicas need the same issuer, audience, IdP, OAuth client, native directory, encryption key and overlapping signing keys. Configure HTTPS termination, forwarded public origin and aggregate rate limiting on the load balancer. Sticky sessions are unnecessary.
+
+Directory updates are conditional. Reload a conflicting SCIM resource before reapplying a patch. The native service protects browser proofs, assertion digests, refresh families and pending devices in one AES-GCM envelope bound to the directory, storage scope and next revision. Only a definite conflict permits another credential transition. A lost response fails closed. Keep the latest ledger and encryption key together across restarts. Changing the key without migrating the ledger stops startup. There is no automatic migration of existing file accounts or saved logins. Provision the native directory explicitly and require a fresh sign-in at cutover.
+
+Managed access tokens carry the directory revision and credential generation. Native deactivation and credential revocation invalidate old authority at the next database checkpoint, including commit. A new directory revision requires a fresh token even for unaffected users. Revoking a refresh family stops future refreshes. For immediate database-wide invalidation of one user's credentials, submit `revoke_credentials` through a separate authorized administrator.
 
 ## Saved logins and clients
 

@@ -70,9 +70,12 @@ func SAMLAttributes(a *saml.Assertion) map[string][]string {
 }
 
 type Identity struct {
-	Subject    string
-	Groups     []string
-	Attributes map[string]string
+	// Populated only by an authoritative native directory.
+	Directory, AuthorizationRevision, CredentialGeneration string
+	Roles                                                  []string
+	Subject                                                string
+	Groups                                                 []string
+	Attributes                                             map[string]string
 }
 type Issuer struct {
 	URL, Audience string
@@ -101,6 +104,14 @@ func (i Issuer) Issue(user Identity, client string, now time.Time) (string, erro
 		return "", err
 	}
 	claims := map[string]any{"iss": i.URL, "sub": user.Subject, "aud": i.Audience, "iat": now.Unix(), "exp": now.Add(Lifetime).Unix(), "jti": RandomID(), "client_id": client, "groups": user.Groups}
+	if user.Directory != "" {
+		if !nativeID(user.Directory) || user.AuthorizationRevision == "" || user.CredentialGeneration == "" {
+			return "", ErrInvalid
+		}
+		claims["antfly_directory"] = user.Directory
+		claims["antfly_revision"] = user.AuthorizationRevision
+		claims["antfly_generation"] = user.CredentialGeneration
+	}
 	for k, v := range user.Attributes {
 		if _, reserved := claims[k]; reserved || !strings.HasPrefix(k, "attr_") {
 			return "", errors.New("unapproved attribute")

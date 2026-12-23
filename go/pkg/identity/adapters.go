@@ -92,6 +92,9 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 			return Identity{}, 0, false
 		}
 	}
+	for _, role := range user.Roles {
+		groups = append(groups, "role-id:"+role)
+	}
 	for _, v := range s.assignments.Manual[user.Subject] {
 		if v != "" {
 			groups = append(groups, "manual:"+v)
@@ -108,7 +111,7 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 }
 
 func reservedGroup(s string) bool {
-	return strings.HasPrefix(s, "manual:") || strings.HasPrefix(s, "sso:")
+	return strings.HasPrefix(s, "role-id:") || strings.HasPrefix(s, "manual:") || strings.HasPrefix(s, "sso:")
 }
 
 type Assignments struct {

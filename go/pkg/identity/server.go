@@ -23,6 +23,7 @@ import (
 
 // Config selects exactly one IdP per directory. No credentials in JSON.
 type Config struct {
+	Native                                          *NativeConfig
 	GrantFile, AdditionalJWKSFile                   string
 	RequestsPerMinute                               int
 	Assignments                                     Assignments
@@ -62,6 +63,12 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 	}
 	if c.RequestsPerMinute < 0 || c.RequestsPerMinute > 1000000 {
 		return nil, errors.New("invalid rate limit")
+	}
+	if c.Native != nil {
+		if adapters.OpenStorage != nil || c.Native.ServiceToken == scimToken {
+			return nil, errors.New("native storage requires a dedicated service credential and exclusive backend")
+		}
+		adapters.OpenStorage = c.Native.Open
 	}
 	if adapters.OpenStorage != nil && (adapters.OpenDirectory != nil || adapters.Sessions != nil || c.DirectoryFile != "" || c.GrantFile != "") {
 		return nil, errors.New("shared storage cannot be combined with file or partial adapters")

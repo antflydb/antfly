@@ -45,6 +45,9 @@ type ledger struct {
 }
 
 type grantStore struct {
+	// A native transaction stages updates in its private snapshot until
+	// publication by CAS. An unset path never opts a file store into staging.
+	staged bool
 	mu     sync.Mutex
 	path   string
 	lock   *flock.Flock
@@ -177,7 +180,7 @@ func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) e
 	if len(next.Refresh)+len(next.Replays) > maxRecords {
 		return ErrUnavailable
 	}
-	if writePrivate(s.path, next) != nil {
+	if !s.staged && writePrivate(s.path, next) != nil {
 		s.broken = true
 		return ErrUnavailable
 	}
