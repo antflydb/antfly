@@ -12176,6 +12176,7 @@ pub const AntflyApiHandler = struct {
         var parsed = std.json.parseFromSlice(enrollment_http.Request, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch
             return textResponse(ctx, 400, "invalid store-root enrollment proof");
         defer parsed.deinit();
+        if (parsed.value.mldsa87 == null) return textResponse(ctx, 400, "missing ML-DSA-87 store-root binding");
         const request = parsed.value.toDomain() catch return textResponse(ctx, 400, "invalid store-root enrollment proof");
         var context = operationContext(ctx, identity);
         context.setting_admin = true;
@@ -17274,7 +17275,10 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         .root_incarnation = 7,
         .public_key = pair.public_key.toBytes(),
     }, seed);
-    const body = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, proof);
+    const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(41);
+    const pq = try keys.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    const body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, proof.identity, .{ .root_incarnation = 7, .seed = seed, .public_key = proof.identity.public_key }, .{ .root_incarnation = 7, .seed = pq_seed, .key_id = keys.pqKeyId(&pq.public_key.toBytes()) });
     defer alloc.free(body);
     const reader_auth = try encodeBasicAuthorization(alloc, "root_reader", "secret");
     defer alloc.free(reader_auth);
@@ -17289,6 +17293,12 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     var invalid = try requestWithRetry(&client, io.io(), .POST, url, "{}", &admin_headers, 20);
     defer invalid.deinit();
     try std.testing.expectEqual(@as(u16, 400), invalid.status.code);
+    const legacy = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, proof);
+    defer alloc.free(legacy);
+    var classical = try requestWithRetry(&client, io.io(), .POST, url, legacy, &admin_headers, 20);
+    defer classical.deinit();
+    try std.testing.expectEqual(@as(u16, 400), classical.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.calls);
     var allowed = try requestWithRetry(&client, io.io(), .POST, url, body, &admin_headers, 20);
     defer allowed.deinit();
     try std.testing.expectEqual(@as(u16, 200), allowed.status.code);

@@ -851,6 +851,36 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(store, "checkManagedTableFileTxn"),
         )
 
+    def test_native_recovery_routes_do_not_use_metadata_issuer_addresses(self):
+        api = ROOT / "antfly/src/api"
+        for path, method, resolver in (
+            ("http_server.zig", "dispatchRestoreOwner", "nativeOwnerDataUri"),
+            ("sql/session/data_locks.zig", "nativeRoute", "nativeOwnerDataUri"),
+            ("table_router.zig", "nativeGroupRoute", "nativeOwnerUri"),
+            ("table_router.zig", "resolveCapturedGroupRoute", "nativeOwnerUri"),
+        ):
+            with self.subTest(method=method):
+                flow = function_flow((api / path).read_text(), method)
+                self.assertNotIn(".nodeBaseUri(", flow)
+                self.assertIn("." + resolver + "(", flow)
+                self.assertIn(".owner_store_id", flow)
+
+    def test_store_root_cli_always_prepares_hybrid_enrollment(self):
+        root = ROOT / "antfly/src"
+        proof = function_flow(
+            (root / "cmd/cli/internal.zig").read_text(), "storeRootProof"
+        )
+        self.assertIn(".encodePqEnrollmentAlloc(", proof)
+        self.assertNotIn(".Request.sign(", proof)
+        self.assertNotIn(".encodeAlloc(", proof)
+        mutation = function_flow(
+            (root / "system_catalog/operations.zig").read_text(), "storeRootMutation"
+        )
+        self.assertLess(
+            mutation.index("input.store_root_enroll.mldsa87==null"),
+            mutation.index("activateStoreRootProofDecoders("),
+        )
+
     def test_native_restore_requires_enrollment_before_opening_owner(self):
         root = ROOT / "antfly/src"
         signing = function_flow(

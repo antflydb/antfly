@@ -17496,10 +17496,10 @@ fn withOwnerCatalogForTest(store: *antfly.metadata.RaftApplyStore, request: anyt
     const original_store = metadata.lifecycle_store;
     metadata.lifecycle_store = store;
     defer metadata.lifecycle_store = original_store;
-    const revision = try store.standaloneRevision();
-    metadata.durable_revision = revision;
-    metadata.epoch = revision;
-    try check(&metadata, request, revision);
+    const state = try store.standaloneRevisionState();
+    metadata.durable_revision = state.revision;
+    metadata.epoch = @max(1, state.projection_revision);
+    try check(&metadata, request, state.revision);
 }
 
 fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack) !void {
@@ -17558,28 +17558,24 @@ test "standalone native index owner catalog calls commit enrolled receipts and r
             const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
             try std.testing.expectError(error.Forbidden, LocalStandaloneMetadata.systemCatalog(metadata, a, .{}, .{ .store_root_enroll = request }));
             try std.testing.expectError(error.Forbidden, LocalStandaloneMetadata.systemCatalog(metadata, a, .{}, .{ .store_root_enrollment_status = request.identity }));
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enrollment_status = request.identity }));
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enrollment_status = request.identity }));
             var foreign = request.identity;
             foreign.metadata_incarnation = @splat('f');
             const foreign_request = try enrollment.Request.sign(foreign, @splat(9));
             try std.testing.expectError(error.StoreRootEnrollmentChanged, LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enroll = foreign_request }));
             try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
-            {
-                const reply = try LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enroll = request });
-                defer a.free(reply);
-                var parsed = try std.json.parseFromSlice(enrollment.Identity, a, reply, .{});
-                defer parsed.deinit();
-                try std.testing.expectEqualDeep(request.identity, parsed.value);
-            }
-            {
-                const reply = try LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enrollment_status = request.identity });
-                defer a.free(reply);
-                var parsed = try std.json.parseFromSlice(enrollment.Identity, a, reply, .{});
-                defer parsed.deinit();
-                try std.testing.expectEqualDeep(request.identity, parsed.value);
-            }
-            try std.testing.expectEqual(revision + 1, metadata.durable_revision);
-            try std.testing.expectEqual((try metadata.lifecycle_store.?.standaloneRevisionState()).projection_revision, metadata.epoch);
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enroll = request }));
+            try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
+            // Replay the historical row for the fixture's promotion and
+            // signed receipt checks without admitting it as a new proposal.
+            const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+            defer a.free(bytes);
+            try metadata.lifecycle_store.?.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = bytes });
+            const reply = try LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .store_root_enrollment_status = request.identity });
+            defer a.free(reply);
+            var parsed = try std.json.parseFromSlice(enrollment.Identity, a, reply, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(request.identity, parsed.value);
             try std.testing.expectEqual(revision + 1, try metadata.lifecycle_store.?.standaloneRevision());
         }
 
@@ -17610,12 +17606,10 @@ test "standalone native index owner catalog calls commit enrolled receipts and r
             try std.testing.expectEqual(revision + 1, metadata.durable_revision);
             try std.testing.expectEqual((try metadata.lifecycle_store.?.standaloneRevisionState()).projection_revision, metadata.epoch);
             try std.testing.expectEqual(revision + 1, try store.standaloneRevision());
-            // The receipt committed but the local epoch update/reply was lost.
-            // Count actual reloads so a full snapshot cannot accidentally
-            // satisfy the bounded owner-only recovery assertion.
+            // Losing an owner ACK reply leaves the durable cursor behind.
+            // The visible projection epoch is unchanged by an owner ACK.
             const reloads = metadata.lifecycle_projection_reloads;
             metadata.durable_revision = revision;
-            metadata.epoch = revision;
             // Resolve a lost reply with the ORIGINAL expected revision. An
             // attempted write replay must not advance the durable catalog.
             try std.testing.expectError(error.GenerationPublicationChanged, LocalStandaloneMetadata.systemCatalog(metadata, a, context, .{ .relational_index_owner_ack = ack }));

@@ -30,8 +30,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
 
 fn storeRoot(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
     const action = args.next() orelse cli.argumentError("store-root requires proof, prepare-pq-enrollment, enroll, or status", .{});
-    if (std.mem.eql(u8, action, "proof")) return storeRootProof(allocator, io, args, false);
-    if (std.mem.eql(u8, action, "prepare-pq-enrollment")) return storeRootProof(allocator, io, args, true);
+    if (std.mem.eql(u8, action, "proof") or std.mem.eql(u8, action, "prepare-pq-enrollment")) return storeRootProof(allocator, io, args);
     if (std.mem.eql(u8, action, "enroll")) return storeRootEnroll(allocator, io, client, args);
     if (std.mem.eql(u8, action, "status")) return storeRootStatus(allocator, io, client, args);
     cli.argumentError("unknown store-root action: {s}", .{action});
@@ -40,7 +39,7 @@ fn storeRoot(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
 /// Run on the data node with permission to read its private signing checkpoint.
 /// The checkpoint is never printed or sent; only the signed, cluster-bound
 /// proof is emitted for an administrator to inspect and approve separately.
-fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator, prepare_pq: bool) !void {
+fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     var root_dir: ?[]const u8 = null;
     var metadata_incarnation: ?[]const u8 = null;
     var node_id_raw: ?[]const u8 = null;
@@ -70,11 +69,9 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     };
     try identity.validate();
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
-    const encoded = if (prepare_pq) blk: {
-        var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(allocator, io, root_dir.?);
-        defer std.crypto.secureZero(u8, &pq.seed);
-        break :blk try proof_http.encodePqEnrollmentAlloc(allocator, identity, signing, pq);
-    } else try proof_http.encodeAlloc(allocator, try enrollment.Request.sign(identity, signing.seed));
+    var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(allocator, io, root_dir.?);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const encoded = try proof_http.encodePqEnrollmentAlloc(allocator, identity, signing, pq);
     defer allocator.free(encoded);
     try cli.output.writeJsonArtifact(allocator, io, encoded);
 }
@@ -89,6 +86,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
     var parsed = try std.json.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
+    const binding = parsed.value.mldsa87 orelse return error.InvalidStoreRootEnrollment;
     _ = try parsed.value.toDomain();
     if (parsed.value.identity.node_id > std.math.maxInt(i64) or parsed.value.identity.store_id > std.math.maxInt(i64))
         return error.InvalidStoreRootEnrollment;
@@ -102,7 +100,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
             .pq_key_id = parsed.value.identity.pq_key_id,
         },
         .signature = parsed.value.signature,
-        .mldsa87 = if (parsed.value.mldsa87) |binding| .{ .public_key = binding.public_key, .signature = binding.signature } else null,
+        .mldsa87 = .{ .public_key = binding.public_key, .signature = binding.signature },
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);

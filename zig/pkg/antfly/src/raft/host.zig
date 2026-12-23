@@ -3524,9 +3524,8 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             const allocator = std.testing.allocator;
             const identity = self.voterIdentity(index);
             const signed = try enrollment.Request.sign(identity, self.roots[index].seed);
-            const admitted = try self.metadata.storeRootControlJson(allocator, metadata_group, .{ .preflight_enrollment = signed });
-            defer allocator.free(admitted);
-            try identity.requireEnrolled(allocator, admitted);
+            // Replay the historical enrollment to exercise promotion.
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, self.metadata.storeRootControlJson(allocator, metadata_group, .{ .preflight_enrollment = signed }));
             const encoded = try std.json.Stringify.valueAlloc(allocator, signed, .{});
             defer allocator.free(encoded);
             try self.metadata.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = encoded });

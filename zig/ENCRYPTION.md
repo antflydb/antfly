@@ -11124,8 +11124,8 @@ Keep the root identity, enrollment markers and key envelopes together
 with the store. Never configure a QuePaxa primary as a Raft primary.
 
 The [enrollment test](e2e/antfly/test_sql_boot_enrollment.py) checks that
-promotion preserves the ML-DSA-87 pin across cold restart and replay of the
-original classical enrollment. An unknown mutation outcome requires a
+the first enrollment pins both verifiers across cold restart and retry.
+A new request without the ML-DSA-87 binding is rejected. An unknown mutation outcome requires a
 read-only enrollment status check. The [archive test](e2e/antfly/test_checkpoint_verifier_archive.py)
 restores the historical verifier set for each side of the promotion using
 the approved checkpoint digest, even when the classical root is unchanged.
@@ -11133,8 +11133,10 @@ the approved checkpoint digest, even when the classical root is unchanged.
 The leader can compact the log for a stable multi-voter group once
 its local projection has applied protocol 120 and each voter advertises
 support for chunked transfer. Enroll each physical store root with
-`internal store-root proof` first, then submit the ML-DSA-87 binding from
-`internal store-root prepare-pq-enrollment` for the same root. Before
+`internal store-root proof` and submit its output once with
+`internal store-root enroll --file`. The proof command prepares a private
+ML-DSA-87 checkpoint on the data root if needed. The
+`prepare-pq-enrollment` spelling performs the same operation. Before
 admitting compaction the leader resolves the current voter identities and
 checks the pinned verifier pair for each transfer from that leader. Missing
 pins defer compaction and keep log entries available for replay. Writes can
@@ -13286,6 +13288,15 @@ Omit both directory mount fields for a root without directory encryption.
 Use absolute source paths in plaintext migration plans. Create an empty,
 private state directory outside the stores for each new operation. Use a
 separate private 32-byte secret to authenticate the fleet checkpoint.
+
+Both the coordinator and each member hold a directory lock and track the
+checkpoint generation they loaded. A changed cursor during native work
+or staging stops publication, including a replacement with identical bytes.
+After publication the runner reopens the authenticated cursor before
+continuing. Preserve the state directory on an interrupted run. A retry
+reconciles the last durable cursor with the native operation. These checks
+assume exclusive maintenance access and cannot detect a rollback of the
+entire state directory between runs.
 
 ```sh
 mkdir -m 700 rotation-state
@@ -16151,7 +16162,10 @@ registration. An existing classical enrollment can gain its first pin.
 The enrollment transaction checks the previously admitted owner binding,
 the catalog revision and any existing store header. A reporter cannot
 supply its own verifier. Remote administrative enrollment still requires
-a registered header and a matching physical enrollment.
+a registered header matching the physical identity. The first administrative
+enrollment commits the identity and ML-DSA-87 pin together after protocol
+300 activation. Historical log replay can still install a classical row.
+A subsequent hybrid approval can add its first pin.
 
 The owner obtains the pinned key ID through a catalog projection. Metadata
 rechecks the enrollment when admitting the registration. A missing pinned
@@ -16536,24 +16550,31 @@ logged mount rejects the marker. Disabling an ordinary protected store's
 WAL still fails. Seven managed directory tests passed, including cold
 reopen after rewrapping the directory key.
 
-On encrypted APFS, stripped Debug CLI `08aab3dd8757` passed the protected
-Raft and QuePaxa [boot tests](e2e/antfly/test_sql_boot_enrollment.py).
-Each six-process cluster initialized one image before ML-DSA-87 enrollment
-and another afterward. After metadata failover and a clean owner shutdown,
-both primaries and their change journals had key envelopes and protection
-markers with no row WAL. Reopening retained both rows and adopted both
-images under version 2. A cold metadata majority including the voter that
-missed adoption recovered the same enrollment and receipts.
+The [boot tests](e2e/antfly/test_sql_boot_enrollment.py) use one hybrid
+enrollment per physical store. Both UNLOGGED tables start with version 2
+receipts. A repeated approval between writes must preserve the verifier
+and the first image. After metadata failover and a clean owner shutdown,
+both primaries and their change journals must retain key envelopes and
+protection markers with no row WAL. A cold metadata majority including
+the voter that missed adoption must recover both rows and the same pin.
 
-**Owner crash recovery.** Stripped Debug CLI `ddaef7af8bd5` passed the
-extended protected cases on encrypted APFS. Run the boot tests with
-`ANTFLY_E2E_QUEPAXA=1` to exercise both backends. After the third metadata
-voter returned, killing the data owner forced an unclean boot under the
-same enrollment pin. Both UNLOGGED tables reopened empty with new table
-IDs, new physical roots, data generation 2 and version 2 initialization
-receipts. New writes survived a subsequent clean restart. This drill uses
-a single build throughout and keeps voter identities
-fixed.
+**Owner crash recovery.** Run with `ANTFLY_E2E_QUEPAXA=1` to exercise
+both backends. After the third metadata voter returns, killing the data
+owner forces an unclean boot. Both UNLOGGED tables must reopen empty with
+new table IDs, new physical roots, data generation 2 and version 2 receipts.
+New writes must survive another clean restart.
+
+The protected Raft and QuePaxa cases passed on encrypted APFS with
+stripped Debug CLI `f4a8fdcb4088`. The same 19-case local run covered
+enrolled replacement voters, distinct foreign-key owners, sealed vector
+inventories and historical verifier archives. The historical cases use
+test checkpoints. Deployed upgrades still require released artifacts.
+
+Native restore dispatch resolves the data endpoint by
+both node and store ID from the captured plan. The session issuer resolver
+only knows metadata voters. Using it for data delivery left both reset jobs
+waiting for an unavailable route. The receiving data owner still checks the
+plan, boot and scope before accepting a request.
 
 QuePaxa sends native recovery and lost-target cancellation through the
 authenticated internal job endpoint. A worker must still hold the current

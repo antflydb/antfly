@@ -72,7 +72,6 @@ fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8) !void {
         .root_incarnation = root.root_incarnation,
         .public_key = root.public_key,
     };
-    try approveOwnedTestRoot(ctx, try enrollment.Request.sign(identity, root.seed));
 
     const enrollment_http = @import("../../store_root_enrollment_http.zig");
     var pq = try keys.preparePqIdentity(ctx.alloc, ctx.io, root_dir);

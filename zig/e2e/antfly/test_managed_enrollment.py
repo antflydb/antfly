@@ -2057,9 +2057,6 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                     record_volume_evidence(request)
                 if wide_join:
                     assert spill_root.stat().st_dev == tmp_path.stat().st_dev
-            # Managed publications and SQL range grants require enrolled PQ
-            # voters before the first reservation, even without checkpoint TLS.
-            cluster._enroll_store_roots(prepare_pq=True)
             yield cluster
         finally:
             report = getattr(request.node, "rep_call", None)

@@ -1414,48 +1414,41 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
 
 
 def enroll_store_roots(cluster, cli, metadata_incarnation, roots, readers):
-    """Enroll the physical identity before activating its ML-DSA-87 verifier."""
+    """Enroll each physical root and its ML-DSA-87 verifier atomically."""
     for node, root in roots.items():
-        physical = None
-        for operation in ("proof", "prepare-pq-enrollment"):
-            proof = json.loads(
-                subprocess.check_output(
-                    [
-                        str(cli),
-                        "internal",
-                        "store-root",
-                        operation,
-                        "--replica-root-dir",
-                        str(root),
-                        "--metadata-incarnation",
-                        metadata_incarnation,
-                        "--node-id",
-                        str(node),
-                        "--store-id",
-                        str(node),
-                    ],
-                    timeout=20,
-                )
+        proof = json.loads(
+            subprocess.check_output(
+                [
+                    str(cli),
+                    "internal",
+                    "store-root",
+                    "proof",
+                    "--replica-root-dir",
+                    str(root),
+                    "--metadata-incarnation",
+                    metadata_incarnation,
+                    "--node-id",
+                    str(node),
+                    "--store-id",
+                    str(node),
+                ],
+                timeout=20,
             )
-            identity = proof["identity"]
-            identity["root_incarnation"] = int(identity["root_incarnation"])
-            identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-            proof["signature"] = list(bytes.fromhex(proof["signature"]))
-            if operation == "proof":
-                assert not identity.get("pq_key_id")
-                physical = identity
-            else:
-                pin = bytes.fromhex(identity["pq_key_id"])
-                assert len(pin) == 32 and proof["mldsa87"]
-                identity["pq_key_id"] = list(pin)
-                assert identity == {**physical, "pq_key_id": list(pin)}
-            enrolled = catalog_call(cluster, readers[0], {"store_root_enroll": proof})
-            assert enrolled == identity, (node, operation)
-            for voter in readers:
-                observed = catalog_call(
-                    cluster, voter, {"store_root_enrollment_status": identity}
-                )
-                assert observed == identity, (node, voter, operation)
+        )
+        identity = proof["identity"]
+        identity["root_incarnation"] = int(identity["root_incarnation"])
+        identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+        proof["signature"] = list(bytes.fromhex(proof["signature"]))
+        pin = bytes.fromhex(identity["pq_key_id"])
+        assert len(pin) == 32 and proof["mldsa87"]
+        identity["pq_key_id"] = list(pin)
+        enrolled = catalog_call(cluster, readers[0], {"store_root_enroll": proof})
+        assert enrolled == identity, node
+        for voter in readers:
+            observed = catalog_call(
+                cluster, voter, {"store_root_enrollment_status": identity}
+            )
+            assert observed == identity, (node, voter)
 
 
 def start_catalog_voter(

@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 
-from ..types import UNSET, Unset
-
 if TYPE_CHECKING:
     from ..models.store_root_enrollment_identity import StoreRootEnrollmentIdentity
     from ..models.store_root_mldsa_87_binding import StoreRootMldsa87Binding
@@ -21,21 +19,19 @@ class StoreRootEnrollmentRequest:
     Attributes:
         identity (StoreRootEnrollmentIdentity):
         signature (str): Ed25519 proof-of-possession signature in lowercase hex.
-        mldsa87 (StoreRootMldsa87Binding | Unset):
+        mldsa87 (StoreRootMldsa87Binding):
     """
 
     identity: StoreRootEnrollmentIdentity
     signature: str
-    mldsa87: StoreRootMldsa87Binding | Unset = UNSET
+    mldsa87: StoreRootMldsa87Binding
 
     def to_dict(self) -> dict[str, Any]:
         identity = self.identity.to_dict()
 
         signature = self.signature
 
-        mldsa87: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.mldsa87, Unset):
-            mldsa87 = self.mldsa87.to_dict()
+        mldsa87 = self.mldsa87.to_dict()
 
         field_dict: dict[str, Any] = {}
 
@@ -43,10 +39,9 @@ class StoreRootEnrollmentRequest:
             {
                 "identity": identity,
                 "signature": signature,
+                "mldsa87": mldsa87,
             }
         )
-        if mldsa87 is not UNSET:
-            field_dict["mldsa87"] = mldsa87
 
         return field_dict
 
@@ -60,12 +55,7 @@ class StoreRootEnrollmentRequest:
 
         signature = d.pop("signature")
 
-        _mldsa87 = d.pop("mldsa87", UNSET)
-        mldsa87: StoreRootMldsa87Binding | Unset
-        if isinstance(_mldsa87, Unset):
-            mldsa87 = UNSET
-        else:
-            mldsa87 = StoreRootMldsa87Binding.from_dict(_mldsa87)
+        mldsa87 = StoreRootMldsa87Binding.from_dict(d.pop("mldsa87"))
 
         store_root_enrollment_request = cls(
             identity=identity,

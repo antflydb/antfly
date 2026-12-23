@@ -183,14 +183,16 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     var signing_root = try signing.load(alloc, io, data_root);
     defer std.crypto.secureZero(u8, &signing_root.seed);
-    const proof = try @import("../metadata/store_root_enrollment.zig").Request.sign(.{
+    var expected_root: @import("../metadata/store_root_enrollment.zig").Identity = .{
         .metadata_incarnation = (try metadata.server.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
         .node_id = 9,
         .store_id = 9,
         .root_incarnation = signing_root.root_incarnation,
         .public_key = signing_root.public_key,
-    }, signing_root.seed);
-    const proof_body = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, proof);
+    };
+    var pq = try signing.preparePqIdentity(alloc, io, data_root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const proof_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, expected_root, signing_root, pq);
     defer alloc.free(proof_body);
     const enrollment_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/store-roots/enroll", .{base});
     defer alloc.free(enrollment_uri);
@@ -202,17 +204,8 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
         return err;
     };
     defer enrolled_identity.deinit();
-    try std.testing.expectEqual(proof.identity, try enrolled_identity.value.toDomain());
-    {
-        var pq = try signing.preparePqIdentity(alloc, io, data_root);
-        defer std.crypto.secureZero(u8, &pq.seed);
-        const pq_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, proof.identity, signing_root, pq);
-        defer alloc.free(pq_body);
-        var enrolled_pq = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = pq_body });
-        defer enrolled_pq.deinit(alloc);
-        if (enrolled_pq.status != 200) std.debug.print("hosted initial FK ML-DSA enrollment status={} body={s}\n", .{ enrolled_pq.status, enrolled_pq.body });
-        try std.testing.expectEqual(@as(u16, 200), enrolled_pq.status);
-    }
+    expected_root.pq_key_id = pq.key_id;
+    try std.testing.expectEqualDeep(expected_root, try enrolled_identity.value.toDomain());
     const parent_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/parents", .{base});
     defer alloc.free(parent_uri);
     const parent_body =

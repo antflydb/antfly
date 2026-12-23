@@ -98,7 +98,7 @@ def _journal_client(server, psql, port):
     return sql, eventually
 
 
-def _enroll_native_owner(binary, server, command):
+def _enroll_native_owner(binary, server):
     status = requests.get(f"{server.metadata_admin_url}/metadata/v1/status", timeout=5)
     status.raise_for_status()
     proof = subprocess.check_output(
@@ -106,7 +106,7 @@ def _enroll_native_owner(binary, server, command):
             binary,
             "internal",
             "store-root",
-            command,
+            "proof",
             "--replica-root-dir",
             str(server.replica_root),
             "--metadata-incarnation",
@@ -118,7 +118,9 @@ def _enroll_native_owner(binary, server, command):
         ],
         timeout=10,
     )
-    _enroll_store_root_once(requests, server.api_url, json.loads(proof))
+    request = json.loads(proof)
+    assert request["identity"]["pq_key_id"] and request["mldsa87"]["signature"]
+    _enroll_store_root_once(requests, server.api_url, request)
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -142,11 +144,9 @@ def test_schema_validation_enrolled_owner_recovery():
         eventually("CREATE TABLE schema_probe (id BIGINT PRIMARY KEY, label TEXT)")
         eventually("INSERT INTO schema_probe VALUES (1, 'preserved')")
 
-        _enroll_native_owner(binary, server, "proof")
         ddl = "ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL"
-        # Classical enrollment alone cannot authorize the first validation.
         eventually(ddl, expect_unenrolled=True)
-        _enroll_native_owner(binary, server, "prepare-pq-enrollment")
+        _enroll_native_owner(binary, server)
         eventually(
             "CREATE TABLE historical_probe (id BIGINT PRIMARY KEY, label TEXT, detail TEXT)"
         )
@@ -215,8 +215,7 @@ def test_journal_publication_requires_enrolled_root():
         assert "physical store root is not enrolled" in rejected.stderr
         eventually("INSERT INTO publication_probe VALUES (2)")
 
-        _enroll_native_owner(binary, server, "proof")
-        _enroll_native_owner(binary, server, "prepare-pq-enrollment")
+        _enroll_native_owner(binary, server)
         # The catalog can create the draft without owner evidence. An
         # enrolled owner with no signing seed must leave it unbound.
         with _withhold_publication_signer(server.replica_root):
@@ -370,7 +369,6 @@ def _encrypted_raft_owner_cluster(monkeypatch, name):
             protect_raft_wal=True,
         )
         try:
-            server._enroll_store_roots(prepare_pq=True)
             yield server, psql
         except Exception:
             print(server.debug_logs())

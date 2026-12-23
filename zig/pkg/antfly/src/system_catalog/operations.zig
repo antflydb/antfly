@@ -1120,10 +1120,10 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (enroll and !context.setting_admin) return error.Forbidden;
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
-    const pq = enroll and input.store_root_enroll.mldsa87 != null;
+    if (enroll and input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
     const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
-    if (pq) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    if (enroll) try activateStoreRootProofDecoders(svc, context);
+    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (enroll) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

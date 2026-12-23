@@ -203,7 +203,7 @@ pub fn mountedInitialScenario(scenario: Scenario) !void {
     const token = try test_helpers.encodeTrustedPrincipalToken(alloc, trusted_secret, claims);
     defer alloc.free(token);
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
-    // Establish each physical root before binding its ML-DSA verifier.
+    // Enroll both verifiers together for every physical root.
     // Reopened voters must use the same on-disk signer for retirement.
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     const enrollment = @import("../metadata/store_root_enrollment.zig");
@@ -225,21 +225,16 @@ pub fn mountedInitialScenario(scenario: Scenario) !void {
             .root_incarnation = signing_root.root_incarnation,
             .public_key = signing_root.public_key,
         };
-        for ([_]bool{ false, true }) |bind_pq| {
-            const body = if (bind_pq)
-                try wire.encodePqEnrollmentAlloc(alloc, identity, signing_root, pq)
-            else
-                try wire.encodeAlloc(alloc, try enrollment.Request.sign(identity, signing_root.seed));
-            defer alloc.free(body);
-            var enrolled = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = body });
-            defer enrolled.deinit(alloc);
-            try std.testing.expectEqual(@as(u16, 200), enrolled.status);
-            const parsed = try std.json.parseFromSlice(wire.Identity, alloc, enrolled.body, .{});
-            defer parsed.deinit();
-            var expected = identity;
-            if (bind_pq) expected.pq_key_id = pq.key_id;
-            try std.testing.expectEqualDeep(expected, try parsed.value.toDomain());
-        }
+        const body = try wire.encodePqEnrollmentAlloc(alloc, identity, signing_root, pq);
+        defer alloc.free(body);
+        var enrolled = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = body });
+        defer enrolled.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), enrolled.status);
+        const parsed = try std.json.parseFromSlice(wire.Identity, alloc, enrolled.body, .{});
+        defer parsed.deinit();
+        var expected = identity;
+        expected.pq_key_id = pq.key_id;
+        try std.testing.expectEqualDeep(expected, try parsed.value.toDomain());
     }
     const parent_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/parents", .{base});
     defer alloc.free(parent_uri);

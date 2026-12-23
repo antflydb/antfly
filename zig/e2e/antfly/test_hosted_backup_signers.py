@@ -274,7 +274,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             resources.callback(mldsa.close)
             slhdsa.start(ports)
             resources.callback(slhdsa.close)
-            cluster._enroll_store_roots(prepare_pq=True)
             primary_key = secrets.token_hex(16)
             _write_keyring(cluster.primary_keyrings / f"{primary_key}.json")
             table_path = "/databases/default/namespaces/public/tables/signed"
@@ -1146,7 +1145,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             cluster = RecoveryCluster(binary, root_parent=tmp_path, native_backup=True)
             failed = True
             try:
-                cluster._enroll_store_roots(prepare_pq=True)
                 assert not (cluster.primary_keyrings / f"{primary_key}.json").exists()
                 new_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{new_key}.json")

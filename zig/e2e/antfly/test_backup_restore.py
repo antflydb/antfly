@@ -244,13 +244,13 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
             assert actual == expected, cluster.debug_logs()
 
 
-def _store_root_proof(binary, volume, node_id, incarnation, *, prepare_pq):
+def _store_root_proof(binary, volume, node_id, incarnation):
     proof = subprocess.run(
         [
             binary,
             "internal",
             "store-root",
-            "prepare-pq-enrollment" if prepare_pq else "proof",
+            "proof",
             "--replica-root-dir",
             str(volume / f"data-{node_id}-replicas"),
             "--metadata-incarnation",
@@ -288,16 +288,9 @@ def _enroll_scaling_roots(cluster):
                 cluster.metadata_urls[leader - 1], root=ANTFLY_PUBLIC_API_ROOT
             )
 
-    for prepare_pq in (False, True):
-        for node in cluster.data_nodes:
-            proof = _store_root_proof(
-                cluster.binary,
-                cluster.root,
-                node["id"],
-                incarnation,
-                prepare_pq=prepare_pq,
-            )
-            _enroll_store_root_once(requests, None, proof, resolve_api_url=current_url)
+    for node in cluster.data_nodes:
+        proof = _store_root_proof(cluster.binary, cluster.root, node["id"], incarnation)
+        _enroll_store_root_once(requests, None, proof, resolve_api_url=current_url)
 
 
 def _enroll_store_root_once(
@@ -1966,26 +1959,15 @@ class ThreeByThreeBackupCluster:
                 f"{self.debug_logs()}"
             )
         if self.backend == "quepaxa" and self.automatic_split_bytes is not None:
-            # Both halves need enrolled physical roots before a split can
-            # finalize. Establish the classical identity before adding its pin.
             self._enroll_store_roots()
-            self._enroll_store_roots(prepare_pq=True)
         if self.backend == "raft":
-            self._enroll_store_roots()
-            # Admission pins the physical identity first. Protected snapshot
-            # transfers also require the ML-DSA verifier bound to that root.
-            if self.process_env.get("ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING"):
-                self._enroll_store_roots(
-                    prepare_pq=True, nodes=self.snapshot_enrollment_nodes
-                )
+            self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
 
     @property
     def metadata_ready_path(self) -> str:
         return "/readyz" if self.backend == "quepaxa" else "/metadata/v1/status"
 
-    def _enroll_store_roots(
-        self, *, prepare_pq: bool = False, nodes: Iterable[int] | None = None
-    ) -> None:
+    def _enroll_store_roots(self, *, nodes: Iterable[int] | None = None) -> None:
         target = 0
         if self.backend == "raft":
             leader = self.metadata_stable_leader_id(timeout_s=30)
@@ -2018,7 +2000,6 @@ class ThreeByThreeBackupCluster:
                 self.data_volumes[node_id - 4],
                 node_id,
                 incarnation,
-                prepare_pq=prepare_pq,
             )
             if self.backend == "quepaxa":
                 self._enroll_quepaxa_root(proof)
@@ -3389,7 +3370,7 @@ def test_store_root_enrollment_retries_only_snapshot_availability(monkeypatch, s
         cluster._enroll_quepaxa_root.assert_not_called()
     else:
         ThreeByThreeBackupCluster._enroll_store_roots(cluster)
-        proof.assert_called_once_with("antfly", "owner", 4, "42", prepare_pq=False)
+        proof.assert_called_once_with("antfly", "owner", 4, "42")
         cluster._enroll_quepaxa_root.assert_called_once_with(proof.return_value)
 
 
@@ -6427,7 +6408,6 @@ def _run_vector_replacement(
 def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
-        cluster._enroll_store_roots(prepare_pq=True)
     table = f"vectors_{time.time_ns()}"
     _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
     topology = wait_until(
@@ -8968,7 +8948,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             docs.update(followup)
             if data_voters == 3:
                 # The log crosses the compaction threshold twice while one
-                # voter has only a physical enrollment. Writes must continue.
+                # voter is registered but has no verifier enrollment. Writes must continue.
                 def append_probe():
                     batch = {f"probe-{len(docs)}": {"body": "pending"}}
                     _batch_cluster_docs_when_writable(
@@ -8987,11 +8967,11 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 _assert_group_local_rows(cluster, topology, docs)
                 assert publications() == 0, cluster.debug_logs()
                 assert any(
-                    f"directory compaction deferred group_id={group} err=InvalidCheckpointVerifier"
+                    f"directory compaction deferred group_id={group} err=StoreRootEnrollmentChanged"
                     in path.read_text()
                     for path in cluster.data_log_paths
                 ), cluster.debug_logs()
-                cluster._enroll_store_roots(prepare_pq=True, nodes=(6,))
+                cluster._enroll_store_roots(nodes=(6,))
 
                 def admitted():
                     append_probe()

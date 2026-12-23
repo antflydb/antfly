@@ -471,28 +471,46 @@ def check_review_regressions(binary):
             "--store-id",
             "1",
         ]
+        proof = root / "proof.json"
         original = None
-        for flags in (
-            ["--no-agent"],
-            ["--agent"],
-            ["--agent", "--output", "table"],
-            ["--agent", "--output", "compact"],
-            ["--agent", "--display-cell-bytes", "1", "--display-bytes", "1024"],
+        for operation, flags in (
+            ("proof", ["--no-agent"]),
+            ("proof", ["--agent"]),
+            ("proof", ["--agent", "--output", "table"]),
+            ("proof", ["--agent", "--output", "compact"]),
+            (
+                "proof",
+                ["--agent", "--display-cell-bytes", "1", "--display-bytes", "1024"],
+            ),
+            ("prepare-pq-enrollment", ["--no-agent"]),
         ):
+            arguments[2] = operation
             result, _ = invoke(binary, [*flags, *arguments], environment())
             require(result.returncode == 0, str(result.stderr))
             document = json.loads(result.stdout)
             require(
-                set(document) == {"identity", "signature"}, "proof artifact reformatted"
+                set(document) == {"identity", "signature", "mldsa87"},
+                "proof artifact reformatted",
             )
-            original = original or result.stdout
+            binding = document["mldsa87"]
             require(
-                result.stdout == original, "presentation flags changed artifact bytes"
+                len(document["identity"]["pq_key_id"]) == 64,
+                "missing PQ key identifier",
             )
-            proof = root / "proof.json"
+            require(
+                len(binding["public_key"]) == 5184, "incomplete ML-DSA-87 public key"
+            )
+            require(len(binding["signature"]) == 9254, "incomplete ML-DSA-87 proof")
+            # Only the randomized countersignature can change across invocations.
+            normalized = result.stdout.replace(
+                binding["signature"].encode(), b"<signature>", 1
+            )
+            original = original or normalized
+            require(
+                normalized == original,
+                "presentation flags or retry changed the pinned proof",
+            )
             proof.write_bytes(result.stdout)
-            # Real enroll parsing/signature verification must reach the HTTP
-            # endpoint once; an HTTP failure proves no live enrollment occurs.
             with server(diagnostic, status=500) as (url, calls):
                 enrolled, _ = invoke(
                     binary,
@@ -508,38 +526,54 @@ def check_review_regressions(binary):
                 )
             require(enrolled.returncode != 0 and len(calls) == 1, str(enrolled.stderr))
             require(
+                json.loads(calls[0][2]) == document, "enroll dropped PQ enrollment data"
+            )
+            require(
                 lines(enrolled.stderr)[-1]["error"]["category"] == "http",
                 str(enrolled.stderr),
             )
 
-        pq_arguments = [*arguments]
-        pq_arguments[2] = "prepare-pq-enrollment"
-        prepared, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
-        require(prepared.returncode == 0, str(prepared.stderr))
-        pq = json.loads(prepared.stdout)
-        require(len(pq["identity"]["pq_key_id"]) == 64, "missing PQ key identifier")
-        require(
-            len(pq["mldsa87"]["public_key"]) == 5184, "incomplete ML-DSA-87 public key"
-        )
-        require(len(pq["mldsa87"]["signature"]) == 9254, "incomplete ML-DSA-87 proof")
-        repeated, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
-        require(repeated.returncode == 0, str(repeated.stderr))
-        require(
-            json.loads(repeated.stdout)["identity"] == pq["identity"],
-            "retry changed the prepared store-root verifier",
-        )
-        proof.write_bytes(prepared.stdout)
-        for action, expected in [("enroll", pq), ("status", pq["identity"])]:
+        # A valid v1 signature from the synthetic checkpoint above distinguishes
+        # historical status lookup from admission of a new classical enrollment.
+        identity = dict(document["identity"])
+        del identity["pq_key_id"]
+        legacy = {
+            "identity": identity,
+            "signature": (
+                "17af3857c7d3240123df8f673ad9c5a522d66b1f455a88a8bf893b55a2f5a4b4"
+                "3e66bd75b9b25c74d3ad682246e9a796e8834ba6eeaa6a9240303f28e4a2e20e"
+            ),
+        }
+        for artifact in (document, legacy):
+            proof.write_text(json.dumps(artifact))
             with server(diagnostic, status=500) as (url, calls):
                 result, _ = invoke(
                     binary,
-                    ["--agent", "internal", "store-root", action, "--file", str(proof)],
+                    [
+                        "--agent",
+                        "internal",
+                        "store-root",
+                        "status",
+                        "--file",
+                        str(proof),
+                    ],
                     environment(url),
                 )
             require(
-                len(calls) == 1 and json.loads(calls[0][2]) == expected,
-                f"{action} dropped PQ enrollment data: {result.stderr!r}",
+                len(calls) == 1 and json.loads(calls[0][2]) == artifact["identity"],
+                f"status changed the requested enrollment: {result.stderr!r}",
             )
+
+        proof.write_text(json.dumps(legacy))
+        with server(diagnostic, status=500) as (url, calls):
+            result, _ = invoke(
+                binary,
+                ["--agent", "internal", "store-root", "enroll", "--file", str(proof)],
+                environment(url),
+            )
+        require(
+            result.returncode != 0 and not calls, "classical enrollment reached HTTP"
+        )
 
 
 def check_encrypted_restore_request(binary):

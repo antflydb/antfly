@@ -5717,7 +5717,8 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     const envelope = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
     const upgrade = try envelope.toDomain();
     const legacy = try store_root_enrollment.Request.sign(identity, seed);
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = legacy }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
     try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, legacy, .{}) });
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity }));
@@ -25878,6 +25879,9 @@ pub const ApplyStore = struct {
         // apply path execute the same authority comparisons.
         switch (control) {
             .preflight_enrollment => |request| {
+                // Historical log replay bypasses proposal preflight. Every
+                // newly admitted root must pin both verifiers in one write.
+                if (request.mldsa87 == null) return error.StoreRootEnrollmentChanged;
                 const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
                 defer alloc.free(bytes);
                 var txn = try self.store.beginWriteTxn();
@@ -31254,7 +31258,7 @@ pub const ApplyStore = struct {
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
             !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
-        try self.persistRootEnrollmentTxn(txn, group_id, request, .registered);
+        try self.persistRootEnrollmentTxn(txn, group_id, request);
     }
 
     // This operation is confined to the standalone catalog writer. Its
@@ -31279,17 +31283,16 @@ pub const ApplyStore = struct {
             if (current.node_id != id.node_id or current.replica_root_incarnation != id.root_incarnation or
                 (!std.mem.allEqual(u8, &current.replica_root_public_key, 0) and !std.meta.eql(current.replica_root_public_key, id.public_key))) return error.StoreRootEnrollmentChanged;
         }
-        try self.persistRootEnrollmentTxn(txn, group, request, .standalone);
+        try self.persistRootEnrollmentTxn(txn, group, request);
     }
 
-    fn persistRootEnrollmentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, request: store_root_enrollment.Request, authority: enum { registered, standalone }) !void {
+    fn persistRootEnrollmentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, request: store_root_enrollment.Request) !void {
         const identity = request.identity;
         var key_buf: [256]u8 = undefined;
         const enrollment_key = try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation);
         // An explicit admin enrollment may promote a legacy root once. The two
         // records commit and snapshot together. Never replace or drop a pin.
         const existing = try self.storeRootEnrollmentTxn(txn, group_id, identity.legacy());
-        if (authority == .registered and request.mldsa87 != null and existing == null) return error.StoreRootEnrollmentChanged;
         if (existing) |old| {
             const pinned = try self.storeRootPqKeyTxn(txn, group_id, old);
             if (pinned) |key| {

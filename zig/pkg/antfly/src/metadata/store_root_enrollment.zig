@@ -231,7 +231,9 @@ pub const Request = struct {
         } else if (self.mldsa87 != null) return error.InvalidStoreRootEnrollment;
     }
 
+    /// Only fixtures may construct classical records for historical replay.
     pub fn sign(identity: Identity, seed: [32]u8) !@This() {
+        if (!@import("builtin").is_test) @compileError("new store-root enrollments require ML-DSA-87");
         var root: root_keys.State = .{ .seed = seed, .root_incarnation = identity.root_incarnation, .public_key = identity.public_key };
         defer std.crypto.secureZero(u8, &root.seed);
         const digest = try identity.digest();

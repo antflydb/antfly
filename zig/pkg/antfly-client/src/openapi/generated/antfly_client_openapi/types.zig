@@ -62052,36 +62052,8 @@ pub const StoreRootEnrollmentRequest = struct {
     identity: StoreRootEnrollmentIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
     signature: []const u8,
-    /// Proof from the new key, required when the identity specifies pq_key_id.
-    mldsa87: ?StoreRootMldsa87Binding = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "identity", "identity", false },
-        .{ "signature", "signature", false },
-        .{ "mldsa87", "mldsa87", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("identity");
-        try jw.write(self.identity);
-        try jw.objectField("signature");
-        try jw.write(self.signature);
-        if (self.mldsa87) |value| {
-            try jw.objectField("mldsa87");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
+    /// ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint.
+    mldsa87: StoreRootMldsa87Binding,
 };
 
 pub const StoreRootMldsa87Binding = struct {

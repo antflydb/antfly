@@ -276,6 +276,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "store root PQ migration pins authority",
+            "store-root enrollment requires cluster admin",
+            "store root enrollment activates the newest supported proof policy",
+            "SQL relation lifetime native routing keeps session issuers separate",
+            "SQL relation lifetime native local routing bypasses active raft replicas",
             "initial child root receipt requires enrollment",
             "initial child ML-DSA policy survives Raft snapshots",
             "store-root PQ pin lookup requires exact administrative HTTP authority",

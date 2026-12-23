@@ -27896,9 +27896,12 @@ pub const ApiHttpServer = struct {
             try native.validate();
             // The receiving owner rejoins the immutable job and current Boot;
             // neither this hint nor internal transport grants row authority.
-            if (native.owner_node_id == router.localNodeId())
-                return (self.cfg.restore_owner orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
-            const uri = (try router.nodeBaseUri(alloc, native.owner_node_id)) orelse return error.GroupLeaderUnavailable;
+            if (native.owner_node_id == router.localNodeId()) {
+                if (self.cfg.restore_owner) |owner| return owner.execute(alloc, table_name, group_id, request, context);
+            }
+            // Session issuers can be metadata-only voters. Resolve a native
+            // target by the exact data node and store captured in the plan.
+            const uri = (try self.source.nativeOwnerDataUri(alloc, native.owner_node_id, native.owner_store_id, context)) orelse return error.GroupLeaderUnavailable;
             defer alloc.free(uri);
             var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
             _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);

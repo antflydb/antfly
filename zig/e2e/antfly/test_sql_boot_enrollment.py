@@ -147,7 +147,7 @@ def _proof(server, incarnation, node, action):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_raft_enrollment_promotion_preserves_pq_pin_across_restart():
+def test_raft_hybrid_enrollment_preserves_pq_pin_across_restart():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
 
@@ -170,13 +170,9 @@ def test_raft_enrollment_promotion_preserves_pq_pin_across_restart():
         )
         status.raise_for_status()
         incarnation = status.json()["metadata_incarnation"]
-        original = _proof(server, incarnation, 2, "proof")
-        enrolled = submit(original)
-        enrolled.raise_for_status()
-        assert enrolled.json() == original["identity"]
-        promoted = _proof(server, incarnation, 2, "prepare-pq-enrollment")
-        identity = promoted["identity"]
-        binding = promoted["mldsa87"]
+        proof = _proof(server, incarnation, 2, "proof")
+        identity = proof["identity"]
+        binding = proof["mldsa87"]
         public = bytes.fromhex(binding["public_key"])
         assert len(public) == 2592
         assert len(bytes.fromhex(binding["signature"])) == 4627
@@ -185,32 +181,47 @@ def test_raft_enrollment_promotion_preserves_pq_pin_across_restart():
             == hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).hexdigest()
         )
 
-        # Validate both signatures even for an idempotent retry. Keep all
-        # signature lengths intact so these requests reach the verifier.
-        invalid = [
-            {key: value for key, value in promoted.items() if key != "mldsa87"},
-            {**promoted, "signature": original["signature"]},
-            {**promoted, "mldsa87": {**binding, "signature": "00" * 4627}},
-        ]
-        for current in (original["identity"], identity):
+        def tamper(signature):
+            raw = bytearray.fromhex(signature)
+            raw[0] ^= 1
+            return raw.hex()
+
+        # Validate both signatures on initial admission and on every retry.
+        # Dropping the binding or stripping the pin must fail before mutation.
+        missing = {key: value for key, value in proof.items() if key != "mldsa87"}
+        unpinned = {key: value for key, value in identity.items() if key != "pq_key_id"}
+        invalid = (
+            missing,
+            {**missing, "identity": unpinned},
+            {**proof, "identity": unpinned},
+            {**proof, "signature": tamper(proof["signature"])},
+            {
+                **proof,
+                "mldsa87": {**binding, "signature": tamper(binding["signature"])},
+            },
+        )
+        for restart in (False, True):
+            if restart:
+                server.restart()
+                require_pin(identity)
             for request in invalid:
-                assert submit(request).status_code == 400
-            require_pin(current)
-            enrolled = submit(promoted)
+                rejected = submit(request)
+                assert rejected.status_code == 400, rejected.text
+            if restart:
+                require_pin(identity)
+            enrolled = submit(proof)
             enrolled.raise_for_status()
             assert enrolled.json() == identity
-            if current == original["identity"]:
-                server.restart()
+            require_pin(identity)
 
-        # A forwarded mutation can report an unknown outcome. Never infer
-        # rejection from that response. Read the pin immediately and after
-        # another restart, without a compensating enrollment write.
-        replay = submit(original)
-        assert (replay.status_code, replay.text.strip()) in {
-            (409, "StoreRootEnrollmentChanged"),
-            (503, "MetadataMutationOutcomeUnknown"),
-        }
-        require_pin(identity)
+        # Both CLI spellings must recover the enrolled key after a cold boot.
+        for action in ("proof", "prepare-pq-enrollment"):
+            retry = _proof(server, incarnation, 2, action)
+            assert retry["identity"] == identity
+            assert retry["mldsa87"]["public_key"] == binding["public_key"]
+            enrolled = submit(retry)
+            enrolled.raise_for_status()
+            assert enrolled.json() == identity
         server.restart()
         require_pin(identity)
     finally:
@@ -256,7 +267,7 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         }
         (incarnation,) = incarnations
         assert (server.replica_root / "root_signing_identity.v2.checkpoint").is_file()
-        proof = _proof(server, incarnation, 1, "prepare-pq-enrollment")
+        proof = _proof(server, incarnation, 1, "proof")
         assert proof["identity"]["pq_key_id"]
         server.resume()
         assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
@@ -456,16 +467,15 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         )
         status.raise_for_status()
         incarnation = status.json()["metadata_incarnation"]
-        for action in ("proof", "prepare-pq-enrollment"):
-            proof = _proof(server, incarnation, 2, action)
-            enrolled = requests.post(
-                server.api_url + "/store-roots/enroll",
-                json=proof,
-                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-                timeout=15,
-            )
-            enrolled.raise_for_status()
-            assert enrolled.json() == proof["identity"]
+        proof = _proof(server, incarnation, 2, "proof")
+        enrolled = requests.post(
+            server.api_url + "/store-roots/enroll",
+            json=proof,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=15,
+        )
+        enrolled.raise_for_status()
+        assert enrolled.json() == proof["identity"]
         key_id = proof["identity"]["pq_key_id"]
 
         def ready():
@@ -814,7 +824,6 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 ):
     cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
         baseline = cluster.metadata_snapshot(0)["status"]
         assert baseline.get("store_registration_protocol_version", 0) == 0
     node = cluster.data_node_ids[0]
@@ -822,7 +831,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     protected = (
         f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING" in cluster.process_env
     )
-    cluster._enroll_store_roots(prepare_pq=True)
+    cluster._enroll_store_roots()
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
             status = cluster.metadata_snapshot(index)["status"]
@@ -885,7 +894,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         )
         prior = observe(leader, table_id=prior_table)["initialized"]
         assert prior["kind"] == "initialized" and prior["version"] == 2
-        cluster._enroll_store_roots(prepare_pq=True)
+        cluster._enroll_store_roots()
         assert bytes(observe(leader)["sql_binding_pq_key_id"]) == pin
         assert observe(leader, table_id=prior_table)["initialized"] == prior
     created = _sql(
@@ -1072,9 +1081,7 @@ def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
 @pytest.mark.usefixtures("_preparation_authority")
 def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
-    cluster._enroll_store_roots(prepare_pq=True)
+    cluster._enroll_store_roots()
     voter = (
         1
         if cluster.backend == "quepaxa"
@@ -1221,9 +1228,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
-    cluster._enroll_store_roots(prepare_pq=True)
+    cluster._enroll_store_roots()
     remote = scenario != "local-parent"
     multiple_parents = scenario in {"three-lost", "mixed-parents"}
     before_stamp = scenario == "before-stamp"
@@ -1682,8 +1687,7 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
     )
 
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
+    cluster._enroll_store_roots()
     table = "replicated_docs"
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1711,7 +1715,6 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
         writer = cluster.data_api_urls[index]
         docs = {"before": {"body": os.urandom(32).hex()}}
         _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
-        cluster._enroll_store_roots(prepare_pq=True)
 
         def close_owner(slot=index):
             owner = cluster.data_procs[slot]

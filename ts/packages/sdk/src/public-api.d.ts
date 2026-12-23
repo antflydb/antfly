@@ -8257,8 +8257,8 @@ export interface components {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
-            /** @description Proof from the new key, required when the identity specifies pq_key_id. */
-            mldsa87?: components["schemas"]["StoreRootMldsa87Binding"];
+            /** @description ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint. */
+            mldsa87: components["schemas"]["StoreRootMldsa87Binding"];
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),

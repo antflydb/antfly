@@ -1712,7 +1712,7 @@ components:
     StoreRootEnrollmentRequest:
       type: object
       additionalProperties: false
-      required: [identity, signature]
+      required: [identity, signature, mldsa87]
       properties:
         identity: {$ref: '#/components/schemas/StoreRootEnrollmentIdentity'}
         signature:
@@ -1721,7 +1721,7 @@ components:
           description: Ed25519 proof-of-possession signature in lowercase hex.
         mldsa87:
           $ref: '#/components/schemas/StoreRootMldsa87Binding'
-          description: Proof from the new key, required when the identity specifies pq_key_id.
+          description: ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint.
     SQLRequest:
       type: object
       additionalProperties: false

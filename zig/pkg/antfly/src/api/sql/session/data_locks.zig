@@ -163,14 +163,15 @@ fn requireAbortedReference(server: *Server, a: A, context: operation.RequestCont
     return error.ExternalTransactionDecisionChanged;
 }
 
-fn nativeRoute(server: *Server, a: A, route: local.metadata_catalog_route_contract.CatalogRouteFence) !?@import("../../table_router.zig").GroupRoute {
+fn nativeRoute(server: *Server, a: A, context: operation.RequestContext, route: local.metadata_catalog_route_contract.CatalogRouteFence) !?@import("../../table_router.zig").GroupRoute {
     if (route.route.execution != .native_local) return null;
-    const host = route.route.execution.native_local.owner_node_id;
+    const descriptor = route.route.execution.native_local;
+    const host = descriptor.owner_node_id;
     const routes = @import("../../table_router.zig");
     var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
     const router = server.cfg.session_router orelse fallback.router();
     if (host == router.localNodeId()) return .local;
-    return .{ .remote = .{ .node_id = host, .base_uri = (try router.nodeBaseUri(a, host)) orelse return error.GroupLeaderUnavailable } };
+    return .{ .remote = .{ .node_id = host, .base_uri = (try server.source.nativeOwnerDataUri(a, host, descriptor.owner_store_id, context)) orelse return error.GroupLeaderUnavailable } };
 }
 fn controlFence(checked_input: ?native.Checked, captured: ?native.NativeControl, retirement: ?native.RetirementControl) ?local.metadata_catalog_route_contract.CatalogRouteFence {
     if (retirement) |control| return control.route;
@@ -178,8 +179,8 @@ fn controlFence(checked_input: ?native.Checked, captured: ?native.NativeControl,
     const checked = checked_input orelse return null;
     return checked.participant.spec.route;
 }
-fn nativeControlRoute(server: *Server, a: A, checked_input: ?native.Checked, captured: ?native.NativeControl, retirement: ?native.RetirementControl) !?@import("../../table_router.zig").GroupRoute {
-    return nativeRoute(server, a, controlFence(checked_input, captured, retirement) orelse return null);
+fn nativeControlRoute(server: *Server, a: A, context: operation.RequestContext, checked_input: ?native.Checked, captured: ?native.NativeControl, retirement: ?native.RetirementControl) !?@import("../../table_router.zig").GroupRoute {
+    return nativeRoute(server, a, context, controlFence(checked_input, captured, retirement) orelse return null);
 }
 
 fn capturedReadSource(reads: local.api_table_read_source.TableReadSource, fence: ?local.metadata_catalog_route_contract.CatalogRouteFence, group: u64) !local.api_table_read_source.TableReadSource {
@@ -220,7 +221,7 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
         // exactly as observe routes its linearizable readback.
         const routes = @import("../../table_router.zig");
         var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        var route = (try nativeControlRoute(server, a, checked.checked, checked.native_control, checked.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        var route = (try nativeControlRoute(server, a, context, checked.checked, checked.native_control, checked.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
         defer route.deinit(a);
         if (route != .remote) return error.GroupLeaderUnavailable;
         const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
@@ -288,7 +289,7 @@ fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: 
     if (server.cfg.deployment_mode != .standalone) {
         const routes = @import("../../table_router.zig");
         var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        var route = (try nativeControlRoute(server, a, if (admitted) |value| value.checked else null, query.native_control, query.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        var route = (try nativeControlRoute(server, a, context, if (admitted) |value| value.checked else null, query.native_control, query.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
         defer route.deinit(a);
         if (route == .remote) {
             var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
