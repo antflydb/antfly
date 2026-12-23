@@ -131,9 +131,12 @@ def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=Fa
                         "transfer-encoding",
                     } or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
                         continue
-                    single_line = value.replace("\r", "").replace("\n", "")
-                    if single_line == value:
-                        self.send_header(name, single_line)
+                    # Relay only complete single-line fields. Preserve the
+                    # original bytes of accepted metadata and discard controls.
+                    clean_name = re.sub(r"[\r\n]", "", name)
+                    clean_value = re.sub(r"[\x00-\x08\x0a-\x1f\x7f]", "", value)
+                    if (name, value) == (clean_name, clean_value):
+                        self.send_header(clean_name, clean_value)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)

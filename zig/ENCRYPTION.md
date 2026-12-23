@@ -3077,6 +3077,14 @@ Both coordinator cases passed in 97.28 seconds on the macOS arm64 package
 with SHA-256 prefix `20d6d198278e`, using OpenSSL 3.5.9.
 [Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
 
+The metadata coordinator's local KMS outage test uses OpenSSL 3.5
+for the KMS endpoint and both signers. Each accepts only TLS 1.3 with
+SecP384r1MLKEM1024 and ML-DSA-87 authentication. The KMS fixture must
+receive `TrentService.Encrypt` for the selected key and return HTTP 503.
+The coordinator must leave the backup unpublished without contacting
+either signer. A TLS handshake failure cannot count as an outage test.
+This check passed with stripped Debug CLI `b3534d78db02`.
+
 The stripped macOS arm64 Debug CLI `fe7d33b1ec79` passed the hosted
 metadata drill with distinct row values before and after key rotation.
 With both signers offline and the writer pinned to generation

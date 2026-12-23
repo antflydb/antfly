@@ -406,7 +406,7 @@ def _enrollment_cluster_with_rotation_gate(resources):
             config["storage"]["local"]["snapshot_keyring_dir"] = str(
                 self.snapshot_keyrings.resolve()
             )
-            self.config_path.write_text(json.dumps(config), encoding="utf-8")
+            _write_private_json(self.config_path, config)
             self.rotation_gate_urls = {}
             self.rotation_gate_traffic = {}
             self.rotation_gate_denied = threading.Event()
@@ -429,15 +429,14 @@ def _enrollment_cluster_with_rotation_gate(resources):
             ):
                 keyring = json.loads(source.read_bytes())
                 (entry,) = (key for key in keyring["keys"] if key["id"] == key_id)
-                destination.touch(mode=0o600, exist_ok=False)
-                destination.write_text(json.dumps({"active": key_id, "keys": [entry]}))
+                _write_private_json(destination, {"active": key_id, "keys": [entry]})
             config = json.loads(self.config_path.read_text())
             config["storage"]["local"].update(
                 primary_keyring_dir=str(primary.resolve()),
                 managed_field_keyring=str(fields.resolve()),
             )
             config_path = recovery / "data-config.json"
-            config_path.write_text(json.dumps(config))
+            _write_private_json(config_path, config)
             self.rotation_recovery_configs[voter - 4] = config_path
 
         def _data_command(self, index):
@@ -500,22 +499,49 @@ def _setting_admin_headers(body: bytes) -> dict[str, str]:
     }
 
 
-def _write_keyring(path: Path, key_id: str = "test", *, staged_ids=()) -> None:
+def _write_private_json(path: Path, value: dict) -> None:
+    """Publish owner-only fixtures without exposing a partial update."""
     pending = path.with_suffix(".tmp")
-    pending.touch(mode=0o600, exist_ok=False)
-    pending.write_text(
-        json.dumps(
-            {
-                "active": key_id,
-                "keys": [
-                    {"id": entry, "key": secrets.token_hex(32)}
-                    for entry in (key_id, *staged_ids)
-                ],
-            }
-        ),
-        encoding="utf-8",
+    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+        pending.replace(path)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
+
+
+def _write_keyring(path: Path, key_id: str = "test", *, staged_ids=()) -> None:
+    _write_private_json(
+        path,
+        {
+            "active": key_id,
+            "keys": [
+                {"id": entry, "key": secrets.token_hex(32)}
+                for entry in (key_id, *staged_ids)
+            ],
+        },
     )
-    pending.replace(path)
+
+
+def test_managed_fixture_publication_preserves_private_config(tmp_path):
+    path = tmp_path / "managed.json"
+    path.write_text("{}")
+    path.chmod(0o644)
+    config = {"managed_grant_secret_file": str(tmp_path / "grant")}
+    _write_private_json(path, config)
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(TypeError):
+        _write_private_json(path, {"invalid": object()})
+    assert json.loads(path.read_text()) == config
+    assert not path.with_suffix(".tmp").exists()
+    _write_keyring(path, "active", staged_ids=("next",))
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert [row["id"] for row in json.loads(path.read_text())["keys"]] == [
+        "active",
+        "next",
+    ]
 
 
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
@@ -555,13 +581,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             recovery_ring["keys"].extend(
                 json.loads(self.backup_shard_keyring.read_bytes())["keys"]
             )
-            self.backup_restore_keyring.touch(mode=0o600, exist_ok=False)
-            self.backup_restore_keyring.write_text(json.dumps(recovery_ring))
+            _write_private_json(self.backup_restore_keyring, recovery_ring)
         operator_secret = self.root / "managed-operator.secret"
         grant_secret = self.root / "managed-grant.secret"
         for path in (operator_secret, grant_secret):
-            path.touch(mode=0o600)
-            path.write_bytes(secrets.token_bytes(32))
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(secrets.token_bytes(32))
         config = json.loads(self.config_path.read_text())
         self.managed_grant_secret = grant_secret
         grant_file = {"managed_grant_secret_file": str(grant_secret.resolve())}
@@ -574,7 +600,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 "managed_operator_secret_file": str(operator_secret.resolve()),
             },
         }
-        self.config_path.write_text(json.dumps({**config, "storage": data_storage}))
+        _write_private_json(self.config_path, {**config, "storage": data_storage})
         self.pgwire_ports = self.port_reservations.reserve_many(3)
         self.metadata_configs = []
         for node_id, port in enumerate(self.pgwire_ports, start=1):
@@ -582,14 +608,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             pgwire = {"enabled": True, "bind_host": self.host, "bind_port": port}
             if self.pgwire_retained_bytes is not None:
                 pgwire["max_retained_bytes"] = self.pgwire_retained_bytes
-            path.write_text(
-                json.dumps(
-                    {
-                        **config,
-                        "storage": {"engine": "local", "local": grant_file},
-                        "pgwire": pgwire,
-                    }
-                )
+            _write_private_json(
+                path,
+                {
+                    **config,
+                    "storage": {"engine": "local", "local": grant_file},
+                    "pgwire": pgwire,
+                },
             )
             self.metadata_configs.append(path)
 
@@ -3702,7 +3727,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             config["storage"]["local"]["snapshot_keyring_dir"] = str(
                 self.snapshot_keyrings.resolve()
             )
-            self.config_path.write_text(json.dumps(config), encoding="utf-8")
+            _write_private_json(self.config_path, config)
 
             control_ports, metadata_ports, data_ports, api_ports = [
                 self.port_reservations.reserve_many(3) for _ in range(4)
@@ -3722,7 +3747,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             for path in (self.config_path, *self.metadata_configs):
                 config = json.loads(path.read_text())
                 config["metadata"] = metadata
-                path.write_text(json.dumps(config), encoding="utf-8")
+                _write_private_json(path, config)
             data_proxy_ports = (*data_ports, *api_ports)
             self.cohort_tls_log = resources.enter_context(
                 _raft_tls_proxy(

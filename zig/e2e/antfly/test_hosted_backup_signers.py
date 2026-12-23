@@ -23,14 +23,12 @@ import os
 import secrets
 import select
 import shutil
-import ssl
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -49,69 +47,15 @@ def _openssl(executable, *args):
     ).stdout
 
 
-@contextmanager
-def unavailable_kms(openssl, root):
-    root.mkdir(mode=0o700)
-    ca, _, pem = _tls_certificate(root, openssl, "rsa:2048")
-    calls = []
+class StrictEndpoint:
+    """One loopback TLS 1.3 exchange with ML-KEM-1024 and ML-DSA-87."""
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *_args):
-            pass
-
-        def do_POST(self):
-            size = int(self.headers["Content-Length"])
-            assert 0 < size <= 8192
-            request = json.loads(self.rfile.read(size))
-            calls.append((self.headers["X-Amz-Target"], request["KeyId"]))
-            body = b'{"message":"test KMS is unavailable"}'
-            self.send_response(503)
-            self.send_header("Content-Type", "application/x-amz-json-1.1")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(pem)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            worker = executor.submit(server.serve_forever)
-            try:
-                yield f"https://localhost:{server.server_port}/", ca, calls
-            finally:
-                server.shutdown()
-                worker.result(timeout=5)
-
-
-class ManifestSigner:
-    def __init__(self, openssl, root, algorithm, key_bytes, port):
+    def __init__(self, openssl, root, port):
         self.openssl = openssl
         self.root = root
         self.port = port
-        self.token = secrets.token_urlsafe(24)
-        self.uri = f"https://localhost:{port}/sign"
-        self.root.mkdir(mode=0o700)
+        root.mkdir(mode=0o700)
         self.ca, self.certificate, _ = _tls_certificate(root, openssl, "ML-DSA-87")
-        self.credential = root / "credential"
-        self.credential.touch(mode=0o600)
-        self.credential.write_text(self.token + "\n")
-        self.private_key = root / "signer.pem"
-        _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", self.private_key)
-        der = _openssl(
-            openssl, "pkey", "-in", self.private_key, "-pubout", "-outform", "DER"
-        )
-        self.public_key = der[-key_bytes:].hex()
-
-    def endpoint(self):
-        return {
-            "uri": self.uri,
-            "credential_file": str(self.credential),
-            "ca_file": str(self.ca),
-        }
 
     def start(self, ports):
         ports.ensure_reserved(self.port)
@@ -151,6 +95,70 @@ class ManifestSigner:
             self.process.kill()
             self.process.communicate(timeout=5)
 
+    def read_post(self, path):
+        data = b""
+        fd = self.process.stdout.fileno()
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            readable, _, _ = select.select([fd], [], [], remaining)
+            if not readable:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > 8192:
+                pytest.fail("oversized fixture request")
+            if b"\r\n\r\n" not in data:
+                continue
+            head, body = data.split(b"\r\n\r\n", 1)
+            lines = head.split(b"\r\n")
+            assert lines[0] == b"POST " + path + b" HTTP/1.1"
+            headers = {
+                name.strip().lower(): value.strip()
+                for name, _, value in (line.partition(b":") for line in lines[1:])
+            }
+            length = int(headers[b"content-length"])
+            if length <= 0 or len(body) > length:
+                pytest.fail("invalid fixture request length")
+            if len(body) == length:
+                return headers, body
+        pytest.fail("strict TLS endpoint did not receive a complete POST")
+
+    def refuse_wrap(self):
+        headers, body = self.read_post(b"/")
+        target = headers[b"x-amz-target"].decode()
+        key_id = json.loads(body)["KeyId"]
+        self.process.stdin.write(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n"
+            b"Content-Type: application/x-amz-json-1.1\r\nConnection: close\r\n\r\n{}"
+        )
+        self.process.stdin.flush()
+        return target, key_id
+
+
+class ManifestSigner(StrictEndpoint):
+    def __init__(self, openssl, root, algorithm, key_bytes, port):
+        super().__init__(openssl, root, port)
+        self.token = secrets.token_urlsafe(24)
+        self.uri = f"https://localhost:{port}/sign"
+        self.credential = root / "credential"
+        self.credential.touch(mode=0o600)
+        self.credential.write_text(self.token + "\n")
+        self.private_key = root / "signer.pem"
+        _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", self.private_key)
+        der = _openssl(
+            openssl, "pkey", "-in", self.private_key, "-pubout", "-outform", "DER"
+        )
+        self.public_key = der[-key_bytes:].hex()
+
+    def endpoint(self):
+        return {
+            "uri": self.uri,
+            "credential_file": str(self.credential),
+            "ca_file": str(self.ca),
+        }
+
     def serve(self):
         payload = self._read_statement()
         statement = self.root / "statement"
@@ -176,37 +184,13 @@ class ManifestSigner:
         return payload
 
     def _read_statement(self):
-        data = b""
-        fd = self.process.stdout.fileno()
-        deadline = time.monotonic() + 30
-        while (remaining := deadline - time.monotonic()) > 0:
-            readable, _, _ = select.select([fd], [], [], remaining)
-            if not readable:
-                break
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            data += chunk
-            assert len(data) <= 8192
-            if b"\r\n\r\n" not in data:
-                continue
-            head, body = data.split(b"\r\n\r\n", 1)
-            lines = head.split(b"\r\n")
-            assert lines[0] == b"POST /sign HTTP/1.1"
-            headers = {
-                name.strip().lower(): value.strip()
-                for name, _, value in (line.partition(b":") for line in lines[1:])
-            }
-            assert headers[b"content-type"] == b"application/octet-stream"
-            assert (
-                headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
-            )
-            authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
-            assert authorized, "signer received an invalid credential"
-            assert int(headers[b"content-length"]) == 173
-            if len(body) == 173:
-                return body
-        pytest.fail("signer did not receive its statement before the deadline")
+        headers, body = self.read_post(b"/sign")
+        assert headers[b"content-type"] == b"application/octet-stream"
+        assert headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
+        authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
+        assert authorized, "signer received an invalid credential"
+        assert len(body) == 173
+        return body
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -625,21 +609,30 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 slhdsa.close()
                 mldsa.start(ports)
                 slhdsa.start(ports)
-                with unavailable_kms(openssl, tmp_path / "kms-outage") as (
-                    uri,
-                    ca,
-                    calls,
-                ):
+                (port,) = ports.reserve_many(1)
+                kms = StrictEndpoint(openssl, tmp_path / "kms-outage", port)
+                kms.start(ports)
+                with ExitStack() as outage:
+                    outage.callback(kms.close)
                     ring = json.loads(local_keyring)
                     ring["active"] = arn
                     ring["keys"].append(
-                        {"id": arn, "aws_kms": {"endpoint": uri, "ca_file": str(ca)}}
+                        {
+                            "id": arn,
+                            "aws_kms": {
+                                "endpoint": f"https://localhost:{port}/",
+                                "ca_file": str(kms.ca),
+                                "tls_key_exchange": "require_mlkem1024_mldsa87",
+                            },
+                        }
                     )
                     try:
                         catalog.write_text(json.dumps(ring))
-                        refused = publish("kms-outage")
+                        with ThreadPoolExecutor(max_workers=1) as callers:
+                            request = callers.submit(publish, "kms-outage")
+                            assert kms.refuse_wrap() == ("TrentService.Encrypt", arn)
+                            refused = request.result(timeout=50)
                         assert refused.status_code >= 400, refused.text
-                        assert calls == [("TrentService.Encrypt", arn)]
                         assert not (repository / "refs" / "kms-outage").exists()
                         ready, _, _ = select.select(
                             [mldsa.process.stdout, slhdsa.process.stdout], [], [], 0
