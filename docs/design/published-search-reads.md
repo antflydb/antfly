@@ -432,6 +432,16 @@ never replay an unconfirmed mutation to collect more samples.
   data mappings from 28,867 to 1,003. Different swap pressure affects
   RSS. Use a separate run without VM sampling for performance checks.
 
+- [x] Run 1418 passed 110 WAL and four modeled recovery cases including
+  the allocator regression. Run 1419 on `08a3c76a8e` repeated 120,000
+  rows, 16 shards and 1,200 replacements without VM tracing. 2,812
+  materialized and 195 forced scans passed, 1,224 decisions retired,
+  no apply or read-index timeout. 22 recovery observations were transiently
+  unavailable. RSS peaked at 2,398,912 KiB and fell to 1,196,272 KiB on
+  resume. Peak disk was 680,504 KiB. Eight WAL drops. Materialized, scan
+  and write p99 were 1,668, 6,437 and 1,365 ms. This workload passes
+  independently of the unqualified three-way comparison.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and
