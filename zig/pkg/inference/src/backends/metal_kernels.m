@@ -43325,8 +43325,13 @@ int antfly_metal_decode_runtime_reserve_graph_plan_slot(
     return 0;
 }
 
+// Growth doubles so a slot that widens a row at a time is not reallocated at
+// every step, but the room kept above the request stops at 8 MiB: a prefill
+// chunk's slots are hundreds of MiB each and would otherwise hold twice what
+// the chunk uses for as long as the model stays loaded.
 static size_t antfly_metal_decode_runtime_graph_plan_allocation_bytes(size_t current_capacity, size_t requested_bytes) {
     if (requested_bytes == 0) return 0;
+    const size_t headroom = 8u * 1024u * 1024u;
     size_t allocation_bytes = requested_bytes;
     if (current_capacity > 0) {
         if (current_capacity <= SIZE_MAX / 2u && current_capacity * 2u > allocation_bytes) {
@@ -43334,6 +43339,9 @@ static size_t antfly_metal_decode_runtime_graph_plan_allocation_bytes(size_t cur
         }
     } else if (requested_bytes <= SIZE_MAX / 2u) {
         allocation_bytes = requested_bytes * 2u;
+    }
+    if (requested_bytes <= SIZE_MAX - headroom && allocation_bytes > requested_bytes + headroom) {
+        allocation_bytes = requested_bytes + headroom;
     }
     return allocation_bytes;
 }
