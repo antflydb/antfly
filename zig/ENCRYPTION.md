@@ -7557,6 +7557,29 @@ also passed locally. A separate v0.3.10 CLI export passed migration, cold
 redaction and authorized reads. The migrated directory contained no
 plaintext marker. Published Go versions need separate checks.
 
+The [Rust binding](../rs/crates/embedded/README.md#protected-directory-tables)
+and [TypeScript binding](../ts/packages/embedded/README.md#managed-document-and-relational-tables)
+expose the same protected directory operations. A table reference retains
+the parent database and name. The caller supplies a signed grant for each
+row operation or SQL statement. Named column access reads the current
+enrollment and validates the projected order before copying private bytes.
+Rust offers callbacks for temporary plaintext access. TypeScript clears
+temporary byte buffers, but JavaScript strings and parsed objects can
+outlive the operation.
+
+Local macOS arm64 checks used stripped Debug library `bae0b6dbf47f`.
+The [Rust tests](../rs/crates/embedded/tests/protected.rs) and
+[TypeScript tests](../ts/packages/embedded/test/protected.test.ts)
+covered revocation, private SQL predicates, resumable field rotation,
+retired file verification and staged v0.3.10 recovery. The
+[Cargo package check](../scripts/packaging/check_embedded_cargo.py)
+also ran all four protected tests from the extracted crate at
+`49f7d441ab` against the library in the Python wheel and exchanged
+encrypted backups between Rust and Python. These runs used local files.
+The hosted profile reported unavailable artifact repair and graph
+cleanup schedulers. The tests do not qualify those background services
+or a deployed cloud recovery environment.
+
 #### Managed SQL enrollment
 
 A directory writer with its protected authority mounted can also enroll a fresh table through ordinary embedded SQL. Pass the same public policy JSON as the `antfly.managed_encryption` storage option.

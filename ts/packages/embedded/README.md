@@ -307,6 +307,66 @@ imports into an *empty* database of either kind with `importBackup()`.
 kind with `storage` (default `Storage.Lite`); the `.aflite` suffix is only
 required client-side when the destination is `Storage.Lite`.
 
+### Managed document and relational tables
+
+Configure trusted authority on each directory handle before opening managed
+tables, including before encrypted export or restore. Keep the signing secret
+and operator methods in the trusted host. Request handlers should receive
+only a signed proof for their principal, table, operation and projection.
+
+```ts
+await db.configureProtectedTables({
+  database: "main", issuer: "hospital", auth_revision: 7n, catalog_epoch: 4n,
+  file_keyring: "/run/secrets/files.json",
+  field_keyring: "/run/secrets/fields.json",
+}, signingSecret);
+
+await db.createTable("reports", {
+  storage_mode: "protected_document",
+  managed_encryption: {
+    field: "notes", read_role: "reader", write_role: "writer", decrypt_role: "doctor",
+  },
+});
+const reports = db.protectedTable("reports");
+const enrollment = await reports.policy();
+// The trusted issuer uses enrollment to scope writeProof and readProof.
+await reports.put(writeProof, "a", { visits: 3, notes: "follow up" });
+const { value, version } = await reports.getVersioned(readProof, "a");
+```
+
+Read methods default to public data. Pass `true` as the third argument to
+`get`, `getVersioned` or `getColumns` to request the private fields allowed by
+the proof. Use the returned bigint version as the fourth argument to
+`patch(proof, key, operations, expectedVersion)` for conditional document updates.
+`batch(proof, writes)` atomically applies up to 1024 document writes and deletes.
+Await `db.setProtectedTableRevisions(authRevision, catalogEpoch)` before
+admitting new requests after revocation. Obtain fresh proofs for the new revisions.
+
+For relational tables, `putColumns(proof, key, publicValues, columns)` takes
+a map of all enrolled private column names to bytes. `getColumns` returns
+`{ value, columns }`. Public reads return `columns: null`. `select(proof, sql, parameters)`
+uses public columns. `selectDecrypted` applies the proof's private column
+grants to projections, expressions and predicates. SQL bytea cells use
+PostgreSQL hex text. The binding clears its temporary byte buffers and
+releases native outputs with `antfly_buffer_free_zero`. Keep inputs unchanged
+until the promise settles. Clear caller-owned secrets and returned byte
+buffers after use. JavaScript strings and parsed JSON cannot be reliably erased.
+
+For operator workflows, `keyDependencies(secret)` authenticates current keys
+and `fileInventory(secret)` lists local generations. Use `rewrapKey(secret, request)`
+to replace a wrapping key. Resume `rekeyField(secret, request)` with the same
+operation and expected file IDs until complete. Verify each predecessor with
+`verifyRetiredFile(secret, suffix)` before `reclaimRetiredFile(secret, suffix, digest)`.
+The original file has an empty suffix. Supply the raw 32-byte envelope digest
+from the cutover record for a retired generation. Reconcile retained backups
+separately before retiring keys.
+
+To migrate a plaintext store, call `stagePlaintext(secret, schema, path, sha256)`
+with a trusted hexadecimal source digest. Use `db.pendingProtectedMigrations(secret)`
+to discover pending work, then `migratePlaintext` with the same arguments to
+publish the verified copy. `cancelPlaintextCopy(secret, fileId)` applies only
+to an incomplete copy. See [managed table recovery](../../../zig/ENCRYPTION.md#named-managed-tables-in-an-embedded-directory).
+
 ## JSON conventions
 
 Every request parameter that accepts a JSON body (`request`, `config`,

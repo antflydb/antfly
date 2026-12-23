@@ -44,6 +44,13 @@ import {
   withArchive,
 } from "./marshal.js";
 import { loadNative, type NativeLibrary, storageKind } from "./native.js";
+import {
+  type PendingProtectedMigration,
+  type ProtectedOperationRunner,
+  ProtectedSession,
+  ProtectedTable,
+  protectedUint64,
+} from "./protected.js";
 import { SqlError } from "./sql-types.js";
 import {
   type Capabilities,
@@ -265,6 +272,35 @@ export class Database implements AsyncDisposable {
   }
   graphWriteStatus(transactionId: string): Promise<unknown> {
     return this.#invokeGraph(this.#native.dbGraphWriteStatusJson, stringSlice(transactionId));
+  }
+  #protected<T>(operation: ProtectedOperationRunner<T>): Promise<T> {
+    return this.#run(async (handle) => {
+      const session = new ProtectedSession(this.#native, handle);
+      try {
+        return await operation(session);
+      } finally {
+        session.clear();
+      }
+    });
+  }
+  configureProtectedTables(options: JsonInput, signingSecret: Uint8Array): Promise<void> {
+    return this.#protected((s) =>
+      s.invoke("set_protected_table_authority", [s.json(options), s.secret(signingSecret)])
+    );
+  }
+  setProtectedTableRevisions(authRevision: Uint64Like, catalogEpoch: Uint64Like): Promise<void> {
+    return this.#protected((s) =>
+      s.invoke("set_protected_table_revisions", [
+        protectedUint64(authRevision),
+        protectedUint64(catalogEpoch),
+      ])
+    );
+  }
+  protectedTable(name: string): ProtectedTable {
+    return new ProtectedTable(name, (op) => this.#protected(op));
+  }
+  pendingProtectedMigrations(secret: Uint8Array): Promise<PendingProtectedMigration[]> {
+    return this.#protected((s) => s.read("protected_pending_migrations", [s.secret(secret)]));
   }
   createTable(name: string, schema: JsonInput): Promise<void> {
     return this.#invokeCode(this.#native.dbCreateTableJson, stringSlice(name), jsonSlice(schema));

@@ -21,7 +21,7 @@
  */
 import koffi, { type KoffiFunc, type LibraryHandle } from "koffi";
 import { type ResolvedLibrary, resolveLibrary } from "./discovery.js";
-import { InvalidArgumentError } from "./errors.js";
+import { InvalidArgumentError, UnsupportedError } from "./errors.js";
 import { Storage } from "./types.js";
 
 // antfly_storage_kind_* values from antfly.h. These do NOT match this
@@ -1081,4 +1081,102 @@ function buildNative(): NativeLibrary {
       PAntflyBufferOut,
     ]),
   };
+}
+
+// Resolve protected-table extensions on demand. A library missing an extension
+// can still open regular databases, but protected operations must fail closed.
+type NativeArguments = (string | typeof AntflySlice | ReturnType<typeof import("koffi").out>)[];
+function signatures<K extends string>(table: Record<K, NativeArguments>) {
+  return table;
+}
+const protectedSignatures = signatures({
+  set_protected_table_authority: [AntflySlice, AntflySlice],
+  set_protected_table_revisions: ["uint64_t", "uint64_t"],
+  protected_table_policy: [AntflySlice, PAntflyBufferOut],
+  protected_put: [AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice],
+  protected_document_batch: [AntflySlice, AntflySlice, PAntflyWriteIntentArray, "size_t"],
+  protected_document_patch: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    koffi.pointer("uint64_t"),
+  ],
+  protected_document_get_versioned: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    "bool",
+    PUint64Out,
+    PAntflyBufferOut,
+  ],
+  protected_get: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    "bool",
+    PAntflyBufferOut,
+    PAntflyBufferOut,
+  ],
+  protected_delete: [AntflySlice, AntflySlice, AntflySlice],
+  protected_select_json: [AntflySlice, AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
+  protected_select_decrypted_json: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_key_dependencies: [AntflySlice, AntflySlice, PAntflyBufferOut],
+  protected_inventory_files: [AntflySlice, AntflySlice, PAntflyBufferOut],
+  protected_verify_retired_file: [AntflySlice, AntflySlice, AntflySlice],
+  protected_reclaim_retired_file: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_rewrap_key: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
+  protected_rekey_field: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
+  protected_migrate_plaintext: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_stage_plaintext: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_pending_migrations: [AntflySlice, PAntflyBufferOut],
+  protected_cancel_plaintext_copy: [AntflySlice, AntflySlice, AntflySlice],
+});
+export type ProtectedOperation = keyof typeof protectedSignatures;
+const protectedFunctions = new WeakMap<
+  NativeLibrary,
+  Map<ProtectedOperation, KoffiFunc<(...args: unknown[]) => number>>
+>();
+export function protectedFunction(native: NativeLibrary, name: ProtectedOperation) {
+  let functions = protectedFunctions.get(native);
+  if (!functions) {
+    functions = new Map();
+    protectedFunctions.set(native, functions);
+  }
+  const cached = functions.get(name);
+  if (cached) return cached;
+  const symbol = `antfly_db_${name}`;
+  try {
+    const fn = native.handle.func(symbol, "uint32_t", [PAntflyDb, ...protectedSignatures[name]]);
+    functions.set(name, fn);
+    return fn;
+  } catch {
+    throw new UnsupportedError(`libantfly does not provide ${symbol}`);
+  }
 }
