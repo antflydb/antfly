@@ -644,6 +644,11 @@ pub fn assetStateDigest(state_value: []const u8) [32]u8 {
 
 const unit_record_name_prefix = "\x00seeded-unit-chunks\x00";
 
+/// Borrow the encoded consumer name from a complete unit seed key.
+pub fn unitSeedName(key: []const u8) ?[]const u8 {
+    return seedSuffix(seedName(key) orelse return null, unit_record_name_prefix);
+}
+
 /// Record of the accepted unit-scoped chunks of one extraction consumer.
 pub fn unitKeyAlloc(alloc: Allocator, doc_key: []const u8, chunk_name: []const u8) ![]u8 {
     var list = std.ArrayListUnmanaged(u8).empty;

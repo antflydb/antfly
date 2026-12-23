@@ -45,6 +45,7 @@ const std = @import("std");
 const transactions_mod = @import("../transactions.zig");
 const transform_mod = @import("transform.zig");
 const artifact_seeds = @import("artifact_seeds.zig");
+const seed_records = @import("artifact_seed_chunks.zig");
 const types = @import("types.zig");
 
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
@@ -977,7 +978,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         // Keep the original wire format for unaffected prepared writes.
         // Select the reader floor from the actual effects of the pinned plan,
         // including mappings invisible in the caller's source JSON.
-        fn preparationVersion(mode: execution_resources.PreparedEnrichments.Mode, transaction_vote: bool, generated: *const PrecomputedGeneratedBatch) u16 {
+        fn preparationVersion(mode: execution_resources.PreparedEnrichments.Mode, transaction_vote: bool, has_unit_children: bool, generated: *const PrecomputedGeneratedBatch) u16 {
             if (generated.seed_outcomes.len == 0) return 1;
             if (mode == .direct) {
                 // Direct packets containing only vector rows already apply
@@ -996,9 +997,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (outcome.via == .mapping) return artifact_seeds.seed_effects_packet_version;
             };
             for (generated.artifact_writes) |write| {
-                if (@import("artifact_seed_chunks.zig").isBoundAssetMarker(write.key, write.value))
+                if (seed_records.isBoundAssetMarker(write.key, write.value) or
+                    (has_unit_children and seed_records.unitSeedName(write.key) != null))
                     return artifact_seeds.seed_effects_packet_version;
             }
+            if (has_unit_children) for (generated.artifact_delete_keys) |key| {
+                if (seed_records.unitSeedName(key) != null) return artifact_seeds.seed_effects_packet_version;
+            };
             return 1;
         }
 
@@ -1034,7 +1039,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
             }
             const packet = execution_resources.PreparedEnrichments{
-                .version = preparationVersion(mode, output.transaction_vote, generated),
+                .version = preparationVersion(mode, output.transaction_vote, plan.unit_chunks.len != 0, generated),
                 .request_digest = output.request_digest,
                 .catalog_digest = (plan.artifact_catalogs orelse return error.ArtifactCatalogDrift).digest(),
                 .authority = authority,
@@ -1187,7 +1192,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             var allowed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
-            var retired: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+            var unit_scopes: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
             var metadata: std.StringHashMapUnmanaged(void) = .empty;
             var blocks: std.StringHashMapUnmanaged(void) = .empty;
             var children: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty;
@@ -1230,11 +1235,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (seed_records_allowed) {
                     // Only authorize records this producer can emit. This
                     // also avoids allocating every key family per producer.
-                    const seed_records = @import("artifact_seed_chunks.zig");
                     switch (producer.kind) {
                         .chunk_text => {
                             try metadata.put(a, try seed_records.keyAlloc(a, producer.doc_key, name), {});
-                            try metadata.put(a, try seed_records.unitKeyAlloc(a, producer.doc_key, name), {});
+                            // Preserve the v1 validator for ordered replay.
+                            if (packet.version == 1) try metadata.put(a, try seed_records.unitKeyAlloc(a, producer.doc_key, name), {});
                         },
                         .asset => {
                             try metadata.put(a, try seed_records.extractionKeyAlloc(a, producer.doc_key, name), {});
@@ -1253,9 +1258,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try metadata.put(a, try intent.receiptKeyAlloc(a, producer.doc_key, name), {});
                 }
                 if (children.get(name)) |list| for (list.items) |child| {
-                    try retired.put(a, preparedScope(producer.doc_key, child), {});
+                    const scope = preparedScope(producer.doc_key, child);
+                    try unit_scopes.put(a, scope, {});
                     // An extraction seed publishes its unit-scoped chunks.
-                    if (seed_documents != null) try allowed.put(a, preparedScope(producer.doc_key, child), {});
+                    if (seed_documents != null) try allowed.put(a, scope, {});
                 };
                 try metadata.put(a, try S.assetStateKeyAlloc(a, producer.doc_key, name), {});
                 // A seeded upstream output's local publication receipt binds
@@ -1266,14 +1272,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try blocks.put(a, block[0 .. block.len - 4], {});
             }
             const Validator = struct {
-                fn check(a2: Allocator, key: []const u8, deleting: bool, names: anytype, old: anytype, meta: anytype, nav: anytype, external: *const std.StringHashMapUnmanaged(void), catalog: *const SeedCatalog) !void {
+                fn check(a2: Allocator, key: []const u8, deleting: bool, names: anytype, units: anytype, allow_unit_seeds: bool, meta: anytype, nav: anytype, external: *const std.StringHashMapUnmanaged(void), catalog: *const SeedCatalog) !void {
                     if (meta.contains(key) or (key.len >= 4 and nav.contains(key[0 .. key.len - 4]))) return;
                     const document = @import("artifact_publication_owner.zig").documentAlloc(a2, key) catch |err| if (err == error.OutOfMemory) return err else return error.InvalidBatchRequest;
                     defer a2.free(document);
-                    const stream = (try internal_keys.artifactNameAlloc(a2, key)) orelse return error.InvalidBatchRequest;
+                    const stream = (try internal_keys.artifactNameAlloc(a2, key)) orelse {
+                        // An extraction owns its child records even when the
+                        // child has no standalone producer template. Check
+                        // only actual records against the existing scope set.
+                        if (!allow_unit_seeds) return error.InvalidBatchRequest;
+                        const body = seed_records.unitSeedName(key) orelse return error.InvalidBatchRequest;
+                        const child = try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyAlloc(a2, body);
+                        if (!units.contains(preparedScope(document, child))) return error.InvalidBatchRequest;
+                        return;
+                    };
                     defer a2.free(stream);
                     const scope = preparedScope(document, stream);
-                    if (names.contains(scope) or (deleting and old.contains(scope))) return;
+                    if (names.contains(scope) or (deleting and units.contains(scope))) return;
                     if (external.contains(document) and internal_keys.isAssetArtifactKey(key)) {
                         const entry = catalog.getEnrichment(.asset, stream) orelse return error.InvalidBatchRequest;
                         if (@import("catalog/enrichment_catalog.zig").externallyMaintained(entry.*)) return;
@@ -1281,8 +1296,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidBatchRequest;
                 }
             };
-            for (packet.artifact_writes) |write| try Validator.check(a, write.key, false, allowed, retired, metadata, blocks, &external_documents, &plan.seed_catalog);
-            for (packet.artifact_deletes) |key| try Validator.check(a, key, true, allowed, retired, metadata, blocks, &external_documents, &plan.seed_catalog);
+            const allow_unit_seeds = seed_documents != null and packet.version == artifact_seeds.seed_effects_packet_version;
+            for (packet.artifact_writes) |write| try Validator.check(a, write.key, false, allowed, unit_scopes, allow_unit_seeds, metadata, blocks, &external_documents, &plan.seed_catalog);
+            for (packet.artifact_deletes) |key| try Validator.check(a, key, true, allowed, unit_scopes, allow_unit_seeds, metadata, blocks, &external_documents, &plan.seed_catalog);
         }
 
         pub fn restorePreparedEnrichments(a: Allocator, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {

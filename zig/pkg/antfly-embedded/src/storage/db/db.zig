@@ -103306,6 +103306,24 @@ test "db commit requirements extraction leaves artifact source descendants to re
         .chunk_overlap = 0,
     });
     try db.addIndex(.{ .name = "child_text", .kind = .full_text, .config_json = "{\"chunk_name\":\"chunks\"}" });
+    // Replay of a direct extraction with a deferred child needs the
+    // source. It cannot substitute fetched text for a caller's pages.
+    for ([_][]const u8{
+        \\{"url":"data:text/plain,origin","_artifacts":{"units":{"value":{"text":"caller"}}}}
+        ,
+        \\{"url":"data:text/plain,origin","_artifacts":{"units":{"value":{"text":"caller"}}},"_chunks":{"chunks":[{"_chunk_id":0,"_content":"caller","_parent_unit_id":"document:000001"}]}}
+        ,
+    }) |value| {
+        const direct = types.BatchRequest{ .writes = &.{.{ .key = "seed", .value = value }}, .sync_level = .propose, .commit_requires = .direct_enrichments };
+        if (db.prepareDirectEnrichments(a, direct)) |packet| {
+            defer a.free(packet);
+            return error.UnsatisfiedPacket;
+        } else |err| try std.testing.expectEqual(error.CommitRequirementFailed, err);
+        var committed = false;
+        try std.testing.expectError(error.CommitRequirementFailed, db.batchTracked(direct, &committed));
+        try std.testing.expect(!committed);
+        try std.testing.expect(try db.get(a, "seed") == null);
+    }
     try db.batch(.{
         .writes = &.{.{ .key = "doc", .value = "{\"url\":\"data:text/plain;base64,YWxwaGEgYmV0YQ==\"}" }},
         .sync_level = .write,
@@ -116664,7 +116682,44 @@ test "db artifact seeds accept extracted units with pages, transcripts and unit-
         \\   {"_chunk_id":0,"_content":"Hello there.","_start_char":0,"_end_char":12,"_start_time_ms":0,"_end_time_ms":900,"_parent_unit_id":"transcript:000002","_speaker":"SPEAKER_00"},
         \\   {"_chunk_id":1,"_content":"Hi.","_start_char":13,"_end_char":16,"_start_time_ms":1000,"_end_time_ms":1400,"_parent_unit_id":"transcript:000002","_speaker":"SPEAKER_01"}]}}
     ;
-    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    const records = @import("artifact_seed_chunks.zig");
+    const marker = try records.unitKeyAlloc(alloc, "doc:a", "passages");
+    defer alloc.free(marker);
+    var req = types.BatchRequest{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write };
+    const packet = try db.prepareSeedEnrichments(alloc, req);
+    defer alloc.free(packet);
+    {
+        var parsed = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, alloc, packet, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@import("artifact_seeds.zig").seed_effects_packet_version, parsed.value.version);
+
+        // An older replica would reject the child record. Ordered replay
+        // must continue to make the same decision for a legacy packet.
+        parsed.value.version = 1;
+        const legacy = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+        defer alloc.free(legacy);
+        req.prepared_enrichments_json = legacy;
+        try std.testing.expectError(error.InvalidBatchRequest, db.batch(req));
+
+        // The parent can only authorize its own document's chunk consumers.
+        parsed.value.version = @import("artifact_seeds.zig").seed_effects_packet_version;
+        const foreign_doc = try records.unitKeyAlloc(alloc, "doc:b", "passages");
+        defer alloc.free(foreign_doc);
+        const foreign_child = try records.unitKeyAlloc(alloc, "doc:a", "unrelated");
+        defer alloc.free(foreign_child);
+        for ([_][]const u8{ foreign_doc, foreign_child }) |key| {
+            parsed.value.artifact_deletes = &.{key};
+            const invalid = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+            defer alloc.free(invalid);
+            req.prepared_enrichments_json = invalid;
+            try std.testing.expectError(error.InvalidBatchRequest, db.batch(req));
+        }
+        try std.testing.expect(try db.get(alloc, "doc:a") == null);
+    }
+    req.prepared_enrichments_json = packet;
+    try db.batch(req);
+    const stored = try db.core.store.get(alloc, marker);
+    defer alloc.free(stored);
     try db.runUntilIdle();
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
@@ -116716,6 +116771,19 @@ test "db artifact seeds accept extracted units with pages, transcripts and unit-
     var again = (try db.lookup(alloc, "doc:a", .{ .fields = &.{ "_artifacts", "_chunks" }, .include_all_fields = false, .artifact_view = .seed })).?;
     defer again.deinit(alloc);
     try std.testing.expectEqualStrings(view.json, again.json);
+
+    // Removing the accepted chunks needs the same reader floor as adding
+    // them. Replay can now regenerate the collection from the seeded units.
+    const reset = comptime seeded[0..std.mem.indexOf(u8, seeded, "\"_chunks\"").?] ++ "\"_chunks\":{\"passages\":null}}";
+    var drop = types.BatchRequest{ .writes = &.{.{ .key = "doc:a", .value = reset }}, .sync_level = .write };
+    const deletion = try db.prepareSeedEnrichments(alloc, drop);
+    defer alloc.free(deletion);
+    const parsed_drop = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, alloc, deletion, .{});
+    defer parsed_drop.deinit();
+    try std.testing.expectEqual(@import("artifact_seeds.zig").seed_effects_packet_version, parsed_drop.value.version);
+    drop.prepared_enrichments_json = deletion;
+    try db.batch(drop);
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, marker));
 
     // Unit chunks must name an extracted unit, and need the extraction seed.
     const orphan =

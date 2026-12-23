@@ -6901,6 +6901,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else {
                     if (pinned.plan().completion_plan) |*plan| for (plan.nodes) |node| {
                         if (node.kind == .unit_children and std.mem.eql(u8, node.upstream, artifact_name)) {
+                            // Direct preparation excludes the children. Replay
+                            // may fetch the source again, so it cannot preserve
+                            // a supplied extraction or its unit-scoped seeds.
+                            if (extraction_seed != null) return error.CommitRequirementFailed;
                             document_extraction_view.children_pending = true;
                             pending_child_work.* = true;
                             break;

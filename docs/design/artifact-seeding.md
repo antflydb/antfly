@@ -414,6 +414,11 @@ ignored. A partial seed with `commit_requires: direct_enrichments` rejects
 the entire batch before proposal because the required extraction would
 finish only during replay.
 
+Use an ordinary write to seed an extraction with a configured unit chunker,
+even when supplying just the parent. A direct gate defers child processing
+to replay, which can fetch the original source again. It rejects these
+seeds before admission to preserve the caller's extraction and chunks.
+
 Chunks of an extraction's chunk consumers are unit-scoped: each names its
 unit (`_parent_unit_id`) and may carry its speaker (`_speaker`). They are
 accepted by the extraction seeded in the same write, must name one of its
@@ -516,9 +521,11 @@ requirement.
 
 Data Raft protocol 87 adds version 2 preparations. The leader uses this
 version for transaction votes with mapped effects, asset origins bound to
-the original recipe and content, and direct packets with seed metadata or
-external assets. Direct vector-only writes and ordinary mapped writes
-without a bound origin keep their existing formats. Native restore pages
+the original recipe and content, writes or deletions of unit chunk seed
+records, and direct packets with seed metadata or external assets. Version 1
+replicas lack the parent-to-child validation for unit records. Direct
+vector-only writes and ordinary mapped writes without these effects keep
+their existing formats. Native restore pages
 that carry a bound origin also require protocol 87.
 
 Unprepared ordered writes keep the original 32-byte asset marker, including

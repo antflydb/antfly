@@ -17,9 +17,11 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 from helpers import wait_until
+from test_artifacts import DOCUMENT_UNITS_ARTIFACT, _provision_artifact_full_text
 
 
 def _commit_direct_when_ready(api, table, inserts):
@@ -228,3 +230,55 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
         f"{stateful_api.url}/tables/{table}/documents/invalid", timeout=30
     )
     assert absent.status_code == 404, absent.text
+
+
+def test_page_chunk_seeds_survive_replica_apply_and_reject_direct_replay(stateful_api):
+    table = f"page_seeds_{time.time_ns()}"
+    api = stateful_api
+    api.create_table(table, num_shards=1)
+    _provision_artifact_full_text(api, table, chunk_size=64)
+    page = {"text": "Quarterly revenue grew.", "page_number": 1}
+    row = {
+        "url": "data:text/plain,origin",
+        "mime_type": "text/plain",
+        "filename": "report.txt",
+        "version": "1",
+        "_artifacts": {DOCUMENT_UNITS_ARTIFACT: {"value": {"units": [page]}}},
+    }
+    batch = f"{api.url}/tables/{table}/batch"
+    raft = os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+
+    def prepared():
+        # Early writes after DDL can still use apply-time acceptance.
+        reply = api.s.post(
+            batch, json={"inserts": {"warm": row}, "sync_level": "write"}, timeout=15
+        )
+        if reply.status_code == 503 and reply.text.strip() == "write unavailable":
+            return False
+        assert reply.ok, reply.text
+        return not raft or bool(reply.json().get("seeds"))
+
+    assert wait_until(prepared, timeout_s=30, interval_s=0.2)
+    chunks = [
+        {
+            "_chunk_id": i,
+            "_content": page["text"][start:end],
+            "_start_char": start,
+            "_end_char": end,
+            "_parent_unit_id": "page:000001",
+        }
+        for i, (start, end) in enumerate([(0, 17), (18, 23)])
+    ]
+    row["_chunks"] = {"document_chunks_v1": chunks}
+    payload = {"inserts": {"doc": row}, "sync_level": "write"}
+    rejected = api.s.post(
+        batch, json={**payload, "commit_requires": "direct_enrichments"}, timeout=15
+    )
+    assert rejected.status_code == 400, rejected.text
+    absent = api.s.get(f"{api.url}/tables/{table}/documents/doc", timeout=15)
+    assert absent.status_code == 404, absent.text
+
+    reply = api.s.post(batch, json=payload, timeout=15)
+    assert reply.ok, reply.text
+    stored = api.get(f"/tables/{table}/documents/doc?fields=_chunks&artifact_view=seed")
+    assert stored["_chunks"] == row["_chunks"], stored
