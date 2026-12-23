@@ -610,9 +610,12 @@ a voting member by starting a fresh cluster. The protocols differ by role.
   root and live status generation to register. With `repair_placements`
   enabled, submit the authenticated removal intent for the lost node.
   The catalog worker seals the predecessor, stages the successor, checks
-  transfer receipts and activates its roster. Verify the exact peer IDs
-  and a live local voter report from the new root for every affected
-  group. Never reuse the old store ID or transplant a recorder's WAL.
+  transfer receipts and activates its roster. For each affected group
+  verify that all intents agree on the ordered peer IDs and each replica
+  ID is its node’s one-based position in that list. The voter fingerprint
+  covers membership independently of order. Require a live local voter
+  report from the new root. Never reuse the old store ID or transplant
+  a recorder's WAL.
 * For the fixed three-voter catalog, drain the formation and mount the
   two survivors read-write on a single offline recovery host. Fence
   attachment and network access to the old voter externally. Use the

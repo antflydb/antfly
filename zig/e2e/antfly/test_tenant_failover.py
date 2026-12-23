@@ -6596,11 +6596,28 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         latest["placements"] = [
             (p["record"]["group_id"], p["peer_node_ids"]) for p in placed
         ]
-        return bool(placed) and all(
-            set(intent["peer_node_ids"]) == {4, 5, 7}
-            and intent["record"]["group_id"] in groups
-            for intent in placed
-        )
+        expected = {item["group_id"] for item in snapshot["ranges"]}
+        if not expected or not expected <= groups:
+            return False
+        # The voter fingerprint is independent of ordering, while a cold
+        # mount looks up the local member by its one-based genesis ordinal.
+        rosters = {}
+        seen = set()
+        for intent in placed:
+            record = intent["record"]
+            group = record["group_id"]
+            node = record["local_node_id"]
+            peers = intent["peer_node_ids"]
+            if set(peers) != {4, 5, 7} or group not in groups:
+                return False
+            assert len(peers) == 3 and rosters.setdefault(group, peers) == peers
+            assert node == intent["store_id"]
+            assert record["metadata_version"] > 1
+            assert 1 <= record["replica_id"] <= len(peers)
+            assert peers[record["replica_id"] - 1] == node
+            assert (group, node) not in seen
+            seen.add((group, node))
+        return seen == {(group, node) for group in expected for node in (4, 5, 7)}
 
     assert wait_until(active, timeout_s=150, interval_s=0.5), latest
     assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
