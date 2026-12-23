@@ -75,6 +75,15 @@ type TenantPublication struct {
 	Digest      string `json:"digest"`
 }
 
+// Keep staging and relocation on the same bounds as the serving reader.
+// Version 1 carries the raw vector in each row. In later versions a
+// directory can hold more rows because vectors live in separate blocks.
+const (
+	maxTenantInlineRows       = 256
+	maxTenantDirectoryRows    = 2048
+	maxTenantPublicationBytes = 24 << 20
+)
+
 type tenantManifest struct {
 	Authority         *tenantLivePolicy `json:"authority,omitempty"`
 	MembershipTableID uint64            `json:"membership_table_id,omitempty"`
@@ -89,6 +98,14 @@ type tenantManifest struct {
 	Rows              int               `json:"rows"`
 	Pages             []string          `json:"pages"`
 }
+
+func (m *tenantManifest) pageRowLimit() int {
+	if m.Version == 1 {
+		return maxTenantInlineRows
+	}
+	return maxTenantDirectoryRows
+}
+
 type bucketPosting struct {
 	Bucket int   `json:"bucket"`
 	Docs   []int `json:"docs"`
@@ -381,7 +398,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 			id := ev.Evidence.ID
 			revisions[id] = max(revisions[id], ev.Revision)
 		}
-	} else if len(rows) > 256 {
+	} else if len(rows) > maxTenantInlineRows {
 		manifest.Version = 2
 	}
 	total := 0
@@ -398,7 +415,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 			return "", errors.New("oversized tenant index page")
 		}
 		total += len(b)
-		if total > 24<<20 {
+		if total > maxTenantPublicationBytes {
 			return "", errors.New("index exceeds publication budget")
 		}
 		hash := sha256.Sum256(b)
@@ -409,10 +426,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 		if len(manifest.Pages) >= 512 {
 			return nil, errors.New("too many index pages")
 		}
-		n := min(len(rows), 256)
-		if manifest.Version >= 2 {
-			n = min(len(rows), 2048)
-		}
+		n := min(len(rows), manifest.pageRowLimit())
 		for {
 			dir := tenantPage(s, rows[:n])
 			if job.ContributionACL {

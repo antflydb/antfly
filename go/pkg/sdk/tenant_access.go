@@ -210,7 +210,7 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 	starts := make([]int, len(m.Pages))
 	total := 0
 	for i, n := range m.PageRows {
-		if n < 1 || n > 2048 || !tenantKeyValid(m.LastIDs[i]) || i > 0 && m.LastIDs[i-1] >= m.LastIDs[i] {
+		if n < 1 || n > m.pageRowLimit() || !tenantKeyValid(m.LastIDs[i]) || i > 0 && m.LastIDs[i-1] >= m.LastIDs[i] {
 			return errors.New("invalid contribution boundary")
 		}
 		starts[i] = total

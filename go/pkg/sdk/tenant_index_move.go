@@ -56,7 +56,8 @@ func (c *AntflyClient) MoveTenantIndex(ctx context.Context, tenant, principal st
 		return 0, ErrTenantGrantConflict
 	}
 	pub := grant.Publication
-	if !grant.Enabled || grant.Revision == 0 || pub == nil || pub.Generation == 0 || pub.TableID == 0 || !tenantKeyValid(pub.Collection) || !tenantKeyValid(grant.AudienceID) || grant.AccessExpires != 0 && grant.AccessExpires <= time.Now().Unix() {
+	if !grant.Enabled || grant.Revision == 0 || pub == nil || pub.Generation == 0 || pub.TableID == 0 || !tenantKeyValid(pub.Collection) || !tenantKeyValid(grant.AudienceID) ||
+		(grant.AccessDigest != "") != (grant.AccessExpires != 0) || grant.AccessExpires != 0 && grant.AccessExpires <= time.Now().Unix() {
 		return 0, errors.New("inactive tenant publication")
 	}
 	if partitioned == pub.TenantPages {
@@ -85,7 +86,7 @@ func (c *AntflyClient) MoveTenantIndex(ctx context.Context, tenant, principal st
 func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, grantKey string, grant TenantGrant, from, to string) error {
 	pub, audience := *grant.Publication, grant.AudienceID
 	invalid := errors.New("incomplete or mismatched tenant publication")
-	remaining := 24 << 20
+	remaining := maxTenantPublicationBytes
 	get := func(digest string, dst any) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -139,13 +140,15 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, grantKey str
 			return err
 		}
 		if p.TenantID != tenant || p.AudienceID != audience || p.Collection != pub.Collection || p.Generation != pub.Generation || len(p.Rows) == 0 ||
-			len(p.Rows) > 2048 || count+len(p.Rows) > m.Rows || (m.Version == 1 && len(p.Vectors) != 0) {
+			len(p.Rows) > m.pageRowLimit() || count+len(p.Rows) > m.Rows || (m.Version == 1 && len(p.Vectors) != 0) {
 			return invalid
 		}
 		if m.Version >= 3 {
 			if err := m.validateContributionPage(i, &p); err != nil {
 				return err
 			}
+		} else if len(p.Owners) != 0 || len(p.Revisions) != 0 {
+			return invalid
 		}
 		covered := 0
 		for _, ref := range p.Vectors {

@@ -208,7 +208,7 @@ func TestTenantOwnerDeadlines(t *testing.T) {
 }
 
 func TestTenantPromotion(t *testing.T) {
-	for _, scenario := range []string{"rotate", "conflict", "knowledge", "acl conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback", "changed transforms"} {
+	for _, scenario := range []string{"rotate", "conflict", "knowledge", "legacy move", "acl conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback", "changed transforms"} {
 		t.Run(scenario, func(t *testing.T) {
 			job := fixtureJob()
 			job.Scope.TableID = 1<<63 + 3
@@ -261,7 +261,7 @@ func TestTenantPromotion(t *testing.T) {
 						return
 					}
 					for k, body := range pages {
-						if strings.HasSuffix(r.URL.Path, k) {
+						if strings.HasSuffix(r.URL.Path, "/documents/"+k) {
 							_ = json.NewEncoder(w).Encode(map[string]string{"index_page": body})
 							return
 						}
@@ -283,7 +283,7 @@ func TestTenantPromotion(t *testing.T) {
 					for k, v := range batch.Inserts {
 						relocation = relocation || strings.HasPrefix(k, prefix)
 						isACL = strings.Contains(v.Body, `"grant_key"`)
-						if !strings.HasPrefix(k, "p1/") && !(scenario == "knowledge" && strings.HasPrefix(k, prefix)) {
+						if !strings.HasPrefix(k, "p1/") && !((scenario == "knowledge" || scenario == "legacy move") && strings.HasPrefix(k, prefix)) {
 							t.Error("unchecked grant update")
 						}
 						pages[k] = v.Body
@@ -344,6 +344,56 @@ func TestTenantPromotion(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
+			if scenario == "legacy move" {
+				// A digest authenticates bytes, including malformed directories.
+				// The version 1 reader accepts at most 256 inline vectors per
+				// page and has no contribution metadata or visibility lease.
+				put := func(v any) string {
+					data, err := json.Marshal(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					digest := fmt.Sprintf("%x", sha256.Sum256(data))
+					pages["p1/"+digest] = string(data)
+					return digest
+				}
+				job.Scope.Generation = prev.Generation
+				items := make([]TenantEvidence, 257)
+				for i := range items {
+					items[i] = job.Events[2].Evidence
+					items[i].ID = fmt.Sprintf("id-%03d", i)
+				}
+				for _, variant := range []string{"oversize", "revisions", "owners", "expiry", "valid"} {
+					n := 256
+					if variant == "oversize" {
+						n++
+					}
+					page := tenantPage(job.Scope, items[:n])
+					grant.AccessExpires = 0
+					switch variant {
+					case "revisions":
+						page.Revisions = make([]uint64, n)
+					case "owners":
+						page.Owners = []tenantLiveOwner{{}}
+					case "expiry":
+						grant.AccessExpires = time.Now().Add(time.Hour).Unix()
+					}
+					prev.Digest = put(tenantManifest{
+						Version: 1, TenantID: target.TenantID, AudienceID: target.AudienceID,
+						Collection: prev.Collection, Generation: prev.Generation, Dimensions: job.Scope.Dimensions,
+						Rows: n, Pages: []string{put(page)},
+					})
+					v, err := c.MoveTenantIndex(t.Context(), target.TenantID, target.Principal, version, true)
+					if variant == "valid" {
+						if err != nil || v != 74 || commits != 1 || relocationBatches != 2 || !grant.Publication.TenantPages {
+							t.Fatal("failed to relocate a full legacy page", v, err)
+						}
+					} else if err == nil || commits != 0 || relocationBatches != 0 {
+						t.Fatalf("staged an unreadable legacy publication (%s): %v", variant, err)
+					}
+				}
+				return
+			}
 			if scenario == "knowledge" || scenario == "acl conflict" {
 				ctx := t.Context()
 				expiry := time.Now().Add(time.Hour)
