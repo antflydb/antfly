@@ -230,13 +230,17 @@ def _rotate(table, plan, state, secret, cancel):
         )
         return dict(state, phase="copying", rows=rows)
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
+    _verify_successor(table, plan, file_id, secret)
+    return dict(state, phase="complete", file_id=file_id, rows=rows)
+
+
+def _verify_successor(table, plan, file_id, secret):
     keys, _ = _active(table, file_id, secret)
     for scope in ("file", "field"):
         _require(
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
             "unexpected successor key",
         )
-    return dict(state, phase="complete", file_id=file_id, rows=rows)
 
 
 def _historical(table, plan, state, secret, reclaim, save):
@@ -261,6 +265,9 @@ def _historical(table, plan, state, secret, reclaim, save):
         len(entries) == 1 and raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
         "predecessor digest changed",
     )
+    if plan["operation"] == "retire" and state["phase"] == "complete":
+        _require(matches[0]["presence"] == "missing", "retired file reappeared")
+        return state
     if matches[0]["presence"] == "file":
         table.verify_retired_file(version, operator_secret=secret)
     else:
@@ -288,6 +295,38 @@ def _historical(table, plan, state, secret, reclaim, save):
     )
 
 
+def _initial(plan, kind, store):
+    initial = dict(
+        version=1,
+        operation=kind,
+        phase="planned",
+        plan_sha256=canonical_json_sha256(plan),
+    )
+    if store is not None:
+        initial["store"] = canonical_json_sha256(store)
+    return initial
+
+
+def completed_retirement(plan, checkpoint, *, operator_secret, store) -> str:
+    """Authenticate a local reclaim receipt. The caller checks live inventory separately."""
+    kind = _validate(plan)
+    _require(kind == "retire", "expected retirement plan")
+    _require(store, "missing lifecycle store binding")
+    _require(
+        isinstance(operator_secret, bytes) and len(operator_secret) == 32,
+        "invalid operator secret",
+    )
+    initial = _initial(plan, kind, store)
+    state = _load(Path(checkpoint), operator_secret, initial)
+    _require(
+        state["version"] == initial["version"]
+        and state["operation"] == kind
+        and state["phase"] == "complete",
+        "missing completed retirement",
+    )
+    return state["plan_sha256"]
+
+
 def advance(
     db,
     plan,
@@ -308,14 +347,7 @@ def advance(
     _require(
         type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
     )
-    initial = dict(
-        version=1,
-        operation=kind,
-        phase="planned",
-        plan_sha256=canonical_json_sha256(plan),
-    )
-    if store is not None:
-        initial["store"] = canonical_json_sha256(store)
+    initial = _initial(plan, kind, store)
     if dry_run:
         return initial
     _require(
@@ -331,7 +363,21 @@ def advance(
         def save(progress):
             return _save(path, directory, progress, operator_secret)
 
-        if state["phase"] in {"cancelled", "complete"} and kind != "recover":
+        if state["phase"] == "cancelled":
+            return state
+        if state["phase"] == "complete":
+            # Check current evidence without repeating a side effect, even if
+            # the caller repeats the original reclaim or publication request.
+            table = db.protected_table(plan["table"])
+            if kind == "migrate":
+                _require(
+                    plan["table"] in db.list_tables(), "migration no longer published"
+                )
+                _active(table, state["file_id"], operator_secret)
+            elif kind == "rotate":
+                _verify_successor(table, plan, state["file_id"], operator_secret)
+            else:
+                _historical(table, plan, state, operator_secret, False, save)
             return state
         if reclaim:
             _require(

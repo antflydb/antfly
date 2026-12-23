@@ -21,6 +21,8 @@ import os
 import re
 from pathlib import Path
 
+from recovery import lifecycle
+from recovery.evidence import unique_fields
 from recovery.key_dependency import KeyDependency, managed_descriptors, MANAGED_CIPHERS
 from recovery.tenant_backups import identifier
 
@@ -82,7 +84,26 @@ def _binary(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def _collect(table, secret, reclaimed):
+def store_identity(directory, owner):
+    info = directory.stat()
+    return [str(directory), info.st_dev, info.st_ino, owner]
+
+
+def _completed_reclaims(pairs, secret, store):
+    approvals = {}
+    for plan_path, checkpoint in pairs:
+        plan = json.loads(plan_path.read_bytes(), object_pairs_hook=unique_fields)
+        digest = lifecycle.completed_retirement(
+            plan, checkpoint, operator_secret=secret, store=store
+        )
+        key = (plan["table"], plan["version"], plan["envelope_sha256"])
+        if key in approvals:
+            raise ValueError("duplicate reclaim checkpoint")
+        approvals[key] = digest
+    return approvals
+
+
+def _collect(name, table, secret, reclaimed):
     auth = dict(operator_secret=secret)
     active = table.key_dependencies(**auth, include_descriptors=True)
     policy = table.policy()
@@ -94,7 +115,7 @@ def _collect(table, secret, reclaimed):
         version = None if row["version"] is None else _binary(row["version"]).hex()
         if version in previous:
             raise ValueError("duplicate signed generation")
-        previous[version] = row["keys"]
+        previous[version] = row
     retired = []
     current = []
     for entry in inventory["file_generations"]:
@@ -102,21 +123,36 @@ def _collect(table, secret, reclaimed):
         if entry["role"] == "active" and entry["presence"] == "file":
             current.append(v)
             continue
-        if entry["role"] != "retired" or v not in previous:
+        if v not in previous:
             raise ValueError("unexpected managed generation")
-        keys = previous.pop(v)
-        digest = _binary(keys["file_envelope_sha256"]).hex()
+        record = previous.pop(v)
+        keys = record["keys"]
+        cancelled = (
+            record.get("cancelled_rekey") is not None
+            or record.get("cancelled_rewrap") is True
+        )
+        if entry["role"] != ("cancelled" if cancelled else "retired"):
+            raise ValueError("managed generation role mismatch")
+        # An unpublished candidate has no predecessor envelope. Its authenticated
+        # cancellation record survives cleanup. If still present, count both keys.
+        digest = None if cancelled else _binary(keys["file_envelope_sha256"]).hex()
+        proof = None
         if entry["presence"] == "file":
             table.verify_retired_file(v, **auth)
-        elif entry["presence"] == "missing" and digest in reclaimed:
-            reclaimed.remove(digest)
+        elif entry["presence"] == "missing":
+            if not cancelled:
+                proof = reclaimed.pop((name, v, digest), None)
+                if proof is None:
+                    raise ValueError("unverified missing predecessor")
         else:
-            raise ValueError("unverified missing or invalid predecessor")
+            raise ValueError("invalid managed generation type")
         if keys["file_cipher"] != "aes256_gcm":
             raise ValueError("invalid predecessor cipher")
         retired.append(
             dict(
                 version=v,
+                role=entry["role"],
+                reclaim_plan_sha256=proof,
                 envelope_sha256=digest,
                 presence=entry["presence"],
                 file_id=_binary(keys["file_id"]).hex(),
@@ -142,16 +178,19 @@ def inspect(directory, options, secret, *, reclaimed=(), mount=None):
     if not (directory / "embedded/tables").is_dir():
         raise ValueError("missing managed directory")
     _generation(directory)
-    approved = set(reclaimed)
+    store = store_identity(directory, (mount or {}).get("directory_owner"))
+    approved = _completed_reclaims(reclaimed, secret, store)
     with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         if db.pending_plaintext_migrations(operator_secret=secret):
             raise ValueError("pending plaintext migration")
         tables = {
-            name: _collect(db.protected_table(name), secret, approved)
+            name: _collect(name, db.protected_table(name), secret, approved)
             for name in sorted(db.list_tables())
             if name != "default"
         }
+    if store != store_identity(directory, (mount or {}).get("directory_owner")):
+        raise ValueError("managed store changed during inspection")
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
     receipt = dict(
@@ -170,6 +209,7 @@ def _components(directory, receipt):
         [dict(row["active"], table=name) for name, row in tables.items()], required=True
     )
     files = set()
+    tracked = set()
     for name, row in tables.items():
         active = row["active"]
         if any(active[k] != "aes256-gcm" for k in MANAGED_CIPHERS):
@@ -178,17 +218,31 @@ def _components(directory, receipt):
             live = item is active
             version = row["version"] if live else item["version"]
             file = _filename(row["table_id"], version)
+            if file in tracked:
+                raise ValueError("duplicate managed file")
+            tracked.add(file)
             if not live:
-                if not HEX.fullmatch(item["envelope_sha256"]) or not ID.fullmatch(
+                cancelled = item["role"] == "cancelled"
+                if item["role"] not in ("retired", "cancelled") or not ID.fullmatch(
                     item["file_id"]
                 ):
                     raise ValueError("invalid retired identity")
-                if item["presence"] == "missing":
+                if cancelled:
+                    if version is None or item["envelope_sha256"] is not None:
+                        raise ValueError("invalid cancelled generation")
+                elif not HEX.fullmatch(item["envelope_sha256"]):
+                    raise ValueError("invalid retired envelope")
+                proof = item["reclaim_plan_sha256"]
+                if item["presence"] == "missing" and not cancelled:
+                    if not isinstance(proof, str) or not HEX.fullmatch(proof):
+                        raise ValueError("missing reclaim evidence")
+                    continue
+                if proof is not None:
+                    raise ValueError("unexpected reclaim evidence")
+                if cancelled and item["presence"] == "missing":
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")
-            if file in files:
-                raise ValueError("duplicate managed file")
             files.add(file)
             components = tuple(
                 KeyDependency(
@@ -209,7 +263,7 @@ def _components(directory, receipt):
                     file_id=item["file_id"],
                     generation=version,
                     policy_id=active["policy_id"],
-                    state="active" if live else "retired",
+                    state="active" if live else item["role"],
                     member=file,
                 ),
             )
@@ -237,7 +291,6 @@ def _verified_generation(directory, envelopes):
 def reconcile(pins, sources, fleet, inventory_dir, report):
     from verify_retained_backup_keys import (
         recovery_generation,
-        unique_fields,
         RetainedDependencies,
     )
 

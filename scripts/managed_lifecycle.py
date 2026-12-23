@@ -56,7 +56,15 @@ def run(argv=None):
     parser.add_argument("--directory-keyring", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect")
-    inspect.add_argument("--reclaimed-envelope", action="append", default=[])
+    inspect.add_argument(
+        "--reclaimed",
+        action="append",
+        nargs=2,
+        type=Path,
+        metavar=("PLAN", "CHECKPOINT"),
+        default=[],
+        help="completed local retire operation for a missing predecessor (repeatable)",
+    )
     step = commands.add_parser("advance")
     step.add_argument("--plan", required=True, type=Path)
     step.add_argument("--checkpoint", required=True, type=Path)
@@ -65,6 +73,7 @@ def run(argv=None):
     action.add_argument("--cancel", action="store_true")
     action.add_argument("--reclaim", action="store_true")
     args = parser.parse_args(argv)
+    directory = args.directory.resolve(strict=True)
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
         if (
@@ -79,19 +88,16 @@ def run(argv=None):
         )
     if args.command == "advance":
         plan = read_json(args.plan)
-        root = args.directory.resolve(strict=True)
-        info = root.stat()
         flags = dict(
             cancel=args.cancel,
             reclaim=args.reclaim,
-            store=[str(root), info.st_dev, info.st_ino, args.directory_owner],
+            store=managed.store_identity(directory, args.directory_owner),
         )
         preview = lifecycle.advance(
             None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
         )
         if args.dry_run:
             return preview
-    directory = args.directory.resolve(strict=True)
     if not (directory / "embedded").is_dir():
         raise ValueError("expected existing embedded directory")
     from verify_retained_backup_keys import (
@@ -119,7 +125,7 @@ def run(argv=None):
                 options,
                 secret,
                 mount=mount,
-                reclaimed=args.reclaimed_envelope,
+                reclaimed=args.reclaimed,
             )
         )
     import antfly_embedded as af

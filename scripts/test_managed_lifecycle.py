@@ -155,15 +155,48 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="lost reply"):
             step(migration)
     assert step(migration)["phase"] == "complete"
+    assert step(migration)["file_id"] == staged["file_id"]
+    from recovery import managed
+
+    # An abandoned partial successor must not remain a permanent blocker
+    # after the native cleanup has removed its only file.
+    cancelled = dict(
+        rotation(), operation_id="ee" * 16, expected_file_id=staged["file_id"]
+    )
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        state = advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
+        assert state["phase"] == "copying"
+    with pytest.raises(ValueError, match="unexpected managed generation"):
+        managed.inspect(tmp_path / "db", options, secret)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        state = advance(
+            db, cancelled, tmp_path / "aborted", operator_secret=secret, cancel=True
+        )
+        assert state["phase"] == "cancelled"
+    after_cancel = managed.inspect(tmp_path / "db", options, secret)
+    (candidate,) = after_cancel["tables"]["docs"]["retired"]
+    assert candidate["role"] == "cancelled" and candidate["presence"] == "missing"
+    assert candidate["reclaim_plan_sha256"] is None
     rotate = dict(rotation(), expected_file_id=staged["file_id"])
     for _ in range(4):
         state = step(rotate)
         if state["phase"] == "complete":
             break
     assert state["phase"] == "complete" and state["rows"] == 5
+    assert step(rotate) == state
+    with pytest.raises(ValueError, match="active file changed"):
+        step(migration)
     with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        (retired,) = db.protected_table("docs").policy()["retired_generations"]["files"]
+        retired = next(
+            item
+            for item in db.protected_table("docs").policy()["retired_generations"][
+                "files"
+            ]
+            if item["version"] is None
+        )
         digest = retired["keys"]["file_envelope_sha256"]
         digest = (digest.encode() if isinstance(digest, str) else bytes(digest)).hex()
     verify = dict(
@@ -193,6 +226,7 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
             step(retire, reclaim=True)
     with pytest.raises(ValueError, match="explicit reclaim"):
         step(retire)
+    assert step(retire, reclaim=True)["phase"] == "complete"
     assert step(retire, reclaim=True)["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
         step(verify)
@@ -233,3 +267,126 @@ def test_scope_binds_checkpoint_to_store(tmp_path):
     with pytest.raises(ValueError, match="store changed"):
         advance(db, rotation(), checkpoint, operator_secret=secret, store="b")
     db.protected_table.return_value.rekey_field.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["migrate", "rotate", "retire"])
+def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "checkpoint"
+    file_id = "cc" * 16
+    plan = {
+        "rotate": rotation(),
+        "migrate": dict(
+            operation="migrate",
+            table="docs",
+            source="source",
+            source_sha256="ea" * 32,
+            schema={"managed_encryption": {}},
+        ),
+        "retire": dict(
+            operation="retire",
+            table="docs",
+            expected_file_id=file_id,
+            version=None,
+            envelope_sha256="ee" * 32,
+        ),
+    }[kind]
+    db = Mock()
+    db.list_tables.return_value = ["docs"]
+    table = db.protected_table.return_value
+    keys = dict(
+        file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
+    )
+    table.key_dependencies.return_value = keys
+    retired = dict(role="retired", version=None, presence="missing")
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    history = dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))
+    table.policy.return_value = dict(retired_generations=dict(files=[history]))
+
+    def retry():
+        return advance(db, plan, path, operator_secret=secret, reclaim=kind == "retire")
+
+    state = advance(db, plan, path, operator_secret=secret, dry_run=True)
+    state["phase"] = "complete"
+    if kind != "retire":
+        state.update(file_id=file_id, rows=42)
+    path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+    path.chmod(0o600)
+    original = path.stat()
+    assert retry() == state
+    if kind == "migrate":
+        db.list_tables.return_value = []
+        with pytest.raises(ValueError, match="no longer published"):
+            retry()
+        db.list_tables.return_value = ["docs"]
+    elif kind == "rotate":
+        keys["field_wrapping_key_id"] = "old"
+        with pytest.raises(ValueError, match="unexpected successor key"):
+            retry()
+    else:
+        retired["presence"] = "file"
+        with pytest.raises(ValueError, match="reappeared"):
+            retry()
+        retired["presence"] = "missing"
+        history["keys"]["file_envelope_sha256"] = [0] * 32
+        with pytest.raises(ValueError, match="digest changed"):
+            retry()
+    keys["file_id"] = "aa" * 16
+    with pytest.raises(ValueError, match="active file changed"):
+        retry()
+    db.migrate_plaintext_table.assert_not_called()
+    table.rekey_field.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
+    assert os.path.samestat(original, path.stat())
+    assert original.st_mtime_ns == path.stat().st_mtime_ns
+
+
+def test_completed_retirement_requires_exact_bound_plan(tmp_path):
+    from recovery import lifecycle
+
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="aa" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    store = [str(tmp_path), 123, 456, "alice"]
+    path = tmp_path / "retired"
+    secret = secrets.token_bytes(32)
+
+    def read(target=plan, binding=store):
+        return lifecycle.completed_retirement(
+            target, path, operator_secret=secret, store=binding
+        )
+
+    with pytest.raises(ValueError, match="missing completed"):
+        read()
+    state = advance(None, plan, path, operator_secret=secret, dry_run=True, store=store)
+    for phase in ("verified", "reclaiming", "complete"):
+        state["phase"] = phase
+        path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+        path.chmod(0o600)
+        if phase != "complete":
+            with pytest.raises(ValueError, match="missing completed"):
+                read()
+    assert read() == state["plan_sha256"]
+    with pytest.raises(ValueError, match="expected retirement"):
+        read(dict(plan, operation="recover"))
+    with pytest.raises(ValueError, match="plan changed"):
+        read(dict(plan, version="ff" * 16))
+    with pytest.raises(ValueError, match="store changed"):
+        read(binding=[str(tmp_path), 123, 789, "alice"])
+    with pytest.raises(ValueError, match="missing lifecycle store"):
+        read(binding=None)
+    with pytest.raises(ValueError, match="unauthenticated"):
+        lifecycle.completed_retirement(
+            plan, path, operator_secret=secrets.token_bytes(32), store=store
+        )

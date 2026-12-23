@@ -11291,27 +11291,24 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
     ) as out:
         out.write(secret)
 
-    def publish(reclaimed=()):
-        doc = managed_lifecycle.run(
-            [
-                "--directory",
-                str(path),
-                "--directory-owner",
-                "node",
-                "--directory-keyring",
-                str(directory_ring),
-                "--options",
-                str(options_path),
-                "--operator-secret-file",
-                str(private),
-                "inspect",
-                *[
-                    arg
-                    for digest in reclaimed
-                    for arg in ("--reclaimed-envelope", digest)
-                ],
-            ]
-        )
+    common = [
+        "--directory",
+        str(path),
+        "--directory-owner",
+        "node",
+        "--directory-keyring",
+        str(directory_ring),
+        "--options",
+        str(options_path),
+        "--operator-secret-file",
+        str(private),
+    ]
+    retire = tmp_path / "retire.json"
+    checkpoint = tmp_path / "retire.checkpoint"
+    proof = ["--reclaimed", str(retire), str(checkpoint)]
+
+    def publish(*evidence):
+        doc = managed_lifecycle.run([*common, "inspect", *evidence])
         raw = json.dumps(doc).encode()
         receipt.write_bytes(raw)
         local["managed_directories"] = [
@@ -11353,16 +11350,42 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         table.rewrap_key("field", "next", operator_secret=secret)
-        table.reclaim_retired_file(
-            None, envelope_sha256=bytes.fromhex(digest), operator_secret=secret
+    retire.write_text(
+        json.dumps(
+            dict(
+                operation="retire",
+                table="reports",
+                expected_file_id=doc["tables"]["reports"]["active"]["file_id"],
+                version=None,
+                envelope_sha256=digest,
+            )
         )
+    )
+    step = [*common, "advance", "--plan", str(retire), "--checkpoint", str(checkpoint)]
+    assert managed_lifecycle.run(step)["phase"] == "verified"
+    verified = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="missing completed retirement"):
+        publish(*proof)
+    completed = managed_lifecycle.run([*step, "--reclaim"])
+    assert completed["phase"] == "complete"
     assert check()["status"] == evidence.UNVERIFIED
     with pytest.raises(ValueError, match="predecessor"):
         publish()
-    publish(reclaimed=[digest])
+    saved = checkpoint.read_bytes()
+    checkpoint.write_bytes(verified)
+    with pytest.raises(ValueError, match="missing completed retirement"):
+        publish(*proof)
+    checkpoint.write_bytes(saved)
+    with pytest.raises(ValueError, match="duplicate reclaim"):
+        publish(*proof, *proof)
+    restored = publish(*proof)
+    assert (
+        restored["tables"]["reports"]["retired"][0]["reclaim_plan_sha256"]
+        == completed["plan_sha256"]
+    )
     result = check()
     assert result["status"] == evidence.CLEAR, result["scopes"]
     (path / "embedded/tables/900.aflite").write_bytes(b"untracked")
     assert check()["status"] == evidence.UNVERIFIED
     with pytest.raises(ValueError, match="coverage"):
-        publish(reclaimed=[digest])
+        publish(*proof)
