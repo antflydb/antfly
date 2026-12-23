@@ -653,6 +653,47 @@ def admission_wait_counts(lines):
     return counts
 
 
+def admission_wait_samples(lines):
+    """Retain bounded, numeric evidence even when phase tracing is disabled."""
+    events = (
+        "data apply backlog",
+        "data read-index backlog",
+        "data raft local apply",
+        "data raft apply wait timed out",
+        "data read-index wait failed",
+    )
+    fields = re.compile(
+        r" (group_id|target|applied|commit|installed|durable_index|tasks|first_index|"
+        r"entries|reads|queued_ms|attempts|persistence_ms|budget_ms|elapsed_ms|"
+        r"submissions|first_submission_ms)=([0-9]{1,20})(?=\s|$)"
+    )
+    samples = []
+    for line in lines:
+        event = next((name for name in events if name + " " in line), None)
+        if event is None:
+            continue
+        values = {key: int(value) for key, value in fields.findall(line)}
+        samples.append((event, values))
+        if len(samples) == 16:
+            break
+    return samples
+
+
+def test_admission_wait_samples_bound_and_filter():
+    backlog = "data apply backlog group_id=7 queued_ms=2100 attempts=3 retry=busy"
+    timeout = "data raft apply wait timed out group_id=7 target=18 applied=17"
+    rows = admission_wait_samples(["unknown group_id=8", backlog, timeout] * 24)
+    assert len(rows) == 16
+    assert rows[0] == (
+        "data apply backlog",
+        dict(group_id=7, queued_ms=2100, attempts=3),
+    )
+    assert rows[1] == (
+        "data raft apply wait timed out",
+        dict(group_id=7, target=18, applied=17),
+    )
+
+
 def check_statement_admission(path, boundaries):
     # Topology changes during activation invalidate old route proofs. Count
     # these recaptures separately from missed deadlines or ambiguous writes.
@@ -661,6 +702,13 @@ def check_statement_admission(path, boundaries):
     with path.open("rb") as stream:
         failures = statement_failures(stream, boundaries)
     print(f"hourly statement_failures={failures} waits={dict(waits)}")
+    if (
+        waits["read_index_timeout"]
+        or waits["apply_timeout"]
+        or waits["uncertain_apply"]
+    ):
+        with path.open(errors="replace") as stream:
+            print(f"hourly wait_samples={admission_wait_samples(stream)}")
     assert not (
         waits["read_index_timeout"]
         or waits["apply_timeout"]

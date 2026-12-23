@@ -425,12 +425,17 @@ pub const CaptureQueue = struct {
         // failed discovery has no execution result to replay. Do not
         // generalize this to lost replies or errors during evaluation.
         pub fn canRediscoverOwner(self: *const Turn, err: anyerror) bool {
+            // Storage can become unavailable between admission and capture.
+            // The fence failed before a reader was returned. Re-admit the
+            // owner, never rediscover a pinned reader on this signal.
+            if (err == error.StorageReadTemporarilyUnavailable)
+                return self.phase == .admit or self.phase == .fence;
             if (self.phase != .route and self.phase != .admit) return false;
             return switch (err) {
                 // A restarted voter may be registered before its local
                 // storage owner has remounted. Only the admission barrier
                 // may rediscover it under the original statement budget.
-                error.StorageReadTemporarilyUnavailable, error.UnknownGroup => self.phase == .admit,
+                error.UnknownGroup => self.phase == .admit,
                 error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => true,
                 else => false,
             };
@@ -551,7 +556,8 @@ test "retained read client search cohort rediscovers missing leaders only before
     for (std.enums.values(CaptureQueue.Turn.Phase)) |phase| {
         turn.enter(phase, 7);
         try std.testing.expectEqual(phase == .route or phase == .admit, turn.canRediscoverOwner(error.GroupLeaderUnavailable));
-        try std.testing.expectEqual(phase == .admit, turn.canRediscoverOwner(error.StorageReadTemporarilyUnavailable));
+        try std.testing.expectEqual(phase == .admit or phase == .fence, turn.canRediscoverOwner(error.StorageReadTemporarilyUnavailable));
+        try std.testing.expectEqual(@as(u8, if (phase == .admit or phase == .fence) 1 else 3), captureFailurePriority(&turn, error.StorageReadTemporarilyUnavailable));
         try std.testing.expectEqual(phase == .admit, turn.canRediscoverOwner(error.UnknownGroup));
         try std.testing.expect(!turn.canRediscoverOwner(error.ConnectionResetByPeer));
         try std.testing.expect(!turn.canRediscoverOwner(error.Canceled));
@@ -1372,7 +1378,9 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
                 turn.window_retries +|= 1;
                 turn.capture_failures[@backingInt(turn.phase)] +|= 1;
             }
-            if (attempt == 11 or (err != error.ReadUnavailable and err != error.Backpressured)) return err;
+            const remount = err == error.StorageReadTemporarilyUnavailable and
+                opts.capture_turn != null and opts.capture_turn.?.phase == .fence;
+            if (attempt == 11 or (!remount and err != error.ReadUnavailable and err != error.Backpressured)) return err;
             if (budget.deadline_ns) |end| if (end -| budget.nowNs() <= delay) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= delay) return err;
             try budget.sleepNs(delay);
@@ -1383,7 +1391,7 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
                 // A busy owner or unavailable frozen proof leaves local
                 // admission reusable. Capture checks routing again and the
                 // pin must still validate. Later failures repeat admission.
-                if (part.recapturable and turn.phase == .fence) continue;
+                if (!remount and part.recapturable and turn.phase == .fence) continue;
                 turn.enter(.admit, part.group_id);
             }
             try part.admit(part.ctx);
@@ -1601,6 +1609,7 @@ const Fixture = struct {
     next_idle: ?visibility_clock.Window = null,
     displaced: usize = 0,
     unavailable_fence: bool = false,
+    remount: bool = false,
     busy_pin: bool = false,
     miss_one_fence: bool = false,
     retained_check: bool = false,
@@ -1667,6 +1676,10 @@ const Fixture = struct {
             }
             if (state.unavailable_fence and state.validated == 1) {
                 state.unavailable_fence = false;
+                if (state.remount) {
+                    state.displaced += 1;
+                    return error.StorageReadTemporarilyUnavailable;
+                }
                 return error.ReadUnavailable;
             }
             if (state.miss_one_fence and state.held == 1) {
@@ -1822,9 +1835,11 @@ test "retained read client search cohort retries only a fully local fence pass b
 }
 
 test "retained read client search cohort reuses local admission only before pinning" {
-    for ([_]bool{ true, false }) |busy_pin| {
+    for (0..3) |scenario| {
+        const busy_pin = scenario == 0;
+        const remount = scenario == 2;
         const T = visibility_clock.Time;
-        var state = Fixture{ .independent = true, .busy_pin = busy_pin, .unavailable_fence = !busy_pin, .windows = .{
+        var state = Fixture{ .independent = true, .busy_pin = busy_pin, .remount = remount, .unavailable_fence = !busy_pin, .windows = .{
             visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
             visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
         } };
@@ -1847,7 +1862,7 @@ test "retained read client search cohort reuses local admission only before pinn
         try std.testing.expectEqual(1, turn.window_retries);
         try std.testing.expectEqual(0, turn.alignment_repins);
         try std.testing.expectEqual(1, turn.capture_failures[@backingInt(if (busy_pin) CaptureQueue.Turn.Phase.pin else CaptureQueue.Turn.Phase.fence)]);
-        try std.testing.expectEqual(@as(usize, if (busy_pin) 3 else 2), state.admitted);
+        try std.testing.expectEqual(@as(usize, if (busy_pin or remount) 3 else 2), state.admitted);
         try std.testing.expectEqual(2, state.validated);
         try std.testing.expectEqual(0, state.pinned);
     }

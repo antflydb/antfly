@@ -386,6 +386,19 @@ never replay an unconfirmed mutation to collect more samples.
   propagation and the full 120,000-row workload. Separate timed release
   comparisons still require an idle host.
 
+- [ ] Run 1409 at `5556d8e54c` failed. All 1,200 replacements completed
+  and 1,224 decisions retired, but one of 5,395 reads returned HTTP 503
+  at batches 739–740. The fence reported `StorageReadTemporarilyUnavailable`.
+  One apply timeout, uncertain apply and read-index timeout also occurred.
+  No evidence yet ties them to the same request. Materialized, forced scan
+  and write p99 were 2,684, 12,841 and 3,274 ms on a busy host.
+- [x] Run 1410 passed 75 cohort tests. A storage failure before fence
+  acquisition forces fresh admission under the original deadline. After
+  pinning, the same error remains terminal. Run 1411 built 86/86 steps.
+  Nine Python checks passed for timeout and failure diagnostics.
+- [ ] Require a full repeat without 503s or internal timeouts. Keep timing
+  comparisons separate from correctness tests on shared hosts.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and
