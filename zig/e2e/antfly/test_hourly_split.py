@@ -372,7 +372,7 @@ class CompletionGate:
             assert self.rejected == len(self.seal_statuses)
             first = self.calls[0]
             assert self.calls[: self.rejected] == [first] * self.rejected
-            failed, repeated, *tail = self.calls[self.rejected :]
+            failed, *retired = self.calls[self.rejected :]
             # BEGIN fans out once per participant. A second BEGIN on any
             # group, even with the same transaction ID, is a write replay.
             roster = failed[2]
@@ -387,13 +387,15 @@ class CompletionGate:
                 )
 
             assert targets(self.begins) == Counter(groups)
-            assert targets([repeated, *tail]) == Counter(groups)
-            assert len(first[2]) == 1 and len(failed[2]) > 1
-            assert failed == repeated
-            assert len(tail) == len(failed[2]) - 1
-            assert tail[-1][0] == first[0]
-            assert all(call[1] == first[1] for call in self.calls)
-            assert all(call[2] == failed[2] for call in tail)
+            # Followers retire concurrently. Match the rejected request by
+            # identity and require one completion per group, coordinator last.
+            assert len(roster) > 1 and first[2] == roster[:1]
+            assert targets([first]) == Counter([roster[0].rsplit(":", 1)[-1]])
+            assert targets(retired) == Counter(groups)
+            assert retired[-1][0] == first[0]
+            assert retired[:-1].count(failed) == 1
+            assert failed[1] == first[1]
+            assert all(call[1:] == failed[1:] for call in retired)
 
 
 @pytest.mark.parametrize("seal_retry", [False, True])
@@ -404,7 +406,7 @@ def test_split_ack_fault_tracks_the_observed_write(seal_retry):
 
     fault = Fault()
     gate = CompletionGate(fault)
-    roster = ["docs:11", "docs:22"]
+    roster = ["docs:11", "docs:22", "docs:33"]
 
     def send(group, method, txn, members):
         return fault.block(
@@ -420,6 +422,8 @@ def test_split_ack_fault_tracks_the_observed_write(seal_retry):
     assert not send(11, ack, "prior", roster)
     assert not send(11, "begin", "current", roster)
     assert not send(22, "begin", "current", roster)
+
+    assert not send(33, "begin", "current", roster)
 
     def seal(status):
         body = {
@@ -437,9 +441,22 @@ def test_split_ack_fault_tracks_the_observed_write(seal_retry):
     seal(200)
     assert not send(22, ack, "prior", roster)
     assert send(22, ack, "current", roster)
+    # A sibling can finish while the rejected follower is rediscovered.
+    assert not send(33, ack, "current", roster)
     assert not send(22, ack, "current", roster)
     assert not send(11, ack, "current", roster)
     gate.verify()
+    valid = gate.calls.copy()
+    for invalid in (
+        valid[:-2] + [valid[-1]],  # missing retry
+        valid[:-2] + [valid[-3], valid[-1]],  # retried the wrong follower
+        valid[:-2] + [valid[-1], valid[-2]],  # coordinator retired early
+        valid[:-2] + [(valid[-2][0], "current", tuple(reversed(roster))), valid[-1]],
+    ):
+        gate.calls = invalid
+        with pytest.raises(AssertionError):
+            gate.verify()
+    gate.calls = valid
     # Neither a repeated BEGIN nor a new transaction can go unnoticed.
     for txn in ("current", "replacement"):
         assert not send(11, "begin", txn, roster)

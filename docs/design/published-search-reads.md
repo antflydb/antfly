@@ -280,6 +280,27 @@ never replay an unconfirmed mutation to collect more samples.
   Delivery still averaged 183.6 ms. Repeat the controlled comparison
   under equivalent load before attributing the p99 change.
 
+- [x] Main `ca618fb7dd`, run 1393, `bash scripts/ci/zig-statement-ladder.sh recovery`.
+  All 210 component and 15 integration checks passed, including delayed
+  commit and projection isolation, both voter configurations and three
+  crash cuts without resubmission. Prepare exercised the real five-minute
+  expiry. All 61 intervening reads preserved the committed histogram
+  until abort and retirement. The 16-shard medium workload returned 79
+  exact responses over 32 replacements, retired 35 decisions with no
+  pending work and measured 1,318 ms read and 863 ms batch p99. This
+  loaded-host sample qualifies functional behavior only.
+
+- [x] Runs 1394 and 1395 exercised all 17 topology cases on the
+  unchanged 1393 binary. The first 13 passed, then the split ACK
+  verifier assumed the retry must precede a sibling response. The
+  recorded sequence showed successful sibling retirement, exact retry,
+  then coordinator retirement. Both deterministic seal variants reproduced
+  this false failure with three participants. Require an identical retry
+  before coordinator retirement, one BEGIN and one accepted retirement
+  per roster member, and unchanged participant lists. Both variants
+  and all four remaining topology cases passed. Repeat together during
+  release qualification.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and
