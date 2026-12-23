@@ -4139,26 +4139,39 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
             return error.ProposalNotStarted;
         }
 
-        fn submit(self: *@This(), dispatched: *bool) !u64 {
+        fn submit(self: *@This(), comptime phase: ConsensusWait.Phase, dispatched: *bool) !u64 {
             const wait: ConsensusWait = .{
                 .io = std.testing.io,
                 .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
                 .cancellation = .{ .ptr = self, .check_fn = stop },
             };
-            return wait.runTracked(.slot_bound_row, propose, .{self}, dispatched);
+            return wait.runTracked(phase, propose, .{self}, dispatched);
         }
     };
     var dispatched = false;
     var locked: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(&dispatched));
+    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(.slot_bound_row, &dispatched));
     try std.testing.expect(!dispatched);
     var uncertain: Fixture = .{ .reply = error.Canceled };
-    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(&dispatched));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(.slot_bound_row, &dispatched));
     try std.testing.expect(dispatched);
     dispatched = false;
     var committed: Fixture = .{ .reply = 262 };
-    try std.testing.expectEqual(@as(u64, 262), try committed.submit(&dispatched));
+    try std.testing.expectEqual(@as(u64, 262), try committed.submit(.slot_bound_row, &dispatched));
     try std.testing.expect(dispatched);
+
+    // Identified and windowed writes also return a definitive index if the
+    // decision won the race. They do not provide the slot-bound lock proof.
+    dispatched = false;
+    var identified: Fixture = .{ .reply = 263 };
+    try std.testing.expectEqual(@as(u64, 263), try identified.submit(.row, &dispatched));
+    try std.testing.expect(dispatched);
+    dispatched = false;
+    var unproven: Fixture = .{ .reply = error.ProposalNotStarted };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, unproven.submit(.row, &dispatched));
+    try std.testing.expect(dispatched);
+    var admission: Fixture = .{ .reply = 264 };
+    try std.testing.expectError(error.ProposalNotStarted, admission.submit(.admission, &dispatched));
 }
 
 const UnknownWritePhase = enum { wait, submit, apply, result };
@@ -4212,9 +4225,12 @@ const ConsensusWait = struct {
         // Always join before releasing borrowed bytes. Cancellation may race
         // a positive decision or interrupt a peer still waiting for its lock.
         const joined = if (wait_error != null) task.cancel(io) else task.await(io);
-        if (phase == .slot_bound_row) {
+        // A successful mutation task proves the exact command's decision
+        // even when the waiter timed out. The caller still checks its apply
+        // result. Admission reads must honor the caller's cancellation.
+        if (phase != .admission) {
             if (joined) |index| return index else |peer_err| {
-                if (peer_err == error.ProposalNotStarted) {
+                if (phase == .slot_bound_row and peer_err == error.ProposalNotStarted) {
                     if (dispatched) |flag| flag.* = false;
                     return error.PreDispatchDecisionAdmissionUnavailable;
                 }
