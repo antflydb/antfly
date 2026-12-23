@@ -873,12 +873,8 @@ def verify_s3_restore(audit, recover, args, *, managed):
     s3_version_ref("", args.object_key, args.version_id)
     recovery = ArchiveRecovery(args, managed=managed)
     identity = recovery_identity(recover, args.recovery_role_id)
-    with tempfile.TemporaryDirectory(
-        prefix="antfly-s3-managed-restore-" if managed else "antfly-s3-restore-",
-        dir=Path(args.scratch_dir).resolve(),
-    ) as directory:
-        work = Path(directory)
-        archive = work / "retained.afe"
+
+    def fetch(archive):
         report = verify_object(
             audit,
             recover,
@@ -891,18 +887,19 @@ def verify_s3_restore(audit, recover, args, *, managed):
             download=(archive, args.archive_size),
         )
 
-        def confirm_provider():
-            confirm_s3_restore(audit, recover, args, report)
-            confirm_recovery_identity(recover, identity)
-
-        evidence = recovery.restore(archive, confirm_provider)
         return {
             **report,
             "region": args.region,
             "recovery_principal": identity["Arn"],
             "recovery_role_id": args.recovery_role_id,
-            **evidence,
         }
+
+    def confirm_provider(report):
+        confirm_s3_restore(audit, recover, args, report)
+        confirm_recovery_identity(recover, identity)
+
+    prefix = "antfly-s3-managed-restore-" if managed else "antfly-s3-restore-"
+    return recovery.restore_download(prefix, fetch, confirm_provider)
 
 
 def s3_version_ref(prefix, key, version):

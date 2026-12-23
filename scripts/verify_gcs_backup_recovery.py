@@ -21,7 +21,6 @@ import http.client
 import json
 import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -114,7 +113,7 @@ def verify(args):
             "GCS object identity, size or KMS key differs from inventory"
         )
 
-    def check_provider():
+    def check_provider(_report):
         if (
             meta(path, metadata_query) != obj
             or meta(bucket_path, bucket_fields) != bucket
@@ -123,11 +122,7 @@ def verify(args):
                 "GCS bucket or object metadata changed during recovery"
             )
 
-    with tempfile.TemporaryDirectory(
-        prefix="antfly-gcs-restore-", dir=args.scratch_dir.resolve(strict=True)
-    ) as directory:
-        work = Path(directory)
-        archive = work / "retained.afe"
+    def fetch(archive):
         download(
             token,
             path,
@@ -140,21 +135,19 @@ def verify(args):
             args.archive_size,
             args.deadline,
         )
-        check_provider()
-        evidence = recovery.restore(archive, check_provider)
-    remaining_seconds(args.deadline)
-    return {
-        "project_number": args.project_number,
-        "bucket": args.bucket,
-        "bucket_created_at": bucket["timeCreated"],
-        "bucket_metageneration": bucket["metageneration"],
-        "object": args.object,
-        "generation": args.generation,
-        "metageneration": obj["metageneration"],
-        "kms_key_name": key,
-        "credential_source": "google_application_default",
-        **evidence,
-    }
+        return {
+            "project_number": args.project_number,
+            "bucket": args.bucket,
+            "bucket_created_at": bucket["timeCreated"],
+            "bucket_metageneration": bucket["metageneration"],
+            "object": args.object,
+            "generation": args.generation,
+            "metageneration": obj["metageneration"],
+            "kms_key_name": key,
+            "credential_source": "google_application_default",
+        }
+
+    return recovery.restore_download("antfly-gcs-restore-", fetch, check_provider)
 
 
 def main(argv=None):

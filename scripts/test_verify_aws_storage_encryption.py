@@ -118,7 +118,7 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertIn("recovery deadline exceeded", output.call_args.args[0])
         self.assertNotIn("fixture", output.call_args.args[0])
 
-    def test_s3_restore_withholds_evidence_on_key_change_during_final_identity_check(
+    def test_s3_restore_checks_inputs_at_both_identity_checks(
         self,
     ):
         with tempfile.TemporaryDirectory() as directory:
@@ -154,28 +154,42 @@ class AwsEncryptionTest(unittest.TestCase):
                 region="us-west-2",
             )
 
+            def fetch(*_, download):
+                path, size = download
+                path.write_bytes(b"x" * size)
+                return {}
+
             def replace_keyring(*_):
                 replacement = root / "replacement"
                 replacement.touch()
                 replacement.replace(destination)
 
-            for managed in (False, True):
+            for managed, late in (
+                (False, False),
+                (False, True),
+                (True, False),
+                (True, True),
+            ):
                 mode = "managed" if managed else "lite"
                 with (
-                    self.subTest(mode=mode),
+                    self.subTest(mode=mode, late=late),
                     patch(
                         "verify_aws_storage_encryption.recovery_identity",
                         return_value={"Arn": "reader"},
                     ),
                     patch(
-                        "verify_aws_storage_encryption.verify_object", return_value={}
+                        "verify_aws_storage_encryption.verify_object", side_effect=fetch
                     ),
                     patch(
                         "verify_aws_storage_encryption.confirm_s3_restore"
                     ) as confirm,
                     patch(
                         "verify_aws_storage_encryption.confirm_recovery_identity",
-                        side_effect=replace_keyring,
+                        side_effect=lambda *_: (
+                            replace_keyring()
+                            if confirm.call_count == 1 + late
+                            else None
+                        ),
                     ),
                     patch(
                         "recovery.drills.load_managed_recovery_checks",
@@ -185,10 +199,13 @@ class AwsEncryptionTest(unittest.TestCase):
                         f"recovery.drills.restore_{mode}_archive", return_value={}
                     ) as restore,
                 ):
-                    with self.assertRaisesRegex(VerificationError, "keyrings changed"):
+                    reason = (
+                        "keyrings changed" if late else "during archive acquisition"
+                    )
+                    with self.assertRaisesRegex(VerificationError, reason):
                         verify_s3_restore(None, None, args, managed=managed)
-                    restore.assert_called_once()
-                    confirm.assert_called_once()
+                    self.assertEqual(restore.call_count, int(late))
+                    self.assertEqual(confirm.call_count, 1 + late)
                     self.assertFalse(list(root.glob("antfly-s3-*")))
 
     def test_s3_archive_cipher_evidence(self):

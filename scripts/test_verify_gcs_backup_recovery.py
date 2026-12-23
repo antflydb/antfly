@@ -194,6 +194,53 @@ def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+@pytest.mark.parametrize("fault", ["symlink", "hardlink", "replaced", "size"])
+def test_gcs_staged_download_must_survive_provider_recheck(
+    tmp_path, capsys, provider, monkeypatch, fault
+):
+    substitute = tmp_path / "substitute"
+    substitute.write_bytes(provider.payload)
+    metadata = provider.metadata
+
+    def download(_token, _path, _selector, archive, *_):
+        if fault == "symlink":
+            archive.symlink_to(substitute)
+        elif fault == "hardlink":
+            archive.hardlink_to(substitute)
+        elif fault == "size":
+            archive.write_bytes(provider.payload + b".")
+        else:
+            archive.write_bytes(provider.payload)
+
+            def replace(*args, **kwargs):
+                if substitute.exists():
+                    substitute.replace(archive)
+                return metadata(*args, **kwargs)
+
+            provider.metadata = replace
+
+    monkeypatch.setattr(
+        gcs, "gcs_client", lambda _: lambda *a, **kw: provider.metadata(*a, **kw)
+    )
+    monkeypatch.setattr(gcs, "download", download)
+    monkeypatch.setattr(
+        drills, "recovery_cli", lambda *_: pytest.fail("unexpected Antfly call")
+    )
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "transport"),
+        keyring(tmp_path, "file"),
+    )
+    assert gcs.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert (
+        "during archive acquisition" if fault == "replaced" else "private archive"
+    ) in report["reason"]
+    assert not list((tmp_path / "scratch").iterdir())
+
+
 @pytest.mark.parametrize(
     "fault",
     [

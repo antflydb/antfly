@@ -19,7 +19,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from verify_retained_backup_keys import (
 )
 
 from recovery.evidence import canonical_json_sha256 as document_digest
-from recovery.evidence import VerificationError, unique_fields
+from recovery.evidence import VerificationError, file_generation, unique_fields
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
@@ -479,6 +481,35 @@ class ArchiveRecovery:
             if managed
             else None
         )
+
+    def restore_download(self, prefix, download, confirm_provider):
+        """Bind a private download to provider checks before and after recovery."""
+        remaining_seconds(self.args.deadline)
+        with tempfile.TemporaryDirectory(
+            prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
+        ) as directory:
+            archive = Path(directory) / "retained.afe"
+            report = download(archive)
+            info = archive.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size != self.args.archive_size
+            ):
+                raise VerificationError("expected a private archive of the pinned size")
+            # Preserve the exact download across provider I/O, including the
+            # interval before the CLI first authenticates the archive.
+            self.observed.append((archive, file_generation(info)))
+
+            def confirm():
+                remaining_seconds(self.args.deadline)
+                confirm_provider(report)
+                remaining_seconds(self.args.deadline)
+
+            confirm()
+            evidence = self.restore(archive, confirm)
+        remaining_seconds(self.args.deadline)
+        return {**report, **evidence}
 
     def restore(self, archive, confirm_provider, *, work=None):
         if not current_generations(self.observed):
