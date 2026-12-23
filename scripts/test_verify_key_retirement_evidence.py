@@ -2117,15 +2117,16 @@ def test_destruction_registry_requires_path_and_pin(
 
 
 @pytest.fixture
-def voter_plan(inventories, tmp_path):
+def voter_plan(inventories, tmp_path, request):
+    count = getattr(request, "param", 3)
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     report = reports["local"]
     inventory = tmp_path / scope["inventory"]
     documents = json.loads(inventory.read_bytes())
-    report["directory_envelope_coverage"][0]["envelope_count"] = 3
+    report["directory_envelope_coverage"][0]["envelope_count"] = count
     roster, receipts = [], []
-    for n in (1, 2, 3):
+    for n in range(1, count + 1):
         ref = f"live-{n}"
         digest = f"{n:02x}" * 32
         store = f"{n:02x}" * 16
@@ -5483,11 +5484,11 @@ def make_rolling_plan(voter_plan, cloud=None):
         {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
     )
     membership = "ab" * 32
-    ids = ["1", "2", "3"]
+    ids = [row["voter"] for row in voters]
     pin = dict(
         membership_sha256=membership,
         order=list(ids),
-        groups={"group-1": dict(voters=list(ids), quorum=2)},
+        groups={"group-1": dict(voters=list(ids), quorum=len(ids) // 2 + 1)},
     )
     plan["voter_recovery"]["rolling"] = {"cluster-1": pin}
 
@@ -12072,3 +12073,72 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
     assert check()["status"] == evidence.UNVERIFIED
     with pytest.raises(ValueError, match="coverage"):
         publish(*proof)
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tmp_path):
+    plan, _, document, reconcile = rolling_plan
+    pin = bind_rolling_processes(plan, document)
+    order = pin["order"]
+    pin["keyrings"] = {v: ["new"] for v in order}
+    original = pin["groups"]["shard"] = dict(voters=order[:3], quorum=2)
+    incoming = dict(voters=order[1:], quorum=2)
+    previous = pin["membership_sha256"]
+    stages = pin["membership_transitions"] = []
+    processes = pin["initial_processes"].copy()
+    voters = document["voters"]
+    for i, shard in enumerate([dict(incoming, outgoing=original), incoming], 1):
+        target = f"{i:02x}" * 32
+        stages.append(
+            dict(
+                after_restarts=i,
+                membership_sha256=target,
+                groups=dict(pin["groups"], shard=shard),
+            )
+        )
+        processes[order[i - 1]] = voters[i - 1]["restart"]["after_process"]
+        voters[i]["restart"].update(
+            membership_sha256=target,
+            transition=dict(
+                from_membership_sha256=previous,
+                membership_sha256=target,
+                verified_at=(
+                    evidence.timestamp(voters[i]["restart"]["started_at"])
+                    - timedelta(seconds=1)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ready=order,
+                local_reads=order,
+                processes=processes.copy(),
+            ),
+        )
+        previous = target
+    voters[-1]["restart"]["membership_sha256"] = previous
+    final = document["final"]
+    final["cluster-1"].update(
+        membership_sha256=previous,
+        verified_at=(
+            evidence.timestamp(voters[-1]["recovered_at"]) + timedelta(seconds=1)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    document.update(voters=voters[:1], final={})
+    checkpoint = tmp_path / "progress.json"
+    cut = reconcile(rotation_progress=True)
+    assert cut["clusters"]["cluster-1"]["next_check"] == "membership_transition"
+    checkpoint.write_text(json.dumps(cut))
+    document.update(voters=voters, final=final)
+    completed = reconcile(rotation_progress=True, resume_from=checkpoint)
+    assert completed["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR
+    rows = manifest_scopes(result)["local"]["resources"]
+    proofs = {
+        row["voter_recovery"]["voter"]: row["voter_recovery"]
+        for row in rows
+        if "voter_recovery" in row
+    }
+    assert set(proofs) == set(order)
+    assert proofs["1"]["restart_membership_sha256"] == pin["membership_sha256"]
+    assert proofs["2"]["restart_membership_sha256"] == stages[0]["membership_sha256"]
+    assert all(p["membership_sha256"] == previous for p in proofs.values())
+    voters[1]["restart"]["transition"]["local_reads"] = order[1:]
+    assert reconcile()["status"] == evidence.UNVERIFIED

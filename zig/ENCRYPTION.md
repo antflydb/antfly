@@ -95,6 +95,12 @@ evidence. The verifier checks that each successor is new to the cluster,
 that the final reads use those successors and that every observed key
 set equals the approved set. The operator supplies process identities
 and collects readiness and read evidence.
+The offline verifier also accepts planned joint membership changes
+between restarts within a fixed audited fleet. It checks both majorities,
+requires all-voter reads and process continuity at each change, and keeps
+departing shard voters in the key inventory. A four-voter fixture covers
+checkpoint resume and final reconciliation. Live membership changes
+during rotation still require operational qualification.
 The checkpoint's `voter_key_index` maps successor keys to audited live
 stores and restart positions, including voters still awaiting recovery. Progress output
 always withholds retirement clearance. Use the completed checkpoint

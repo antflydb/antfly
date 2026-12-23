@@ -125,13 +125,132 @@ def rotation_blockers(keys, reports):
     }
 
 
+def group_quorums(stage, voters):
+    groups = []
+    covered = set()
+    for name, group in stage["groups"].items():
+        if (
+            not name.strip()
+            or not isinstance(group, dict)
+            or group.keys() - {"outgoing"} != {"voters", "quorum"}
+        ):
+            raise ValueError("invalid consensus group")
+        # During joint consensus the outgoing majority is independent.
+        # A union majority can be healthy while one side has lost quorum.
+        configurations = [group]
+        if "outgoing" in group:
+            outgoing = group["outgoing"]
+            if not isinstance(outgoing, dict) or outgoing.keys() != {
+                "voters",
+                "quorum",
+            }:
+                raise ValueError("invalid outgoing consensus group")
+            configurations.append(outgoing)
+        for config in configurations:
+            members = string_set(config["voters"])
+            quorum = config["quorum"]
+            if type(quorum) is not int or not len(members) // 2 < quorum < len(members):
+                raise ValueError("invalid quorum for one-at-a-time rotation")
+            groups.append((members, quorum))
+            covered.update(members)
+    if covered != voters:
+        raise ValueError("consensus membership differs from voter roster")
+    return groups
+
+
+def membership_schedule(pin, voters):
+    """Validate future stages before advising even the first restart."""
+    stages = {0: (pin, group_quorums(pin, voters))}
+    if "membership_transitions" not in pin:
+        return stages
+    changes = pin["membership_transitions"]
+    if (
+        not isinstance(changes, list)
+        or not changes
+        or not {"initial_processes", "keyrings"} <= pin.keys()
+        or any("outgoing" in g for g in pin["groups"].values())
+    ):
+        raise ValueError("expected stable membership and pinned rotation inventories")
+
+    fingerprints = {pin["membership_sha256"]}
+    prior = pin["groups"]
+    joint = None
+    for change in changes:
+        if (
+            not isinstance(change, dict)
+            or change.keys() != {"membership_sha256", "groups", "after_restarts"}
+            or type(change["after_restarts"]) is not int
+            or not next(reversed(stages)) < change["after_restarts"] < len(voters)
+            or not isinstance(change["membership_sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", change["membership_sha256"])
+            or change["membership_sha256"] in fingerprints
+            or not isinstance(change["groups"], dict)
+            or change["groups"].keys() != prior.keys()
+        ):
+            raise ValueError("invalid membership transition")
+        groups = change["groups"]
+        quorums = group_quorums(change, voters)
+        changed = [name for name in prior if prior[name] != groups[name]]
+        if len(changed) != 1:
+            raise ValueError("expected one group membership change")
+        name = changed[0]
+        before, after = prior[name], groups[name]
+        if joint is None:
+            if after.get("outgoing") != before or set(after["voters"]) == set(
+                before["voters"]
+            ):
+                raise ValueError("expected joint membership with prior outgoing voters")
+            joint = name
+        else:
+            if name != joint or after != {
+                "voters": before["voters"],
+                "quorum": before["quorum"],
+            }:
+                raise ValueError("expected stable incoming membership")
+            joint = None
+        stages[change["after_restarts"]] = change, quorums
+        fingerprints.add(change["membership_sha256"])
+        prior = groups
+    if joint is not None:
+        raise ValueError("unfinished joint membership")
+    return stages
+
+
+def check_transition(proof, prior, target, processes, previous, started):
+    if (
+        not isinstance(proof, dict)
+        or proof.keys()
+        != {
+            "from_membership_sha256",
+            "membership_sha256",
+            "verified_at",
+            "ready",
+            "local_reads",
+            "processes",
+        }
+        or proof["from_membership_sha256"] != prior
+        or proof["membership_sha256"] != target
+        or proof["processes"] != processes
+        or string_set(proof["ready"]) != processes.keys()
+        or string_set(proof["local_reads"]) != processes.keys()
+        or not previous < timestamp(proof["verified_at"]) < started
+    ):
+        raise ValueError("incomplete or stale membership handoff")
+
+
 def rotation_step(cluster, pin, planned, receipts, final_sha256):
     """Project one verified receipt prefix onto the pinned restart plan."""
     order = pin["order"]
     count = len(receipts)
+    stage = pin
+    previous = None
+    for change in pin.get("membership_transitions", []):
+        if change["after_restarts"] > count:
+            break
+        previous, stage = stage, change
     step = {
         "rollout": planned[cluster, order[0]]["rollout"],
-        "membership_sha256": pin["membership_sha256"],
+        "membership_sha256": stage["membership_sha256"],
         "completed": order[:count],
         "receipt_sha256": receipts,
         "final_sha256": final_sha256,
@@ -149,11 +268,19 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
             required_keys=sorted(set(member["stores"].values())),
             required_ready=sorted(order),
             group_quorums={
-                name: group["quorum"] for name, group in pin["groups"].items()
+                name: group["quorum"] for name, group in stage["groups"].items()
             },
         )
+        if previous and stage["after_restarts"] == count:
+            step.update(
+                next_check="membership_transition",
+                from_membership_sha256=previous["membership_sha256"],
+                required_local_reads=sorted(order),
+            )
         joint = {
-            name: group for name, group in pin["groups"].items() if "outgoing" in group
+            name: group
+            for name, group in stage["groups"].items()
+            if "outgoing" in group
         }
         if joint:
             step["joint_groups"] = joint
@@ -292,8 +419,9 @@ def check_rolling_recovery(
         pin = pins[cluster]
         if (
             not isinstance(pin, dict)
-            or pin.keys() - {"keyrings", "initial_processes"}
+            or pin.keys() - {"keyrings", "initial_processes", "membership_transitions"}
             != {"membership_sha256", "order", "groups"}
+            or not isinstance(pin["membership_sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
             or string_set(pin["order"]) != voters
             or not isinstance(pin["groups"], dict)
@@ -322,38 +450,16 @@ def check_rolling_recovery(
                 required = set(planned[cluster, voter]["stores"].values())
                 if used or unknown or not required <= approved:
                     raise ValueError("invalid successor keyring for voter")
-        groups = []
-        covered = set()
-        for name, group in pin["groups"].items():
-            if (
-                not name.strip()
-                or not isinstance(group, dict)
-                or group.keys() - {"outgoing"} != {"voters", "quorum"}
-            ):
-                raise ValueError("invalid consensus group")
-            # During joint consensus the outgoing majority is independent.
-            # A union majority can be healthy while one side has lost quorum.
-            configurations = [group]
-            if "outgoing" in group:
-                outgoing = group["outgoing"]
-                if not isinstance(outgoing, dict) or outgoing.keys() != {
-                    "voters",
-                    "quorum",
-                }:
-                    raise ValueError("invalid outgoing consensus group")
-                configurations.append(outgoing)
-            for config in configurations:
-                members = string_set(config["voters"])
-                quorum = config["quorum"]
-                if type(quorum) is not int or not len(members) // 2 < quorum < len(
-                    members
-                ):
-                    raise ValueError("invalid quorum for one-at-a-time rotation")
-                groups.append((members, quorum))
-                covered.update(members)
-        if covered != voters:
-            raise ValueError("consensus membership differs from voter roster")
+        stages = membership_schedule(pin, voters)
+        stage, groups = stages[0]
         group_count += len(pin["groups"])
+        # Handoffs rely on all the stores, including voters awaiting restart.
+        audited = None
+        if len(stages) > 1:
+            scopes = {planned[cluster, voter]["scope_id"] for voter in voters}
+            audited = max(
+                timestamp(reports[scope][1]["completed_at"]) for scope in scopes
+            )
 
         previous = None
         completed_count = 0
@@ -362,6 +468,10 @@ def check_rolling_recovery(
                 if not progress:
                     raise ValueError("missing voter recovery")
                 break
+            handoff = completed_count > 0 and completed_count in stages
+            if handoff:
+                prior = stage["membership_sha256"]
+                stage, groups = stages[completed_count]
             completed_count += 1
             row = observed[cluster, voter]
             restart = row["restart"]
@@ -369,6 +479,7 @@ def check_rolling_recovery(
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"before_process", "after_process"} if initial else set())
+                | ({"transition"} if handoff else set())
                 | {
                     "membership_sha256",
                     "started_at",
@@ -377,9 +488,19 @@ def check_rolling_recovery(
                     "ready_after",
                     "available_keys",
                 }
-                or restart["membership_sha256"] != pin["membership_sha256"]
+                or restart["membership_sha256"] != stage["membership_sha256"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
+            started = timestamp(restart["started_at"])
+            if handoff:
+                check_transition(
+                    restart["transition"],
+                    prior,
+                    stage["membership_sha256"],
+                    initial | processes,
+                    previous,
+                    started,
+                )
             if initial:
                 successor = restart["after_process"]
                 if (
@@ -391,9 +512,10 @@ def check_rolling_recovery(
                     raise ValueError("unexpected predecessor or reused voter process")
                 seen.add(successor)
                 processes[voter] = successor
-            started = timestamp(restart["started_at"])
             recovered = timestamp(row["recovered_at"])
             completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
+            if audited is not None and started < audited:
+                raise ValueError("restart predates the fleet audit")
             if not completed <= started < recovered <= now or (
                 previous is not None and started <= previous
             ):
@@ -450,7 +572,7 @@ def check_rolling_recovery(
                 "local_reads",
             }
             or (initial and result["processes"] != processes)
-            or result["membership_sha256"] != pin["membership_sha256"]
+            or result["membership_sha256"] != stage["membership_sha256"]
             or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
             or not previous < timestamp(result["verified_at"]) <= now
             or string_set(result["ready"]) != voters

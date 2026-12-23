@@ -432,9 +432,19 @@ def advance(
                 intent == dict(state, phase="reclaiming"), "reclaim intent changed"
             )
 
-        if state["phase"] == "cancelled":
+        def confirm_terminal():
+            # Live verification may outlast a mount or authority change.
+            # Do not return a completed receipt for a replaced checkpoint.
+            check()
+            _check_directory(path, directory)
+            current = _load(path, operator_secret, initial)
+            _require(current == state, "terminal lifecycle checkpoint changed")
             return state
+
+        if state["phase"] == "cancelled":
+            return confirm_terminal()
         if state["phase"] == "complete":
+            check()
             # Check current evidence without repeating a side effect, even if
             # the caller repeats the original reclaim or publication request.
             table = db.protected_table(plan["table"])
@@ -447,7 +457,7 @@ def advance(
                 _verify_successor(table, plan, state["file_id"], operator_secret)
             else:
                 _historical(table, plan, state, operator_secret, False, save)
-            return state
+            return confirm_terminal()
         if reclaim:
             _require(
                 state["phase"] in {"verified", "reclaiming"}, "verify before reclaim"

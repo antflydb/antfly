@@ -974,3 +974,80 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
             lifecycle._save(path, fd, state, secret)
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["migrate", "rotate", "recover", "retire"])
+@pytest.mark.parametrize("change", ["rollback", "authority"])
+def test_terminal_retry_binds_live_verification_to_checkpoint(
+    tmp_path, operation, change
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    file_id = "cc" * 16
+    if operation == "migrate":
+        plan = dict(
+            operation=operation,
+            table="docs",
+            source="source",
+            source_sha256="ea" * 32,
+            schema={"managed_encryption": {}},
+        )
+    elif operation == "rotate":
+        plan = rotation()
+    else:
+        plan = dict(
+            operation=operation,
+            table="docs",
+            expected_file_id=file_id,
+            version=None,
+            envelope_sha256="ee" * 32,
+        )
+    db = Mock()
+    db.list_tables.return_value = ["docs"]
+    table = db.protected_table.return_value
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            dict(
+                role="retired",
+                version=None,
+                presence="missing" if operation == "retire" else "file",
+            ),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+    initial = advance(db, plan, path, operator_secret=secret, dry_run=True)
+
+    def publish(state):
+        path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+        path.chmod(0o600)
+
+    publish(dict(initial, phase="complete", file_id=file_id))
+
+    def inspect(**kwargs):
+        if change == "rollback":
+            publish(initial)
+        return dict(
+            file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
+        )
+
+    table.key_dependencies.side_effect = inspect
+
+    def check():
+        if change == "authority" and table.key_dependencies.called:
+            raise ValueError("authority changed")
+
+    with pytest.raises(
+        ValueError,
+        match="checkpoint changed" if change == "rollback" else "authority changed",
+    ):
+        advance(db, plan, path, operator_secret=secret, check_current=check)
+    db.migrate_plaintext_table.assert_not_called()
+    table.rekey_field.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()

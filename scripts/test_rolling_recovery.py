@@ -222,3 +222,225 @@ def test_joint_membership_requires_both_majorities_before_advancing():
     row["recovered_at"] = "2026-01-01T00:04:00Z"
     with pytest.raises(ValueError, match="out-of-order"):
         check()
+
+
+@pytest.fixture
+def handoff():
+    from recovery.rolling import check_rolling_recovery, timestamp
+
+    order = list("abcd")
+    old = dict(voters=list("abc"), quorum=2)
+    new = dict(voters=list("bcd"), quorum=2)
+    catalog = dict(voters=order, quorum=3)
+    stages = [
+        dict(groups=dict(data=data, catalog=catalog), membership_sha256=digest(data))
+        for data in (old, dict(new, outgoing=old), new)
+    ]
+    pin = dict(
+        **stages[0],
+        order=order,
+        initial_processes={v: "old-" + v for v in order},
+        keyrings={v: ["new"] for v in order},
+        membership_transitions=[
+            dict(deepcopy(stages[i]), after_restarts=i) for i in (1, 2)
+        ],
+    )
+    processes = pin["initial_processes"].copy()
+    planned = {}
+    observed = {}
+    reports = {}
+
+    def at(second):
+        return f"2026-01-01T00:00:{second:02d}Z"
+
+    for i, voter in enumerate(order):
+        member = dict(
+            cluster="primary",
+            voter=voter,
+            rollout="rotate",
+            scope_id=voter,
+            stores={voter: "new"},
+        )
+        planned["primary", voter] = member
+        reports[voter] = ({}, dict(completed_at=at(0)))
+        restart = dict(
+            membership_sha256=stages[min(i, 2)]["membership_sha256"],
+            ready_before=order,
+            ready_after=order,
+            ready_during=[v for v in order if v != voter],
+            started_at=at(10 * i + 2),
+            available_keys=["new"],
+            before_process=processes[voter],
+            after_process="new-" + voter,
+        )
+        if i in (1, 2):
+            restart["transition"] = dict(
+                from_membership_sha256=stages[i - 1]["membership_sha256"],
+                membership_sha256=restart["membership_sha256"],
+                verified_at=at(10 * i + 1),
+                ready=order,
+                local_reads=order,
+                processes=processes.copy(),
+            )
+        processes[voter] = restart["after_process"]
+        observed["primary", voter] = dict(
+            member, restart=restart, recovered_at=at(10 * i + 5)
+        )
+    final = dict(
+        membership_sha256=stages[-1]["membership_sha256"],
+        rollout="rotate",
+        verified_at=at(40),
+        ready=order,
+        local_reads=order,
+        processes=processes,
+    )
+    recovery = dict(rolling={"primary": pin}, roster=list(planned.values()))
+
+    def check(count=4):
+        return check_rolling_recovery(
+            recovery["rolling"],
+            {"primary": final} if count == 4 else {},
+            planned,
+            dict(list(observed.items())[:count]),
+            reports,
+            ["old"],
+            timestamp(at(50)),
+            progress=count != 4,
+            record_steps=True,
+        )["steps"]["primary"]
+
+    return recovery, observed, final, check, reports
+
+
+def test_resume_across_both_membership_changes(handoff):
+    recovery, observed, _, check, _ = handoff
+
+    def cut(count):
+        result = checkpoint(count)
+        result["clusters"]["primary"] = check(count)
+        result["rotation_sha256"] = digest(recovery)
+        result["plan_sha256"] = result["report_sha256"] = digest(result["clusters"])
+        return result
+
+    assert check(0)["next_check"] == "before_restart"
+    prior = cut(1)
+    step = prior["clusters"]["primary"]
+    assert step["next_check"] == "membership_transition"
+    assert step["required_local_reads"] == list("abcd")
+    assert step["joint_groups"]["data"]["outgoing"]["voters"] == list("abc")
+    assert check(2)["from_membership_sha256"] == step["membership_sha256"]
+    assert "joint_groups" not in check(2)
+    assert check(3)["next_check"] == "before_restart"
+    assert check()["next_check"] == "verify_retirement"
+    require_continuation(prior, cut(4), recovery)
+    joint = cut(2)
+    observed["primary", "b"]["restart"]["transition"]["verified_at"] = (
+        "2026-01-01T00:00:10Z"
+    )
+    with pytest.raises(ValueError, match="history"):
+        require_continuation(joint, cut(4), recovery)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unbound",
+        "omitted",
+        "direct",
+        "wrong_prior",
+        "wrong_incoming",
+        "duplicate",
+        "early",
+        "late",
+        "replayed",
+        "roster",
+        "unfinished",
+        "quorum",
+        "missing_group",
+    ],
+)
+def test_future_membership_invalid_before_first_restart(handoff, fault):
+    recovery, _, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    joint, stable = pin["membership_transitions"]
+    if fault == "unbound":
+        del pin["initial_processes"]
+    elif fault == "omitted":
+        del pin["keyrings"]
+    elif fault == "direct":
+        del joint["groups"]["data"]["outgoing"]
+    elif fault == "wrong_prior":
+        joint["groups"]["data"]["outgoing"]["voters"] = list("abd")
+    elif fault == "wrong_incoming":
+        stable["groups"]["data"]["voters"] = list("acd")
+    elif fault == "duplicate":
+        stable["after_restarts"] = 1
+    elif fault == "early":
+        joint["after_restarts"] = 0
+    elif fault == "late":
+        stable["after_restarts"] = 4
+    elif fault == "replayed":
+        stable["membership_sha256"] = pin["membership_sha256"]
+    elif fault == "roster":
+        stable["groups"]["data"]["voters"] = list("bce")
+    elif fault == "unfinished":
+        pin["membership_transitions"].pop()
+    elif fault == "quorum":
+        stable["groups"]["data"]["quorum"] = 1
+    elif fault == "missing_group":
+        del stable["groups"]["catalog"]
+    with pytest.raises(ValueError):
+        check(0)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "unscheduled",
+        "from",
+        "to",
+        "restart",
+        "overlap",
+        "late",
+        "ready",
+        "reads",
+        "process",
+        "final",
+    ],
+)
+def test_membership_handoff_requires_fresh_local_reads(handoff, fault):
+    _, observed, final, check, _ = handoff
+    restart = observed["primary", "b"]["restart"]
+    proof = restart["transition"]
+    if fault == "missing":
+        del restart["transition"]
+    elif fault == "unscheduled":
+        observed["primary", "d"]["restart"]["transition"] = proof
+    elif fault == "from":
+        proof["from_membership_sha256"] = digest("other")
+    elif fault == "to":
+        proof["membership_sha256"] = digest("other")
+    elif fault == "restart":
+        restart["membership_sha256"] = proof["from_membership_sha256"]
+    elif fault == "overlap":
+        proof["verified_at"] = observed["primary", "a"]["recovered_at"]
+    elif fault == "late":
+        proof["verified_at"] = restart["started_at"]
+    elif fault == "ready":
+        proof["ready"] = list("bcd")
+    elif fault == "reads":
+        proof["local_reads"] = list("abc")
+    elif fault == "process":
+        proof["processes"]["a"] = "old-a"
+    elif fault == "final":
+        final["membership_sha256"] = proof["from_membership_sha256"]
+    with pytest.raises(ValueError):
+        check()
+
+
+def test_pending_voter_must_be_audited_before_first_restart(handoff):
+    _, _, _, check, reports = handoff
+    reports["d"][1]["completed_at"] = "2026-01-01T00:00:03Z"
+    with pytest.raises(ValueError, match="fleet audit"):
+        check(1)

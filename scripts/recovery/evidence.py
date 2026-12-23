@@ -425,6 +425,9 @@ class RecoveryReceiptIndex:
         }
         if final is not None:
             proof["membership_sha256"] = final["membership_sha256"]
+            restart_membership = receipt["restart"]["membership_sha256"]
+            if restart_membership != final["membership_sha256"]:
+                proof["restart_membership_sha256"] = restart_membership
             proof["verified_at"] = final["verified_at"]
             if "processes" in final:
                 proof["before_process"] = receipt["restart"]["before_process"]

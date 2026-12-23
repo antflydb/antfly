@@ -791,9 +791,51 @@ of voter 4 by voter 7 uses this group.
 
 Include all four voters in the roster, order and keyring inventory. Each
 restart must maintain both majorities continuously. The next restart
-checkpoint includes both configurations under `joint_groups`. This check
-qualifies evidence for one fixed membership export. A membership change
-requires a fresh plan and new evidence.
+checkpoint includes both configurations under `joint_groups`. By default,
+any membership change requires a fresh plan and new evidence.
+
+For a planned reassignment among **already audited voters**, pin
+`initial_processes`, `keyrings` and `membership_transitions` in the
+cluster plan. Finish auditing every voter before the first restart.
+Keep all stores and voters in scope throughout. For example, if a shard
+moves from voters 4, 5, 6 to 5, 6, 7, another group must still cover
+voter 7 initially and voter 4 after the change. Each stage must cover
+exactly the audited fleet. Changes to physical stores, keys, the group
+list or the fleet roster require a new plan and audits.
+
+Start with stable groups. Each entry in `membership_transitions` contains
+`after_restarts`, a distinct `membership_sha256` and the entire new
+`groups` map. Pin the joint configuration above after the first restart
+and the incoming configuration without `outgoing` after the second.
+Use strictly increasing counts between 1 and the voter count minus one.
+Change only one group at a time. Finish its transition before starting
+another. The verifier checks the full sequence before the first restart.
+
+At a `membership_transition` checkpoint, confirm the prior and target
+exports against the plan and wait for the target configuration to commit.
+Before restarting the next voter, collect fresh readiness and local reads
+on **every** voter, including any voter leaving the group. Include the
+following object inside that next voter's `restart` receipt.
+
+```json
+{
+  "transition": {
+    "from_membership_sha256": "<previous export digest>",
+    "membership_sha256": "<target export digest>",
+    "verified_at": "2026-12-14T13:12:00Z",
+    "ready": ["4", "5", "6", "7"],
+    "local_reads": ["4", "5", "6", "7"],
+    "processes": {"4": "new-4", "5": "old-5", "6": "old-6", "7": "old-7"}
+  }
+}
+```
+
+The handoff time must fall strictly between the preceding recovery and
+the next restart. The processes must match all verified successors and
+the initial identities of pending voters. Use the target digest in the
+restart itself and subsequent receipts until the next planned change.
+The operator verifies consensus commits. The offline verifier checks
+the supplied evidence and cannot initiate or observe a live change.
 
 Use operator report version 2 with this plan. Keep the version 1 voter
 fields and add a `restart` object to each voter. For voter 4 it might
@@ -841,7 +883,7 @@ Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
 key absent. Start after the corresponding audit completes. Record only
 voters continuously ready throughout the outage in `ready_during`.
-Stop if membership changes or any group loses quorum. Verify all voters
+Stop if membership changes during a restart or any group loses quorum. Verify all voters
 ready before and after each restart. The next restart must begin
 strictly later than the preceding `recovered_at` in that cluster.
 
@@ -942,6 +984,7 @@ Each cluster advances independently in its pinned order.
 | `next_check` | Operator action |
 |---|---|
 | `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
+| `membership_transition` | Verify the pinned handoff and collect all voter reads before proceeding with the indicated restart. |
 | `final_local_reads` | Verify readiness and direct reads on all voters, then pin the final record. |
 | `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
 
@@ -1548,8 +1591,9 @@ blocks retirement even when its inventory is complete.
   report digest, cluster, voter, rollout and store ID to the restart
   observation. The envelope digest is the resource's `sha256`.
   `recovered_at` records that voter's cold reopen. Rolling plans also
-  record the pinned `membership_sha256` and the cluster's final
-  `verified_at` time after all voters passed their local reads.
+  record the final `membership_sha256` and the cluster's final
+  `verified_at` time after all voters passed their local reads. If the
+  restart used a different export, `restart_membership_sha256` identifies it.
   A `retained` directory still contributes its key dependencies. The
   classification alone says nothing about whether it was restored.
 - With artifact recovery enabled, each filesystem artifact root and
