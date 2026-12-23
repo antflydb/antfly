@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -131,7 +132,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "legacy", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			var baselineReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +153,7 @@ func TestMigrationCutover(t *testing.T) {
 					json.NewEncoder(w).Encode(doc)
 				case path == "/query":
 					var query struct {
+						Fields    []string
 						Hierarchy struct{ Children struct{ Artifact string } }
 					}
 					if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
@@ -164,6 +166,24 @@ func TestMigrationCutover(t *testing.T) {
 							digest = strings.Repeat("b", 64)
 						}
 						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"","provenance":{"method":"pdf_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_no_text"}}}]}}]}`, doc["url"], digest)
+						return
+					}
+					switch problem {
+					case "task-partial", "task-absent", "legacy-footer", "baseline-partial":
+						if !baseline && (!slices.Contains(query.Fields, "provenance.tasks") || !slices.Contains(query.Fields, "provenance.quality")) {
+							t.Error("candidate must project OCR task and quality")
+						}
+						task, quality := "completed", `{"status":"accepted"}`
+						if baseline && problem == "baseline-partial" || !baseline && problem == "task-partial" {
+							task = "partial"
+						}
+						if !baseline && problem == "task-absent" {
+							task = ""
+						}
+						if !baseline && problem == "legacy-footer" {
+							quality = `{"status":"needs_review","reasons":["footer_only"]}`
+						}
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"EFTA00000528","provenance":{"method":"ocr_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":true,"tasks":{"ocr":%q,"captioning":"completed"},"quality":%s,"extraction_status":"completed"}}}]}}]}`, doc["url"], hash, task, quality)
 						return
 					}
 					if problem == "lost" && baseline {
@@ -236,7 +256,7 @@ func TestMigrationCutover(t *testing.T) {
 					if problem == "wrong" || problem == "restore" {
 						artifact = "document_chunks_v1"
 					}
-					if (problem == "available" || problem == "new-failure") && path != "/indexes/full_text_index_v1" {
+					if (problem == "available" || problem == "new-failure" || problem == "legacy-footer") && path != "/indexes/full_text_index_v1" {
 						status := json.RawMessage(`{"readiness":{"queryable":true,"incarnation":"a","target_revision":2,"published_revision":2}}`)
 						json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": artifact}}}, "status": status, "shard_status": map[string]any{"one": status}})
 						return
@@ -282,7 +302,7 @@ func TestMigrationCutover(t *testing.T) {
 				action = problem
 			}
 			args := []string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"}
-			if problem == "new-failure" {
+			if problem == "new-failure" || problem == "legacy-footer" {
 				args = append(args, "--coverage", "available")
 			}
 			if problem == "available" {
@@ -296,11 +316,13 @@ func TestMigrationCutover(t *testing.T) {
 				return
 			}
 			err := migrateCmd(args)
-			reason := map[string]string{"lost": "regressed against", "new-failure": "new OCR failure", "moved": "baseline changed", "bad-baseline": "PDF digest", "missing-candidate": "PDF digest"}[problem]
+			reason := map[string]string{
+				"task-partial": "incomplete literal OCR", "task-absent": "incomplete literal OCR", "legacy-footer": "footer_only",
+				"lost": "regressed against", "new-failure": "new OCR failure", "moved": "baseline changed", "bad-baseline": "PDF digest", "missing-candidate": "PDF digest"}[problem]
 			if reason != "" && (err == nil || !strings.Contains(err.Error(), reason)) {
 				t.Fatalf("expected %s for %s, got %v", reason, problem, err)
 			}
-			if (err == nil) != (problem == "ok" || problem == "legacy" || problem == "validate" || problem == "attach" || problem == "restore") {
+			if (err == nil) != (problem == "ok" || problem == "baseline-partial" || problem == "legacy" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})
@@ -308,7 +330,7 @@ func TestMigrationCutover(t *testing.T) {
 	if creates.Load() != 2 {
 		t.Fatal(creates.Load())
 	}
-	if writes.Load() != 5 {
+	if writes.Load() != 6 {
 		t.Fatal(writes.Load())
 	}
 }

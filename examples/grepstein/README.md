@@ -239,14 +239,16 @@ the requested limit before retrying.
 Start with one known incomplete document. For a bounded reprocess job, set
 `selection: incomplete` and restrict the key range. The job limit bounds rows
 scanned per shard per pass. A successful job means the work was accepted.
-The selection applies to documents. For a partial PDF with successful OCR,
+The selection applies to documents. For a PDF with failed OCR pages,
 an incomplete-only retry now requires a matching source and extraction recipe
 and verified saved pages. New PDF manifests bind retries to a SHA-256
 digest of the downloaded bytes. Older manifests may rely on declared
 source versions, so verify those versions are immutable. If the required
 evidence is missing, inspect
 `OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
-This protects earlier text even if a new classifier would skip OCR. A full
+Even a failed page can carry searchable text. Incomplete-only literal OCR
+keeps other pages and rejects a retry that would remove that evidence with
+`OcrEvidenceRegression`. Compare intentional changes in a separate producer. A full
 rerun can replace every page. Older deployments can also rerun successful
 pages during incomplete-only retries.
 
@@ -1483,7 +1485,13 @@ chunk and unit producers. The report includes `compared_pages`,
 
 Even with `--coverage available`, a new failed page, missing stamp, lost or
 reordered words, changed table cells or a moving generation blocks the
-switch. The comparison treats repeated words separately and can flag valid
+switch. On pages with attempted OCR, the candidate must also show a
+completed OCR task unless the page is an explicitly retained terminal
+failure. A completed caption cannot resolve a partial transcript. Older
+readers may report complete OCR alongside a footer-only, garbled or
+fragmentary transcript. These warnings also block qualification. A
+historical baseline can still supply literal text for comparison.
+The comparison treats repeated words separately and can flag valid
 corrections. Inspect the original, verified transcript and citations before
 resolving a difference. A generated description or a pending reviewer
 suggestion cannot replace literal evidence. The check bounds each page at
