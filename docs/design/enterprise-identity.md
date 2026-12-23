@@ -2,7 +2,7 @@
 
 Antfly owns database principals, grants and enforcement. A federation provider authenticates people. A deployment chooses one authority for each directory. A directory administrator explicitly configures the issuer, audience, client, permitted assignment sources and group-to-role mappings.
 
-The [OpenAPI contract](enterprise-identity.openapi.yaml) and [Zig catalog types](../../zig/pkg/antfly/src/usermgr/identity_catalog.zig) define the native storage implementation boundary. These routes are reserved for a future replicated backend. They are absent from the running server and the public data API. The [portable Go service](../../go/pkg/identity/README.md) works today with local files or an injected [storage implementation](../../go/pkg/identity/storage.go).
+The authenticated standalone local engine and distributed metadata API implement the [protected contract](enterprise-identity.openapi.yaml) in [Zig](../../zig/pkg/antfly/src/api/identity_store.zig). The [portable Go service](../../go/pkg/identity/README.md) supports file and native backends. [Better Auth](../../ts/packages/better-auth/README.md) can provision and issue OAuth access tokens independently.
 
 ## Authority by deployment
 
@@ -11,7 +11,7 @@ The [OpenAPI contract](enterprise-identity.openapi.yaml) and [Zig catalog types]
 | Local users and API keys | Native user manager | Existing password, key, incarnation and permission checks remain in force. |
 | Direct external JWT | Configured OAuth issuer, optionally the Go service | Antfly verifies signatures, issuer, audience, expiry and configured mappings. Local policy changes invalidate the authorization snapshot. Upstream changes take effect on new issuance and after outstanding access tokens expire. |
 | Hosted trusted principal | The hosted control plane | The gateway projects effective grants. A changed grant or disabled identity ends the SQL session on execution or heartbeat. Native checks still apply to the projected credential. |
-| Managed external identity, planned | Protected native metadata, provisioned by an authorized service | Require a fresh active account, matching binding, credential generation and authorization revision before admitting work. Fail closed if authoritative state is unavailable. |
+| Managed external identity | Protected native metadata, provisioned by an authorized service | Require a fresh active account, matching binding, credential generation and authorization revision before admitting work. Fail closed if authoritative state is unavailable. |
 
 Existing Basic, API-key and trusted-principal credentials retain their original namespaces. A matching email, display name, username or group label never links accounts. The server compares an external issuer and its immutable subject exactly, including case. A SAML provider must use a persistent NameID. For OIDC use the verified subject. Neither an upstream issuer nor a client can select an existing local account by choosing a subject string.
 
@@ -30,10 +30,43 @@ Use a private, versioned metadata namespace with transactional replication and r
 
 Use an independent service credential with the minimum actions for one directory. Bootstrap it through an authenticated operator action. Keep it separate from the inbound SCIM bearer, signing keys, database passwords and hosted trusted-principal secret. Reject ordinary user tokens, broad data API keys, cross-directory requests and unauthorized assignment sources. A provisioning writer cannot grant itself role administration. Restrict role assignments to operator-approved target IDs. Require verified TLS and audit the writer, target, operation ID, outcome and revision. Omit secrets, assertions, credentials and full request bodies from logs.
 
+## Enable one managed directory
+
+Enable native authentication, bootstrap a recovery administrator and provision the same secret-store configuration on every metadata issuer. Keep the service endpoint on an isolated TLS listener or behind a trusted TLS proxy. Route both managed database traffic and protected API traffic to the metadata leader. A follower without a current authoritative view fails closed. Data-only listeners, tenant profiles and standalone lite storage do not host this directory. Never forward the service bearer to an untrusted destination. The API checks its own credential even when a database administrator is logged in.
+
+Set `antfly.identity.config` to a JSON string like this example for the portable service. Replace the identifiers and the digest with deployment-specific values. Generate an independent random bearer with at least 32 random bytes and store the lowercase SHA-256 hex digest of the exact bearer bytes. The Go service receives the bearer itself from the secret store. The upstream realm is `saml:` followed by the exact entity ID or `oidc:` followed by the verified issuer URL.
+
+```json
+{
+  "directory": "10000000000000000000000000000001",
+  "issuer": "saml:https://idp.example/metadata",
+  "services": [{
+    "authority": "20000000000000000000000000000001",
+    "source": "scim",
+    "token_sha256": "<64 lowercase hexadecimal characters>",
+    "actions": ["identity.read", "identity.resolve", "identity.provision", "identity.credentials"]
+  }]
+}
+```
+
+Use separate writer entries for administration. An `identity.assign` writer needs `allowed_roles` containing approved 32-character role IDs. An `identity.revoke` writer can advance a user's credential generation. An optional `expires_unix` is an exclusive deadline in Unix seconds. Rotate a credential by adding another digest with the same authority and source, deploying the new bearer, then removing the old digest. Restart issuers after secret changes. Preserve authority IDs across rotations.
+
+Add `managed_directory` with the same directory ID and `managed_subject` to the [OAuth verifier configuration](../reference/auth.md). Use `principal` for the portable service and `external` for Better Auth. In external mode both issuer settings must equal the Better Auth access token issuer. The JWT subject is the stable Better Auth user ID. In principal mode it is the native user ID. The verifier requires string claims `antfly_directory`, `antfly_revision` and `antfly_generation`. A managed token is rejected by an unmanaged verifier. Enable only one mode for a given issuer.
+
+Map a roster by its immutable external group ID. Map a native role with a group selector such as `role-id:30000000000000000000000000000001`. Role IDs never authorize a table without an operator-defined mapping to a database role and a local grant. The verifier reads current group membership, effective roles and the optional `attr_region` value from the catalog. It also accepts signed `manual:` and `sso:` group contributions from the configured portable issuer. Those issuer-side assignments have a bounded lifetime. Use native role contributions for live revocation. The earliest active grant deadline also bounds the session.
+
+## Storage and recovery limits
+
+The [state machine](../../zig/pkg/antfly/src/usermgr/identity_state.zig) publishes the directory and its rolling audit receipts in a single compare-and-set. A separate key holds one encrypted credential ledger. Both keys use the private metadata transaction store, with Raft replication in distributed mode and the standalone system LSM locally. Reads and writes share the ordinary metadata leadership checks. An unavailable store never selects files or a node-local fallback.
+
+The initial implementation supports one directory and one credential scope per deployment. Each snapshot is limited to 4 MiB, including audit entries or encryption overhead. Provisioning request bodies are limited to 512 KiB. Writes serialize per snapshot. Every directory mutation conservatively invalidates all managed access tokens and sessions in that directory at their next checkpoint. Credential-ledger updates such as polling do not advance this revision. Plan capacity for deactivation and revocation before reaching the limit. Do not use this implementation as an unbounded audit archive. Export operational audit events to the deployment's audit sink.
+
+Back up metadata and encryption keys separately, with access controls equivalent to those for credentials. A rollback can restore spent grants or earlier generations. Fence all issuers and old tokens before restoring. Reconcile from the authoritative directory and replace signing trust and any restored credential state before reopening access.
+
 ## Mutation and lookup
 
 1. Resolve the directory from the authenticated service scope. An external login supplies a verified issuer and subject. A missing or inactive match denies login. Provisioning is explicit.
-2. Read a consistent revision and submit a single conditional mutation. Compare the revision inside the metadata transaction. Persist its operation ID, canonical request digest and result. An identical retry returns the stored result. Conflicting reuse fails. On a stale revision reload and reapply the intended change.
+2. Read a consistent revision and submit a single conditional mutation. Compare the revision inside the metadata transaction. Persist its operation ID, SHA-256 digest of the exact request bytes and result. An identical retry returns the stored result within the last 1,024 committed directory mutations. A request outside this window fails its revision check. Conflicting reuse fails. On a stale revision reload and reapply the intended change.
 3. Validate membership targets and actor authority in that transaction. Replace only the authenticated writer's contributions. Effective roles are the union of live direct and group contributions. A SCIM removal preserves manual assignments and SSO contributions from other authorities. Repeated login replaces only the relevant verified SSO contributions. A profile-only edit cannot reactivate an account.
 4. A policy change advances the affected effective authorization revisions, including inherited grants. A directory-wide revision is a conservative implementation. Deactivation also advances the credential generation, cancels pending approvals and invalidates existing refresh families. Membership removal and the generation change commit together. Reject stale approvals and rotations after reactivation. Never wrap counters.
 5. Commit the audit event and result with the mutation. If commit is ambiguous, retry only the identical operation ID and payload. Publish no credential on uncertainty.
@@ -73,12 +106,34 @@ Bind each session to a principal and credential identity, plus the applicable re
 
 Ordinary federated SQL transactions have a credential-bound command and lock owner. This ID is local to the execution ledger. Catalog ACLs, durable object ownership and two-phase transaction administration still require a catalog actor. Native settlement owns work already dispatched. Disconnect is insufficient evidence of rollback. Preserve unsettled references until the native owner confirms completion. Clients must reconcile uncertain writes before retrying.
 
-The portable service issues five-minute access tokens. Deactivation stops new logins and refreshes. A previously issued token can continue until its expiry at a database checkpoint. A pending device approval can carry login-time SSO groups until redemption within its ten-minute window. Refresh omits those groups. JWKS rotation alone does not terminate existing sessions. See [database authentication](../reference/auth.md) for key rotation and containment.
+In file mode the portable service issues five-minute access tokens. Deactivation stops new logins and refreshes. A previously issued token can continue until its expiry at a database checkpoint. A pending device approval can carry login-time SSO groups until redemption within its ten-minute window. Refresh omits those groups. JWKS rotation alone does not terminate existing sessions. See [database authentication](../reference/auth.md) for key rotation and containment.
 
 ## Additional providers and rollout
 
-A future [Better Auth adapter](../../ts/packages/better-auth/README.md) may use its SSO and SCIM plugins, OAuth access tokens and JWKS independently of the Go service. Configure an explicit organization-to-directory mapping, immutable provider subject and group allowlist. Send authenticated, conditional provisioning requests. Keep application sessions and adapter tables independent. On disable, revoke application sessions and propagate native deactivation. On a session-only revocation, invalidate the applicable native credential generation. Require successful synchronization before admitting managed access.
+The [Better Auth enterprise plugin](../../ts/packages/better-auth/README.md) stores a pending projection in the application's SCIM or SSO transaction. It synchronizes that projection through the protected API after commit. Use a scheduled worker to retry pending projections. An upstream change is effective at the database once the native mutation commits. During an outage previously issued tokens remain subject to their lifetime and the last committed catalog revision. A failed native read denies managed access.
 
 A hosted control plane keeps its own directory, routing, quotas and audit. Project effective permissions through its existing trusted-principal channel. Never create a competing native copy of hosted memberships. Self-hosted Antfly does not require PostgreSQL, Redis or a JavaScript runtime.
 
 Before general availability, exercise Okta and Entra provisioning and login against real providers. Qualify multiple independent processes with rolling upgrades, failover, concurrent revocations, long-running work, signing-key rotation, unknown commit outcomes and recovery. Measure the access window from provider change through the last accepted operation.
+
+## Qualification
+
+Use a fresh authenticated deployment for every run. Install the TypeScript workspace dependencies and build the Better Auth package to include the optional plugin test. With a full Antfly binary built in the current worktree, run the native suite from the repository root.
+
+```sh
+cd zig
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --locked pytest -q e2e/antfly/test_native_identity.py
+```
+
+The suite checks a signed SAML login across independent issuer handles, restart, conditional provisioning, grant provenance, prepared execution, transaction commit and HTTP and MCP admission. The failover case uses three metadata and three data processes. It compares receipts and credential state across a metadata leader loss. With Go installed it also checks a managed JWT before and after the new leader deactivates the user. The optional Better Auth test uses the actual SCIM endpoints, verified-claim resolver callbacks, OAuth authorization code with PKCE and public JWKS. Run the Go race tests for contention and uncertain credential writes. Synthetic provider fixtures and local failover evidence do not certify a customer deployment.
+
+### Live provider checklist
+
+Use an isolated directory and test tenant for each provider. Record the binary revision, issuer configuration version, tenant type, protocol, test date, observed propagation delays and results. Redact authorization headers, assertions, access tokens and identifying user attributes.
+
+1. Configure Okta and Entra separately. Set the SCIM external ID to the exact immutable value that login will verify. For Entra, verify the actual application-specific subject against the selected claim mapping before assigning access. A different immutable identifier requires an explicit binding. Never assume a UPN or email is stable.
+2. Assign a fresh user and group. Check SCIM discovery, filtered lookup, group replacement, duplicate delivery and a profile rename. Verify the native ID stays fixed and a second user with the same contact address cannot use the first account.
+3. Complete a device login, request offline access and exercise HTTP, SQL and MCP. Keep an open write transaction, prepared statement, cursor and idle pooled connection. Remove the group, then disable the user. Record the last successful operation, provider delivery time and native commit time. Confirm that the open transaction cannot commit, the cursor cannot return more data and the refresh grant cannot rotate.
+4. Reactivate the account, restore only authorized grants and require a new login. Rotate provider certificates and issuer signing keys with overlap. Check the configured JWKS hard outage limit and the rejection of a token with the wrong audience.
+5. Repeat under production-sized load with distinct issuer processes, a non-sticky TLS load balancer and synchronized clocks. Stop an issuer between activation and callback. Move metadata leadership during redemption and refresh. Verify exactly one redemption, family-wide replay revocation, successful reconciliation after an ambiguous write and denial during loss of quorum.
+6. Repeat during a rolling upgrade and a fenced restore. Record catalog size, ledger size, conditional-write conflicts, latency, error rate and revocation delay. Compare with the deployment's service objectives before sign-off.

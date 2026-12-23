@@ -256,6 +256,7 @@ class StandaloneAuthServer:
         *,
         storage_engine: str | None = None,
         oauth: dict | None = None,
+        identity: dict | None = None,
         pgwire_port: int | None = None,
     ):
         with ExitStack() as setup:
@@ -280,6 +281,16 @@ class StandaloneAuthServer:
                     json.dumps(
                         {
                             "secrets": [
+                                *(
+                                    [
+                                        {
+                                            "key": "antfly.identity.config",
+                                            "value": json.dumps(identity),
+                                        }
+                                    ]
+                                    if identity is not None
+                                    else []
+                                ),
                                 {
                                     "key": "antfly.oauth.config",
                                     "value": json.dumps(oauth),
@@ -2288,12 +2299,13 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
         server.stop()
 
 
-def _oauth_fixture(tmp_path, issuer):
+def _oauth_fixture(tmp_path, issuer, **env):
     subprocess.run(
         ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
         cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
         env={
             **os.environ,
+            **env,
             "ANTFLY_TEST_FIXTURE_DIR": str(tmp_path),
             "ANTFLY_TEST_ISSUER": issuer,
             "GOWORK": "off",
