@@ -76,33 +76,19 @@ def read_ring(path, pins):
     )
 
 
-def targets(root, backend, identity, groups, *, snapshots=None):
-    require(
-        backend in ("raft", "quepaxa")
-        and re.fullmatch("[0-9a-f]{32}", identity)
-        and int(identity, 16)
-        and groups
-        and all(type(g) is int and 0 < g < 2**64 for g in groups)
-        and len(set(groups)) == len(groups),
-        "invalid voter membership",
-    )
-    require(root.resolve(strict=True) == root, "expected a physical voter root")
-    checkpoint = root / "root_identity.checkpoint"
-    require(stat.S_ISREG(checkpoint.lstat().st_mode), "expected a physical identity")
-    validate_data_root(
-        root, {checkpoint: file_generation(checkpoint.stat())}, {}, identity
-    )
-    session = root / "api-transaction-sessions"
-    selected = {session: f"antfly/data-sessions/v1/{identity}"}
+def voter_roster(root, groups):
     # Enumerate explicitly so a failed directory read cannot silently
     # remove a group from the inventory. A publication lock is metadata,
     # while other table siblings may be independent retained generations.
+    generations = {root: file_generation(root.lstat())}
     enrolled = set()
     tables = set()
     for directory in root.iterdir():
         if not directory.name.startswith("group-"):
             continue
-        require(stat.S_ISDIR(directory.lstat().st_mode), "expected a physical group")
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode), "expected a physical group")
+        generations[directory] = file_generation(info)
         for member in directory.iterdir():
             if member.name == "table-directory-key.enrolled":
                 require(
@@ -121,6 +107,37 @@ def targets(root, backend, identity, groups, *, snapshots=None):
         enrolled == tables == {root / f"group-{group}" for group in groups},
         "table enrollment differs from group roster",
     )
+    require(roster_current(generations), "voter roster changed during discovery")
+    return generations
+
+
+def roster_current(generations):
+    return all(
+        file_generation(path.lstat()) == pin for path, pin in generations.items()
+    )
+
+
+def targets(root, backend, identity, groups, *, snapshots=None, roster=None):
+    require(
+        backend in ("raft", "quepaxa")
+        and re.fullmatch("[0-9a-f]{32}", identity)
+        and int(identity, 16)
+        and groups
+        and all(type(g) is int and 0 < g < 2**64 for g in groups)
+        and len(set(groups)) == len(groups),
+        "invalid voter membership",
+    )
+    require(root.resolve(strict=True) == root, "expected a physical voter root")
+    checkpoint = root / "root_identity.checkpoint"
+    require(stat.S_ISREG(checkpoint.lstat().st_mode), "expected a physical identity")
+    validate_data_root(
+        root, {checkpoint: file_generation(checkpoint.stat())}, {}, identity
+    )
+    session = root / "api-transaction-sessions"
+    selected = {session: f"antfly/data-sessions/v1/{identity}"}
+    observed = voter_roster(root, groups)
+    if roster is not None:
+        roster.update(observed)
     roots = [session]
     for group in sorted(groups):
         primary = root / f"group-{group}" / "table-db"
@@ -212,17 +229,17 @@ def reconcile(args, root, fd):
     # Reuse the coverage walk for index discovery. It pins all directory
     # entries, envelopes, enrollment markers and secondary index members.
     snapshots = {} if args.inventory_profile is not None else None
+    # Pin the authority before targets validates it. A long index walk
+    # must not silently adopt a different checkpoint after validation.
+    checkpoint = root / "root_identity.checkpoint"
+    pins[checkpoint] = recovery_generation(checkpoint)[1]
+    roster = {}
     selected = targets(
-        root, args.backend, args.root_id, args.group, snapshots=snapshots
+        root, args.backend, args.root_id, args.group, snapshots=snapshots, roster=roster
     )
     paths = {str(path.relative_to(root)): path for path in selected}
-    for marker in [
-        root / "root_identity.checkpoint",
-        *(
-            root / f"group-{group}" / "table-directory-key.enrolled"
-            for group in args.group
-        ),
-    ]:
+    for group in args.group:
+        marker = root / f"group-{group}" / "table-directory-key.enrolled"
         pins[marker] = recovery_generation(marker)[1]
     for path in selected:
         marker = path / "wal.protection"
@@ -253,6 +270,12 @@ def reconcile(args, root, fd):
         )
 
     def check():
+        nonlocal roster
+        # Native writers can create a generation lock on first use. Recheck
+        # the roster on directory changes without walking every index file
+        # for each envelope. Include groups with no enrolled table yet.
+        if not roster_current(roster):
+            roster = voter_roster(root, args.group)
         require(
             os.path.samestat(os.fstat(fd), root.lstat())
             and current_generations(pins.items()),

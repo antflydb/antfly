@@ -27637,9 +27637,14 @@ pub const ApplyStore = struct {
             defer parsed.deinit();
             const cohort = parsed.value;
             try cohort.requireScope(try managed_cohort.Scope.fromDefinitionDigest(authority, policy_digest), table.desired_replica_count);
-            if (live) |current| if (current.activation < cohort.scope.requiredVersion()) return error.TableTopologyProtocolUpgradeRequired;
             if (table.min_ranges > 1 and cohort.scope.range_count == null) return null;
             const digest = managed_cohort.durableDigest(cohort_bytes);
+            // Cold verification authenticates each cohort and file separately.
+            // A live seal must establish the same trust before publication.
+            if (live) |current| {
+                if (current.activation < cohort.requiredVersion()) return error.TableTopologyProtocolUpgradeRequired;
+                try verifyRetainedCohortProofs(scratch, reader, group, cohort);
+            }
             active_hash.update(&digest);
             installation_hash.update(&digest);
             var per_replica = std.heap.ArenaAllocator.init(scratch);
@@ -27657,11 +27662,13 @@ pub const ApplyStore = struct {
                     !std.mem.eql(u8, &plan.policy_id, &pending.definition.policy.id) or
                     !std.mem.eql(u8, &plan.policy_digest, &policy_digest)) return error.InvalidCatalogRecord;
                 const installed = entry.installed orelse return null;
-                const registration = (try relationOptional(reader, try store_root_enrollment.key(&key, group, plan.identity.store_id, plan.identity.root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
                 if (live) |current| {
-                    if (!try current.store.verifyManagedLiveFile(temporary, current.txn, group, pending, entry, registration)) return null;
+                    if (!try current.store.verifyManagedLiveFile(temporary, current.txn, group, pending, entry)) return null;
                     active_hash.update(&installed.root.signature);
-                } else try plan.identity.requireEnrolled(temporary, registration);
+                } else {
+                    const registration = (try relationOptional(reader, try store_root_enrollment.key(&key, group, plan.identity.store_id, plan.identity.root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+                    try plan.identity.requireEnrolled(temporary, registration);
+                }
                 installation_hash.update(&installed.file.installedDigest());
             }
         }
@@ -27680,7 +27687,7 @@ pub const ApplyStore = struct {
         };
     }
 
-    fn verifyManagedLiveFile(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, pending: managed_birth.Pending, entry: managed_file.Entry, registration: []const u8) !bool {
+    fn verifyManagedLiveFile(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, pending: managed_birth.Pending, entry: managed_file.Entry) !bool {
         const plan = entry.plan;
         const store = try self.requireManagedFileStoreTxn(txn, group, plan.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
@@ -27695,7 +27702,15 @@ pub const ApplyStore = struct {
             .reporter_incarnation = store.reporter_incarnation,
             .root_generation = generation,
         };
+        // Consume the borrowed registration before the next transaction read.
+        var key: [256]u8 = undefined;
+        const registration = (try relationOptional(txn, try store_root_enrollment.key(&key, group, plan.identity.store_id, plan.identity.root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
         _ = try entry.installed.?.verify(a, current, registration, plan.policy_id, plan.policy_digest, plan.expected);
+        if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
+            const verifier = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, plan.identity, true)) orelse return error.InvalidCatalogRecord;
+            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
+            try entry.verifyHybridRotationProofs(a, verifier);
+        }
         return true;
     }
 
@@ -28112,10 +28127,8 @@ pub const ApplyStore = struct {
             var parsed = try managed_cohort.checked(a, bytes);
             defer parsed.deinit();
             try parsed.value.requireScope(scope, placement.replicas);
-            if (parsed.value.hasHybridProofs()) {
-                _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, parsed.value.requiredVersion());
-                try verifyRetainedCohortProofs(a, &txn, group, parsed.value);
-            }
+            _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, parsed.value.requiredVersion());
+            try verifyRetainedCohortProofs(a, &txn, group, parsed.value);
             return std.json.Stringify.valueAlloc(alloc, managed_cohort.AssemblyPage{ .admitted = parsed.value }, .{});
         }
 
@@ -28192,7 +28205,7 @@ pub const ApplyStore = struct {
         const key = try managed_cohort.key(&buf, group, range.group_id);
         if (try stagingGet(txn, key)) |prior| {
             if (!std.mem.eql(u8, prior, canonical)) return error.StoreRootEnrollmentChanged;
-            if (plan.hasHybridProofs()) try verifyRetainedCohortProofs(a, txn, group, plan);
+            try verifyRetainedCohortProofs(a, txn, group, plan);
             return;
         }
         if (observe) return error.MetadataMutationOutcomeUnknown;
@@ -28241,6 +28254,17 @@ pub const ApplyStore = struct {
             const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity, replica.mldsa87 != null);
             if (verifier) |public| try replica.verifyPq(plan.scope, public);
         }
+    }
+
+    /// File assignment and checkpoint decisions rely on the entire signed
+    /// voter set. Finish hashing the borrowed row before enrollment lookups.
+    fn retainedManagedCohort(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, authority: managed_birth.RangeAuthority, raw: []const u8) !struct { members: managed_cohort.Cohort, digest: [32]u8 } {
+        // The caller supplies its operation arena, including the parsed members.
+        const parsed = try managed_cohort.checked(a, raw);
+        try parsed.value.requireAuthority(a, authority);
+        const digest = managed_cohort.durableDigest(raw);
+        try verifyRetainedCohortProofs(a, txn, group, parsed.value);
+        return .{ .members = parsed.value, .digest = digest };
     }
 
     fn verifyManagedRangeClaims(reader: anytype, pending: managed_birth.Pending) !usize {
@@ -30791,13 +30815,11 @@ pub const ApplyStore = struct {
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
         var key: [128]u8 = undefined;
         const raw = (try stagingGet(&txn, try managed_cohort.key(&key, group, input.range_group))) orelse return error.CatalogPublicationProofPending;
-        var parsed = try managed_cohort.checked(a, raw);
-        defer parsed.deinit();
-        try parsed.value.requireAuthority(a, authority);
-        for (parsed.value.replicas, 1..) |replica, slot| {
+        const retained = try retainedManagedCohort(a, &txn, group, authority, raw);
+        for (retained.members.replicas, 1..) |replica, slot| {
             if (std.meta.eql(replica.identity, input.identity)) return .{
-                .scope = parsed.value.scope,
-                .cohort_digest = managed_cohort.durableDigest(raw),
+                .scope = retained.members.scope,
+                .cohort_digest = retained.digest,
                 .slot = .{ .identity = input.identity, .replica_id = slot },
                 .pq_key_id = key_id,
             };
@@ -30817,14 +30839,12 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &authority.pending.definition.policy.id, &request.policy_id)) return error.CatalogGenerationChanged;
         var key: [192]u8 = undefined;
         const raw = (try stagingGet(&txn, try managed_cohort.key(&key, group, request.range_group))) orelse return error.CatalogPublicationProofPending;
-        var parsed = try managed_cohort.checked(a, raw);
-        defer parsed.deinit();
-        try parsed.value.requireAuthority(a, authority);
-        const digest = managed_cohort.durableDigest(raw);
+        const retained = try retainedManagedCohort(a, &txn, group, authority, raw);
+        const digest = retained.digest;
         const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_cohort_file_version);
-        const missing = try a.alloc(managed_file.ReservationWork.Destination, parsed.value.replicas.len);
+        const missing = try a.alloc(managed_file.ReservationWork.Destination, retained.members.replicas.len);
         var count: usize = 0;
-        for (parsed.value.replicas, 1..) |replica, slot| {
+        for (retained.members.replicas, 1..) |replica, slot| {
             const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, replica.identity.store_id);
             if (try stagingGet(&txn, address)) |bytes| {
                 const entry = try managed_file.validateStored(a, group, address, bytes);
@@ -30846,7 +30866,7 @@ pub const ApplyStore = struct {
             count += 1;
         }
         return std.json.Stringify.valueAlloc(alloc, managed_file.ReservationWork{
-            .scope = parsed.value.scope,
+            .scope = retained.members.scope,
             .cohort_digest = digest,
             .missing = missing[0..count],
         }, .{});
@@ -30964,11 +30984,9 @@ pub const ApplyStore = struct {
 
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, data_group)) orelse return error.CheckpointActivationChanged;
         const raw = (try stagingGet(&txn, try managed_cohort.key(&buf, group, data_group))) orelse return error.CheckpointActivationChanged;
-        var members = try managed_cohort.checked(a, raw);
-        defer members.deinit();
-        try members.value.requireAuthority(a, authority);
-        const commitment = managed_cohort.durableDigest(raw);
-        const nodes = try members.value.voterIds(a);
+        const retained = try retainedManagedCohort(a, &txn, group, authority, raw);
+        const commitment = retained.digest;
+        const nodes = try retained.members.voterIds(a);
         const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
         const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
@@ -30980,7 +30998,7 @@ pub const ApplyStore = struct {
         }
 
         var leader: checkpoint_rollout.LeaderObservation = .{};
-        for (members.value.replicas) |member| {
+        for (retained.members.replicas) |member| {
             const store = try self.requireManagedFileStoreTxn(&txn, group, member.identity);
             defer metadata_table_manager.freeStore(self.alloc, store);
             const address = try ReportAddress.active(a, &txn, group, store.store_id);
@@ -31017,12 +31035,10 @@ pub const ApplyStore = struct {
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
         var buf: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, cut.data_group))) orelse return error.CheckpointActivationChanged;
-        var members = try managed_cohort.checked(a, raw);
-        defer members.deinit();
-        try members.value.requireAuthority(a, authority);
-        const voters = try a.alloc(checkpoint_activation.Voter, members.value.replicas.len);
+        const retained = try retainedManagedCohort(a, txn, group, authority, raw);
+        const voters = try a.alloc(checkpoint_activation.Voter, retained.members.replicas.len);
         var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
-        for (members.value.replicas, voters) |member, *voter| {
+        for (retained.members.replicas, voters) |member, *voter| {
             const identity = member.identity;
             const store = try self.requireManagedFileStoreTxn(txn, group, identity);
             defer metadata_table_manager.freeStore(self.alloc, store);
@@ -31037,16 +31053,23 @@ pub const ApplyStore = struct {
                 .classical_key = identity.public_key,
                 .pq_key_id = enrolled.pq_key_id.?,
             };
-            if (command == .approve and command.approve.node == identity.node_id) approving_key = public;
+            if (command == .approve and command.approve.node == identity.node_id) {
+                // The transaction may recycle its read buffer for the next
+                // voter or catalog lookup. Retain only the approving key.
+                const pinned = try a.create(StoreRootSigning.PqPublicKey);
+                pinned.* = public.*;
+                approving_key = pinned;
+            }
         }
         const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
+        const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
         const applied = try durableAppliedIndexTxn(txn, group);
         return checkpoint_rollout.apply(a, txn, group, .{
             .cluster = authority.binding().metadata_incarnation,
             .group = cut.data_group,
-            .cohort = managed_cohort.durableDigest(raw),
-            .catalog_revision = std.mem.readInt(u64, revision[0..8], .little),
+            .cohort = retained.digest,
+            .catalog_revision = catalog_revision,
             .commit_index = if (mode == .preflight) applied +| 1 else applied,
             .voters = voters,
             .approving_key = approving_key,
@@ -101740,6 +101763,26 @@ fn runManagedHiddenTableRecovery() !void {
     _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = offer.command() });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(scratch, group, .{ .observe = .{ .reserve = file_plan } }));
     const file_command = offer.command();
+    // Alter a different voter's detached signature only. The original
+    // classical cohort and the requesting voter's ticket still verify.
+    {
+        var damaged = replicas;
+        damaged[2].mldsa87.?[0] ^= 1;
+        const altered = try std.json.Stringify.valueAlloc(scratch, managed_cohort.Cohort{ .scope = scope, .replicas = &damaged }, .{});
+        var key_buf: [128]u8 = undefined;
+        const key = try managed_cohort.key(&key_buf, group, data_group);
+        try store.store.put(key, altered);
+        defer store.store.put(key, cohort_bytes) catch unreachable;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedCohortFileWorkJson(scratch, group, assembly_request));
+        var signer = try StoreRootSigning.load(a, io, replica_path);
+        defer std.crypto.secureZero(u8, &signer.seed);
+        var assignment = try request_ticket.sign(signer, .offer_file);
+        try assignment.countersign(.offer_file, &signers[0]);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedFileOfferAssignment(group, assignment));
+        var reader = try store.store.beginReadTxn();
+        defer reader.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableReadinessTxn(&reader, group, .{ .table_id = provisional.table_id, .policy_id = scope.field_policy }));
+    }
     const file_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
     const coordinator_mod = @import("../managed_cohort_coordinator.zig");
     const reservation_progress = try coordinator_mod.reserveFiles(a, try coordinator_mod.setupDeadline(.{}), cohort_coordinator.transport, file_work, .{ .ptr = &assembly, .reserve = Assembly.reserve });

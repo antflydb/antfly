@@ -4367,7 +4367,17 @@ def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
 
 @pytest.mark.parametrize(
     "change",
-    ["plan", "index", "hash", "voters", "application", "node", "compaction", "catalog"],
+    [
+        "plan",
+        "index",
+        "hash",
+        "voters",
+        "application",
+        "node",
+        "compaction",
+        "catalog",
+        "package",
+    ],
 )
 def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     inventories, tmp_path, change
@@ -4423,17 +4433,51 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     pin(remote, second)
     # The same immutable archive can be rewrapped without changing its manifest.
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change == "package":
+        from test_verify_retained_backup_keys import history_transfer
+
+        for entry, history in ((local, first), (remote, second)):
+            history.update(compacted=True, snapshot_index=28, transfer_scope="ab" * 16)
+            row = reports[entry["id"]]["copies"][0]
+            row.update(
+                quepaxa_package_sha256="bf" * 32, quepaxa_transfer=history_transfer()
+            )
+            pin(entry, history)
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        # Two mirrors of the same manifest cannot substitute a package.
+        copy["quepaxa_package_sha256"] = "cf" * 32
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        # A different voter can use a different package and different key.
+        second.update(node=5, manifest_sha256="db" * 32)
+        copy["object_id"] = "ed" * 16
+        transfer = copy["quepaxa_transfer"]
+        transfer["primary_key_id"] = transfer["transfer_dependencies"]["primary"][
+            "key_reference"
+        ] = "new_primary"
+        pin(remote, second)
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        # But it cannot claim different keys for identical package bytes.
+        copy["quepaxa_package_sha256"] = "bf" * 32
+        result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "remote"}
+        assert "dependency_manifest" not in result
+        return
     if change in ("plan", "index", "hash", "voters", "application", "compaction"):
         from test_verify_retained_backup_keys import history_transfer
 
         second.update(compacted=True, snapshot_index=28, transfer_scope="ab" * 16)
         copy["quepaxa_transfer"] = history_transfer()
+        copy["quepaxa_package_sha256"] = "bf" * 32
     if change in ("plan", "index", "hash", "voters", "application"):
         # A different voter's manifest and compaction state are independent.
         second.update(node=5, manifest_sha256="db" * 32)
         copy["object_id"] = "ed" * 16
         pin(remote, second)
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        package = copy.pop("quepaxa_package_sha256")
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        copy["quepaxa_package_sha256"] = package
         transfer = copy.pop("quepaxa_transfer")
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
         copy["quepaxa_transfer"] = transfer
@@ -4641,6 +4685,14 @@ def test_snapshot_restores_agree_on_immutable_envelopes(
     repin(local, "local_inventory_sha256", inventory)
     check(evidence.CLEAR)
 
+    # The same envelope can back a separate journal. Omitting the
+    # authenticated companion on just one mirror must prevent retirement.
+    marker = "inherited_journal_marker_sha256"
+    item[marker] = row[marker] = "bc" * 32
+    repin(local, "local_inventory_sha256", inventory)
+    check(evidence.UNVERIFIED if shared else evidence.CLEAR)
+    del item[marker], row[marker]
+
     inventory["copies"].append(
         {**item, "ref": "extra", "path": local + "/extra/directory.key"}
     )
@@ -4649,6 +4701,168 @@ def test_snapshot_restores_agree_on_immutable_envelopes(
     retained.append("extra")
     repin(local, "local_inventory_sha256", inventory)
     check(evidence.UNVERIFIED if shared else evidence.CLEAR)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "authority_sha256",
+        "inherited_journal_marker_sha256",
+        "quepaxa_history",
+        "quepaxa_package_sha256",
+    ],
+)
+@pytest.mark.parametrize("fault", [None, "changed", "missing", "swapped"])
+def test_shared_snapshot_keeps_companion_digests_with_their_payload(field, fault):
+    copies = []
+    for byte, pin in (("aa", "bb"), ("cc", "dd")):
+        row = dict(
+            format="directory_key",
+            expected_sha256=byte * 32,
+            status="verified_other_key",
+        )
+        if field == "authority_sha256":
+            row.update(
+                format="directory_index_control",
+                kind="hbc_posting",
+                envelope_sha256="ef" * 32,
+            )
+        row[field] = (
+            {"manifest_sha256": pin * 32} if field == "quepaxa_history" else pin * 32
+        )
+        copies.append(row)
+    first, second = deepcopy(copies)
+    if fault == "changed":
+        first[field] = (
+            {"manifest_sha256": "00" * 32} if field == "quepaxa_history" else "00" * 32
+        )
+    elif fault == "missing":
+        del first[field]
+    elif fault == "swapped":
+        first[field], second[field] = second[field], first[field]
+    # Receipt order and local names may change across independent restores.
+    mirrors = [copies, [second, first]]
+    if fault:
+        with pytest.raises(ValueError, match="conflicting envelope or payload"):
+            evidence.check_shared_contents(mirrors)
+    else:
+        evidence.check_shared_contents(mirrors)
+
+
+@pytest.mark.parametrize("fault", [None, "changed", "missing", "conflict", "late"])
+def test_mounted_quepaxa_history_rechecks_approved_manifest(tmp_path, fault):
+    archive = tmp_path.resolve() / "archive"
+    envelope = archive / "wal/directory.key"
+    envelope.parent.mkdir(parents=True)
+    envelope.write_bytes(b"enrolled")
+    manifest = archive / "archive.v1.json"
+    manifest.write_bytes(b"approved")
+    pin = dict(manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
+    item = dict(
+        format="directory_key",
+        path="archive/wal/directory.key",
+        sha256=hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        quepaxa_history=pin,
+    )
+    inventory = evidence.SnapshotPaths()
+    inventory.register(tmp_path.resolve(), item, dict(quepaxa_history=pin))
+    if fault == "conflict":
+        other = evidence.SnapshotPaths()
+        different = dict(manifest_sha256="ee" * 32)
+        other.register(
+            tmp_path.resolve(),
+            dict(item, quepaxa_history=different),
+            dict(quepaxa_history=different),
+        )
+        with pytest.raises(ValueError, match="conflicting mounted inventory"):
+            inventory.include(other)
+        return
+    if fault == "changed":
+        manifest.write_bytes(b"replaced")
+    elif fault == "missing":
+        manifest.unlink()
+    args = ({archive: "restored"}, {"restored"}, inventory.envelopes)
+    if fault == "late":
+        generations = evidence.MountedGenerations()
+        evidence.verify_mounted_files(
+            *args, inventory=inventory, generations=generations
+        )
+        manifest.write_bytes(b"later")
+        with pytest.raises(ValueError, match="mounted snapshot changed"):
+            generations.check()
+    elif fault:
+        with pytest.raises(ValueError, match="mounted"):
+            evidence.verify_mounted_files(*args, inventory=inventory)
+    else:
+        assert (
+            evidence.verify_mounted_files(*args, inventory=inventory)[
+                "verified_payloads"
+            ]
+            == 1
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "changed",
+        "unlisted",
+        "empty_pin",
+        "invalid_pin",
+        "absent_pin",
+        "extra_pin",
+    ],
+)
+def test_mounted_quepaxa_history_package_requires_exact_file(tmp_path, fault):
+    archive = tmp_path.resolve() / "archive"
+    envelope = archive / "wal/directory.key"
+    envelope.parent.mkdir(parents=True)
+    envelope.write_bytes(b"enrolled")
+    (archive / "archive.v1.json").write_bytes(b"approved")
+    package = archive / "quepaxa-handoff-archive.v1"
+    package.write_bytes(b"authenticated transfer")
+    pin = dict(manifest_sha256=hashlib.sha256(b"approved").hexdigest())
+    if fault not in ("unlisted", "extra_pin"):
+        pin["snapshot_index"] = 28
+    item = dict(
+        format="directory_key",
+        path="archive/wal/directory.key",
+        sha256=hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        quepaxa_history=pin,
+    )
+    audit = dict(quepaxa_history=pin)
+    if fault not in ("unlisted", "absent_pin"):
+        audit["quepaxa_package_sha256"] = hashlib.sha256(
+            package.read_bytes()
+        ).hexdigest()
+    if fault == "empty_pin":
+        audit["quepaxa_package_sha256"] = hashlib.sha256(b"").hexdigest()
+    if fault == "invalid_pin":
+        audit["quepaxa_package_sha256"] = "ab"
+    inventory = evidence.SnapshotPaths()
+    if fault in ("empty_pin", "invalid_pin", "absent_pin", "extra_pin"):
+        with pytest.raises(ValueError, match="QuePaxa package digest"):
+            inventory.register(tmp_path.resolve(), item, audit)
+        return
+    inventory.register(tmp_path.resolve(), item, audit)
+    if fault == "changed":
+        package.write_bytes(b"changed transfer")
+    elif fault == "missing":
+        package.unlink()
+    owners = dict.fromkeys(inventory.paths, "restored")
+    args = (owners, {"restored"}, inventory.envelopes)
+    if fault:
+        with pytest.raises(ValueError, match="mounted"):
+            evidence.verify_mounted_files(*args, inventory=inventory)
+    else:
+        assert (
+            evidence.verify_mounted_files(*args, inventory=inventory)[
+                "verified_payloads"
+            ]
+            == 2
+        )
 
 
 def test_same_recovery_point_in_two_vaults_requires_identical_restores(

@@ -970,8 +970,26 @@ def transfer_descriptors(copy, *, required=False):
     return _transfer_descriptors(copy, roles, owner[2], "raft")
 
 
+def quepaxa_package_digest(copy):
+    """A packaged archive has exactly one pinned, nonempty handoff file."""
+    history = copy.get("quepaxa_history", {})
+    if "snapshot_index" not in history:
+        if "quepaxa_package_sha256" in copy:
+            raise ValueError("unexpected QuePaxa package digest")
+        return None
+    digest = copy.get("quepaxa_package_sha256")
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+        or digest == hashlib.sha256(b"").hexdigest()
+    ):
+        raise ValueError("invalid or missing QuePaxa package digest")
+    return digest
+
+
 def quepaxa_transfer(copy):
     """Require native transfer evidence for every pinned history package."""
+    quepaxa_package_digest(copy)
     history = copy.get("quepaxa_history")
     if not history or not (history["compacted"] or "snapshot_index" in history):
         if "quepaxa_transfer" in copy:

@@ -4085,7 +4085,17 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
 
 @pytest.mark.parametrize(
     "change",
-    ["rewrap", "peer", "plan", "cut", "voters", "application", "manifest", "transfer"],
+    [
+        "rewrap",
+        "peer",
+        "plan",
+        "cut",
+        "voters",
+        "application",
+        "manifest",
+        "transfer",
+        "package",
+    ],
 )
 @pytest.mark.parametrize("retiring", ["old", "unused"])
 def test_local_history_reconciles_verified_copies(
@@ -4095,7 +4105,7 @@ def test_local_history_reconciles_verified_copies(
     second = json.loads(json.dumps(first))
     second.update(ref="other", path="other/wal/directory.key", sha256="ab" * 32)
     pin = second["quepaxa_history"]
-    peer = change not in ("rewrap", "transfer")
+    peer = change not in ("rewrap", "transfer", "package")
     if peer:
         pin.update(node=2, manifest_sha256="bc" * 32)
         second["owner"] = first["owner"][:-1] + "2"
@@ -4123,6 +4133,10 @@ def test_local_history_reconciles_verified_copies(
             wrapping_key_id="old" if original else "new",
             quepaxa_history=copy["quepaxa_history"],
             quepaxa_transfer=transfer,
+            quepaxa_package_sha256=(
+                "aa" if change == "package" and not original else "bb"
+            )
+            * 32,
         )
 
     monkeypatch.setattr(retention, "verify_with_deadline", verified)
@@ -4204,6 +4218,7 @@ def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
         "wrong_envelope",
         "missing_transfer",
         "missing_package",
+        "changed_package",
         "wrong_scope",
         "wrong_checkpoint",
         "wrong_member",
@@ -4267,6 +4282,8 @@ def test_history_needs_replay_and_stable_journal(
             primary["member"] = primary["member"].replace("quepaxa/", "raft/")
         if fault == "missing_primary":
             replay["transfer"]["primary_key_id"] = None
+        if fault == "changed_package":
+            (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"replaced")
         if fault == "changed_transfer_ring":
             transfer_ring.write_text("changed")
         if fault == "failed":
@@ -4292,6 +4309,7 @@ def test_history_needs_replay_and_stable_journal(
     assert result["status"] == "verified_other_key"
     assert result["quepaxa_history"] == pin
     assert result["quepaxa_transfer"] == history_transfer()
+    assert result["quepaxa_package_sha256"] == hashlib.sha256(b"snapshot").hexdigest()
     for key in ("primary", "payload", "witness", "frozen"):
         args.retiring_keys = {key}
         blocked = retention.verify(copy, args, {})

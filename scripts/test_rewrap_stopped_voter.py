@@ -213,6 +213,77 @@ def test_complete_preflight_before_first_write(voter, fault):
     assert not voter.writes
 
 
+@pytest.mark.parametrize("when", ["plan", "preflight", "batch"])
+@pytest.mark.parametrize("change", ["new_group", "staged", "existing_group"])
+def test_roster_change_stops_before_next_envelope(voter, monkeypatch, when, change):
+    # An existing group may not yet have a table when discovery starts.
+    group = voter.root / "group-62"
+    if change == "existing_group":
+        group.mkdir()
+    native = rotate.subprocess.run
+    injected = False
+
+    def mutate(command, **kwargs):
+        nonlocal injected
+        result = native(command, **kwargs)
+        trigger = (
+            "rewrap-directory-primary" if when == "batch" else "verify-directory-key"
+        )
+        if not injected and command[2] == trigger:
+            injected = True
+            if change == "staged":
+                (voter.root / "group-51/table-db.restore-stage-1-2").mkdir()
+            else:
+                (group / "table-db").mkdir(parents=True)
+                (group / "table-directory-key.enrolled").touch()
+        return result
+
+    monkeypatch.setattr(rotate.subprocess, "run", mutate)
+    command = (
+        voter.command[: voter.command.index("--plan")]
+        if when == "plan"
+        else [
+            *voter.command,
+            "--max-envelopes",
+            "5",
+        ]
+    )
+    with pytest.raises(rotate.InvalidRotation, match="roster|staged|layout"):
+        rotate.run(command)
+    assert injected
+    assert voter.writes == (voter.paths[:1] if when == "batch" else [])
+
+
+def test_root_identity_is_pinned_before_store_discovery(voter, monkeypatch):
+    walk = rotate.directory_envelope_members
+    checkpoint = voter.root / "root_identity.checkpoint"
+
+    def change_identity(*args, **kwargs):
+        result = walk(*args, **kwargs)
+        checkpoint.write_bytes(bytes(32))
+        return result
+
+    monkeypatch.setattr(rotate, "directory_envelope_members", change_identity)
+    with pytest.raises(ValueError):
+        rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert not voter.writes
+
+
+def test_native_first_use_lock_does_not_interrupt_rotation(voter, monkeypatch):
+    lock = voter.root / "group-51/table-db.antfly-generation.lock"
+    lock.unlink()
+    native = rotate.subprocess.run
+
+    def create_lock(command, **kwargs):
+        if command[2] == "rewrap-directory-primary" and command[3] == voter.paths[1]:
+            lock.touch()
+        return native(command, **kwargs)
+
+    monkeypatch.setattr(rotate.subprocess, "run", create_lock)
+    assert rotate.run([*voter.command, "--max-envelopes", "5"])["phase"] == "rewrapped"
+    assert lock.exists() and voter.writes == voter.paths
+
+
 def test_changed_authority_during_batch_stops_next_envelope(voter, monkeypatch):
     native = rotate.subprocess.run
 

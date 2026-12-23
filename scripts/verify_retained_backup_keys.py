@@ -1283,6 +1283,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 > args.max_input_bytes
             ):
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
+            if "snapshot_index" in history:
+                # Bind the same physical package as the native replay. The
+                # post-replay generation check covers the entire archive.
+                _, package_digest = pin_inventory_file(
+                    package, generations[package], {}
+                )
         journal_digest = copy.get("inherited_journal_marker_sha256")
         if journal_digest is not None:
             marker = inherited_journal_marker(source_path.absolute())
@@ -1340,7 +1346,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     snapshot_index=transfer["index"],
                 )
                 quepaxa_transfer(
-                    {"quepaxa_history": history, "quepaxa_transfer": transfer}
+                    {
+                        "quepaxa_history": history,
+                        "quepaxa_transfer": transfer,
+                        "quepaxa_package_sha256": package_digest,
+                    }
                 )
             elif transfer is not None:
                 raise ValueError("unexpected transfer")
@@ -1437,6 +1447,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     managed_report = {"quepaxa_history": history} if history is not None else {}
     if history is not None and "snapshot_index" in history:
         managed_report["quepaxa_transfer"] = transfer
+        managed_report["quepaxa_package_sha256"] = package_digest
     if managed:
         try:
             dependencies, recovery_sources = managed_dependencies(

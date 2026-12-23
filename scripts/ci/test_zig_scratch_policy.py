@@ -1069,6 +1069,31 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
 
+    def test_managed_placement_decisions_authenticate_the_full_cohort(self):
+        store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        for name in (
+            "retainedManagedCohort",
+            "verifyManagedEnrollment",
+            "applyManagedReplicaCohortTxn",
+        ):
+            with self.subTest(name=name):
+                self.assertIn("verifyRetainedCohortProofs(", function_flow(store, name))
+        for name in (
+            "managedFileOfferAssignment",
+            "managedCohortFileWorkJson",
+            "planManagedCheckpointRollout",
+            "applyManagedCheckpointRolloutTxn",
+        ):
+            with self.subTest(name=name):
+                flow = function_flow(store, name)
+                self.assertIn("retainedManagedCohort(", flow)
+                self.assertNotIn("managed_cohort.checked(", flow)
+        live = function_flow(store, "verifyManagedLiveFile")
+        self.assertLess(
+            live.index(".retainedRootVerifier("), live.index(".verifyEnrollment(")
+        )
+        self.assertIn(".verifyHybridRotationProofs(", live)
+
     def test_index_publication_reads_require_historical_enrollment(self):
         root = ROOT / "antfly/src/metadata"
         publication = (root / "relational_index/publication.zig").read_text()

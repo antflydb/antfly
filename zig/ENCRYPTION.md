@@ -9263,6 +9263,12 @@ covering graph targets and ranked index source grants on one and three
 shards, revocation and regrant during generation, retry and fallback
 checks, and a lineage wait that lost its original admission.
 
+A vector retrieval list or internal graph predicate can consult a text
+index even when the response projects no text. Authorization includes
+the resolved text producer and its index incarnation. The lookup uses
+the primary text index, the request index and the singleton or default
+text index in the same order as storage.
+
 Reranking by field includes the field's producer in the source permission
 check even when the output omits that field. Grouped results may use
 the parent document if the best matching chunk lacks a usable value.
@@ -11772,6 +11778,15 @@ used three different IDs for the payload, primary and frozen store.
 Removing either historical store key prevented verification. These
 tests do not establish that copies outside the inventory have expired.
 
+Stripped Debug CLI `301a5d921347` passed the three- and five-voter
+[offline checkpoint drills](e2e/antfly/test_backup_restore.py) with a
+field-derived graph. Each of two transfers changed the target while the
+receivers were offline. The drill checked the new adjacency in both
+directions and the absence of reverse links at every previous target,
+including after an unclean restart with no further checkpoint install.
+The stopped-replica audit authenticated both graph stores and scanned
+for the target IDs in raw and encoded form.
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table
@@ -12152,8 +12167,14 @@ resume=("${voter[@]}" --plan "$PLAN" --expect-plan-sha256 "$APPROVED_SHA256")
 Without a write limit the command only inspects the disk. A positive
 limit permits up to 128 envelope replacements per call. Check `pending`
 and repeat with the same approved plan until `phase` is `rewrapped`.
-After a lost response, repeat the inspection. The tool checks every
-table, change journal and API session envelope before writing. It
+After a lost response, repeat the inspection. The command pins the root
+identity before discovering stores and watches the voter directory and
+all group directories, including groups without a table. If their entries
+change, it rechecks the roster before returning a plan or continuing the
+batch. A new enrolled group or staged table stops the operation. Resolve
+the placement change and review the approved plan before resuming.
+The tool checks every table, change journal and API session envelope
+before writing. It
 authenticates each changed envelope with the successor key and checks
 its original store ID and protection policy. It also requires the old
 keyring to return the specific unavailable-key diagnostic. An unrelated
@@ -12698,6 +12719,16 @@ approved `quepaxa_history` JSON object from the retention register. The
 node and ready cut, derives the scoped archive path and owner, and
 checks the pinned SHA-256 of `archive.v1.json`. The retained-key verifier
 must still replay the WAL and verify any required transfer snapshot.
+
+Regenerate packaged history reports before fleet verification. When
+`snapshot_index` is present, the audit now requires
+`quepaxa_package_sha256` for `quepaxa-handoff-archive.v1`. Mounted
+verification rehashes the manifest and package and rejects an unlisted
+handoff. Identical packages must agree on their transfer dependencies
+even across different voter manifests. When comparing two restores of
+the same immutable snapshot, the verifier also pairs each posting
+authority, inherited journal marker and history digest with its parent
+payload. Swapping sidecars between copies cannot establish agreement.
 
 On a drained disk, declare the predecessor assignment with
 `--disk-shard` and its sealed WAL with `--history`. Only on a
@@ -16097,6 +16128,14 @@ and replay rejected the incomplete records.
 A retained classical receipt still needs its original enrollment. For
 hybrid evidence, the public ML-DSA-87 key must also match the enrolled
 fingerprint. Live admission separately checks the current reporter.
+
+For managed tables, a file offer, reservation work list or checkpoint
+rollout depends on the entire signed cohort. Verify each member against
+its original enrollment before using that cohort. A live publication
+also checks the installation and rotation signatures on each file.
+The managed recovery test changed only the third voter's ML-DSA
+signature. The first voter's valid ticket could no longer obtain an
+assignment, and the work list and readiness checks also failed.
 
 The [managed file journal test](pkg/antfly/src/metadata/storage/apply_store.zig)
 installed a hybrid receipt, replaced both signing keys and the reporter

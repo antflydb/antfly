@@ -74,6 +74,75 @@ fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value
 
 const FilterIndexes = std.StringHashMapUnmanaged(void);
 
+fn nodeUsesText(a: Allocator, filter: ?[]const u8) !bool {
+    const json = filter orelse return false;
+    if (std.mem.indexOf(u8, json, "\"match\"") == null and std.mem.indexOf(u8, json, "\\u") == null) return false;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    return local.storage_db_query_search_exec.patternFilterContainsMatch(value, 0) catch return error.InvalidQueryRequest;
+}
+
+fn graphUsesText(a: Allocator, graph: anytype) !bool {
+    if (try nodeUsesText(a, graph.params.node_filter.filter_query_json)) return true;
+    for (graph.pattern) |step| if (try nodeUsesText(a, step.node_filter.filter_query_json)) return true;
+    if (graph.match_pattern) |pattern| {
+        for (pattern.nodes) |node| if (try nodeUsesText(a, node.filter.filter_query_json)) return true;
+        for (pattern.optional) |optional| {
+            for (optional.nodes) |node| if (try nodeUsesText(a, node.filter.filter_query_json)) return true;
+        }
+    }
+    return false;
+}
+
+fn usesFilterText(a: Allocator, request: db.SearchRequest) !bool {
+    if (request.list_filters.len != 0 or request.doc_filter_bindings.len != 0 or
+        request.filter_query_json.len != 0 or request.exclusion_query_json.len != 0 or
+        request.filter_text != null or request.exclusion_text != null) return true;
+    if (try nodeUsesText(a, request.authorization_filter_query_json)) return true;
+    if (request.query == .graph and try graphUsesText(a, request.query.graph)) return true;
+    for (request.graph_queries) |entry| if (try graphUsesText(a, entry.query)) return true;
+    for (request.graph_retrievers) |entry| if (try graphUsesText(a, entry.query)) return true;
+    return false;
+}
+
+/// A per-list or graph node predicate can read a text projection even
+/// when only a vector or graph index was requested. Match the storage
+/// resolver's primary, singleton and default lookup order. Retain the
+/// resulting name for both producer admission and incarnation fences.
+fn collectFilterTextIndex(a: Allocator, selected: *FilterIndexes, request: db.SearchRequest, catalog: std.json.Value) !void {
+    if (!try usesFilterText(a, request)) return;
+    // An explicit empty name asks for the default at that point in the
+    // lookup sequence. If there is no default, try the next named entry.
+    var fallback: ?[]const u8 = null;
+    var resolved = false;
+    for ([_]?[]const u8{ request.primary_text_index_name, request.index_name, "" }) |maybe_name| {
+        const name = maybe_name orelse continue;
+        if (name.len != 0) {
+            const config = catalog.object.get(name) orelse continue;
+            if (indexes.inferIndexType(name, config) == .full_text) return selected.put(a, name, {});
+            continue;
+        }
+        if (!resolved) {
+            resolved = true;
+            fallback = defaultFilterTextIndex(catalog);
+        }
+        if (fallback) |entry| return selected.put(a, entry, {});
+    }
+}
+
+fn defaultFilterTextIndex(catalog: std.json.Value) ?[]const u8 {
+    var sole: ?[]const u8 = null;
+    var count: usize = 0;
+    var entries = catalog.object.iterator();
+    while (entries.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (indexes.inferIndexType(name, entry.value_ptr.*) != .full_text) continue;
+        if (same(name, tables_api.default_full_text_index_name)) return name;
+        sole = name;
+        count += 1;
+    }
+    return if (count == 1) sole else null;
+}
+
 /// Membership predicates can observe graph and vector indexes without a
 /// named retrieval list. Walk the normalized filter grammar once per
 /// request, including per-list filters and exclusion predicates.
@@ -291,6 +360,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var membership: FilterIndexes = .empty;
+    try collectFilterTextIndex(a, &membership, request, catalog);
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
@@ -598,6 +668,63 @@ test "auth row filter search scopes select retriever and nested membership sourc
         ,
     });
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), filtered.roots);
+}
+
+test "auth row filter search scopes pin implicit text producers for vector lists and graph nodes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"links":{"type":"graph"},"dense":{"type":"embeddings","dimension":3},"sole":{"type":"full_text","artifact_name":"brief","_index_incarnation":17}}
+    ;
+    const predicate =
+        \\{"bool":{"filter":[{"ma\u0074ch":{"path":"/body","text":"private"}}]}}
+    ;
+    const graph: db.NamedGraphQuery = .{ .name = "walk", .query = .{
+        .query_type = .traverse,
+        .index_name = "links",
+        .start_nodes = .{ .keys = &.{"a"} },
+        .params = .{ .node_filter = .{ .filter_query_json = predicate } },
+    } };
+    const vector: db.SearchRequest = .{
+        .index_name = "dense",
+        .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 2 } },
+        .list_filters = &.{.{ .list = "dense", .filter_query_json = predicate }},
+    };
+    for ([_]db.SearchRequest{
+        vector,
+        .{ .query = .{ .graph = graph.query } },
+        .{ .index_name = "links", .graph_queries = &.{graph} },
+        .{ .index_name = "links", .graph_retrievers = &.{.{ .name = "walk", .start_set = "text", .query = graph.query }} },
+    }) |request| {
+        const selected = try selectAlloc(a, catalog, request);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"brief"}), selected.roots);
+        try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "sole", .incarnation = 17 }}), selected.index_fences);
+    }
+    var plain = graph.query;
+    plain.params.node_filter.filter_query_json =
+        \\{"term":{"path":"/tier","value":"match"}}
+    ;
+    try std.testing.expectEqual(0, (try selectAlloc(a, catalog, .{ .query = .{ .graph = plain } })).roots.len);
+    const multiple =
+        \\{"full_text_index_v0":{"type":"full_text","artifact_name":"fallback"},"chosen":{"type":"full_text","artifact_name":"preferred"}}
+    ;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), (try selectAlloc(a, multiple, vector)).roots);
+    var explicit = vector;
+    explicit.primary_text_index_name = "";
+    explicit.index_name = "chosen";
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), (try selectAlloc(a, multiple, explicit)).roots);
+    const no_default =
+        \\{"alternative":{"type":"full_text","artifact_name":"other"},"chosen":{"type":"full_text","artifact_name":"preferred"}}
+    ;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"preferred"}), (try selectAlloc(a, no_default, explicit)).roots);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"brief"}), (try selectAlloc(a, catalog, .{
+        .query = .{ .graph = plain },
+        .authorization_filter_query_json = predicate,
+    })).roots);
+    explicit.index_name = "dense";
+    explicit.primary_text_index_name = "chosen";
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"preferred"}), (try selectAlloc(a, multiple, explicit)).roots);
 }
 
 test "auth row filter search scopes follow generated fields on grouped matches, ancestors and graph documents" {

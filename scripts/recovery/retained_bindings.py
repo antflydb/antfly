@@ -34,6 +34,7 @@ from .key_dependency import (
     RAFT_DIRECTORY_FORMATS,
     RAFT_SNAPSHOT_OWNER,
     RAFT_TRANSFER_FIELDS,
+    quepaxa_package_digest,
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
 )
@@ -227,10 +228,15 @@ def history_bindings(item, row):
             ("quepaxa_predecessor", catalog, group, epoch),
             (application, history["voters"], history["ready"]),
         )
+        package = quepaxa_package_digest(row)
         yield (
             ("quepaxa_manifest", history["manifest_sha256"]),
-            (owner, history, row.get("quepaxa_transfer")),
+            (owner, history, row.get("quepaxa_transfer"), package),
         )
+        # Different voter manifests may carry the same handoff bytes.
+        # Those bytes must agree on every transfer key and member.
+        if package is not None:
+            yield package, ("quepaxa_package", group, row["quepaxa_transfer"])
 
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()

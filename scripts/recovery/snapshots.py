@@ -44,6 +44,7 @@ from recovery.key_dependency import (
     ROOT_MEMBERS,
     apply_group_key_path,
     checkpoint_run_ids,
+    quepaxa_package_digest,
 )
 from recovery.evidence import (
     enrollment_envelopes,
@@ -151,7 +152,17 @@ def snapshot_observation(mode, row, fields):
 def restored_contents(copies):
     """An immutable restore preserves each payload and its envelope together."""
     return Counter(
-        (copy["format"], copy["expected_sha256"], copy.get("envelope_sha256"))
+        # Sidecars can change without changing CURRENT or directory.key.
+        # Compare them with their own parent, not as a separate multiset.
+        (
+            copy["format"],
+            copy["expected_sha256"],
+            copy.get("envelope_sha256"),
+            copy.get("authority_sha256"),
+            copy.get("inherited_journal_marker_sha256"),
+            copy.get("quepaxa_history", {}).get("manifest_sha256"),
+            copy.get("quepaxa_package_sha256"),
+        )
         for copy in copies
         if copy["status"] != "destruction_confirmed"
     )
@@ -399,6 +410,7 @@ class SnapshotPaths:
         self.secondary = SecondaryInventory()
         self.secondary_scopes = []
         self.inherited_journals = {}
+        self.history_packages = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -415,6 +427,7 @@ class SnapshotPaths:
         for target, pins in (
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
+            (self.history_packages, inventory.history_packages),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
@@ -512,6 +525,27 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            if "quepaxa_history" in item:
+                # A retained history cut has its own manifest alongside wal/.
+                # Include it in path ownership, hashing and the final recheck.
+                manifest = path.parent.parent / "archive.v1.json"
+                digest = item["quepaxa_history"]["manifest_sha256"]
+                if (
+                    audit.get("quepaxa_history") != item["quepaxa_history"]
+                    or self.payloads.setdefault(manifest, digest) != digest
+                ):
+                    raise ValueError("conflicting QuePaxa history manifest")
+                self.paths.update((manifest.parent, manifest))
+                # Scan the root even for full journals. A transfer introduced
+                # after replay can carry independent key dependencies.
+                package = manifest.with_name("quepaxa-handoff-archive.v1")
+                digest = quepaxa_package_digest(audit)
+                if self.history_packages.setdefault(package, digest) != digest:
+                    raise ValueError("conflicting QuePaxa history package")
+                if digest is not None:
+                    if self.payloads.setdefault(package, digest) != digest:
+                        raise ValueError("conflicting QuePaxa package digest")
+                    self.paths.add(package)
             if "inherited_journal_marker_sha256" in item:
                 marker = inherited_journal_marker(path)
                 digest = item["inherited_journal_marker_sha256"]
@@ -639,6 +673,10 @@ def verify_mounted_files(
             if digest and digest not in inventory.namespaces[parent]:
                 raise ValueError("unlisted mounted repository member")
         directory = stat.S_ISDIR(info.st_mode)
+        if path in inventory.history_packages and (
+            directory or inventory.history_packages[path] is None
+        ):
+            raise ValueError("unexpected mounted QuePaxa history package")
         if path in inventory.namespaces and not directory:
             raise ValueError("invalid mounted repository directory")
         if not directory and not stat.S_ISREG(info.st_mode):

@@ -9139,11 +9139,58 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     cluster.debug_logs()
                 )
             _assert_group_local_rows(cluster, topology, docs)
+            _create_graph_index(
+                session, cluster.data_api_urls[0], table, with_field=True
+            )
+            targets = ["ready"]
+            docs["seed"]["parent_id"] = targets[0]
+            initial = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={"seed": docs["seed"]},
+                sync_level="full_index",
+            )
+            assert initial and initial["inserted"] == 1
+            _check_graph_edge(
+                session,
+                cluster,
+                cluster.data_api_urls,
+                table,
+                GraphEdge("seed", targets[0]),
+                edge_type="parent",
+            )
             leader = int(cluster.wait_for_group_leader(group)["leader_store_id"]) - 4
             # Leave the write endpoint and leader running on a bare majority.
             laggards = tuple(i for i in range(1, data_voters) if i != leader)[
                 : data_voters // 2
             ]
+
+            def check_receivers():
+                _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+                _check_graph_edge(
+                    session,
+                    cluster,
+                    [cluster.data_api_urls[i] for i in laggards],
+                    table,
+                    GraphEdge("seed", targets[-1], tuple(targets[:-1])),
+                    edge_type="parent",
+                )
+
+            def audit_graph(replica):
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                (primary, owner), _ = _table_directory_stores(
+                    replica, group, identity, "raft"
+                )
+                verify_graph_files(
+                    binary,
+                    primary,
+                    owner,
+                    Path(cluster.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"]),
+                )
+                _assert_markers_absent(
+                    replica, _retained_row_markers(dict(enumerate(targets[1:])))
+                )
 
             def force_checkpoint(prefix):
                 leader = (
@@ -9158,6 +9205,14 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 before = counter(leader, publications)
                 for i in range(40):
                     batch = {f"{prefix}{i}": {"body": secrets.token_hex(32)}}
+                    if i == 0:
+                        # Commit a different adjacency before both compactions.
+                        # Retain all former targets to detect stale reverse edges.
+                        targets.append(secrets.token_hex(24))
+                        batch = {
+                            targets[-1]: batch[f"{prefix}{i}"],
+                            "seed": {"body": "initial", "parent_id": targets[-1]},
+                        }
                     _batch_cluster_docs_when_writable(
                         cluster,
                         session,
@@ -9184,7 +9239,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     ),
                     timeout_s=90,
                 ), cluster.debug_logs()
-                _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+                check_receivers()
 
             force_checkpoint("doc")
             old = Path(cluster.process_env[setting])
@@ -9235,6 +9290,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             references = {}
             for i in laggards:
                 replica, wal, owner, snapshots = voter_paths(i)
+                audit_graph(replica)
                 snapshot = next(snapshots.glob("state-*.snap"))
                 _raft_snapshot_command(
                     binary, snapshot, owner, old, transfer=transfer, scope=scope
@@ -9298,7 +9354,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             with monkeypatch.context() as keys:
                 keys.setitem(cluster.process_env, setting, str(new))
                 cluster.restart_crashed_nodes(metadata=False, indices=laggards)
-            _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+            check_receivers()
             assert all(
                 counter(i, "directory_checkpoint_installs") == 0 for i in laggards
             )
@@ -9314,7 +9370,8 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     proc = cluster.data_procs[i]
                     proc.kill()
                     proc.wait(timeout=10)
-                    _, wal, owner, snapshots = voter_paths(i)
+                    replica, wal, owner, snapshots = voter_paths(i)
+                    audit_graph(replica)
                     current = max(
                         snapshots.glob("state-*.snap"),
                         key=lambda path: int(path.name.split("-")[1]),
@@ -9357,7 +9414,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                         historical_paths=set(),
                     )
                 cluster.restart_crashed_nodes(metadata=False, indices=laggards)
-                _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+                check_receivers()
                 assert all(
                     counter(i, "directory_checkpoint_installs") == 0 for i in laggards
                 )
