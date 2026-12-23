@@ -236,12 +236,19 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_migrate", timeline_mode == .migrate);
     production_build_options.addOption([]const u8, "statement_qualification_table", qualification_table);
+    // Mounted owners can recover prepared timelines, but cannot yet
+    // certify a split handoff. Nominate them only in explicit qualification.
+    const mounted_migration = b.option(bool, "statement-mounted-migration", "Qualify migration on mounted owners without split support") orelse false;
+    if (mounted_migration and timeline_mode != .migrate)
+        @panic("mounted statement migration requires -Dstatement-timeline=migrate");
+    production_build_options.addOption(bool, "statement_mounted_migration", mounted_migration or qualification_table.len != 0);
     // Observe the automatic migration path without changing table selection
     // or enabling qualification fault injection in that binary.
     const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
-    // Qualify worker isolation without enabling terminal or fault traces.
-    const ordered_apply = b.option(bool, "statement-ordered-apply", "Allow isolated ordered apply qualification independent of tracing") orelse false;
-    production_build_options.addOption(bool, "statement_ordered_apply", ordered_apply or trace_terminal or qualification_table.len != 0);
+    // Recovery and migration must run the same WAL worker policy as
+    // qualification. Allow the off control to isolate migration overhead.
+    const ordered_apply = b.option(bool, "statement-ordered-apply", "Use ordered WAL workers even with timeline rollout disabled") orelse false;
+    production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply or trace_terminal or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();

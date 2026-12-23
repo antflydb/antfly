@@ -95,6 +95,14 @@ def failure_category(response):
         "transaction_outcome_unknown",
         "write_outcome_unknown",
         "index_rebuilding",
+        "storage_read_temporarily_unavailable",
+        "capacity_unavailable",
+        "read_requires_primary",
+        "standby_read_unavailable",
+        "distributed_query_unavailable",
+        "doc_identity_unavailable",
+        "metric_not_ready",
+        "metric_stale",
     ):
         return code
     return "unknown"
@@ -115,6 +123,7 @@ def admission_evidence(path):
             "transaction_precommit_aborted",
         ),
         (b"request deadline exceeded", "deadline_exceeded"),
+        (b'{"code":"distributed_query_unavailable"}', "distributed_query_unavailable"),
         (b'{"code":["private"]}', "unknown"),
         (b'{"code":"private"}', "unknown"),
         (b"write unavailable private", "unknown"),
@@ -480,6 +489,7 @@ def test_hourly_comparison(stateful_api):
     batches = Counter()
     receipts = []
 
+    trace = bool(os.getenv("ANTFLY_STATEMENT_PHASES"))
     stopped = None
     with ThreadPoolExecutor(4) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
@@ -488,6 +498,8 @@ def test_hourly_comparison(stateful_api):
             if isolated:
                 for future in futures:
                     future.result()
+            if trace:
+                phase_start = api._server.data_log_path.stat().st_size
             writer_start = time.monotonic_ns()
             for i in range(rounds):
                 count = 120 if i % 2 else 24
@@ -502,6 +514,8 @@ def test_hourly_comparison(stateful_api):
             clock.append(time.monotonic_ns())
     end = time.monotonic_ns()
     seconds = ((writer_start if isolated else end) - clock[0]) / 1e9
+    if trace:
+        phase_end = api._server.data_log_path.stat().st_size
     sample(batches.total())
     latency = defaultdict(Counter)
     normal, scan, outcomes = Counter(), Counter(), Counter()
@@ -581,14 +595,22 @@ def test_hourly_comparison(stateful_api):
         peak_disk_kib=max(disk),
         min_free_bytes=min(available),
     )
-    if os.getenv("ANTFLY_STATEMENT_PHASES"):
-        with api._server.data_log_path.open(errors="replace") as stream:
+    if trace:
+        with api._server.data_log_path.open("rb") as stream:
+            stream.seek(phase_start)
             bins = write_phase_bins(
-                stream, trace_duration_ms=int((time.monotonic() - started) * 1000) + 1
+                (
+                    line.decode(errors="replace")
+                    for line in stream
+                    if stream.tell() <= phase_end
+                ),
+                trace_duration_ms=int(report["writer_seconds"] * 1000) + 1,
             )
-        report["write_phases_including_seed"] = {
+        report["write_phases"] = {
             phase: dict(
                 samples=values.total(),
+                mean_ms=sum(ms * count for ms, count in values.items())
+                / values.total(),
                 p99_ms=percentile_99_ms(values),
                 max_ms=max(values),
             )

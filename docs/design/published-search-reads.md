@@ -139,9 +139,10 @@ For diagnostic repeats, `--reuse /tmp/statement-medium` verifies all three
 binaries against the recorded hashes, flags and source history. Release
 runs always build from source against the current upstream main.
 Compile serially with `-Dstrip=true -j1` before measuring. Both candidate
-builds allow ordered workers and disable terminal tracing. The only
-candidate build difference is `-Dstatement-timeline=off` versus
-`-Dstatement-timeline=migrate`. The upstream checkout receives no patches
+builds allow ordered workers and disable terminal tracing. Use
+`-Dstatement-timeline=off -Dstatement-ordered-apply=true` for the off
+control and `-Dstatement-timeline=migrate` for the rollout configuration.
+Both select the same WAL workers without a runtime test switch. The upstream checkout receives no patches
 or candidate build flags. Compare upstream to off for changes outside
 activation, then off to migrate for the incremental timeline cost.
 
@@ -272,8 +273,8 @@ never replay an unconfirmed mutation to collect more samples.
   The specific contested resource remains unproven. Never resubmit the
   mutation after an ambiguous result.
 - [x] With terminal tracing compiled in, set `ANTFLY_STATEMENT_PHASES=1`
-  for the local comparison fixture. The write phase report includes
-  seeding. Placement and completion timings overlap route. Seal and
+  for the local comparison fixture. The comparison now limits phase samples to the timed writer window.
+  Earlier reports included seeding. Placement and completion timings overlap route. Seal and
   retirements overlap delivery. Do not sum nested timings or percentiles.
 - [ ] Trace-only run 1384 returned 52 correct reads over 100 rotations.
   Mean route time excluding seed was 57 ms and delivery averaged 172 ms.
@@ -467,6 +468,23 @@ never replay an unconfirmed mutation to collect more samples.
   reads and 200 replacements. Write p99 was 630/511 ms off versus
   617/587 ms migrate. Host load exceeded release limits. No successful
   upstream timing baseline or production performance claim.
+
+- [x] Run 1424 on the Zig sources at `88b83e032a` passed 334 component
+  tests and 33 fixture cases including all ten split variants, recovery
+  after prepare, commit and seal, and both managed isolation faults.
+  The 16-shard run returned 2,677 correct reads over 1,200 replacements,
+  retired 1,224 decisions and overlapped up to 11 commits with a scan.
+  Write, materialized and forced scan p99 were 989, 1,604 and 4,457 ms.
+  Peak combined RSS was 2,343,296 KiB. Two activation topology changes
+  and 20 deferred recovery reads occurred without public failures or
+  internal apply or read-index timeouts. Repeat after rollout changes.
+- [ ] Isolated diagnostic 1425 (`e9e40dc5ab`, verified 1420 binaries)
+  observed 218 and 233 upstream 503s out of 400 read-only calls per order.
+  All six arms completed 100 writes and both post-write sentinel queries.
+  Each candidate mode passed 800 reads. Off took 22.44/23.10 s for writes
+  and migrate took 32.56/31.39 s. Investigate the additional write cost.
+  Load varied, and verification of temporary binary copies overlapped
+  the first upstream read window. These results cannot qualify release.
 
 #### Native reader boundary
 
@@ -1134,8 +1152,9 @@ The library fixture in `zig build lib-raft-test -Dstrip=true -j1`
 passed with all 433 tests (844) and 434 after saturation coverage (846). It blocked one group for ten seconds,
 completed ten writes and ten reads with ticks on the other, rejected
 retirement and then drained both blocked writes and the held read.
-The managed isolation result is recorded below. Enable the
-candidate only in local traced WAL runs with `ANTFLY_TEST_ORDERED_APPLY=1`.
+The managed isolation result is recorded below. Recovery and migration
+builds select bounded workers for WAL owners at build time. File-image
+owners keep their synchronous apply contract.
 
 ### Driver progress and qualification on main
 
@@ -3688,6 +3707,12 @@ The build option `-Dstatement-timeline=recover` enables decoding, idle
 closes and durable recovery. Deploy decoder support to all participants
 before using `-Dstatement-timeline=migrate`. This option adds background
 discovery of published tables. Neither option is enabled by default.
+Check the full authenticated owner cover before preparing a new timeline.
+A single QuePaxa range requires explicit `-Dstatement-mounted-migration=true`
+in a disposable migration build until split transfer supports that cover.
+Continue recovery of durable mounted plans regardless of nomination policy.
+The release ladder opts in for mounted fault tests. The performance
+comparison uses the ordinary migration build without that option.
 Use a disposable cluster with `ANTFLY_HOURLY_ACTIVATION_SCAN=migrate`
 to verify automatic enrollment of a control table outside the test prefix.
 

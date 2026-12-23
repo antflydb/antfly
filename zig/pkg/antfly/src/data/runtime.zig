@@ -521,12 +521,11 @@ pub fn dataRaftConfig(group: u64, node: u64, peers: []const u64) raft_engine.cor
     };
 }
 
-// Opt in only on a local qualification build. File-image replicas and
+// Select at build time so the queue and state machine agree. File-image replicas and
 // synchronous state machines keep their existing execution contract.
-fn qualifyOrderedApply() bool {
+fn orderedApplyEnabled() bool {
     const root = @import("root");
-    return @hasDecl(root, "statement_ordered_apply") and root.statement_ordered_apply and
-        @import("antfly_platform").env.getenvBool("ANTFLY_TEST_ORDERED_APPLY");
+    return @hasDecl(root, "statement_ordered_apply") and root.statement_ordered_apply;
 }
 
 pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
@@ -536,7 +535,7 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // accidental unbounded clone can exhaust the process.
     cfg.max_single_outbound_ready_bytes = data_raft_max_single_ready_bytes;
     cfg.max_single_apply_ready_bytes = data_raft_max_single_ready_bytes;
-    if (qualifyOrderedApply()) {
+    if (orderedApplyEnabled()) {
         cfg.max_group_apply_tasks = 4;
         cfg.max_group_apply_bytes = data_raft_max_regular_ready_bytes;
         cfg.max_pending_apply_tasks = 128;
@@ -38349,7 +38348,7 @@ pub const DataServer = struct {
                         raft_backend_runtime,
                     );
                     if (comptime linked_storage) {
-                        if (cfg.data_raft_state_backend == .wal and qualifyOrderedApply()) apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
+                        if (cfg.data_raft_state_backend == .wal and orderedApplyEnabled()) apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
                     }
                     break :blk apply_sm;
                 };

@@ -11826,7 +11826,10 @@ pub const MetadataHttpService = struct {
         const a = scratch.allocator();
         const work = try cursor.next(a, store, self.metadata_group_id, deadline, migrate, name) orelse return;
         const table = switch (work) {
-            .start => |candidate| return startStatementMigration(self, candidate.target, candidate.id, installer, deadline, cancellation),
+            .start => |candidate| return startStatementMigration(self, candidate.target, candidate.id, installer, deadline, cancellation) catch |err| switch (err) {
+                error.MountedTimelineMigrationDisabled => return,
+                else => return err,
+            },
             .recover_pending => |id| id,
         };
         // Bound scanning independently of delivery.
@@ -12162,6 +12165,10 @@ pub const MetadataHttpService = struct {
                 }
                 _ = try intent.digest(a);
                 return intent;
+            }
+
+            fn mayNominate(plan: TimelineActivation.Intent, mounted_enabled: bool) bool {
+                return mounted_enabled or !plan.usesQuePaxa();
             }
 
             // Select from the complete durable cover on every round. The
@@ -12643,6 +12650,11 @@ pub const MetadataHttpService = struct {
             const expected = initial orelse return error.MissingStatementPreparation;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             try expected.check(intent);
+            // Only gate new proposals. An earlier leader may already have
+            // prepared a mounted plan that this node must finish below.
+            const runtime = @import("root");
+            if (!Driver.mayNominate(intent, @hasDecl(runtime, "statement_mounted_migration") and runtime.statement_mounted_migration))
+                return error.MountedTimelineMigrationDisabled;
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
             try driver.submit(Driver.timelineCommand(intent, .prepare, encoded));
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
@@ -23986,6 +23998,7 @@ test "statement recovery selects mounted commands from the entire durable cover"
         .generation = 1,
         .baseline = 5,
     };
+    try std.testing.expect(Driver.mayNominate(plan, false));
     try std.testing.expect(Driver.timelineCommand(plan, .prepare, "p") == .prepare_statement_timeline);
     try std.testing.expect(Driver.timelineCommand(plan, .activate, "a") == .activate_statement_timeline);
     routes[1].quepaxa = try activation.QuePaxaConfig.init(1, 8, &.{ 1, 2, 3 });
@@ -23994,6 +24007,8 @@ test "statement recovery selects mounted commands from the entire durable cover"
     const a = arena.allocator();
     const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
     const recovered = try activation.decode(a, activation.Intent, bytes);
+    try std.testing.expect(!Driver.mayNominate(recovered, false));
+    try std.testing.expect(Driver.mayNominate(recovered, true));
     const prepare = Driver.timelineCommand(recovered, .prepare, bytes);
     const activate = Driver.timelineCommand(recovered, .activate, "ack");
     try std.testing.expectEqualStrings(bytes, prepare.prepare_mounted_timeline);

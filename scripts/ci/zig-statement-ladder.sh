@@ -52,7 +52,7 @@ zig build "${targets[@]}" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
     -Dtest-filter="lsm backend ordered late publication" \
-    -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+    -Dstatement-timeline=migrate -Dstatement-mounted-migration=true -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
@@ -107,7 +107,7 @@ unset ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY
     ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
     ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
     ANTFLY_HOURLY_BATCHES ANTFLY_HOURLY_PENDING ANTFLY_HOURLY_RESOURCES
-export ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TEST_ORDERED_APPLY=1 \
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
     ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 \
     ANTFLY_HOURLY_ACTIVATION_SCAN=migrate ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
     ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1

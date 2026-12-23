@@ -144,9 +144,9 @@ def main():
         source = baseline if arm == "upstream" else ROOT
         cmd = ["zig", "build", "antfly", "-Dstrip=true", "-j1"]
         if arm != "upstream":
-            cmd.extend(
-                [f"-Dstatement-timeline={arm}", "-Dstatement-ordered-apply=true"]
-            )
+            cmd.append(f"-Dstatement-timeline={arm}")
+            if arm == "off":
+                cmd.append("-Dstatement-ordered-apply=true")
         binary = dest / "antfly"
         if prior:
             shutil.copy2(args.reuse / arm / "antfly", binary)
@@ -227,7 +227,6 @@ def main():
                     env,
                     ANTFLY_BIN=str(dest / "antfly"),
                     ANTFLY_E2E_STATEFUL_RAFT="1",
-                    ANTFLY_TEST_ORDERED_APPLY="1",
                     ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
                     ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
                     ANTFLY_COMPARISON_ARM=arm,

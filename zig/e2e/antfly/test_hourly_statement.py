@@ -2187,7 +2187,6 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
 def test_ordered_storage_managed_isolation(stateful_api):
     """A sleeping storage worker must not stall unrelated table progress."""
     api = stateful_api
-    assert os.environ["ANTFLY_TEST_ORDERED_APPLY"] == "1"
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     enroll_local_owner(api)
