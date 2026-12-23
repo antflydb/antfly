@@ -1684,7 +1684,8 @@ fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, int
             guard.entry_error = catalogOwnershipError(err);
             return guard;
         };
-        if (!pinned and guard.entry_error == null) @import("sql_ddl.zig").requireRecovered(root, guard.handle.database(), guard.handle.selected_table_name orelse "default") catch |err| {
+        // Child selection above already ran namespace admission.
+        if (!pinned and handle.parent_id == null) @import("sql_ddl.zig").requireRecovered(root, &root.db, "default") catch |err| {
             guard.entry_error = capi.mapError(err);
         };
         return guard;
@@ -1717,7 +1718,17 @@ fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, int
             guard.entry_error = capi.mapError(err);
             return guard;
         };
-        @import("sql_ddl.zig").requireRecovered(lock_handle, handle.database(), handle.selected_table_name orelse "default") catch |err| {
+        // Directory recovery above covers the whole catalog. Keep its
+        // cached children off the table map on every operation.
+        if (lock_handle.owned_lite_backend == null) return guard;
+        if (handle.selected_table_name) |name| {
+            // An externally locked Lite child keeps its DB pointer. Still
+            // route recovery through the catalog to update foreign readers.
+            _ = @import("tables.zig").get(lock_handle, name) catch |err| {
+                guard.entry_error = capi.mapError(err);
+                return guard;
+            };
+        } else @import("sql_ddl.zig").requireRecovered(lock_handle, &lock_handle.db, "default") catch |err| {
             guard.entry_error = capi.mapError(err);
             return guard;
         };

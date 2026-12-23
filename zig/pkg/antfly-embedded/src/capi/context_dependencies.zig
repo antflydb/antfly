@@ -148,6 +148,7 @@ pub const Directory = struct {
         const entry = try self.by_id.getOrPut(alloc, table.id);
         if (entry.found_existing and entry.value_ptr.* != null) return error.IdentityNamespaceMismatch;
         entry.value_ptr.* = table;
+        table.context_admission = .published;
     }
 
     // Catalog load reserved a slot for every named namespace. Validate
@@ -161,25 +162,39 @@ pub const Directory = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (restored) |table| {
+            // A recovery failure during discovery invalidates even a
+            // worklist that obtained the namespace before the failure.
+            if (table.context_admission == .blocked) return error.SqlStatementReadUnavailable;
             const existing = self.by_id.get(table.id) orelse return error.IdentityNamespaceMismatch;
             if (existing != null and existing != table) return error.IdentityNamespaceMismatch;
         }
         for (restored) |table| {
             self.by_id.getPtr(table.id).?.* = table;
-            table.context_published = true;
+            table.context_admission = .published;
             _ = root.embedded_table_errors.remove(table.name);
         }
     }
 
-    pub fn retire(self: *Directory, table: *tables.Table, dropped: bool) void {
+    /// Temporarily unavailable tables keep their slot and own their DB.
+    /// Readers that already hold a pin can finish even if they invoked
+    /// recovery themselves. Only destruction needs to wait for them.
+    pub fn withdraw(self: *Directory, table: *tables.Table) void {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
-        if (dropped) {
-            _ = self.by_id.remove(table.id);
-        } else if (self.by_id.getPtr(table.id)) |slot| {
-            slot.* = null;
+        defer self.mutex.unlock(io);
+        if (self.by_id.getPtr(table.id)) |slot| {
+            if (slot.* == table) slot.* = null;
         }
-        self.mutex.unlock(io);
+        table.context_admission = .blocked;
+    }
+
+    pub fn retire(self: *Directory, table: *tables.Table, dropped: bool) void {
+        const io = h.handleLockIo();
+        if (dropped) {
+            self.mutex.lockUncancelable(io);
+            _ = self.by_id.remove(table.id);
+            self.mutex.unlock(io);
+        } else self.withdraw(table);
         // Never join a worker or wait for a borrowed table under the map lock.
         table.context_host.readers.lockUncancelable(io);
         table.context_host.readers.unlock(io);
@@ -1156,12 +1171,26 @@ test "capi Lite cross-table context sources reopen mutual named inputs without u
         root.sql_ddl_recovery_needed = true;
         root.lease_snapshot = true;
         defer root.lease_snapshot = false;
+        // The original pin remains usable, but new foreign reads and
+        // deliveries must respect failed admission even before a rescan.
+        try std.testing.expectError(error.SqlStatementReadUnavailable, tables.get(root, "teams"));
+        if (resolveDb(root, teams_id)) |borrow| {
+            borrow.release();
+            return error.FailedAdmissionStillReadable;
+        }
+        try std.testing.expectError(error.ContextDependentUnavailable, deliver(root, a, teams_id, "deferred"));
+        try std.testing.expect(root.embedded_table_errors.contains("teams"));
+        try std.testing.expectError(error.SqlStatementReadUnavailable, root.context_directory.publishInputs(root, &.{interrupted}));
         try tables.loadAvailable(root);
         try std.testing.expectEqual(3, root.embedded_table_errors.count());
+        try std.testing.expectError(error.ContextDependentUnavailable, deliver(root, a, teams_id, "deferred"));
     }
     try root.db.core.store.delete(marker);
     _ = try tables.get(root, "teams");
     try std.testing.expect(!root.embedded_table_errors.contains("teams"));
+    const readmitted = resolveDb(root, teams_id) orelse return error.MissingContextTarget;
+    defer readmitted.release();
+    try std.testing.expectEqual(target.db, readmitted.db);
     try tables.load(root);
     try std.testing.expectEqual(0, root.embedded_table_errors.count());
 }
@@ -1415,12 +1444,8 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
         // Discovery found the table identity but could not admit its DB.
         // A missing producer must not turn a cycle into an apparent leaf.
         const table = handle.embedded_tables.get("orgs").?;
-        handle.context_directory.retire(table, false);
-        table.context_published = false;
-        defer {
-            handle.context_directory.publish(handle.alloc, table) catch unreachable;
-            table.context_published = true;
-        }
+        handle.context_directory.withdraw(table);
+        defer handle.context_directory.publish(handle.alloc, table) catch unreachable;
         const discovered = handle.embedded_tables_discovered;
         handle.embedded_tables_discovered = true;
         defer handle.embedded_tables_discovered = discovered;

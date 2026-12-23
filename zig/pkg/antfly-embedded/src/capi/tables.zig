@@ -30,7 +30,7 @@ pub const Table = struct {
     context_host: @import("context_dependencies.zig").Host = .{},
     // The open mutex protects the transition from an internal recovery
     // handle to a namespace other tables' workers may read.
-    context_published: bool = false,
+    context_admission: enum { pending, blocked, published } = .pending,
     owned_query_embedder: @FieldType(h.db_mod.DB, "resolution_embedder") = null,
 };
 
@@ -74,11 +74,6 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     try api.refreshLiteManagedEmbeddingRuntimeForDatabase(handle, &table.db, table.name, &table.owned_query_embedder);
     if (handle.embedded_open_options.start_optional_runtime_workers) table.db.startResidentBackgroundWorkersIfNeeded();
     return table;
-}
-
-fn publishContext(handle: *h.Handle, table: *Table) !void {
-    try handle.context_directory.publish(handle.alloc, table);
-    table.context_published = true;
 }
 
 fn destroy(handle: *h.Handle, table: *Table) void {
@@ -165,6 +160,8 @@ pub fn loadAvailable(handle: *h.Handle) !void {
         _ = get(handle, name.*) catch |err| {
             handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
             defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+            // A concurrent retry may already have readmitted this table.
+            if (handle.embedded_tables.get(name.*)) |table| if (admitted(handle, table)) continue;
             try handle.embedded_table_errors.put(handle.alloc, name.*, @errorName(err));
             continue;
         };
@@ -263,17 +260,33 @@ fn admissionDeferred(handle: *h.Handle) bool {
 /// Open just this namespace. Context input discovery drives its own worklist.
 pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
     const opened = try getUnrecovered(handle, name);
-    try @import("sql_ddl.zig").requireRecovered(handle, opened.db, name);
+    @import("sql_ddl.zig").requireRecovered(handle, opened.db, name) catch |err| {
+        if (opened.db == &handle.db) return err;
+        handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+        defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+        const table = handle.embedded_tables.get(name) orelse return err;
+        if (&table.db != opened.db) return err;
+        // A cached namespace can become unavailable again. Preserve its
+        // identity and existing pins, but stop new lookups and deliveries
+        // before allocating the diagnostic.
+        handle.context_directory.withdraw(table);
+        handle.embedded_tables_discovered = false;
+        const owned_name = handle.embedded_table_records.getKey(name) orelse return err;
+        try handle.embedded_table_errors.put(handle.alloc, owned_name, @errorName(err));
+        return err;
+    };
     const table = opened.pending orelse return opened;
     if (admissionDeferred(handle)) return .{ .db = opened.db };
     // Recovery runs outside the open mutex and can itself resolve tables.
     // Keep producers private until the entire discovery worklist succeeds.
     // A failed attempt then naturally retries from its cached namespace.
-    if (h.liteOpenModeCanWrite(handle.open_mode) and table.db.core.index_manager.hasAssetContextSources()) return opened;
+    const producer = h.liteOpenModeCanWrite(handle.open_mode) and table.db.core.index_manager.hasAssetContextSources();
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
     if (admitted(handle, table)) return .{ .db = opened.db };
-    if (!table.context_published) try publishContext(handle, table);
+    if (table.context_admission == .blocked) table.context_admission = .pending;
+    if (producer) return opened;
+    if (table.context_admission != .published) try handle.context_directory.publish(handle.alloc, table);
     _ = handle.embedded_table_errors.remove(name);
     return .{ .db = opened.db };
 }
@@ -281,7 +294,7 @@ pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
 /// Under embedded_table_open_mutex, a cached namespace can still have a
 /// failed recovery or input restoration from the last discovery pass.
 pub fn admitted(handle: *h.Handle, table: *const Table) bool {
-    return table.context_published and
+    return table.context_admission == .published and
         (handle.embedded_table_errors.count() == 0 or !handle.embedded_table_errors.contains(table.name));
 }
 
@@ -332,7 +345,7 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     try persist(handle);
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
-    try publishContext(handle, table);
+    try handle.context_directory.publish(handle.alloc, table);
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -373,7 +386,7 @@ pub fn recoverCreate(handle: *h.Handle, name: []const u8, id: u64) !void {
     if (std.mem.eql(u8, name, "default") or id >= handle.embedded_next_table_id) return error.InvalidGenerationPublication;
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
-    try publishContext(handle, table);
+    try handle.context_directory.publish(handle.alloc, table);
     try handle.embedded_tables.putNoClobber(handle.alloc, table.name, table);
     errdefer _ = handle.embedded_tables.remove(table.name);
     const owned_name = try handle.alloc.dupe(u8, name);
