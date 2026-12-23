@@ -396,6 +396,7 @@ pub const Cells = struct {
 };
 
 pub const Backend = struct {
+    oauth_issuer: ?[]const u8 = null,
     context: *anyopaque,
     vtable: *const VTable,
     replication_dispatch: ReplicationBoundary.Dispatch = ReplicationBoundary.local_dispatch,

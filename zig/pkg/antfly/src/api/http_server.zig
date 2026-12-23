@@ -1755,6 +1755,7 @@ pub const ApiHttpServerConfig = struct {
     sql_preparation_issuer: ?[]const u8 = null,
     trusted_principal_secret: ?[]const u8 = null,
     trusted_principal_issuer: ?[]const u8 = null,
+    oauth_verifier: ?@import("oauth.zig").Verifier = null,
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
     /// Local/standalone sources may authorize publication without an HTTP
@@ -2245,6 +2246,10 @@ pub const TableVisibility = enum {
 };
 
 pub const AuthenticatedIdentity = struct {
+    fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
+        const o = self.oauth_policy orelse return true;
+        return @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s < o.expires and o.manager.authorization_revision.load(.acquire) == o.revision;
+    }
     const Destination = struct {
         provider: stored_destination_authorization.External,
         principal: []u8,
@@ -2278,6 +2283,14 @@ pub const AuthenticatedIdentity = struct {
     /// Stable binding for a user token verified against the configured
     /// upstream issuer and signing authority.
     trusted_changefeed_owner: ?[32]u8 = null,
+    // Mapped locally after verifying an OAuth token. Never populated from
+    // trusted gateway claims, or treated as a native password login.
+    oauth_policy: ?struct {
+        manager: *usermgr.UserManager,
+        revision: u64,
+        expires: i64,
+    } = null,
+
     /// Issued only for a tenant audience after verification with the
     /// configured external issuer. Internal credentials never set this.
     gateway_policy: ?struct {
@@ -10081,7 +10094,78 @@ pub const ApiHttpServer = struct {
         return identity;
     }
 
+    pub const OAuthAdmission = struct { identity: AuthenticatedIdentity, expires: i64, revision: u64 };
+
+    pub fn authenticateOAuth(self: *ApiHttpServer, token: []const u8) !OAuthAdmission {
+        if (self.tenantProfile() != null) return error.Unauthorized;
+        const verifier = self.cfg.oauth_verifier orelse return error.Unauthorized;
+        const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const verified = verifier.verify(a, token, @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s)) catch return error.Unauthorized;
+        var lease = try manager.acquireSnapshotLease();
+        defer lease.release();
+        const revision = manager.authorization_revision.load(.acquire);
+        var roles: std.ArrayList([]const u8) = .empty;
+        var permissions: std.ArrayList(usermgr.Permission) = .empty;
+        defer {
+            for (permissions.items) |*perm| perm.deinit(manager.alloc);
+        }
+        var filters: std.ArrayList(usermgr.RowFilterEntry) = .empty;
+        defer {
+            for (filters.items) |*f| f.deinit(manager.alloc);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (verified.roles) |role| {
+            if (!(try seen.getOrPut(a, role)).found_existing) try roles.append(a, role);
+            const parents = try manager.getRolesForSubject(role);
+            defer freeOwnedStrings(manager.alloc, parents);
+            for (parents) |parent| {
+                if (!std.mem.startsWith(u8, parent, "role:") and !std.mem.startsWith(u8, parent, "group:")) return error.Unauthorized;
+                const name = try a.dupe(u8, parent);
+                if (!(try seen.getOrPut(a, name)).found_existing) try roles.append(a, name);
+            }
+            const grants = try manager.getPermissionsForSubject(role);
+            permissions.appendSlice(a, grants) catch |err| {
+                freePermissions(manager.alloc, grants);
+                return err;
+            };
+            manager.alloc.free(grants);
+        }
+        // Include every inherited filter, even when several restrict one table.
+        for (roles.items) |role| {
+            if (manager.users.contains(role)) return error.Unauthorized;
+            for (verifier.config.table_grants) |grant| {
+                if (!std.mem.eql(u8, grant.role, role)) continue;
+                try permissions.ensureUnusedCapacity(a, 1);
+                permissions.appendAssumeCapacity(try usermgr.Permission.initOwned(manager.alloc, .table, grant.table, switch (grant.operation) {
+                    .read => .read,
+                    .write => .write,
+                }));
+            }
+            const entries = try manager.listSubjectRowFilters(role);
+            filters.appendSlice(a, entries) catch |err| {
+                freeRowFilters(manager.alloc, entries);
+                return err;
+            };
+            manager.alloc.free(entries);
+        }
+        if (permissions.items.len == 0) return error.Unauthorized;
+        if (manager.users.contains(verified.username)) return error.Unauthorized;
+        var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, permissions.items, filters.items, verified.metadata, roles.items);
+        identity.oauth_policy = .{ .manager = manager, .revision = revision, .expires = verified.expires };
+        return .{ .identity = identity, .expires = verified.expires, .revision = revision };
+    }
+
     fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
+        if (request.authorization) |auth| {
+            // Standard base64 API keys cannot contain a period.
+            if (std.mem.startsWith(u8, auth, "Bearer ") and std.mem.indexOfScalar(u8, auth, '.') != null) {
+                if (request.trusted_principal != null) return error.Unauthorized;
+                return (try self.authenticateOAuth(auth[7..])).identity;
+            }
+        }
         if (request.trusted_principal) |trusted_principal| {
             const token = std.mem.trim(u8, trusted_principal, " \t\r\n");
             const secret = self.cfg.trusted_principal_secret orelse return error.Unauthorized;
@@ -10149,6 +10233,16 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        if (identity.oauth_policy) |mapped| {
+            // Only local role mappings can select read policies. Never delegate
+            // view ownership, SQL role instances, tenant routing or writes.
+            if (self.cfg.oauth_verifier == null or self.cfg.user_manager != mapped.manager or self.tenantProfile() != null or
+                identity.is_internal_service or identity.gateway_policy != null or identity.live_user_manager != null or
+                scope.purpose != .ordinary or scope.access != .read or permission != .read or
+                !std.mem.startsWith(u8, identity.credential_principal, "oauth-token:")) return error.RowPolicyAuthenticationRequired;
+            if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read)) return error.Forbidden;
+            return usermgr.row_policy_authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{ .principal = identity.username, .roles = identity.roles, .auth_revision = mapped.revision, .expires_before = mapped.expires }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+        }
         if (identity.gateway_policy) |gateway| {
             const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
             // A SQL mutation uses separate owner checks to find the old
@@ -35041,6 +35135,7 @@ pub fn requireSqlPrincipalInstance(server: *ApiHttpServer, identity: ?Authentica
 pub const GraphPermissionCheck = usermgr.UserManager.PermissionCheck;
 pub fn resourcePermissionsCurrentlyAllowed(alloc: std.mem.Allocator, authenticated_identity: ?AuthenticatedIdentity, checks: []const usermgr.UserManager.PermissionCheck) !bool {
     const identity = authenticated_identity orelse return true;
+    if (!identity.oauthCurrent()) return false;
     for (checks) |check| if (!permissionsAllow(identity.permissions, check.resource_type, check.resource, check.permission_type)) return false;
     const manager = identity.live_user_manager orelse return true;
     if (identity.catalog_aliases.len == 0) return manager.permissionsCurrentlyAllowed(identity.username, identity.credential_principal, checks);
@@ -35066,6 +35161,7 @@ pub fn resourcePermissionCurrentlyAllowed(
     permission_type: usermgr.PermissionType,
 ) !bool {
     const identity = authenticated_identity orelse return true;
+    if (!identity.oauthCurrent()) return false;
     if (!permissionsAllow(identity.permissions, resource_type, table_name, permission_type))
         return false;
     const manager = identity.live_user_manager orelse return true;
@@ -65330,6 +65426,7 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
         errdefer alloc.free(principal);
         owned.destination = .{ .provider = d.provider, .principal = principal, .tables = try cloneOwnedStrings(alloc, d.tables) };
     }
+    owned.oauth_policy = value.oauth_policy;
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
     owned.gateway_policy = value.gateway_policy;
     owned.tenant_session = try alloc.dupe(u8, value.tenant_session);

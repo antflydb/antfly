@@ -954,6 +954,10 @@ pub const UserManager = struct {
 
     pub fn getPermissionsForUser(self: *const UserManager, username: []const u8) ![]Permission {
         if (!self.users.contains(username)) return error.UserNotFound;
+        return self.getPermissionsForSubject(username);
+    }
+
+    pub fn getPermissionsForSubject(self: *const UserManager, username: []const u8) ![]Permission {
         const rules = try self.enforcer.getPermissionsForUser(self.alloc, username);
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -1102,7 +1106,10 @@ pub const UserManager = struct {
 
     pub fn getRolesForUser(self: *const UserManager, username: []const u8) ![][]u8 {
         if (!self.users.contains(username)) return error.UserNotFound;
+        return self.getRolesForSubject(username);
+    }
 
+    pub fn getRolesForSubject(self: *const UserManager, username: []const u8) ![][]u8 {
         var queue = std.ArrayList([]const u8).empty;
         defer queue.deinit(self.alloc);
         var visited = std.StringHashMapUnmanaged(void){};

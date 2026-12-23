@@ -249,7 +249,14 @@ class AuthApi:
 
 class StandaloneAuthServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, storage_engine: str | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        storage_engine: str | None = None,
+        oauth: dict | None = None,
+        pgwire_port: int | None = None,
     ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
@@ -264,9 +271,32 @@ class StandaloneAuthServer:
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             command = _standalone_stateful_command(
-                binary, host=host, port=port, root=root
+                binary, host=host, port=port, root=root, pgwire_port=pgwire_port
             )
             command.extend(["--auth", "true"])
+            if oauth is not None:
+                secrets = root / "oauth-secrets.json"
+                secrets.write_text(
+                    json.dumps(
+                        {
+                            "secrets": [
+                                {
+                                    "key": "antfly.oauth.config",
+                                    "value": json.dumps(oauth),
+                                },
+                                {
+                                    "key": "antfly.trusted_principal.secret",
+                                    "value": os.urandom(32).hex(),
+                                },
+                                {
+                                    "key": "antfly.trusted_principal.issuer",
+                                    "value": "test-gateway",
+                                },
+                            ]
+                        }
+                    )
+                )
+                command.extend(["--secret-store-path", str(secrets)])
             if storage_engine is not None:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
@@ -1991,3 +2021,263 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
     )
     assert me.status_code == 200, me.text
     assert any(p["resource"] == "docs" for p in me.json()["permissions"])
+
+
+def test_standalone_oauth_role_and_rotation(tmp_path):
+    """Exercise Go-issued JWTs against real HTTP and pgwire ingress."""
+    import shutil
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or not shutil.which("go"):
+        pytest.skip("requires standalone Antfly and Go")
+    role = "role:engineering"
+    jwks = tmp_path / "oauth.jwks"
+    pg_port = find_free_port()
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        pgwire_port=pg_port,
+        oauth={
+            "issuer": "https://id.example",
+            "audience": "antfly",
+            "jwks_file": str(jwks),
+            "mappings": [{"group": "engineering", "role": role}],
+            "attributes": ["attr_region"],
+            "table_grants": [
+                {"role": role, "table": table, "operation": "read"}
+                for table in ("docs", "secured")
+            ],
+        },
+    )
+    try:
+        api = AuthApi(server.api_url, server)
+        api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.create_table("docs")
+        api.batch_write(
+            "docs",
+            {
+                "inserts": {
+                    "visible": {"region": "west", "title": "shown"},
+                    "hidden": {"region": "east", "title": "other"},
+                },
+                "sync_level": "full_index",
+            },
+        )
+        api.put(
+            f"/auth/v1/subjects/{role}/row-filters/docs",
+            {"term": {"region": {"$auth": "metadata.attr_region"}}},
+        )
+        for statement in (
+            "CREATE TABLE secured (id BIGINT PRIMARY KEY, region TEXT)",
+            "INSERT INTO secured (id, region) VALUES (1, 'west'), (2, 'east')",
+            f"""CREATE POLICY west_read ON secured FOR SELECT TO "{role}" USING (region = 'west')""",
+            "ALTER TABLE secured ENABLE ROW LEVEL SECURITY",
+        ):
+            api.post("/sql", {"statement": statement})
+        subprocess.run(
+            ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
+            cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
+            env={
+                **os.environ,
+                "ANTFLY_TEST_FIXTURE_DIR": str(tmp_path),
+                "GOWORK": "off",
+            },
+            check=True,
+        )
+        token = (tmp_path / "oauth.jwt").read_text()
+        api.s.headers["Authorization"] = "Bearer " + token
+        assert api.get("/auth/v1/me")["username"].startswith("oauth:")
+        assert (
+            api.s.get(
+                api.auth_url + "/me",
+                headers={"X-Antfly-Trusted-Principal": "invalid"},
+                timeout=15,
+            ).status_code
+            == 401
+        )
+        assert (
+            _wait_until(lambda: _try_lookup(api, "docs", "visible"))["title"] == "shown"
+        )
+        assert (
+            api.request_raw("GET", "/tables/docs/documents/hidden").status_code == 404
+        )
+        assert (
+            api.request_raw(
+                "POST", "/tables/docs/batch", json={"inserts": {"x": {}}}
+            ).status_code
+            == 403
+        )
+        headers = {}
+
+        def mcp(method, params):
+            return api.s.post(
+                server.url + "/mcp/v1",
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                headers=headers,
+                timeout=15,
+            )
+
+        initialized = mcp(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "oauth", "version": "1"},
+            },
+        )
+        initialized.raise_for_status()
+        headers["Mcp-Session-Id"] = initialized.headers["Mcp-Session-Id"]
+        headers["Mcp-Protocol-Version"] = "2025-06-18"
+
+        def lookup(key):
+            return mcp(
+                "tools/call",
+                {
+                    "name": "get_document",
+                    "arguments": {"tableName": "docs", "key": key},
+                },
+            )
+
+        assert (
+            lookup("visible").json()["result"]["structuredContent"]["title"] == "shown"
+        )
+        hidden = lookup("hidden").json()["result"]
+        assert hidden["isError"] and "other" not in json.dumps(hidden)
+
+        if shutil.which("psql"):
+            # Test-only loopback. Deployed pgwire requires a TLS terminator.
+            args = [
+                "psql",
+                "-X",
+                "-w",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(pg_port),
+                "-U",
+                "__antfly_oauth__",
+                "-d",
+                "default",
+                "-Atc",
+                "SELECT _id FROM docs",
+            ]
+            env = {**os.environ, "PGPASSWORD": token, "PGSSLMODE": "disable"}
+            assert (
+                subprocess.check_output(args, env=env, timeout=15).strip() == b"visible"
+            )
+        if shutil.which("pg_config") and shutil.which("cc"):
+
+            def pg_config(flag):
+                return subprocess.check_output(["pg_config", flag], text=True).strip()
+
+            if int(pg_config("--version").split()[1].split(".")[0]) >= 18:
+                helper = tmp_path / "oauth-libpq"
+                subprocess.run(
+                    [
+                        "cc",
+                        "-I" + pg_config("--includedir"),
+                        "-L" + pg_config("--libdir"),
+                        str(Path(__file__).with_name("oauth_libpq.c")),
+                        "-lpq",
+                        "-o",
+                        str(helper),
+                    ],
+                    check=True,
+                )
+                import select
+                from contextlib import contextmanager
+
+                @contextmanager
+                def held_session(kind, credential):
+                    with subprocess.Popen(
+                        [str(helper), kind],
+                        env={
+                            **os.environ,
+                            "PGPORT": str(pg_port),
+                            "PGPASSWORD": credential,
+                        },
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                    ) as proc:
+                        try:
+                            assert select.select([proc.stdout], [], [], 15)[0]
+                            assert proc.stdout.readline().strip() == b"ready"
+                            yield
+                            proc.communicate(input=b"1", timeout=15)
+                            assert proc.returncode == 0
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+
+                short = (tmp_path / "expiring.jwt").read_text()
+                expiry = json.loads(
+                    base64.urlsafe_b64decode(short.split(".")[1] + "==")
+                )["exp"]
+                with held_session("cursor", short):
+                    time.sleep(max(0, expiry - time.time() + 0.1))
+                assert (
+                    api.s.get(
+                        api.auth_url + "/me",
+                        headers={"Authorization": "Bearer " + short},
+                        timeout=15,
+                    ).status_code
+                    == 401
+                )
+
+                for mode in ["explicit", "discovery"]:
+                    subprocess.run(
+                        [str(helper), mode],
+                        env={
+                            **os.environ,
+                            "PGPORT": str(pg_port),
+                            "ANTFLY_TEST_TOKEN": token,
+                        },
+                        check=True,
+                        timeout=15,
+                    )
+                with held_session("prepared", token):
+                    admin = AuthApi(server.api_url, server)
+                    admin.s.headers["Authorization"] = _basic_auth(
+                        "admin", AUTH_BOOTSTRAP_PASSWORD
+                    )
+                    admin.put(
+                        f"/auth/v1/subjects/{role}/row-filters/docs",
+                        {"term": {"region": "north"}},
+                    )
+                assert (
+                    api.request_raw("GET", "/tables/docs/documents/visible").status_code
+                    == 404
+                )
+
+        if shutil.which("psql"):
+            deadline = time.monotonic() + 30
+            while True:
+                rows = subprocess.run(
+                    args[:-1] + ["SELECT id FROM secured"],
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                )
+                if rows.returncode == 0:
+                    assert rows.stdout.strip() == b"1"
+                    break
+                assert (
+                    b'retryable":true' in rows.stderr and time.monotonic() < deadline
+                ), rows.stderr
+                time.sleep(0.25)
+            denied = subprocess.run(
+                args[:-1] + ["DELETE FROM secured"],
+                env=env,
+                timeout=15,
+                capture_output=True,
+            )
+            assert denied.returncode != 0 and b"denied" in denied.stderr.lower()
+
+        jwks.write_text('{"keys":[]}')
+        assert lookup("visible").status_code == 401
+        assert api.request_raw("GET", "/auth/v1/me").status_code == 401
+        if shutil.which("psql"):
+            assert subprocess.run(args, env=env, timeout=15).returncode != 0
+    finally:
+        server.stop()

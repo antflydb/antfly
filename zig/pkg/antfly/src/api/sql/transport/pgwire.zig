@@ -1583,7 +1583,7 @@ pub const Adapter = struct {
 
     pub fn backend(self: *Adapter) wire.Backend {
         if (self.server.tenantProfile() != null) return .{ .context = self, .vtable = &tenant_backend };
-        return .{ .context = self, .vtable = if (self.replicationFactory() != null) &replication_backend else &sql_backend };
+        return .{ .context = self, .oauth_issuer = if (self.server.cfg.oauth_verifier) |v| v.config.issuer else null, .vtable = if (self.replicationFactory() != null) &replication_backend else &sql_backend };
     }
 
     fn replicationFactory(self: *Adapter) ?ReplicationFactory {
@@ -1926,6 +1926,8 @@ pub const Adapter = struct {
         if (username.len == 0 or username.len > 256 or password.len > 4096) return error.Unauthorized;
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
+        } else if (self.server.cfg.oauth_verifier != null and (std.mem.eql(u8, username, "__antfly_oauth__") or std.mem.eql(u8, username, "__antfly_oauth_sasl__"))) blk: {
+            break :blk try Credential.authenticateOAuth(alloc, self.server, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
         errdefer Credential.release(credential, alloc);
         if (self.server.tenantProfile() != null and credential.tenant_session == null) return error.Unauthorized;
@@ -3425,6 +3427,7 @@ const Credential = struct {
     principal: []u8,
     user_instance_id: ?[16]u8 = null,
     verifier_mac: [Mac.mac_length]u8,
+    oauth_revision: ?u64 = null,
     trusted_server: ?*http.ApiHttpServer = null,
     trusted_identity: ?http.AuthenticatedIdentity = null,
     trusted_issuer: ?[]u8 = null,
@@ -3517,6 +3520,19 @@ const Credential = struct {
         return self;
     }
 
+    fn authenticateOAuth(alloc: std.mem.Allocator, server: *http.ApiHttpServer, token: []const u8) !*Credential {
+        var admission = try server.authenticateOAuth(token);
+        defer admission.identity.deinit(server.alloc);
+        const self = try alloc.create(Credential);
+        errdefer alloc.destroy(self);
+        const username = try alloc.dupe(u8, admission.identity.username);
+        errdefer alloc.free(username);
+        const principal = try alloc.dupe(u8, admission.identity.credential_principal);
+        errdefer alloc.free(principal);
+        self.* = .{ .manager = server.cfg.user_manager, .username = username, .principal = principal, .verifier_mac = @splat(0), .oauth_revision = admission.revision, .trusted_expires = admission.expires, .trusted_identity = try http.cloneCatalogIdentity(alloc, admission.identity) };
+        return self;
+    }
+
     fn authenticateTrusted(alloc: std.mem.Allocator, server: *http.ApiHttpServer, manager: ?*usermgr.UserManager, token: []const u8) !*Credential {
         if (token.len == 0 or token.len > 4096) return error.Unauthorized;
         var admitted = try server.authenticateRequest(.{ .trusted_principal = token });
@@ -3551,6 +3567,11 @@ const Credential = struct {
     }
 
     pub fn validate(self: *const Credential) !void {
+        if (self.oauth_revision) |revision| {
+            const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s;
+            if (now >= self.trusted_expires or revision != self.grantRevision()) return error.Unauthorized;
+            return;
+        }
         if (self.trusted_server) |server| {
             // Fast page/work checkpoint: expiry and authority rotation never
             // take the native user-manager lock or decode the immutable JWT.

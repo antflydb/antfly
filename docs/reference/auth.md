@@ -2668,3 +2668,50 @@ Minimum tests:
 - Vector and full-text searches receive the same table row filters.
 - Caller-supplied filters cannot override security predicates.
 - Missing principal attributes fail closed.
+
+## Direct OAuth access tokens
+
+Standalone can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. Install the public verification keys at the absolute file path before enabling clients.
+
+```json
+{
+  "issuer": "https://login.example.com",
+  "audience": "antfly-production",
+  "jwks_file": "/etc/antfly/issuer.jwks",
+  "max_lifetime_seconds": 300,
+  "groups_claim": "groups",
+  "attributes": ["attr_region"],
+  "mappings": [{"group":"engineering","role":"role:reader"}],
+  "table_grants": [{"role":"role:reader","table":"docs","operation":"read"}]
+}
+```
+
+Require a JWT header with `alg=RS256`, `typ=at+jwt` and a unique signing `kid`, one string audience, issuer, subject, integer iat and exp and a string array of group IDs. Optional nbf is honored. The default lifetime limit is 300 seconds, configurable up to 3600. An unmapped identity is denied. An identity provider issuing only ID tokens or opaque access tokens needs a broker such as [antfly-identity](../../go/pkg/identity/README.md).
+
+The server derives a stable username from issuer and subject. Each mapped role contributes its configured table grants (read or write), stored subject permissions, inherited roles and row filters. Configure a stored filter on `role:reader` using `{"term":{"region":{"$auth":"metadata.attr_region"}}}` to restrict reads. Only allowlisted string attributes are copied. Use separate role and local login names. With the existing internal row-policy signing authority configured, ordinary row-policy reads can use the mapped role names. The proof expires with the token or earlier. Delegated views, SQL role impersonation and row-policy writes requiring local credential proofs remain unavailable.
+
+For example, on a table with a declared text column named `region`, the administrator can restrict SQL reads to one region with a policy matching the local role. Keep traffic off the table until the policy has published. Configure the internal signing authority independently of the external OAuth issuer.
+
+```sql
+CREATE POLICY west_read ON docs FOR SELECT TO "role:reader"
+  USING (region = 'west');
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+```
+
+The document filter uses the mapped metadata value. This SQL example uses a fixed predicate and the mapped role. Arbitrary OAuth attributes are never forwarded in a storage proof. A SQL role with the same display name has its own identity. Avoid using its name for a mapped role.
+
+Use `Authorization: Bearer <access-token>` for HTTP and MCP. A period selects the JWT path and prevents fallback to base64 API keys. The Go SDK's `WithTokenSource` accepts a context-aware function that obtains a current token. Do not send a trusted-principal header alongside an OAuth token.
+
+For pgwire use username `__antfly_oauth__` with the access token in the password field or `__antfly_oauth_sasl__` for the SASL OAUTHBEARER exchange. Require verified TLS at the deployment boundary. In OAuth-enabled libpq, configure the issuer and client ID. Reconnect on expiry or a local policy revision change. Do not pool connections between users. Use the `default` database for unqualified tables in the default namespace. Both pgwire modes accept tokens up to 4096 bytes. For example, a client with OAuth-enabled libpq 18 and the portable issuer can request device login with these connection settings.
+
+```sh
+psql "host=db.example.com dbname=default user=__antfly_oauth_sasl__ sslmode=verify-full require_auth=oauth oauth_issuer=https://login.example.com oauth_client_id=antfly-cli"
+```
+
+The password mode works with older drivers. Supply a fresh token on each new connection. Put the standalone listener behind a PostgreSQL-aware TLS endpoint before sending bearer credentials over a network.
+
+HTTP checks expiry and rereads the JWKS file on each authentication. Replace it atomically. An unreadable key set, missing signing key or expired token prevents new authentication. Existing pgwire sessions recheck token expiry and local authorization revision at credential checkpoints. Key removal alone does not kill an open session. After the issuer stops issuing an old grant, the remaining stale window is at most the configured token lifetime at the next credential checkpoint. In-flight work can finish later. The optional identity service checks SCIM membership on redemption. SSO attributes are captured during login and can remain in a pending device approval for up to ten minutes before the five-minute access token starts. Provider propagation delays are additional. For immediate containment, withdraw the role locally and close affected sessions.
+
+The standalone OAuth integration test in `zig/e2e/antfly/test_auth.py` provisions SCIM records, signs a SAML assertion with an ephemeral test IdP, redeems a device code and checks HTTP and MCP access. With stock psql and libpq 18 development headers installed it also exercises SQL reads, prepared statements and held cursors. It uses loopback for the database and a test auth hook to supply the device token to libpq.
+
+To roll back, remove the OAuth configuration and restart. Local Basic, API keys and trusted gateway configuration remain independent.

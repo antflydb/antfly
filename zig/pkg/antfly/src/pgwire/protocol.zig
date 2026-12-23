@@ -583,7 +583,8 @@ pub const Session = struct {
         try cursor.finish();
         const user = username orelse return error.AuthenticationFailed;
         if (user.len == 0) return error.AuthenticationFailed;
-        try self.message('R', &.{ 0, 0, 0, 3 });
+        const sasl = self.source.oauth_issuer != null and std.mem.eql(u8, user, "__antfly_oauth_sasl__");
+        if (sasl) try self.message('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00") else try self.message('R', &.{ 0, 0, 0, 3 });
         try self.writer.flush();
         if (try self.reader.takeByte() != 'p') return error.ProtocolViolation;
         const password_payload = try self.readPayload(5);
@@ -592,8 +593,23 @@ pub const Session = struct {
             self.alloc.free(password_payload);
         }
         var password_cursor = Cursor{ .bytes = password_payload };
-        const password = try password_cursor.string();
+        const password = if (sasl) try oauthBearer(&password_cursor) else try password_cursor.string();
         try password_cursor.finish();
+        if (sasl and password.len == 0) {
+            // libpq opens a separate discovery connection before device login.
+            const uri = try std.fmt.allocPrint(self.alloc, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, self.source.oauth_issuer.?, "/")});
+            defer self.alloc.free(uri);
+            const response = try std.json.Stringify.valueAlloc(self.alloc, .{ .status = "invalid_token", .@"openid-configuration" = uri, .scope = "openid" }, .{});
+            defer self.alloc.free(response);
+            const frame = try std.mem.concat(self.alloc, u8, &.{ "\x00\x00\x00\x0b", response });
+            defer self.alloc.free(frame);
+            try self.message('R', frame);
+            try self.writer.flush();
+            if (try self.reader.takeByte() != 'p' or try self.reader.takeInt(u32, .big) != 5 or try self.reader.takeByte() != 1) return error.ProtocolViolation;
+            try self.sendError("28000", "OAuth discovery complete");
+            try self.writer.flush();
+            return false;
+        }
         self.identity = self.source.vtable.authenticate(self.source.context, self.alloc, user, password) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
             try self.sendError("28P01", "authentication failed");
@@ -3378,6 +3394,27 @@ pub const Session = struct {
     }
 };
 
+fn oauthBearer(cursor: *Cursor) ![]const u8 {
+    if (!std.mem.eql(u8, try cursor.string(), "OAUTHBEARER")) return error.ProtocolViolation;
+    const len = try cursor.int(u32);
+    if (len > 16384) return error.ProtocolViolation;
+    const response = try cursor.take(len);
+    if (!std.mem.startsWith(u8, response, "n,,\x01") or !std.mem.endsWith(u8, response, "\x01\x01") or response.len < 6) return error.ProtocolViolation;
+    var fields = std.mem.splitScalar(u8, response[4 .. response.len - 2], 1);
+    var result: ?[]const u8 = null;
+    while (fields.next()) |field| {
+        if (std.mem.eql(u8, field, "auth=")) {
+            if (result != null) return error.ProtocolViolation;
+            result = "";
+        } else if (std.mem.startsWith(u8, field, "auth=Bearer ")) {
+            if (result != null) return error.ProtocolViolation;
+            result = field[12..];
+        } else if (!std.mem.startsWith(u8, field, "host=") and !std.mem.startsWith(u8, field, "port=")) return error.ProtocolViolation;
+    }
+    const token = result orelse return error.ProtocolViolation;
+    return token;
+}
+
 pub const Cursor = struct {
     bytes: []const u8,
     offset: usize = 0,
@@ -3617,4 +3654,21 @@ test "pgwire cursor prepared and page identities fence all precise temporal kind
     const implicit = [_]backend.Column{.{ .name = "t", .type = .datetime }};
     const explicit = [_]backend.Column{.{ .name = "t", .type = .datetime, .temporal_kind = .timestamp_tz }};
     try std.testing.expect(columnsEqual(&implicit, &explicit));
+}
+
+test "pgwire OAUTHBEARER discovery and token frames" {
+    for ([_]struct { body: []const u8, token: []const u8 }{
+        .{ .body = "n,,\x01auth=\x01\x01", .token = "" },
+        .{ .body = "n,,\x01host=db\x01port=5432\x01auth=Bearer abc.def.ghi\x01\x01", .token = "abc.def.ghi" },
+    }) |item| {
+        var bytes: [128]u8 = undefined;
+        const mech = "OAUTHBEARER\x00";
+        @memcpy(bytes[0..mech.len], mech);
+        std.mem.writeInt(u32, bytes[mech.len..][0..4], @intCast(item.body.len), .big);
+        const start = mech.len + 4;
+        @memcpy(bytes[start..][0..item.body.len], item.body);
+        var cursor = Cursor{ .bytes = bytes[0 .. start + item.body.len] };
+        try std.testing.expectEqualStrings(item.token, try oauthBearer(&cursor));
+        try cursor.finish();
+    }
 }
