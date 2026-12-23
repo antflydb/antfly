@@ -593,6 +593,32 @@ never replay an unconfirmed mutation to collect more samples.
   deferred recovery reads, zero apply or read-index timeouts and zero
   pending decisions. This does not close the split failure.
 
+- [ ] Run 1447 at `42c7f6b2c2` built all three arms. An unrelated
+  compiler remained active throughout the five-minute preflight, so
+  the release comparison stopped before sending traffic. Run 1448 used
+  `--size medium --isolated --serial --reuse OUTPUT1447`. In both orders,
+  all three binaries passed 400 sequential reads, 100 writes and both
+  sentinels per run. The first upstream startup query returned HTTP 404,
+  failing that arm. This is a diagnostic only.
+
+  | Arm | Normal p99 ms | Forced p99 ms | Write p99 ms | Writer seconds |
+  |---|---|---|---|---|
+  | Upstream | 1545 / 1736 | 3069 / 3250 | 310 / 357 | 21.75 / 22.49 |
+  | Off | 183 / 185 | 387 / 548 | 348 / 360 | 23.16 / 23.55 |
+  | Migrate | 169 / 169 | 381 / 379 | 381 / 469 | 26.16 / 27.00 |
+
+- [x] Before a new split reservation, verify every parent against the
+  fenced membership in one metadata read. SSF1 needs the complete
+  cover even if only a sibling is mounted. A completed native return
+  retains genesis and is eligible again. Existing plans can still roll
+  back. Run 1449 passed 14 frontier and 3 placement cases.
+- [ ] This preflight changes no replicated apply rules. Before admitting
+  mounted splits require a versioned command and canonical apply-time
+  parent membership check, authenticated application prefixes at each
+  freeze, source and destination quorum checks, exact lineage and
+  successor installation, recovery and rollback after voter replacement.
+  Keep mounted nomination gated until this protocol is qualified.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

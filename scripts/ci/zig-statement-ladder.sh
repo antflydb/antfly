@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-placement-planner-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-placement-planner-test antfly-statement-frontier-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -64,6 +64,7 @@ zig build "${targets[@]}" \
 for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
     "placement planner counts established voters outside an incremental planning pass" \
+    "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \

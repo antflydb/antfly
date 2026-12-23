@@ -16382,6 +16382,19 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             try std.testing.expect(!statementSplitStep(.replay_deltas, .finalizing));
             try std.testing.expect(!statementSplitStep(.rolled_back, .prepare));
             const initial_fence = try receiver.getTableTransitionFence(group, 9);
+            {
+                // The split source is Raft, but the remaining parent would
+                // also need to freeze. Model a mounted sibling in an aborted
+                // transaction without installing an artificial placement.
+                var preflight = try receiver.store.beginWriteTxn();
+                defer preflight.abort();
+                var genesis_key: [192]u8 = undefined;
+                try preflight.put(try placementGenesisKeyForGroup(&genesis_key, group, first_range.group_id), "reserved");
+                try std.testing.expect(!try receiver.statementSplitParentsReadyTxn(&preflight, group, 9, initial_fence.membership(9), .{}));
+            }
+            const idle = (try receiver.statementSplitBasis(group, 9, .{})).?;
+            try std.testing.expect(!idle.active);
+            try std.testing.expectEqual(initial_fence.generation, idle.generation);
             var preparing = record;
             preparing.phase = .prepare;
             try receiver.applyStandaloneCommand(group, .{ .admit_split_transition = .{ .expected_source_epoch = 0, .record = preparing } });
@@ -36227,6 +36240,32 @@ pub const RaftApplyStore = struct {
         if (!try self.statementActivationMatches(group, intent.table, StatementActivationReceipt.from(intent).encode(), budget)) return error.InvalidTableTransitionFence;
     }
 
+    // SSF1 must freeze every parent, including non-source siblings. Reject
+    // an unsupported cover before proposing a reservation. This is a local
+    // preflight only: replicated apply must never depend on a derived index.
+    fn statementSplitParentsReadyTxn(
+        self: *RaftApplyStore,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        table: u64,
+        membership: topology_protocol.RangeMembership,
+        budget: StatementBudget,
+    ) !bool {
+        if (membership.count == 0 or membership.count >= 4096) return false;
+        const ids = try self.indexedTableRangeIdsTxnWithLimits(self.alloc, txn, group, table, 4095, budget);
+        defer self.alloc.free(ids);
+        if (ids.len != membership.count or !try self.indexedRangeMembershipMatchesTxn(txn, group, table, ids, membership)) return false;
+        var key: [192]u8 = undefined;
+        for (ids, 0..) |parent, index| {
+            try budget.checkpointIndex(index);
+            // Genesis survives native return. Match the snapshot decoder's
+            // distinction between a mounted and a returned Raft range.
+            if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, parent)) != null and
+                try stagingGet(txn, try nativeReturnCutoverKey(&key, group, parent)) == null) return false;
+        }
+        return true;
+    }
+
     // Read the activation, decision, fence and exact transition in one
     // metadata snapshot. A Raft apply index can also name a stale no-op.
     // Reconciliation only needs the CAS inputs. Never discover owners or
@@ -36242,6 +36281,8 @@ pub const RaftApplyStore = struct {
         if (try stagingGet(&txn, try statementSplitDecisionKey(&buf, group, table)) != null) return null;
         const fence = try self.loadTableTransitionFenceTxn(&txn, group, table);
         if (fence.active_count > 1) return null;
+        // Recovery and rollback must remain available for existing plans.
+        if (fence.active_count == 0 and !try self.statementSplitParentsReadyTxn(&txn, group, table, fence.membership(table), budget)) return null;
         try budget.checkpoint();
         return .{ .activation = active.digest, .generation = fence.generation, .active = fence.active_count == 1, .ranges = fence.range_membership.count };
     }
@@ -62939,6 +62980,10 @@ test "native Raft return cutover atomically replaces placement and survives a sn
                 try std.testing.expectEqual(@as(u64, 1), intent.record.metadata_version);
             }
             try std.testing.expectEqual(expected_digest, try owner.nativeReturnCutoverDigest(metadata_group, group));
+            var txn = try owner.store.beginReadTxn();
+            defer txn.abort();
+            const fence = try owner.loadTableTransitionFenceTxn(&txn, metadata_group, table_id);
+            try std.testing.expectEqual(mode == .native_raft_return, try owner.statementSplitParentsReadyTxn(&txn, metadata_group, table_id, fence.membership(table_id), .{}));
         }
     };
     const command: native_return_cutover.Command = .{ .plan = plan, .scope = scope, .ready = &ready };
