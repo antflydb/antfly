@@ -291,6 +291,22 @@ def check_read(response, expected, active, exact, routes=None, *, proof=None, sh
     return "ok"
 
 
+def route_rates(counts, elapsed_ns):
+    """Count verified completions over the same wall interval across routes."""
+    if elapsed_ns <= 0:
+        return None
+    return {key: count * 1e9 / elapsed_ns for key, count in counts.items()}
+
+
+def test_comparison_route_rates_share_wall_time():
+    rates = route_rates(
+        Counter({"normal/materialized": 8, "forced/scan": 1}), 2_000_000_000
+    )
+    assert rates == {"normal/materialized": 4, "forced/scan": 0.5}
+    assert sum(rates.values()) == 4.5
+    assert route_rates({}, 0) is None
+
+
 def sentinel_counts(expected, hours, rounds):
     # All profiles finish with an even round replacing the first 120 rows.
     # Moving just row zero one hour makes stale seed/final histograms detectable.
@@ -508,11 +524,11 @@ def test_hourly_comparison(stateful_api):
                 except requests.RequestException as exc:
                     status = type(exc).__name__
                 finished = time.monotonic_ns()
-                if not isolated:
-                    completions.append((finished, status == "ok"))
                 ms = (finished - started + 999999) // 1000000
                 routes.update(route)
                 key = next(iter(route)) if status == "ok" else "failed"
+                if not isolated:
+                    completions.append((finished, key if status == "ok" else None))
                 times[key][ms] += 1
                 outcomes[status] += 1
         return times, outcomes, routes, completions
@@ -575,21 +591,26 @@ def test_hourly_comparison(stateful_api):
     normal, scan, outcomes = Counter(), Counter(), Counter()
     route_counts = []
     window = Counter()
+    verified = Counter()
     for i, future in enumerate(futures):
         times, counts, routes, completions = future.result()
-        for finished, correct in completions:
+        kind = "forced" if i == 3 else "normal"
+        for finished, key in completions:
             if finished < writer_start:
                 window["before"] += 1
             elif finished >= clock[1]:
                 window["drained"] += 1
             else:
                 window["completed"] += 1
-                window["correct"] += int(correct)
+                if key is not None:
+                    verified[kind + "/" + key] += 1
+                    window["correct"] += 1
         route_counts.append(routes)
         for route, bins in times.items():
-            kind = "forced" if i == 3 else "normal"
             latency[kind + "/" + route].update(bins)
             if route != "failed":
+                if isolated:
+                    verified[kind + "/" + route] += bins.total()
                 (scan if i == 3 else normal).update(bins)
         outcomes.update(counts)
     final = [] if stopped else [quiet(1), quiet(2, True)]
@@ -632,8 +653,15 @@ def test_hourly_comparison(stateful_api):
         writer_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
         sentinel=sentinel,
         sentinel_receipts=sentinel_receipts,
+        correct_reads_s_by_route=route_rates(
+            verified, writer_start - clock[0] if isolated else clock[1] - writer_start
+        ),
         latency_by_route={
-            key: dict(count=bins.total(), p99_ms=percentile_99_ms(bins))
+            key: dict(
+                count=bins.total(),
+                mean_ms=sum(ms * count for ms, count in bins.items()) / bins.total(),
+                p99_ms=percentile_99_ms(bins),
+            )
             for key, bins in latency.items()
         },
         ack_p99_ms=percentile_99_ms(

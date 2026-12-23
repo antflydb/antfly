@@ -861,6 +861,24 @@ and 20 writes. Host load ranged from 27 to 43 on 14 CPUs.
   qualify 120k rows and 1,200 rotations. Rebase the comparison after
   #2246. All estimates above predate that change.
 
+- [x] Separate per-route mean latency and completion rates. For 1469,
+  three materialized readers finished 2,979 requests in 704.68 s
+  (4.23/s combined, about 710 ms per client cycle). One forced scan
+  reader finished 188 (0.27/s, about 3.75 s per cycle). One sequential
+  writer confirmed 1,200 batches of 24 or 120 rows (1.70 batches/s).
+  These closed-loop rates include client overhead and final drain.
+  They do not measure saturation or point-operation throughput.
+  Comparison reports count verified completions by route in the same
+  writer window, excluding drain. Isolated reads use the read phase.
+  Mean and p99 latencies cover all completions in each category.
+- [ ] Repeat the traced 1478 workload after #2246. Separate routing,
+  descriptor capture, proof waits and execution. Verify that reducing
+  descriptor calls reduces total admission delay without moving waits
+  into transaction delivery. The metadata format reserves revision 283
+  for upstream entry catalog changes and 284 for QuePaxa activation.
+  Use new clusters for this experiment. Earlier experimental peers
+  assigned a different meaning to 283.
+
 Reproduce from the candidate with clean detached controls. The optional
 release control must match the local origin/v0.3.x ref. Only diagnostics
 can reuse source- and hash-verified binaries.

@@ -2024,7 +2024,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     for (route, forced), bins in sorted(by_route.items()):
         print(
             f"hourly route={route} forced_scan={forced} reads={sum(bins.values())} "
-            f"read_p99_ms={percentile_99_ms(bins)} max_ms={max(bins)}"
+            f"read_p99_ms={percentile_99_ms(bins)} max_ms={max(bins)} "
+            f"mean_ms={sum(ms * count for ms, count in bins.items()) / bins.total():.2f} "
+            f"completed_per_s={bins.total() / elapsed:.3f}"
         )
     if force_scan:
         assert scan_progress
