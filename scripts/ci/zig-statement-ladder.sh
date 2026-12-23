@@ -49,6 +49,10 @@ echo "Statement qualification reports in $reports"
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
 if [[ "$stage" == release ]]; then
+    # Exercise unfiltered recovery and scheduler suites before fault injection.
+    zig build lib-raft-test antfly-raft-snapshot-publication-test \
+        -Dstatement-timeline=migrate -Dstatement-mounted-migration=true -Dstatement-terminal-trace=true \
+        -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
 zig build "${targets[@]}" \
@@ -214,7 +218,8 @@ unset ANTFLY_HOURLY_CRASH_DECISION
         'split_metadata_decision_recovery[split_decision]' \
         'split_metadata_freeze_recovery[split_freeze_election]' \
         'split_outstanding_commit[transaction_resolve]'; do
-        run_case "test_hourly_$split" "$split" test_hourly_split
+        # A direct listener refusal needs the node logs after cluster teardown.
+        ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE=1 run_case "test_hourly_$split" "$split" test_hourly_split
     done
 )
 [[ "$stage" == release ]] || exit 0

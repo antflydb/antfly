@@ -537,7 +537,7 @@ pub const Client = struct {
         {
             for ([_]anyerror{ error.IndexNotFound, error.IndexRebuilding, error.DenseSnapshotNeedsPrimary, error.UnsupportedSqlExecution, error.SqlStatementReadUnavailable, error.IncompletePublishedSnapshot }) |err| {
                 if (rpc.errorStatus(err) == response.status and std.mem.eql(u8, @errorName(err), response.body)) {
-                    self.poisoned = true;
+                    self.poisoned.store(true, .release);
                     return err;
                 }
             }

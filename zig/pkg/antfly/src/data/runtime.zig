@@ -15730,9 +15730,10 @@ pub const DataServer = struct {
             const local_deadline = try RemoteMetadataSource.requestDeadlineOnClock(request, remote.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = local_deadline, .io = remote.io };
             var last_error: anyerror = error.MissingMetadataApi;
-            for (0..remote.base_uris.len) |attempt| {
+            const endpoints = remote.metadataAuthorityOrder();
+            for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
-                const index = remote.metadataApiIndexForAttempt(attempt);
+                const index = endpoints.index(attempt);
                 var client = remote.metadataClient(alloc);
                 var response = client.fetchStatementPreparation(remote.base_uris[index], table_id, self.name, self.digest, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
@@ -16023,9 +16024,10 @@ pub const DataServer = struct {
             const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = until, .io = source.io };
             var last_error: anyerror = error.MissingMetadataApi;
-            for (0..source.base_uris.len) |attempt| {
+            const endpoints = source.metadataAuthorityOrder();
+            for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
-                const index = source.metadataApiIndexForAttempt(attempt);
+                const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
                 const delivery = client.fetchStatementSplitDelivery(source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
@@ -16514,9 +16516,10 @@ pub const DataServer = struct {
         const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
         const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = until, .io = source.io };
         var last_error: anyerror = error.MissingMetadataApi;
-        for (0..source.base_uris.len) |attempt| {
+        const endpoints = source.metadataAuthorityOrder();
+        for (0..endpoints.count) |attempt| {
             try request.ensureActive();
-            const index = source.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var client = source.metadataClient(a);
             const grant = client.fetchStatementBarrier(source.base_uris[index], input, budget) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
@@ -16543,9 +16546,10 @@ pub const DataServer = struct {
         const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
         const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = until, .io = source.io };
         var last_error: anyerror = error.MissingMetadataApi;
-        for (0..source.base_uris.len) |attempt| {
+        const endpoints = source.metadataAuthorityOrder();
+        for (0..endpoints.count) |attempt| {
             try request.ensureActive();
-            const index = source.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var client = source.metadataClient(a);
             const grant = client.fetchStatementSource(source.base_uris[index], input, budget) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
@@ -16635,9 +16639,10 @@ pub const DataServer = struct {
             const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = until, .io = source.io };
             var last_error: anyerror = error.MissingMetadataApi;
-            for (0..source.base_uris.len) |attempt| {
+            const endpoints = source.metadataAuthorityOrder();
+            for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
-                const index = source.metadataApiIndexForAttempt(attempt);
+                const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
                 const grant = client.fetchStatementParent(a, source.base_uris[index], self.table_id, self.table, group, self.digest, self.retire, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,

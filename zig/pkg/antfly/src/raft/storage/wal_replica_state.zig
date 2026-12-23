@@ -910,10 +910,12 @@ pub const WalReplicaState = struct {
                 task.retained_bytes = image.retained_bytes;
                 return try task.start();
             }
-            // A retained prefix can outgrow the queue after reconfiguration.
-            // Preserve the checkpoint debt, but allow watermark and reclamation
-            // work until the replay suffix itself exhausts admission.
-            if (self.delta_bytes_since_checkpoint >= admission.max_bytes) {
+            // Keep the measured size on transient queue pressure so the host
+            // defers this group for another round even when it has no Ready.
+            // Only a prefix exceeding the single-task ceiling can be skipped,
+            // and only until the replay suffix itself exhausts admission.
+            const ceiling = admission.max_single_bytes orelse admission.max_bytes;
+            if (admission.observed_bytes <= ceiling or self.delta_bytes_since_checkpoint >= admission.max_bytes) {
                 AppendTask.deinit(task);
                 return null;
             }
@@ -1067,6 +1069,7 @@ pub const WalReplicaState = struct {
     // payloads. A failed reclamation can leave several superseded images.
     // Both passes borrow one native entry or one bounded ABI scan page.
     const Replay = struct {
+        guard: ?*const ReturnGuard,
         owner: *WalReplicaState,
         first: u64 = 0,
         start: u64 = 0,
@@ -1082,7 +1085,7 @@ pub const WalReplicaState = struct {
                 scan.start = entry.lsn;
             }
             scan.last = entry.lsn;
-            if (scan.owner.return_guard) |*expected| {
+            if (scan.guard) |expected| {
                 if (std.mem.startsWith(u8, entry.data, expected)) {
                     const body = entry.data[@sizeOf(ReturnGuard)..];
                     if (first and body.len == 0) {
@@ -1096,7 +1099,7 @@ pub const WalReplicaState = struct {
             }
             if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) return error.RaftReplicaSealed;
             if ((peekRecordMagic(entry.data) catch 0) == magic) {
-                if (scan.owner.return_guard != null) return error.ConflictingHandoff;
+                if (scan.guard != null) return error.ConflictingHandoff;
                 scan.start = entry.lsn;
             }
             return .@"continue";
@@ -1105,7 +1108,7 @@ pub const WalReplicaState = struct {
         fn apply(scan: *@This(), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
             if (entry.lsn != scan.receive) return error.InvalidReplicaState;
             scan.receive +|= 1;
-            const bytes = if (scan.owner.return_guard) |*expected|
+            const bytes = if (scan.guard) |expected|
                 if (std.mem.startsWith(u8, entry.data, expected)) entry.data[@sizeOf(ReturnGuard)..] else entry.data
             else
                 entry.data;
@@ -1125,7 +1128,7 @@ pub const WalReplicaState = struct {
     };
 
     fn load(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
-        var scan = Replay{ .owner = self };
+        var scan = Replay{ .owner = self, .guard = guard };
         try self.wal.iterateFromStreamingWithContext(1, &scan, Replay.locate);
         if (scan.last != self.wal.lastLsn()) return error.InvalidReplicaState;
         if (scan.first == 0) {
@@ -1318,7 +1321,7 @@ pub const WalReplicaState = struct {
         try appendInt(u64, self.alloc, &buffer, hard_state.commit_index);
         try appendInt(u64, self.alloc, &buffer, self.applied_index);
         try appendInt(u64, self.alloc, &buffer, self.completed_applied_index);
-        try encodeConfState(self.alloc, &buffer, if (snapshot_override) |metadata| metadata.conf_state else self.store.conf_state);
+        try encodeConfState(self.alloc, &buffer, self.store.conf_state);
 
         // Snapshot data lives in the payload store, including on legacy replay.
         const snapshot = raft_engine.core.types.Snapshot{ .metadata = snapshot_override orelse self.store.snapshot_state.metadata, .data = &.{} };
@@ -1573,7 +1576,6 @@ pub const WalReplicaState = struct {
 
         var conf_state = try decodeConfState(self.alloc, bytes, &cursor);
         defer conf_state.deinit(self.alloc);
-        try self.store.setConfState(conf_state);
 
         const has_snapshot = try readBool(bytes, &cursor);
         if (has_snapshot) {
@@ -1587,6 +1589,9 @@ pub const WalReplicaState = struct {
             }
             try self.store.applySnapshot(metadataOnlySnapshot(snapshot));
         }
+        // Installing a snapshot seeds its historical voters. The checkpoint
+        // header also includes membership changes applied after that cut.
+        try self.store.setConfState(conf_state);
 
         if (file_version > legacy_external_snapshot_version) {
             const compacted_index = try readInt(u64, bytes, &cursor);
@@ -2303,6 +2308,8 @@ test "wal replica state persists snapshots across reopen" {
             .data = try std.testing.allocator.dupe(u8, "snap"),
         };
         try state.groupStorage().persistReady(188, ready);
+        try state.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 3, 4 }) });
+        try state.flushForShutdown();
     }
 
     {
@@ -2314,6 +2321,8 @@ test "wal replica state persists snapshots across reopen" {
             owned.deinit(std.testing.allocator);
         }
         try std.testing.expectEqual(@as(u64, 11), snapshot.metadata.index);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, reopened.store.conf_state.voters);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, snapshot.metadata.conf_state.voters);
         try std.testing.expectEqualStrings("snap", snapshot.data);
     }
 }
@@ -3365,6 +3374,49 @@ fn awaitPersistence(operation: storage_iface.PendingReadyPersistence) !void {
     while (!operation.isComplete() and WalReplicaState.nowNs() < deadline) try std.testing.io.sleep(.fromNanoseconds(std.time.ns_per_ms), .awake);
     try std.testing.expect(operation.isComplete());
     try operation.complete();
+}
+
+test "wal replica state reports idle checkpoint pressure until sibling persistence drains" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal-transient-maintenance", .{tmp.sub_path});
+    defer alloc.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(alloc, root, 922, 1);
+    defer layout.deinit(alloc);
+    var state = try WalReplicaState.init(alloc, layout, .{ .checkpoint_replay_records_threshold = 1 });
+    defer state.deinit();
+    const storage = state.groupStorage();
+    var bytes: [16384]u8 = @splat(7);
+    try storage.persistReady(922, .{
+        .hard_state = .{ .current_term = 1, .voted_for = 1, .commit_index = 1 },
+        .entries = &.{.{ .term = 1, .index = 1, .data = &bytes }},
+        .conf_state = .{ .voters = @constCast(&[_]u64{1}) },
+    });
+    try state.flushForShutdown();
+    {
+        const append = (try storage.vtable.begin_ready.?(&state, 922, .{ .entries = &.{.{ .term = 1, .index = 2 }} }, null)).?;
+        defer append.deinit();
+        try awaitPersistence(append);
+    }
+
+    // The suffix fits now, but the full checkpoint only fits when a sibling
+    // frees its reservation. No watermark or new Ready will wake this owner.
+    const maintain = storage.vtable.begin_maintenance.?;
+    var busy = storage_iface.PersistenceAdmission{ .max_bytes = 4096, .max_single_bytes = 32768 };
+    try std.testing.expect(state.delta_bytes_since_checkpoint < busy.max_bytes);
+    try std.testing.expect(try maintain(&state, 922, &busy, null) == null);
+    try std.testing.expect(busy.observed_bytes > busy.max_bytes);
+    try std.testing.expect(busy.observed_bytes <= busy.max_single_bytes.?);
+    try std.testing.expect(!state.append_in_progress);
+    try std.testing.expect(state.checkpointTrigger() != null);
+
+    var drained = storage_iface.PersistenceAdmission{ .max_bytes = busy.max_single_bytes.? };
+    const fold = (try maintain(&state, 922, &drained, null)).?;
+    defer fold.deinit();
+    try std.testing.expectEqual(busy.observed_bytes, fold.owned_bytes);
+    try awaitPersistence(fold);
+    try std.testing.expect(state.checkpointTrigger() == null);
 }
 
 test "wal replica state oversized optional checkpoint preserves progress and recovers before compaction" {

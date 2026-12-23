@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1468 passed 4,009 reads across 1,200 replacements on 2bebd977cd. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1468 had no statement expirations or internal apply/read-index timeouts after the 1464 failure. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1468 retired all 1,224 decisions with 2,482,272 KiB peak combined RSS. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1468 and 1469 passed 7,176 reads across 2,400 replacements on 2bebd977cd. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1468 and 1469 had no internal apply/read-index timeouts after the 1464 failure. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1469 retired all 1,224 decisions with 2,519,184 KiB peak combined RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
@@ -761,6 +761,22 @@ never replay an unconfirmed mutation to collect more samples.
   was 3.63 reads/s over 1,105.751 s. Write, materialized and scan
   p99 were 2,145, 2,589 and 12,294 ms. Host load reached 29 on
   14 CPUs. Qualification still requires a controlled comparison.
+- [x] Run 1469 on 2bebd977cd passed the full pre-merge
+  `bash scripts/ci/zig-statement-ladder.sh release` including the split
+  rollback and ten-second apply isolation fixtures. On 120,000 rows,
+  16 shards and 4 readers, all 2,979 accelerated and 188 forced
+  histograms were exact during 1,200 replacements. Throughput was
+  4.49 reads/s in 704.680 s. Writer, materialized and forced scan
+  p99 were 1,168, 1,747 and 5,731 ms. All 1,224 decisions retired.
+  Peak combined RSS and disk were 2,519,184 and 653,212 KiB.
+  Recovery reported 13 unavailable reads. Both topology changes
+  preceded measurement. This run provides no isolated performance baseline.
+- [x] Run 1471 passed all 29 standalone QuePaxa tests including the
+  tenant and statement wire tags with `zig build test -Dstrip=true -j1`
+  in `zig/lib/quepaxa`. Run 1472 exposed duplicate generated imports,
+  a non-atomic poison assignment and removed endpoint selection calls
+  after merge 9ed701c54c. Reuse one authority order across all attempts
+  for preparation, split delivery, barrier, source and parent requests.
 - [ ] Requalify after merging 75ca18cee1 (#2226). Its adaptive WAL
   checkpoint thresholds and separate reclamation change the tested
   storage behavior. Preserve main's tenant writer decoder 282 and
@@ -768,6 +784,17 @@ never replay an unconfirmed mutation to collect more samples.
   decoder 283 and tags 23 and 24. Upgrade all experimental peers
   before enabling the mounted timeline. Earlier development builds
   reused the tenant capability numbers and are not compatible.
+
+- [x] 1473 built the merged executable but replay of a guarded WAL
+  failed with RaftReplicaSealed. Run 1474 also reproduced stale voters
+  on both file and WAL checkpoint recovery after a membership change.
+  Pass the caller's guard through both streaming passes, restore live
+  membership after snapshot installation and keep local compaction
+  from replacing it. Preserve checkpoint pressure on transient capacity
+  misses so idle work gets a fair retry. Run 1475 passed 58 snapshot
+  tests and 1476 passed 436 Raft tests. Both suites now run in the
+  release ladder. Save failed split cluster logs to diagnose future
+  direct API refusals like the one on data node 5 in 1444.
 
 #### Native reader boundary
 

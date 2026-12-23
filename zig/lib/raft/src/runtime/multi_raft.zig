@@ -2671,8 +2671,11 @@ pub const MultiRaft = struct {
         if (self.recovery_permits.get(.{ .group_id = group_id, .reason = .persistence_ready_too_large })) |permit| {
             if (self.scheduler.round() <= permit.expires_after_round) limit = @max(limit, permit.allowance_bytes);
         }
-        if (self.pending_persistence.count() != 0) limit = @min(limit, self.cfg.max_pending_persistence_bytes -| self.pending_persistence_bytes);
-        return .{ .max_bytes = limit };
+        const available = if (self.pending_persistence.count() != 0)
+            @min(limit, self.cfg.max_pending_persistence_bytes -| self.pending_persistence_bytes)
+        else
+            limit;
+        return .{ .max_bytes = available, .max_single_bytes = limit };
     }
 
     fn retainMaintenance(self: *MultiRaft, group_id: core.types.GroupId, operation: storage_iface.PendingReadyPersistence, kind: @FieldType(PendingPersistence, "kind")) void {

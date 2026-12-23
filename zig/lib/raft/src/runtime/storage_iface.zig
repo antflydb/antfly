@@ -109,7 +109,11 @@ pub const PersistenceWake = struct {
 /// A rejected maintenance admission reports pressure without starting I/O.
 /// The host can defer competing groups or quarantine a single oversized task.
 pub const PersistenceAdmission = struct {
+    /// Available now, accounting for other groups' in-flight operations.
     max_bytes: usize,
+    /// Ceiling when the queue drains, including any active recovery permit.
+    /// A caller with only a fixed limit leaves this unset.
+    max_single_bytes: ?usize = null,
     observed_bytes: usize = 0,
     pub fn admits(self: *@This(), bytes: usize) bool {
         self.observed_bytes = bytes;
