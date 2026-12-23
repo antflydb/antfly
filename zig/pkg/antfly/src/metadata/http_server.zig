@@ -3257,7 +3257,7 @@ pub const MetadataHttpServer = struct {
             else
                 try self.source.adminSnapshot();
             defer self.source.freeAdminSnapshot(&snapshot);
-            const bytes = try snapshot_transfer.encodeBounded(self.alloc, snapshot, transfer.snapshot_limit);
+            const bytes = try snapshot_transfer.encodeSnapshot(self.alloc, &snapshot, transfer.snapshot_limit);
             errdefer self.alloc.free(bytes);
             try requestContext(ctx).ensureActive();
             try transfer.publish(bytes, request.token, platform_time.monotonicNs());
