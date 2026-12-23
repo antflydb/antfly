@@ -54,6 +54,7 @@ from recovery.generations import (
     path_absent,
     recovery_generation,
     root_generation,
+    scratch_environment,
 )
 from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
@@ -615,13 +616,14 @@ def inventory(raw):
     return copies
 
 
-def native_report(command, timeout, *, request=None):
+def native_report(command, timeout, *, request=None, scratch=None):
     if timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
     run = subprocess.run(
         command,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
+        env=scratch_environment(scratch) if scratch is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=timeout,
@@ -1507,6 +1509,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             ],
             deadline - time.monotonic(),
             request=json.dumps(request).encode(),
+            scratch=scratch,
         )
     if checks is not None:
         if dependencies["verified_probe_count"] != len(checks["probes"]):
@@ -2256,7 +2259,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                 scratch,
             ]
             append_limits(command, args)
-            report = native_report(command, args.timeout)
+            report = native_report(command, args.timeout, scratch=scratch)
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["completeness"]["scan_complete"] is not True:
@@ -2739,7 +2742,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
             ):
                 raise ValueError("inherited journal differs from inventory")
             observed.extend(((marker, generation), (independent, None)))
-        report = native_report(command, deadline - time.monotonic())
+        if fmt in ("aflite", "managed_afe"):
+            report = native_report(
+                command, deadline - time.monotonic(), scratch=args.staging_dir
+            )
+        else:
+            report = native_report(command, deadline - time.monotonic())
         if (
             journal_digest is not None
             and report.get("expected_inherited_journal_marker_sha256") != journal_digest

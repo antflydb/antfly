@@ -23,6 +23,14 @@ from dataclasses import dataclass
 from .evidence import file_generation
 
 
+def scratch_environment(directory):
+    """Keep subprocess temporary files on the caller's staging volume."""
+    root = os.path.abspath(directory)
+    if not stat.S_ISDIR(os.stat(root).st_mode):
+        raise ValueError("expected a recovery scratch directory")
+    return dict(os.environ, TMPDIR=root, TMP=root, TEMP=root)
+
+
 def path_absent(path):
     try:
         path.lstat()

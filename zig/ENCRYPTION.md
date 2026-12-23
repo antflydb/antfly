@@ -79,6 +79,14 @@ and test the bytes on disk, including abandoned staging files. For durable
 formats, reopen after restart, reject a wrong key and a modified file, and
 verify recovery from a retained copy after rotation.
 
+For recovery tools, provision encrypted scratch before starting a drill.
+The local, S3 and GCS archive drills and the managed, Lite and native
+primary inspection workers set `TMPDIR`, `TMP` and `TEMP` for child
+processes to the selected staging directory or its private child.
+These settings direct temporary files for tools that honor them.
+They cannot verify volume encryption or confine a program that writes
+to a hard-coded path. Verify the mount separately.
+
 For a rolling recovery, use the [operator checkpoint procedure](../docs/reference/s3-storage.md#resuming-rolling-recovery-checks)
 after every planned voter store has been rewrapped and audited. The
 [shared rolling verifier](../scripts/recovery/rolling.py) checks restart

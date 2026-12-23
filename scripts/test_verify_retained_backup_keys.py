@@ -1992,6 +1992,11 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
 
     def scan(command, **kwargs):
         if command[2] == "--managed-restore-worker":
+            assert Path(command[5]).parent == scratch
+            assert all(
+                kwargs["env"][key] == str(command[5])
+                for key in ("TMPDIR", "TMP", "TEMP")
+            )
             assert command[7] == digest
             sent_options, tables, ordinary_tables = json.loads(kwargs["input"])
             assert tables == ["reports"]
@@ -3543,8 +3548,9 @@ def test_native_primary_archive_checks_inner_keys(
     )
     calls = []
 
-    def scan(command, timeout):
+    def scan(command, timeout, *, scratch):
         calls.append(command)
+        assert command[command.index("--staging-dir") + 1] == scratch
         assert command[2:4] == ["backup", "inspect"]
         assert command[command.index("--keyring") + 1] == str(archive_ring)
         assert (
@@ -5791,3 +5797,36 @@ def test_retained_key_versions(project, observed, target, status):
     assert result["wrapping_key_id"] == key
     if status == "unverified":
         assert result["reason"] == "unresolved_key_reference"
+
+
+@pytest.mark.parametrize("worker", ["native", "drill"])
+def test_recovery_workers_inherit_staging_volume(tmp_path, monkeypatch, worker):
+    import sys
+    from recovery.drills import recovery_cli
+
+    monkeypatch.chdir(tmp_path)
+    for variable in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(variable, str(tmp_path / "ambient"))
+    scratch = Path("private scratch")
+    scratch.mkdir(mode=0o700)
+    probe = """
+import json, os, tempfile
+with tempfile.NamedTemporaryFile() as file:
+    print(json.dumps([os.environ[key] for key in ("TMPDIR", "TMP", "TEMP")] + [os.path.dirname(file.name)]))
+"""
+
+    def run():
+        if worker == "native":
+            return retention.native_report(
+                [sys.executable, "-c", probe], 10, scratch=scratch
+            )
+        cli = recovery_cli(
+            SimpleNamespace(antfly=sys.executable, timeout_seconds=10), scratch
+        )
+        return json.loads(cli("-c", probe).stdout)
+
+    assert run() == [str(scratch.absolute())] * 4
+    assert os.environ["TMPDIR"] == str(tmp_path / "ambient")
+    scratch.rmdir()
+    with pytest.raises(FileNotFoundError):
+        run()

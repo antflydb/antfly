@@ -17,7 +17,6 @@
 
 import hashlib
 import json
-import os
 import re
 import stat
 import subprocess
@@ -25,7 +24,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from recovery.generations import current_generations, recovery_generation
+from recovery.generations import (
+    current_generations,
+    recovery_generation,
+    scratch_environment,
+)
 from verify_retained_backup_keys import (
     managed_dependencies,
     managed_inputs,
@@ -68,12 +71,7 @@ def recovery_cli(args, work):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             cwd=work,
-            env={
-                **os.environ,
-                "TMPDIR": str(work),
-                "TMP": str(work),
-                "TEMP": str(work),
-            },
+            env=scratch_environment(work),
             timeout=remaining_seconds(deadline),
             check=False,
         )
