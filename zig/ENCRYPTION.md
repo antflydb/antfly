@@ -13258,6 +13258,15 @@ absent for the rest of the drill. The test authenticates the three
 successors' directory keys, checks that their owner and store IDs are
 disjoint from the lost inventory, and binds QuePaxa WALs to epoch two.
 
+The expanded lost-volume drill on CLI `8e0f23c14403` also collected the
+outgoing primary's vector controls, committed WALs and segments before
+detaching each disk. It checked every copy against the active key while
+mounted, then required every copy to be unverified after detachment.
+All four cases passed. To establish a known inventory, this fixture
+reopens the outgoing voter before loss and repeats recovery when the
+projection appends a new WAL. A disk lost before this preflight remains
+an unresolved dependency.
+
 The incoming voter and one survivor restart with inference disabled
 and commit another row. The fixture then enables the local provider
 for a deliberate overwrite that reverses the two rankings. After a
@@ -13454,19 +13463,41 @@ cover the stopped primary tree, verifier binary and keyring through each
 scan. Changes to the tree, including a new repair WAL or a replacement
 control with identical bytes, invalidate the scan.
 
-The [resident vector drill](e2e/antfly/test_backup_restore.py) ran against
-three stopped data voters for each backend on encrypted APFS. The Raft
-collector produced a candidate for the retained verifier. A QuePaxa
-repair shadow retained a posting WAL outside its current checkpoint.
-In that case the collector refused to publish an inventory. The drill
-requires that the reported path also passed the independent frame scan
-and lacks a checkpoint commitment. Cold restart succeeded for both
-backends. The refusal leaves key retirement blocked for that disk.
-When the original control and both approved file hashes are available,
-`--retained-vector-wal` supplies that evidence to any of the three
-collectors. The collector authenticates the historical control and
-checks the generation and exact committed extent independently of the
-current control. See the [preflight instructions](../docs/reference/backup-preflight.md).
+The [resident vector drill](e2e/antfly/test_backup_restore.py) distinguishes
+an active append from an older retained generation. On three stopped
+QuePaxa voters, each repair shadow had a 265-byte posting WAL named by
+`CURRENT` with a zero-byte commitment. Even an authenticated frame scan
+cannot prove a committed batch. The collectors reject this state, including
+when a historical WAL pin is supplied for the active generation.
+
+On cold writer recovery, [posting storage](pkg/antfly-embedded/src/storage/posting_segment_store.zig)
+and [vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig)
+publish the recovered logical byte count in the existing encrypted
+`CURRENT` after replay and WAL durability checks. They preserve sealed
+extents and the source floor of the base segments. Read-only opens and
+repeated recoveries with no new committed bytes leave the control alone.
+The append path requires no additional checkpoint write.
+
+The stripped Debug CLI `8e0f23c14403` passed the resident, backfill,
+generated and chunked embedding cases on encrypted APFS with Raft
+and QuePaxa. The retained verifier
+reported a dependency on the active primary key for each vector artifact.
+The backfill cases used the successor keyrings after deleting the original
+fixture keyrings. This checks that retirement is blocked for a required key.
+
+A quiescent client workload can still have outstanding projection work.
+In one QuePaxa generated-embedding run the first recovery replayed 216
+logical vector WAL bytes. Catch-up appended a new posting coverage record
+and extended the vector WAL. A second writer recovery published 96 logical
+posting bytes and 344 logical vector bytes. Keep keys available until a
+new inventory passes after projection work has settled. A fixed number
+of restarts cannot serve as retirement evidence.
+
+For genuinely detached WALs, `--retained-vector-wal` requires the original
+control and both approved file hashes. The collector authenticates the
+historical control and checks the generation and exact committed extent.
+See the [preflight instructions](../docs/reference/backup-preflight.md)
+for the distinction between a recovered clone and the retained original.
 
 Six local encrypted APFS cases with a stripped Debug CLI exercised
 immediate vector admission, chunked embeddings and graph cold restart
@@ -13487,10 +13518,11 @@ files it finds, but does not force compaction. Use the dedicated
 checkpoint catch-up drill for retained snapshot evidence. Online rotation
 during membership changes requires separate qualification.
 
-The same CLI passed the document lost-volume drill with each source
+CLI `8e0f23c14403` passed the document lost-volume drill with each source
 backend on encrypted APFS. The drill pinned each stopped directory's
-store ID and matched the verifier's envelope hash against the disk
-before detaching the volume. The retirement audit reported a dependency
+store ID, matched the verifier's envelope hash against the disk and
+collected the vector inventory for each table before detaching the
+volume. The retirement audit reported a dependency
 while the disk was present and switched to `unverified` after detachment.
 Both results blocked retirement. The surviving quorum exported the
 documents for recovery on Raft.

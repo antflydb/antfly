@@ -75,6 +75,8 @@ BACKUP_CONNECTION = "e2e-backups"
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from collect_vector_inventory import ReplicaVectors
+    from verify_retained_backup_keys import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -4426,12 +4428,12 @@ def _audit_vector_inventory(cluster, group, unbound):
         [sys.executable, "-B", *command, *common], capture_output=True, timeout=90
     )
     if unbound:
-        # A crash can leave old repair WALs behind. Their independent
-        # frame scans passed, but no current control commits these bytes.
+        # A crash can leave complete appends after a zero-length checkpoint.
+        # Their frame scans passed, but only writer replay can commit them.
         assert candidate.returncode == 2 and not candidate.stdout
         assert any(
             candidate.stderr.rstrip().endswith(
-                f"retained WAL needs independent commit evidence: {path}".encode()
+                f"active vector WAL needs writer recovery: {path}".encode()
             )
             for path in unbound
         ), candidate.stderr
@@ -4444,6 +4446,10 @@ def _audit_vector_inventory(cluster, group, unbound):
         for row in copies
         if row["format"] == "directory_index_control"
     } == primaries
+    # Probe retirement of the actual primary key. Every authenticated
+    # vector member must keep that key live, including after rewrap.
+    primary_ring = Path(cluster.process_env[prefix + "PRIMARY_KEYRING"])
+    active_key = json.loads(primary_ring.read_text())["active"]
     verify = subprocess.run(
         [
             sys.executable,
@@ -4453,13 +4459,20 @@ def _audit_vector_inventory(cluster, group, unbound):
             *common,
             "--require-key-descriptors",
             "--retiring-key",
-            "unused-control",
+            active_key,
             *(arg for path in roots for arg in ("--directory-envelope-root", path)),
         ],
         capture_output=True,
         timeout=180,
     )
-    assert verify.returncode == 0, (verify.stderr, verify.stdout[:1500])
+    assert verify.returncode == 1, (verify.stderr, verify.stdout[:1500])
+    receipts = {row["ref"]: row for row in json.loads(verify.stdout)["copies"]}
+    assert len(receipts) == len(copies)
+    for item in copies:
+        if item["recovery_profile"] == "PRIMARY":
+            receipt = receipts[item["ref"]]
+            assert receipt["status"] == "requires_key", receipt
+            assert receipt["wrapping_key_id"] == active_key, receipt
 
 
 def _restart_index_voters(
@@ -4494,6 +4507,10 @@ def _restart_index_voters(
         if audit_vectors:
             unbound.update(result)
     if audit_vectors:
+        if previous is not None:
+            # A cold writer has replayed and fenced the active tail. There
+            # have been no user writes since that restart.
+            assert not unbound, unbound
         _audit_vector_inventory(cluster, group, unbound)
     cluster.restart_crashed_nodes(
         metadata=False, indices=range(len(cluster.data_procs))
@@ -4880,7 +4897,7 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
         return _generated_chunks(session, cluster.data_api_urls, table, keys, documents)
 
     def verify(binary, primary, owner, ring):
-        verify_dense_postings(binary, primary, owner, ring, "generated")
+        return verify_dense_postings(binary, primary, owner, ring, "generated")
 
     keys = (secrets.token_hex(24), secrets.token_hex(24))
     markers = _retained_row_markers(dict(enumerate(keys)))
@@ -4915,6 +4932,26 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
             cluster, group, markers, verify, rotate=True, previous=previous
         )
         assert check(order, docs) == chunks
+        if order == keys:
+            if cluster.backend == "quepaxa":
+                # Catch-up of generated projections can append a posting
+                # coverage record after replaying the source vector log.
+                previous = _restart_index_voters(
+                    cluster, group, markers, verify, rotate=False, previous=previous
+                )
+                assert check(order, docs) == chunks
+            # Inspect the recovered generation with the successor rings
+            # while the embedding provider still rejects all work.
+            previous = _restart_index_voters(
+                cluster,
+                group,
+                markers,
+                verify,
+                rotate=False,
+                previous=previous,
+                audit_vectors=True,
+            )
+            assert check(order, docs) == chunks
         assert provider.stats() == cut
         for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
             assert not contains_marker(log, markers), log
@@ -5191,6 +5228,17 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             previous=previous,
         )
         check(order)
+        if admission in ("resident", "backfill") and order == keys:
+            previous = _restart_index_voters(
+                cluster,
+                group,
+                markers,
+                _verify_vector_files,
+                audit_vectors=True,
+                rotate=False,
+                previous=previous,
+            )
+            check(order)
 
 
 @_replication_backends(protect_quepaxa_replica=True)
@@ -6265,9 +6313,18 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         primary, owner = _table_directory_stores(
             replica, group, identity, cluster.backend
         )[0]
-        verify_dense_postings(cluster.cli_binary, primary, owner, ring, "generated")
+        pending = verify_dense_postings(
+            cluster.cli_binary, primary, owner, ring, "generated"
+        )
         _assert_markers_absent(replica, markers)
+        return pending
 
+    if disks:
+        # Establish a recoverable inventory before simulating permanent
+        # loss. The fixture may have just appended to a fresh vector WAL.
+        _reopen_before_volume_loss(cluster, outgoing)
+        assert check(original, docs) == chunks
+        assert provider.stats() == cut
     coordinator = (
         1
         if cluster.backend == "quepaxa"
@@ -6280,7 +6337,16 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         lost.kill()
         lost.wait(timeout=10)
         if disks:
-            audit(outgoing)
+            if audit(outgoing):
+                # Catch-up can append a posting coverage record after the
+                # vector replay. Recover that record before pinning the disk.
+                cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
+                assert check(original, docs) == chunks
+                assert provider.stats() == cut
+                lost = cluster.data_procs[outgoing - 4]
+                lost.kill()
+                lost.wait(timeout=10)
+                assert not audit(outgoing)
             directories = []
             stores = _assert_table_protection(
                 cluster,
@@ -12930,6 +12996,14 @@ def test_restore_wait_diagnostics_only_observes_the_admitted_job():
     assert "private" not in repr(observed)
 
 
+def _reopen_before_volume_loss(cluster, node):
+    index = node - 4
+    proc = cluster.data_procs[index]
+    proc.kill()
+    proc.wait(timeout=10)
+    cluster.restart_crashed_nodes(metadata=False, indices=[index])
+
+
 def _lose_voter_volume(cluster, node, disk, stores, directories):
     """Pin the stopped disk inventory. Losing access never proves retirement."""
     home = cluster.data_volumes[node - 4]
@@ -12960,8 +13034,18 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
     }
     inventory = cluster.root / "lost-inventory.json"
     rings = cluster.root / "lost-profiles.json"
-    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
     rings.write_text(json.dumps(profiles))
+    primaries = {
+        Path(row["path"]).parent: row
+        for row in copies
+        if Path(row["path"]).parent.name == "table-db"
+    }
+    before = directory_envelope_members(replica, track_payloads=True)
+    vectors = ReplicaVectors(Path(cluster.cli_binary), rings)
+    vectors.extend(copies, before[2], primaries)
+    vectors.finish()
+    assert directory_envelope_members(replica, track_payloads=True) == before
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 
     def audit(code, status, member_status):
         result = subprocess.run(
@@ -12986,7 +13070,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
         report = json.loads(result.stdout)
         assert report["status"] == status
         assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-            profiles, member_status
+            (item["ref"] for item in copies), member_status
         )
         (coverage,) = report["directory_envelope_coverage"]
         assert coverage["path"] == str(replica)
@@ -12994,7 +13078,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
 
     coverage = audit(1, "retirement_dependency", "requires_key")
     assert coverage["status"] == "verified" and coverage["envelope_count"] == len(
-        copies
+        stores
     )
     disk.close()
     assert not home.exists()
@@ -13321,6 +13405,9 @@ def _cross_backend_table_recovery(
                             "aes256-gcm",
                         )
                 surviving_nodes = source.data_node_ids[:2]
+                if indexes:
+                    _reopen_before_volume_loss(source, source.data_node_ids[2])
+                    _assert_group_local_rows(source, source_topology, documents)
                 lost = source.data_procs[2]
                 lost.kill()
                 lost.wait(timeout=10)
