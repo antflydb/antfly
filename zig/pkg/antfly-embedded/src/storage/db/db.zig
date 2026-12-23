@@ -228,10 +228,14 @@ const ContextTransfer = struct {
     }
 
     pub fn put(self: *ContextTransfer, key: []const u8, value: []const u8) !void {
+        return self.write(key, value);
+    }
+
+    fn write(self: *ContextTransfer, key: []const u8, value: ?[]const u8) !void {
         if (self.batch == null) self.batch = try self.dest.beginWriteBatch();
-        try self.batch.?.put(key, value);
+        if (value) |bytes| try self.batch.?.put(key, bytes) else try self.batch.?.delete(key);
         self.rows += 1;
-        self.bytes +|= key.len +| value.len;
+        self.bytes +|= key.len +| (if (value) |bytes| bytes.len else 0);
         if (self.rows == 4096 or self.bytes >= 2 * 1024 * 1024) try self.flush();
     }
 
@@ -280,9 +284,9 @@ fn copyContextSplitState(alloc: Allocator, source: *docstore_mod.DocStore, dest:
     try transfer.copyPrefixes(alloc, reader.reader(), &prefixes);
     try transfer.flush();
     const outbox = context_dependency_store.familyPrefix(@import("enrichment/context_notices.zig").outbox_family);
-    try deleteKeysWithPrefixFromStore(alloc, dest, &outbox);
+    try deleteKeysWithPrefixFromStore(dest, &outbox);
     const outbox_index = context_dependency_store.familyPrefix(@import("enrichment/context_notices.zig").outbox_index_family);
-    try deleteKeysWithPrefixFromStore(alloc, dest, &outbox_index);
+    try deleteKeysWithPrefixFromStore(dest, &outbox_index);
 }
 
 /// Context dependency state a range merge brings from its donor for the
@@ -76214,7 +76218,7 @@ fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []c
     // until finalize.
     dest_indexes.dense_reembedder = self.core.index_manager.dense_reembedder;
 
-    try clearSplitMetadataFromStore(self.alloc, dest_store);
+    try clearSplitMetadataFromStore(dest_store);
     try clearSystemMetadataFromSplitDestination(self.alloc, dest_store);
     try copyIdentityMetadataToStore(self.alloc, self.core.store, dest_store);
     if (!page_split_built) try copyDerivedCoverageMetadataToStore(self.alloc, self.core.store, dest_store);
@@ -77540,13 +77544,13 @@ fn byteRangesEqual(a: types.ByteRange, b: types.ByteRange) bool {
 
 const isSplitMetadataKey = execution_resources.isSplitMetadataKey;
 
-fn clearSplitMetadataFromStore(alloc: Allocator, dest_store: *docstore_mod.DocStore) !void {
-    try deleteKeysWithPrefixFromStore(alloc, dest_store, "splitstate:");
-    try deleteKeysWithPrefixFromStore(alloc, dest_store, "splitdelta:");
+fn clearSplitMetadataFromStore(dest_store: *docstore_mod.DocStore) !void {
+    try deleteKeysWithPrefixFromStore(dest_store, "splitstate:");
+    try deleteKeysWithPrefixFromStore(dest_store, "splitdelta:");
 }
 
 fn clearSystemMetadataFromSplitDestination(alloc: Allocator, dest_store: *docstore_mod.DocStore) !void {
-    try deleteKeysWithPrefixFromStore(alloc, dest_store, "\x00\x00__metadata__:");
+    try deleteKeysWithPrefixFromStore(dest_store, "\x00\x00__metadata__:");
     // Split destinations register and populate their index generations
     // synchronously below. A physical LSM split also carries replay-namespace
     // control rows, including a tombstone-shadowed admission marker from the
@@ -77554,7 +77558,7 @@ fn clearSystemMetadataFromSplitDestination(alloc: Allocator, dest_store: *docsto
     // an independently constructed destination generation.
     const admission_prefix = try internal_keys.managedIndexAdmissionRootPrefixAlloc(alloc);
     defer alloc.free(admission_prefix);
-    try deleteKeysWithPrefixFromStore(alloc, dest_store, admission_prefix);
+    try deleteKeysWithPrefixFromStore(dest_store, admission_prefix);
     // The destination owns an independent Raft log. A physical page split can
     // copy the source's higher applied index; retaining it would suppress valid
     // low-index entries in the new group.
@@ -77570,17 +77574,22 @@ fn ensureReplayFloor(store: *docstore_mod.DocStore, next_sequence: u64) !void {
     try store.ensureReplayNextSequenceAtLeast(next_sequence);
 }
 
-fn deleteKeysWithPrefixFromStore(alloc: Allocator, dest_store: *docstore_mod.DocStore, prefix: []const u8) !void {
-    const keys = try dest_store.scanPrefix(alloc, prefix);
-    defer docstore_mod.DocStore.freeResults(alloc, keys);
-    if (keys.len == 0) return;
-
-    var deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer deletes.deinit(alloc);
-    for (keys) |item| {
-        try deletes.append(alloc, item.key);
+/// The split destination stays private throughout cleanup. Keep a stable
+/// key-only view across bounded commits so large values never enter memory
+/// and removing one batch cannot invalidate the next cursor position.
+fn deleteKeysWithPrefixFromStore(dest_store: *docstore_mod.DocStore, prefix: []const u8) !void {
+    var read = try dest_store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer read.abort();
+    var cursor = try read.openPhysicalKeyCursorAdapter();
+    defer cursor.close();
+    var transfer = ContextTransfer{ .dest = dest_store };
+    errdefer transfer.abort();
+    var next = try cursor.seekAtOrAfter(prefix);
+    while (next) |entry| : (next = try cursor.next()) {
+        if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+        try transfer.write(entry.key, null);
     }
-    try dest_store.putBatch(&.{}, deletes.items);
+    try transfer.flush();
 }
 
 fn copyFileIfPresent(src_dir: []const u8, dst_dir: []const u8, name: []const u8) !u64 {
@@ -159011,6 +159020,29 @@ test "db context sources stream merge state and split hints in bounded batches" 
         defer alloc.free(raw);
         try std.testing.expectEqualSlices(u8, payload, raw);
     }
+    // Physical splits also copy the parent's pending deliveries. Dropping
+    // those records and the matching dedup entries must stay bounded even
+    // when their values alone exceed the transfer budget.
+    const notices = @import("enrichment/context_notices.zig");
+    const n = 4097;
+    const deliveries = try a.alloc(docstore_mod.KVPair, n * 2);
+    for (0..n) |i| {
+        const key = try a.dupe(u8, &notices.outboxKey(1, @intCast(i)));
+        const index = try a.dupe(u8, &notices.outboxIndexKey(@splat(0), key));
+        deliveries[2 * i] = .{ .key = key, .value = if (i < 4) payload else "" };
+        deliveries[2 * i + 1] = .{ .key = index, .value = "" };
+    }
+    try db.core.store.putBatch(deliveries, &.{});
+    try copyContextSplitState(bounded.allocator(), donor.core.store, db.core.store);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    var cursor = try read.openPhysicalKeyCursorAdapter();
+    defer cursor.close();
+    for ([_]u8{ notices.outbox_family, notices.outbox_index_family }) |family| {
+        const prefix = store.familyPrefix(family);
+        if (try cursor.seekAtOrAfter(&prefix)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.key, &prefix));
+    }
+    try std.testing.expectEqualSlices(u8, payload, try read.get(writes[79].key));
     try std.testing.expectEqual(@as(usize, 0), bounded.live);
 }
 
