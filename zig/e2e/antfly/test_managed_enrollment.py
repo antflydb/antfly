@@ -7160,6 +7160,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_json_path():
+            # Both the value and its lookup key depend on the joined rows.
+            return reads.execute(
+                "SELECT jsonb_extract_path_text(jsonb_build_object('tag', "
+                "CASE WHEN r.notes = %s THEN 'lower' ELSE 'other' END), "
+                "CASE WHEN l.notes = %s THEN 'tag' ELSE 'missing' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_phonetic():
             # A match score discloses both sides even without returning names.
             return reads.execute(
@@ -7630,6 +7643,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
             assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
+            assert protected_json_path() == [("lower",), (None,), (None,)]
             assert protected_tokens() == [(1,), (2,), (2,)]
             assert protected_phonetic() == [("R163", 4), ("S530", 2), ("S530", 2)]
             assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
@@ -7850,6 +7864,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_overlay,
             protected_regex,
             protected_tokens,
+            protected_json_path,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,
@@ -7973,6 +7988,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_overlay,
             protected_regex,
             protected_tokens,
+            protected_json_path,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,
@@ -8720,6 +8736,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_overlay,
             protected_regex,
             protected_tokens,
+            protected_json_path,
             protected_phonetic,
             protected_numeric_label,
             conditional_values,

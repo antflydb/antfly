@@ -2927,6 +2927,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
     inference_reranker_server,
+    openai_embedder,
+    inference_embedder,
     num_shards,
 ):
     api = derived_artifact_auth_api
@@ -2975,6 +2977,40 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "/tables/edge_outputs/indexes/manual",
         {"type": "graph", "edge_types": [{"name": "cites"}]},
     )
+    # Both vector producers read public text. Their ranked IDs may seed
+    # the generated edge only while the reader can also read edge_inputs.
+    for index, producer in (
+        (
+            "dense_seed",
+            {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": openai_embedder,
+            },
+        ),
+        (
+            "sparse_seed",
+            {
+                "provider": "antfly",
+                "model": "antfly-sparse-v1",
+                "api_url": inference_embedder,
+            },
+        ),
+    ):
+        sparse = index == "sparse_seed"
+        api.put(
+            f"/tables/edge_outputs/artifacts/{index}/enrichment",
+            {
+                "kind": "embedding",
+                "field": "seed_text",
+                "producer": producer,
+                **({} if sparse else {"expected_dims": 3}),
+            },
+        )
+        api.post(
+            f"/tables/edge_outputs/indexes/{index}",
+            {"type": "embeddings", "sparse": sparse, "sources": [{"artifact": index}]},
+        )
     reader = "generated_reader"
     _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
     api.batch_write(
@@ -2983,6 +3019,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             "inserts": {
                 "origin": {
                     "body": "public document",
+                    "seed_text": "vector start",
                     "source": "source",
                     "_edges": {"manual": {"cites": [{"target": "fact"}]}},
                 },
@@ -3163,6 +3200,19 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         },
         "limit": 10,
     }
+    vector_walks = [
+        {
+            "embeddings": {index: vector},
+            "indexes": [index],
+            "filter_query": {"query": "body:public"},
+            "graph_queries": primary_walk["graph_queries"],
+            "limit": 10,
+        }
+        for index, vector in (
+            ("dense_seed", [1.0, 0.0, 0.0]),
+            ("sparse_seed", {"indices": [7, 42], "values": [1.0, 0.5]}),
+        )
+    ]
     filtered_walk = {
         **primary_walk,
         "filter_query": {"query": "body:public"},
@@ -3291,6 +3341,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert {node["key"] for node in results["back"]["nodes"]} == {"origin"}
         for query, expected_nodes in (
             (primary_walk, ["fact"]),
+            *((query, ["fact"]) for query in vector_walks),
             (filtered_walk, ["fact"]),
             (excluded_walk, []),
         ):
@@ -3334,6 +3385,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             search,
             ranked_walk,
             primary_walk,
+            *vector_walks,
             filtered_walk,
             excluded_walk,
             ranked_manual,

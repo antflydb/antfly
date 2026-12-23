@@ -10980,6 +10980,19 @@ fn requiresDistributedGraphCoordinator(
 fn graphCoordinatorBaseRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var base = req;
     base.clearGraphQueries();
+    // Protected root KNN already passed the singleton admission checks.
+    // Send it as an embedding, never as a full_text_search expression.
+    if (req.recorded_context_audience != null) switch (req.query) {
+        .dense_knn => |dense| {
+            base.dense = dense;
+            base.query = .{ .match_all = {} };
+        },
+        .sparse_knn => |sparse| {
+            base.sparse = sparse;
+            base.query = .{ .match_all = {} };
+        },
+        else => {},
+    };
     if (!graphRequestHasRetrievalLane(req)) base.query = .{ .match_none = {} };
     return base;
 }
@@ -29691,6 +29704,76 @@ fn consumerTests() type {
                 .graph_queries = &graph_queries,
             });
             try std.testing.expect(retrieval.full_text.? == .match);
+        }
+
+        test "artifact graph expansion binds direct dense and sparse roots through the shard wire" {
+            const alloc = std.testing.allocator;
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const access = @import("context_index_access.zig");
+            const catalog =
+                \\{"body_text":{"type":"full_text","_index_incarnation":40},"links":{"type":"graph","_index_incarnation":41},"vectors":{"type":"embeddings","_index_incarnation":42,"sources":[{"artifact":"brief"}]},"terms":{"type":"embeddings","sparse":true,"_index_incarnation":43,"sources":[{"artifact":"tokens"}]}}
+            ;
+            const graph = db_mod.types.NamedGraphQuery{
+                .name = "walk",
+                .query = .{ .query_type = .traverse, .index_name = "links", .start_nodes = .{ .result_ref = .{ .ref = "$query_results", .limit = 1 } } },
+            };
+            const dense = db_mod.types.DenseKnnQuery{ .vector = &.{ 1, 0 }, .k = 3 };
+            const sparse = db_mod.types.SparseKnnQuery{ .indices = &.{2}, .values = &.{1}, .k = 3 };
+            for ([_]db_mod.types.SearchRequest{
+                .{ .dense = dense },
+                .{ .query = .{ .dense_knn = dense } },
+                .{ .sparse = sparse },
+                .{ .query = .{ .sparse_knn = sparse } },
+            }, 0..) |input, i| {
+                var req = input;
+                req.limit = 3;
+                req.graph_queries = &.{graph};
+                req.index_name = if (i < 2) "vectors" else "terms";
+                const selected = try access.selectAlloc(arena.allocator(), catalog, req);
+                try std.testing.expectEqual(1, selected.roots.len);
+                try std.testing.expectEqualStrings(if (i < 2) "brief" else "tokens", selected.roots[0]);
+                try std.testing.expectEqual(2, selected.index_fences.len);
+                req.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"t:1"} };
+                req.index_alias_fences = selected.index_fences[0..1];
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
+                req.index_alias_fences = selected.index_fences;
+                try distributed_graph.requireArtifactTraversal(alloc, req);
+                const encoded = try encodeQueryRequest(alloc, graphCoordinatorBaseRequest(req));
+                defer alloc.free(encoded);
+                var parsed = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+                defer parsed.deinit(alloc);
+                const worker = parsed.req;
+                try std.testing.expectEqualDeep(req.recorded_context_audience, worker.recorded_context_audience);
+                try std.testing.expectEqualDeep(req.index_alias_fences, worker.index_alias_fences);
+                try std.testing.expect(worker.graph_queries.len == 0 and worker.full_text == null);
+                if (i < 2) {
+                    try std.testing.expectEqual(1, worker.dense_queries.len);
+                    try std.testing.expectEqualStrings("vectors", worker.dense_queries[0].index_name);
+                    try std.testing.expectEqualDeep(dense, worker.dense_queries[0].query);
+                } else {
+                    try std.testing.expectEqual(1, worker.sparse_queries.len);
+                    try std.testing.expectEqualStrings("terms", worker.sparse_queries[0].index_name);
+                    try std.testing.expectEqualDeep(sparse, worker.sparse_queries[0].query);
+                }
+                var ambiguous = req;
+                ambiguous.dense = dense;
+                ambiguous.sparse = sparse;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, ambiguous));
+                var filtered = req;
+                filtered.filter_text = .{ .match = .{ .field = "body", .text = "public" } };
+                filtered.primary_text_index_name = req.index_name;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, filtered));
+                filtered.primary_text_index_name = "body_text";
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, filtered));
+                filtered.index_alias_fences = &.{};
+                const combined = try access.selectAlloc(arena.allocator(), catalog, filtered);
+                try std.testing.expectEqual(3, combined.index_fences.len);
+                filtered.index_alias_fences = combined.index_fences;
+                try distributed_graph.requireArtifactTraversal(alloc, filtered);
+                req.index_name = null;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
+            }
         }
 
         test "graph coordinator base request retains the ranked and edge audience on the shard wire" {

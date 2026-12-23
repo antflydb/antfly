@@ -151,6 +151,21 @@ pub fn parseOptions(options: []const u8) !Options {
     return parseOptionsFor(options, .encrypt);
 }
 
+// PostgreSQL's expect-* options only request diagnostic notices. They
+// never change the packet profile or enforce a decryption policy. Antfly
+// returns the same SQL value without emitting diagnostic notices.
+fn isProfileDiagnostic(name: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(name, "expect-")) return false;
+    for ([_][]const u8{
+        "cipher-algo",  "compress-algo", "disable-mdc",     "sess-key",
+        "s2k-mode",     "s2k-count",     "s2k-cipher-algo", "s2k-digest-algo",
+        "unicode-mode",
+    }) |option| {
+        if (std.ascii.eqlIgnoreCase(name["expect-".len..], option)) return true;
+    }
+    return false;
+}
+
 pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }) !Options {
     var result: Options = .{};
     var remaining = options;
@@ -197,7 +212,7 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
             result.compression = @fromBackingInt(@intCast(try boundedDecimal(value, 2)));
         } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
             result.compression_level = @intCast(try boundedDecimal(value, 9));
-        } else return error.PgpInvalidOption;
+        } else if (!isProfileDiagnostic(name)) return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
     return result;
@@ -1684,6 +1699,20 @@ test "pgcrypto accepts partial packet lengths and requires a terminal fragment" 
     const recovered = try decrypt(bounded.allocator(), .binary, partial.written(), "partial", 1500, &work);
     defer bounded.allocator().free(recovered);
     try std.testing.expectEqualSlices(u8, &source, recovered);
+}
+
+test "pgcrypto profile diagnostics leave the effective options unchanged" {
+    const settings = "cipher-algo=aes256,s2k-digest-algo=sha512,s2k-mode=3";
+    const diagnostics = "EXPECT-CIPHER-ALGO=aes128,expect-disable-mdc=1,expect-compress-algo=1," ++
+        "expect-sess-key=1,expect-s2k-mode=0,expect-s2k-count=1024,expect-s2k-digest-algo=sha1," ++
+        "expect-s2k-cipher-algo=aes192,expect-unicode-mode=1";
+    const expected = try parseOptions(settings);
+    try std.testing.expectEqualDeep(expected, try parseOptions(settings ++ "," ++ diagnostics));
+    try std.testing.expectEqualDeep(expected, try parseOptionsFor(diagnostics ++ "," ++ settings, .decrypt));
+    for ([_][]const u8{ "expect-debug=1", "expect-compress-level=2", "expect-convert-crlf=1", "expect-cipher-algo=", "expect-disable-mdc=0,disable-mdc=1" }) |invalid| {
+        try std.testing.expectError(error.PgpInvalidOption, parseOptions(invalid));
+        try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor(invalid, .decrypt));
+    }
 }
 
 test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {

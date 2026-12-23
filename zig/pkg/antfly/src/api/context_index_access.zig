@@ -35,6 +35,11 @@ pub fn matchesQueryCatalog(a: Allocator, owner_indexes: []const u8, query_indexe
     return same(projected, query_indexes);
 }
 
+pub fn hasRootVector(request: db.SearchRequest) bool {
+    return request.dense != null or request.sparse != null or
+        request.query == .dense_knn or request.query == .sparse_knn;
+}
+
 fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
     return switch (indexes.inferIndexType(name, config) orelse return false) {
         .full_text => blk: {
@@ -49,7 +54,10 @@ fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value
         .embeddings => blk: {
             for (request.dense_queries) |search| if (same(name, search.index_name)) break :blk true;
             for (request.sparse_queries) |search| if (same(name, search.index_name)) break :blk true;
-            if (request.dense == null and request.sparse == null) break :blk false;
+            // Direct storage queries and normalized singleton searches read
+            // the same producer. Without a resolved index, retain every
+            // candidate producer until the execution path can disambiguate.
+            if (!hasRootVector(request)) break :blk false;
             break :blk same(name, request.index_name orelse name);
         },
         .graph => blk: {

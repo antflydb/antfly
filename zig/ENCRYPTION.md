@@ -6549,8 +6549,22 @@ The coordinator checks every participating index incarnation before
 fanout. A traversal can start from the same table’s ranked
 `$query_results` page after snapshot validation. Fused traversal
 retrievers pass their authorized identities to expansion and retain
-the audience and index checks. Graph metrics and unnamed dense and
-sparse inputs remain unsupported for protected combined queries.
+the audience and index checks. Direct dense and sparse inputs require
+an explicit physical index and its generation. The coordinator forwards
+the selected producer’s audience and vector to the shard as a named
+embedding. Ambiguous vector inputs,
+unbound direct vectors and graph metrics remain unsupported for
+protected combined queries.
+
+Stripped Debug CLI `22d00c94fdd7` passed dense and sparse ranked
+traversal with generated edges on one and three shards in directories,
+on encrypted Raft and on encrypted APFS. The public API tests used
+named embeddings and checked revocation, restart, regrant and source
+row restrictions. Native tests covered direct vectors through shard
+encoding and rejected ambiguous or missing physical index bindings.
+The separate vector source-access test passed across the same matrix.
+Its three-shard APFS case needed a fresh run after a setup write timed
+out with an unknown outcome during concurrent recovery testing.
 
 Stripped Debug CLI `25179adec5a0` passed the default text and generated
 graph checks on one and three shards in directories and on encrypted
@@ -8182,11 +8196,13 @@ A positive `starts_with(_id, prefix)` or `strpos(_id, prefix) = 1` with a
 literal or bound parameter also narrows the scan. Other positions and the
 zero returned for a missing substring impose no bounds. The upper bound
 uses the byte successor of at most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
-For a positive `_id LIKE $1`, the planner uses the bytes before the
-first `%` or `_` as a prefix. Patterns without wildcards give a closed
-interval. The original pattern still runs before LIMIT. Leading wildcards,
-negation, case folding, escapes and patterns over 1,024 bytes disable
-this optimization.
+For a positive `_id LIKE $1`, the planner decodes default backslash
+escapes and uses the literal prefix before the first unescaped `%` or
+`_`. For example, the pattern `org\_%` restricts reads to keys starting
+with `org_`. A pattern with no unescaped wildcard can use a point read.
+The original pattern still runs before LIMIT. Leading wildcards, negation,
+case folding, explicit ESCAPE clauses, malformed patterns and patterns
+over 1,024 bytes disable this optimization.
 
 Equality on `left(_id, n)`, `substr(_id, 1, n)` or `substring(_id, 1, n)`
 uses the UTF-8 character count of the comparison string for a positive
@@ -8214,6 +8230,16 @@ Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
 `character_length`, `overlay`, `repeat`, `chr`, `||`, `regexp_like`,
 `regexp_count`, `regexp_instr`, `regexp_substr` and `regexp_replace`.
+
+Managed reads support `to_jsonb`, `jsonb_build_object`, `jsonb_extract_path`,
+`jsonb_extract_path_text`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`,
+`jsonb_exists`, `jsonb_exists_any` and `jsonb_exists_all`. The statement
+requires decrypt grants for every protected key, value and path component,
+including values the requested path skips. Stripped Debug CLI
+`22d00c94fdd7` passed a prepared binary pgwire left join with a
+protected JSONB value on one side and a protected path on the other,
+including grant revocation.
+
 For text arrays, `string_to_array`, `array_to_string`, `array_position`,
 `array_positions`, `array_replace`, `array_remove`, `cardinality`,
 `array_length`, `array_lower`, `array_upper` and `array_ndims` check every
@@ -10098,6 +10124,11 @@ and `disable-mdc=1`. Decryption accepts explicit `s2k-mode=0` and
 `s2k-mode=1` options for historical values. The message packet determines
 the actual derivation mode. Integrity protection remains mandatory.
 
+The symmetric PGP functions accept PostgreSQL’s diagnostic `expect-*`
+options for cipher, compression algorithm, MDC, session key, S2K mode,
+count, cipher and digest, and Unicode mode. These options leave the
+result and integrity policy unchanged. Antfly omits diagnostic notices.
+
 The option parser accepts a decimal prefix in a single token for
 `s2k-mode`, `s2k-count` and `disable-mdc`. A missing decimal prefix
 means zero. For example, `s2k-mode=3x,disable-mdc=off` retains iterated
@@ -10988,6 +11019,16 @@ managed, portable and plaintext enrollment paths, including frozen
 history. The same package passed the six-process managed rotation
 drill with 257 additional protected rows and separate checks for frame
 and envelope ciphers in retained Raft generations.
+
+Raft and QuePaxa use the same retained transfer verifier. It compares
+the transfer keyring’s inode, size and modification and change times
+before and after resolving the nested keys. If the file changed, retry
+the audit with a stable keyring before using the dependency report.
+The native test replaces the keyring with identical bytes before
+verification and checks for `SourceFileChanged`. Stripped Debug CLI
+`22d00c94fdd7` passed local QuePaxa document cold restart and the
+Raft relational compacted checkpoint catch-up test with strict
+post-quantum TLS on encrypted APFS.
 
 Set `transfer_scope` on every live `raft_snapshot` in the inventory,
 including retained links. Pass `--snapshot-transfer-keyring` to

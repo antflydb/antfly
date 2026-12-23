@@ -807,6 +807,21 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
+                    # PostgreSQL treats expect-* as diagnostic hints. A
+                    # mismatch changes neither the packet nor the SQL value.
+                    diagnostics = (
+                        "EXPECT-CIPHER-ALGO=aes128,expect-disable-mdc=1,"
+                        "expect-compress-algo=1,expect-sess-key=1,expect-s2k-mode=0,"
+                        "expect-s2k-count=1024,expect-s2k-digest-algo=sha1,"
+                        "expect-s2k-cipher-algo=aes192,expect-unicode-mode=1"
+                    )
+                    options = "cipher-algo=aes256,s2k-digest-algo=sha512," + diagnostics
+                    msg = src.execute(encrypt, (data, password, options)).fetchone()[0]
+                    assert msg[:6] == bytes((0xC3, 13, 4, 9, 3, 10))
+                    assert msg[15] == 0xD2  # Integrity-protected data
+                    assert dst.execute(
+                        decrypt, (msg, password, diagnostics), prepare=True
+                    ).fetchone() == (data,)
                     for payload_cipher, wrapping_cipher, packet_size, digest in (
                         ("aes128", "aes256", 30, "sha1"),
                         ("aes192", "aes256", 38, "sha1"),
@@ -838,6 +853,8 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             == data
                         )
                     for option, diagnostic in (
+                        ("expect-debug=1", "Illegal argument to function"),
+                        ("expect-cipher-algo=", "Illegal argument to function"),
                         ("s2k-count=1023", "Illegal argument to function"),
                         ("s2k-count=65011713", "Illegal argument to function"),
                         ("s2k-digest-algo=unknown", "Unsupported digest algorithm"),

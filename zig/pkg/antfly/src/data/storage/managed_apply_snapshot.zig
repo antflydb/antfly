@@ -307,6 +307,30 @@ const CheckpointCiphers = struct {
     aes256_gcm_runs: u64 = 0,
 };
 
+/// Require a stable keyring while resolving the payload, witness and
+/// native store dependencies of a retained cut.
+pub const RetainedTransfer = struct {
+    ring: local.common_secret_keyring.Keyring,
+    scope: [16]u8,
+    before: std.Io.File.Stat,
+
+    pub fn begin(a: Allocator, io: std.Io, path: []const u8, scope: [16]u8) !RetainedTransfer {
+        const before = try std.Io.Dir.cwd().statFile(io, path, .{});
+        if (before.kind != .file or std.mem.allEqual(u8, &scope, 0)) return error.InvalidConfiguration;
+        return .{ .ring = .{ .alloc = a, .io = io, .path = path }, .scope = scope, .before = before };
+    }
+
+    pub fn verify(self: *RetainedTransfer, backend: Backend, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+        const authority: Authority = .{ .scope = self.scope, .provider = self.ring.provider() };
+        const keys = try authority.verifyBackendTransferKeys(backend, self.ring.alloc, self.ring.io, group, index, term, reader, witness, max_bytes);
+        errdefer keys.deinit(self.ring.alloc);
+        const after = try std.Io.Dir.cwd().statFile(self.ring.io, self.ring.path, .{});
+        if (after.kind != .file or !local.api_local_backups.localArtifactStatsEqual(self.before, after))
+            return error.SourceFileChanged;
+        return keys;
+    }
+};
+
 pub const TransferCiphers = struct {
     payload: struct { envelope_cipher: []const u8, cipher: []const u8 },
     witness: ?[]const u8 = null,
@@ -947,7 +971,8 @@ test "data raft apply store verifies transfer keys only after the complete scope
     try sealed.stream.finish();
     const encoded = output.written();
     var reader: std.Io.Reader = .fixed(encoded);
-    const keys = try authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len);
+    var audit = try RetainedTransfer.begin(a, io, path, authority.scope);
+    const keys = try audit.verify(.raft, 17, 29, 3, &reader, "", encoded.len);
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("transfer", keys.payload.key_id);
     try std.testing.expectEqualStrings("aes256-gcm", keys.ciphers.payload.cipher);
@@ -967,4 +992,12 @@ test "data raft apply store verifies transfer keys only after the complete scope
     encoded[encoded.len - 1] ^= 1;
     reader = .fixed(encoded);
     try std.testing.expectError(error.InvalidEncryptedBackup, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    encoded[encoded.len - 1] ^= 1;
+    // A replacement with identical material still changes the generation.
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement.json", .data =
+        \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    try tmp.dir.rename("replacement.json", tmp.dir, "keys.json", io);
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.SourceFileChanged, audit.verify(.raft, 17, 29, 3, &reader, "", encoded.len));
 }

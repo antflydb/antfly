@@ -2015,17 +2015,33 @@ pub fn requireArtifactTraversal(alloc: std.mem.Allocator, req: db_mod.types.Sear
     if (req.graph_queries.len == 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
         return error.UnsupportedQueryRequest;
     // The ranked page and every edge read share one authorized audience.
-    if (req.query != .match_all or req.dense != null or req.sparse != null or req.graph_retrievers.len != 0)
-        return error.UnsupportedQueryRequest;
+    if (req.graph_retrievers.len != 0) return error.UnsupportedQueryRequest;
+    const root_vector = @import("context_index_access.zig").hasRootVector(req);
+    if (root_vector) {
+        // The singleton wire format has one physical binding. Never infer
+        // it from a named list, a graph fence, or a primary text index.
+        const index = req.index_name orelse return error.UnsupportedQueryRequest;
+        if (index.len == 0 or req.full_text != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0)
+            return error.UnsupportedQueryRequest;
+        switch (req.query) {
+            .match_all => if (req.dense != null and req.sparse != null) return error.UnsupportedQueryRequest,
+            .dense_knn, .sparse_knn => if (req.dense != null or req.sparse != null) return error.UnsupportedQueryRequest,
+            else => return error.UnsupportedQueryRequest,
+        }
+        _ = try artifactIndexIncarnation(req, index);
+    } else if (req.query != .match_all) return error.UnsupportedQueryRequest;
     // The catalog binds default text retrieval and text predicates before
     // admission. Require that exact physical generation, including for a
     // filter on a named retrieval. Never guess from another list's fence.
     if (req.full_text != null or req.filter_text != null or req.exclusion_text != null) {
         const primary = req.primary_text_index_name orelse return error.UnsupportedQueryRequest;
-        if (req.index_name) |index| if (!std.mem.eql(u8, index, primary)) return error.UnsupportedQueryRequest;
+        if (req.index_name) |index| {
+            // One physical index cannot be both the vector and text source.
+            if (std.mem.eql(u8, index, primary) == root_vector) return error.UnsupportedQueryRequest;
+        }
         _ = try artifactIndexIncarnation(req, primary);
     }
-    var ranked = req.full_text != null;
+    var ranked = req.full_text != null or root_vector;
     inline for (.{ req.full_text_queries, req.dense_queries, req.sparse_queries }) |queries| {
         for (queries) |list| {
             _ = try artifactIndexIncarnation(req, list.index_name);

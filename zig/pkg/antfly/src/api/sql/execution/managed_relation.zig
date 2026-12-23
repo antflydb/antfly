@@ -101,6 +101,15 @@ const ScalarInputs = struct {
         .{ "greatest", .greatest },
         .{ "hmac", .hmac },
         .{ "initcap", .initcap },
+        .{ "jsonb_array_length", .jsonb_array_length },
+        .{ "jsonb_build_object", .jsonb_build_object },
+        .{ "jsonb_exists", .jsonb_exists },
+        .{ "jsonb_exists_all", .jsonb_exists_all },
+        .{ "jsonb_exists_any", .jsonb_exists_any },
+        .{ "jsonb_extract_path", .jsonb_extract_path },
+        .{ "jsonb_extract_path_text", .jsonb_extract_path_text },
+        .{ "jsonb_set", .jsonb_set },
+        .{ "jsonb_typeof", .jsonb_typeof },
         .{ "least", .least },
         .{ "left", .left },
         .{ "length", .length },
@@ -133,6 +142,7 @@ const ScalarInputs = struct {
         .{ "strpos", .strpos },
         .{ "substr", .substring },
         .{ "substring", .substring },
+        .{ "to_jsonb", .to_jsonb },
         .{ "translate", .translate },
         .{ "trim", .trim },
         .{ "trunc", .trunc },
@@ -1823,4 +1833,32 @@ test "managed array plans bind private delimiters, null markers and lookup argum
     const malformed: Scalar = .{ .call = .{ .name = "string_to_array", .args = parts[0..1] } };
     const nested: Scalar = .{ .call = .{ .name = "cardinality", .args = &.{&malformed} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+}
+
+test "managed JSONB binds object keys, unselected values and dynamic paths" {
+    const Scalar = local.sql_ast.Scalar;
+    const key: Scalar = .{ .column = "key" };
+    const value: Scalar = .{ .column = "value" };
+    const hidden: Scalar = .{ .column = "fallback" };
+    const path: Scalar = .{ .column = "path" };
+    const child: Scalar = .{ .column = "child" };
+    const second_key: Scalar = .{ .column = "other_key" };
+    const fields = [_]*const Scalar{ &key, &value, &second_key, &hidden };
+    const object: Scalar = .{ .call = .{ .name = "jsonb_build_object", .args = &fields } };
+    const extract: Scalar = .{ .call = .{ .name = "jsonb_extract_path_text", .args = &.{ &object, &path, &child } } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "key", "value", "fallback", "path", "child", "other_key", "unused" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &extract);
+    try std.testing.expect(selected.count() == 6 and !selected.isSet(6));
+    try std.testing.expect(!directAggregate(&extract));
+    const odd: Scalar = .{ .call = .{ .name = "jsonb_build_object", .args = fields[0..3] } };
+    const nested: Scalar = .{ .call = .{ .name = "jsonb_typeof", .args = &.{&odd} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+    const missing: Scalar = .{ .call = .{ .name = "jsonb_extract_path", .args = &.{&object} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &missing));
 }

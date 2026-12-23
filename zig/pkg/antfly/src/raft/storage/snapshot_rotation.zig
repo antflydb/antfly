@@ -86,8 +86,7 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
 
 fn verifyTransfer(a: A, io: std.Io, file: File, input: Input, current: encrypted.Config, transfer: Transfer, before: File.Stat) ![]u8 {
     const group = (try RaftOwner.parse(input.owner)).group;
-    var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring };
-    const authority: apply_snapshot.Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
+    var retained = try apply_snapshot.RetainedTransfer.begin(a, io, transfer.keyring, transfer.scope);
     var audit: encrypted.CiphertextAudit = .{};
     var opened = try encrypted.Open.initAudited(a, file, io, input.index, input.term, current, &audit);
     var transferred = false;
@@ -101,7 +100,7 @@ fn verifyTransfer(a: A, io: std.Io, file: File, input: Input, current: encrypted
     const stream = try encrypted.BodyReader.fromOpened(a, opened, witness, .{});
     transferred = true;
     defer stream.deinit();
-    const keys = try authority.verifyTransferKeys(a, io, group, input.index, input.term, &stream.interface, witness, input.max_bytes);
+    const keys = try retained.verify(.raft, group, input.index, input.term, &stream.interface, witness, input.max_bytes);
     defer keys.deinit(a);
     try stream.finish();
     const verified = try encrypted.finishAudit(&stream.opened);

@@ -1190,16 +1190,37 @@ pub const Context = struct {
             var interval = try comparison(ctx, .gte, input);
             var prefix = (interval.bounds.lower orelse return interval).key;
             if (like) {
-                // Only the default, case-sensitive binary LIKE has a bytewise
-                // prefix. Leave escapes and invalid patterns to the evaluator
-                // so pruning cannot suppress a malformed-pattern error.
-                if (prefix.len > 1024 or std.mem.indexOfScalar(u8, prefix, '\\') != null or
-                    !std.unicode.utf8ValidateSlice(prefix)) return .{};
-                if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
-                    if (end == 0) return .{};
+                // Default, case-sensitive LIKE only. ESCAPE and ILIKE have
+                // separate AST forms. Preserve malformed-pattern errors by
+                // declining to prune on a dangling escape even after a wildcard.
+                if (prefix.len > 1024 or !std.unicode.utf8ValidateSlice(prefix)) return .{};
+                var wildcard = false;
+                if (std.mem.indexOfScalar(u8, prefix, '\\') != null) {
+                    const decoded = try ctx.arena.alloc(u8, prefix.len);
+                    var used: usize = 0;
+                    var i: usize = 0;
+                    // Escape and wildcard bytes never occur inside a UTF-8
+                    // codepoint. Copy all remaining bytes verbatim.
+                    while (i < prefix.len) : (i += 1) {
+                        if (prefix[i] == '\\') {
+                            i += 1;
+                            if (i == prefix.len) return .{};
+                        } else if (prefix[i] == '%' or prefix[i] == '_') {
+                            wildcard = true;
+                        }
+                        if (!wildcard) {
+                            decoded[used] = prefix[i];
+                            used += 1;
+                        }
+                    }
+                    prefix = decoded[0..used];
+                } else if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
+                    wildcard = true;
                     prefix = prefix[0..end];
-                    interval.bounds.lower.?.key = prefix;
-                } else {
+                }
+                if (prefix.len == 0) return .{};
+                interval.bounds.lower.?.key = prefix;
+                if (!wildcard) {
                     interval.bounds.upper = interval.bounds.lower;
                     return interval;
                 }
@@ -7671,6 +7692,14 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
             try std.testing.expectEqualStrings("雫", (bounds.upper orelse return error.TestExpectedEqual).key);
             return TestBackend.scan(ptr, a, table, request);
         }
+        fn escapedPrefix(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const bounds = request.managed_primary_bounds;
+            try std.testing.expect(request.row_goal == null);
+            try std.testing.expectEqualStrings("雪_%\\", (bounds.lower orelse return error.TestExpectedEqual).key);
+            try std.testing.expectEqualStrings("雪_%]", (bounds.upper orelse return error.TestExpectedEqual).key);
+            try std.testing.expect(bounds.lower.?.inclusive and !bounds.upper.?.inclusive);
+            return TestBackend.scan(ptr, a, table, request);
+        }
         fn prefixScan(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
             const bounds = request.managed_primary_bounds;
             try std.testing.expect(request.row_goal == null);
@@ -7760,6 +7789,25 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         var matching = try execute(a, backend, &prepared, &.{.{ .string = pattern }}, .{});
         defer matching.deinit();
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), matching.output.rows.len);
+    }
+    {
+        var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE _id LIKE $1 LIMIT 1", .{});
+        defer prepared.deinit();
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.escapedPrefix, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var prefix = try execute(a, backend, &prepared, &.{.{ .string = "雪\\_\\%\\\\%" }}, .{});
+        defer prefix.deinit();
+        try std.testing.expectEqual(@as(usize, 0), prefix.output.rows.len);
+
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = TestBackend.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        const reads = fixture.point_reads;
+        var exact = try execute(a, backend, &prepared, &.{.{ .string = "\\2" }}, .{});
+        defer exact.deinit();
+        try std.testing.expectEqual(reads + 1, fixture.point_reads);
+        try std.testing.expectEqual(@as(usize, 1), exact.output.rows.len);
+        try std.testing.expectEqualStrings("2", exact.output.rows[0][0].string);
+
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        try std.testing.expectError(error.SqlInvalidEscapeSequence, execute(a, backend, &prepared, &.{.{ .string = "9%\\" }}, .{}));
     }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
@@ -10344,7 +10392,11 @@ test "SQL physical assignment refuses unsupported typed carriers without creatin
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const bytes: @import("bytea_value.zig").Value = .{ .bytes = "payload" };
-    try std.testing.expectError(error.UnsupportedRelationalValueType, encodeStorageDatumTyped(arena.allocator(), Datum.typedBytes(&bytes), .{ .name = "bytes", .path = "bytes", .type = .bytea }, null, 4096));
+    const column: catalog.Column = .{ .name = "bytes", .path = "bytes", .type = .bytea };
+    const encoded = try encodeStorageDatumTyped(arena.allocator(), Datum.typedBytes(&bytes), column, null, 12);
+    try std.testing.expect(encoded == .string);
+    try std.testing.expectEqualStrings("cGF5bG9hZA==", encoded.string);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encodeStorageDatumTyped(arena.allocator(), Datum.typedBytes(&bytes), column, null, 11));
     try std.testing.expectError(error.UnsupportedRelationalValueType, encodeStorageDatumTyped(arena.allocator(), Datum.voidValue(), .{ .name = "nothing", .path = "nothing", .type = .void }, null, 4096));
 }
 

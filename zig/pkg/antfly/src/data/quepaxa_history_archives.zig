@@ -41,11 +41,8 @@ const TransferAudit = struct {
         if (!image.protected_native) return error.InvalidApplicationSnapshot;
         const backend = @import("../storage/replica_protection.zig").Backend.quepaxa;
         const transfer = try backend.transfer(@import("../storage/wal_runtime.zig").keyringPath) orelse return error.InvalidConfiguration;
-        const ring_path = transfer.keyring_path;
         self.scope = transfer.scope;
-        const before = try std.Io.Dir.cwd().statFile(io, ring_path, .{});
-        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = ring_path };
-        const authority: managed.Authority = .{ .scope = self.scope, .provider = ring.provider() };
+        var audit = try managed.RetainedTransfer.begin(self.alloc, io, transfer.keyring_path, transfer.scope);
         const witness = try self.alloc.alloc(u8, image.native_offset - Snapshot.header_len);
         defer self.alloc.free(witness);
         if (try file.readPositionalAll(io, witness, Snapshot.header_len) != witness.len) return error.InvalidApplicationSnapshot;
@@ -54,10 +51,9 @@ const TransferAudit = struct {
         try input.seekTo(image.native_offset);
         var frame_buffer: [8192]u8 = undefined;
         var native = input.interface.limited(.limited(image.results_offset - image.native_offset), &frame_buffer);
-        const keys = try authority.verifyBackendTransferKeys(.quepaxa, self.alloc, io, image.cut.group, image.cut.index, epoch, &native.interface, witness, std.math.maxInt(u64));
+        const keys = try audit.verify(.quepaxa, image.cut.group, image.cut.index, epoch, &native.interface, witness, std.math.maxInt(u64));
         errdefer keys.deinit(self.alloc);
         if (keys.witness == null or keys.primary == null or native.remaining != .nothing or native.interface.bufferedLen() != 0) return error.InvalidApplicationSnapshot;
-        if (!sameFile(before, try std.Io.Dir.cwd().statFile(io, ring_path, .{}))) return error.SourceFileChanged;
         self.index = image.cut.index;
         self.keys = keys;
     }
