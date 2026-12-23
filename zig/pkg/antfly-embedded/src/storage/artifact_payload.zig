@@ -144,7 +144,7 @@ pub fn ownershipEnabled() bool {
 pub const reference_epoch_key = "\x00\x00__metadata__:source_vector_reference_epoch";
 
 pub fn isEmbeddingKey(key: []const u8) bool {
-    return keys.isEmbeddingArtifactKey(key) or keys.isDerivedEmbeddingArtifactKey(key);
+    return keys.isDirectOrDerivedEmbeddingKey(key);
 }
 
 pub fn isReference(value: []const u8) bool {

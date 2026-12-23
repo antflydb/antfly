@@ -135,6 +135,9 @@ pub const CatalogSource = struct {
         /// It returns the same owned wire type with zero or one table.
         table_routing_snapshot_with_budget: ?*const fn (*anyopaque, []const u8, RoutingBudget, bool) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
+        /// Retry a stale point read across applied replicas of the same catalog.
+        /// Never wait for a quorum while holding structural admission.
+        refresh_applied_table: ?*const fn (*anyopaque, []const u8, RoutingBudget, metadata_api.CatalogRoutingChangeToken) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Compact projection captured after a linearizable read barrier. It
         /// is only required to confirm an eventual negative routing result.
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
@@ -2784,9 +2787,6 @@ pub fn tableGroupDescriptorProjection(
     return tableGroupDescriptorProjectionControlled(alloc, catalog, table_name, group_id, catalog.budget(deadline_ns));
 }
 
-/// One catalog-clock budget covers eventual capture, authoritative miss
-/// confirmation, and projection. Cancellation prevents admission after a
-/// completed capture; the original deadline bounds capture I/O itself.
 /// Capture the applied point projection without a quorum barrier or an admin
 /// scan. Storage owner admission can already hold a structural read lease.
 pub fn appliedTableGroupDescriptor(
@@ -2796,7 +2796,20 @@ pub fn appliedTableGroupDescriptor(
     group_id: u64,
     budget: RoutingBudget,
 ) !?TableGroupDescriptorProjection {
-    return pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false);
+    return appliedTableGroupDescriptorAtLeast(alloc, catalog, table_name, group_id, budget, null);
+}
+
+/// A remote source can skip a lagging voter on a stale retry. Local and
+/// legacy captures still go through the owner's final admission check.
+pub fn appliedTableGroupDescriptorAtLeast(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+    minimum: ?metadata_api.CatalogRoutingChangeToken,
+) !?TableGroupDescriptorProjection {
+    return pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false, minimum);
 }
 
 fn pointGroupDescriptor(
@@ -2806,12 +2819,15 @@ fn pointGroupDescriptor(
     group_id: u64,
     budget: RoutingBudget,
     authoritative: bool,
+    minimum: ?metadata_api.CatalogRoutingChangeToken,
 ) !?TableGroupDescriptorProjection {
     try budget.checkpoint();
     if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
         return error.CatalogRoutingUnavailable;
     const legacy = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
-    var snapshot = if (catalog.vtable.table_routing_snapshot_with_budget) |capture|
+    var snapshot = if (!authoritative and minimum != null and minimum.?.revision != 0 and catalog.vtable.refresh_applied_table != null)
+        try catalog.vtable.refresh_applied_table.?(catalog.ptr, table_name, budget, minimum.?)
+    else if (catalog.vtable.table_routing_snapshot_with_budget) |capture|
         try capture(catalog.ptr, table_name, budget, authoritative)
     else if (legacy) |capture|
         try capture(catalog.ptr, table_name, budget.deadline_ns)
@@ -2822,6 +2838,9 @@ fn pointGroupDescriptor(
     return descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id);
 }
 
+/// One catalog-clock budget covers eventual capture, authoritative miss
+/// confirmation, and projection. Cancellation prevents admission after a
+/// completed capture and the original deadline bounds capture I/O.
 pub fn tableGroupDescriptorProjectionControlled(
     alloc: std.mem.Allocator,
     catalog: CatalogSource,
@@ -2837,7 +2856,7 @@ pub fn tableGroupDescriptorProjectionControlled(
     // simple fixtures) fall through to the coherent admin projection below;
     // never manufacture an owner descriptor from compact routing fields.
     if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.table_routing_snapshot != null) {
-        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false)) |projection|
+        if (try appliedTableGroupDescriptor(alloc, catalog, table_name, group_id, budget)) |projection|
             return projection;
     }
     // A positive route may already be known while the eventual metadata
@@ -2845,7 +2864,7 @@ pub fn tableGroupDescriptorProjectionControlled(
     // point miss through the read-index capability before consulting broader
     // lifecycle state; this keeps owner creation free of cache-timing races.
     if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
-        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, true)) |projection|
+        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, true, null)) |projection|
             return projection;
     }
 

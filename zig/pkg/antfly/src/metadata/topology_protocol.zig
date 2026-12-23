@@ -430,8 +430,11 @@ pub const quepaxa_split_successor_cutover_version: u16 = 280;
 pub const quepaxa_online_merge_work_version: u16 = 281;
 /// Durable tenant writer barriers in row-policy definitions.
 pub const tenant_writer_version: u16 = 282;
-/// Mounted statement activation requires a decoder beyond tenant policy support.
-pub const quepaxa_statement_activation_version: u16 = 283;
+/// Catalog changes take the index of the Raft entry that produced them.
+/// All metadata voters must agree before a later command can use that fence.
+pub const entry_catalog_revision_version: u16 = tenant_writer_version + 1;
+/// Mounted statement activation requires a decoder beyond entry-bound catalog revisions.
+pub const quepaxa_statement_activation_version: u16 = entry_catalog_revision_version + 1;
 pub const current_version: u16 = quepaxa_statement_activation_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;

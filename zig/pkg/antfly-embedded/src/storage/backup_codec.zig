@@ -73,6 +73,8 @@ pub const BlockType = enum(u8) {
     source_proof_batch = 0x1D,
     /// Exact versioned relationship artifact keys and portable edge values.
     graph_relationship_batch = 0x1E,
+    /// Logical seed inputs and bound derived vectors, never publication receipts.
+    producer_input_batch = 0x1F,
     blob_header = 0x20,
     blob_chunk = 0x21,
     footer_index = 0x22,
@@ -616,6 +618,31 @@ pub fn encodeDocumentBatch(alloc: Allocator, entries: []const DocumentEntry) ![]
     return buf.toOwnedSlice(alloc);
 }
 
+/// Accumulate an encoded block directly from borrowed cursor rows. No per-row
+/// allocations, and a failed reserve leaves the previous batch intact.
+pub const KeyValueBatchWriter = struct {
+    bytes: ArrayList(u8) = .empty,
+    count: u32 = 0,
+
+    pub fn append(self: *@This(), alloc: Allocator, key: []const u8, value: []const u8) !void {
+        const prefix: usize = if (self.count == 0) 4 else 0;
+        const extra = prefix + 8 +| key.len +| value.len;
+        if (extra > max_block_payload_bytes - self.bytes.items.len) return error.BackupBlockTooLarge;
+        const row = (try self.bytes.addManyAsSlice(alloc, extra))[prefix..];
+        std.mem.writeInt(u32, row[0..4], @intCast(key.len), .little);
+        @memcpy(row[4..][0..key.len], key);
+        std.mem.writeInt(u32, row[4 + key.len ..][0..4], @intCast(value.len), .little);
+        @memcpy(row[8 + key.len ..], value);
+        self.count += 1;
+        std.mem.writeInt(u32, self.bytes.items[0..4], self.count, .little);
+    }
+
+    pub fn clearRetainingCapacity(self: *@This()) void {
+        self.bytes.clearRetainingCapacity();
+        self.count = 0;
+    }
+};
+
 pub fn encodeKeyValueBatch(alloc: Allocator, entries: []const KeyValueEntry) ![]u8 {
     var buf: ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
@@ -850,6 +877,32 @@ pub fn documentBatchEntryCount(data: []const u8) !u32 {
     return count;
 }
 
+// Vector wire arrays are unaligned little-endian 32-bit words.
+fn appendVectorWords(buf: *ArrayList(u8), alloc: Allocator, words: anytype) !void {
+    if (@import("builtin").target.cpu.arch.endian() == .little) {
+        try buf.appendSlice(alloc, std.mem.sliceAsBytes(words));
+    } else {
+        for (words) |word| try appendU32LE(buf, alloc, @bitCast(word));
+    }
+}
+
+fn readVectorWords(comptime T: type, alloc: Allocator, data: []const u8, off: *usize, count: usize) ![]T {
+    comptime std.debug.assert(T == f32 or T == u32);
+    if (count > (data.len - off.*) / @sizeOf(T)) return error.Truncated;
+    const words = try alloc.alloc(T, count);
+    if (@import("builtin").target.cpu.arch.endian() == .little) {
+        const bytes = std.mem.sliceAsBytes(words);
+        @memcpy(bytes, data[off.*..][0..bytes.len]);
+        off.* += bytes.len;
+    } else {
+        for (words) |*word| {
+            word.* = @bitCast(std.mem.readInt(u32, data[off.*..][0..4], .little));
+            off.* += 4;
+        }
+    }
+    return words;
+}
+
 pub fn encodeEmbeddingBatch(alloc: Allocator, index_name: []const u8, dimension: u16, entries: []const EmbeddingEntry) ![]u8 {
     var buf: ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
@@ -860,12 +913,11 @@ pub fn encodeEmbeddingBatch(alloc: Allocator, index_name: []const u8, dimension:
     try appendU32LE(&buf, alloc, @intCast(entries.len));
 
     for (entries) |e| {
+        if (e.vector.len != dimension) return error.InvalidVectorDimensions;
         try appendU32LE(&buf, alloc, @intCast(e.doc_key.len));
         try buf.appendSlice(alloc, e.doc_key);
         try appendU64LE(&buf, alloc, e.hash_id);
-        for (e.vector) |f| {
-            try appendU32LE(&buf, alloc, @bitCast(f));
-        }
+        try appendVectorWords(&buf, alloc, e.vector);
     }
 
     return buf.toOwnedSlice(alloc);
@@ -881,55 +933,47 @@ pub fn decodeEmbeddingBatch(alloc: Allocator, data: []const u8) !struct {
 
     const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
     off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
+    if (name_len > data.len - off) return error.Truncated;
+    const name = data[off..][0..name_len];
     off += name_len;
-
-    if (off + 2 > data.len) return error.Truncated;
+    if (data.len - off < 6) return error.Truncated;
     const dimension = std.mem.readInt(u16, data[off..][0..2], .little);
     off += 2;
-
-    if (off + 4 > data.len) return error.Truncated;
     const count = std.mem.readInt(u32, data[off..][0..4], .little);
     off += 4;
 
-    var entries = try ArrayList(EmbeddingEntry).initCapacity(alloc, count);
-    errdefer entries.deinit(alloc);
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
+    // Each entry has at least a key length, a hash ID and exactly the
+    // declared vector width. Bound count before allocating from the header.
+    const vector_bytes = @as(usize, dimension) * @sizeOf(f32);
+    const tail_bytes = @sizeOf(u64) + vector_bytes;
+    if (count > (data.len - off) / (4 + tail_bytes)) return error.Truncated;
+    const index_name = try alloc.dupe(u8, name);
+    errdefer alloc.free(index_name);
+    const entries = try alloc.alloc(EmbeddingEntry, count);
+    var initialized: usize = 0;
+    errdefer {
+        for (entries[0..initialized]) |entry| {
+            alloc.free(entry.doc_key);
+            alloc.free(entry.vector);
+        }
+        alloc.free(entries);
+    }
+    for (entries) |*entry| {
+        if (data.len - off < 4) return error.Truncated;
         const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
         off += 4;
-        if (off + key_len > data.len) return error.Truncated;
+        if (key_len > data.len - off or tail_bytes > data.len - off - key_len) return error.Truncated;
         const doc_key = try alloc.dupe(u8, data[off..][0..key_len]);
+        errdefer alloc.free(doc_key);
         off += key_len;
-
-        if (off + 8 > data.len) return error.Truncated;
         const hash_id = std.mem.readInt(u64, data[off..][0..8], .little);
         off += 8;
-
-        const vec_bytes = @as(usize, dimension) * 4;
-        if (off + vec_bytes > data.len) return error.Truncated;
-        const vec = try alloc.alloc(f32, dimension);
-        for (0..dimension) |j| {
-            const bits = std.mem.readInt(u32, data[off..][0..4], .little);
-            vec[j] = @bitCast(bits);
-            off += 4;
-        }
-
-        try entries.append(alloc, .{
-            .doc_key = doc_key,
-            .hash_id = hash_id,
-            .vector = vec,
-        });
+        const vector = try readVectorWords(f32, alloc, data, &off, dimension);
+        entry.* = .{ .doc_key = doc_key, .hash_id = hash_id, .vector = vector };
+        initialized += 1;
     }
-
-    return .{
-        .index_name = index_name,
-        .dimension = dimension,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
+    if (off != data.len) return error.TrailingData;
+    return .{ .index_name = index_name, .dimension = dimension, .entries = entries };
 }
 
 pub fn encodeSparseBatch(alloc: Allocator, index_name: []const u8, entries: []const SparseEntry) ![]u8 {
@@ -941,16 +985,13 @@ pub fn encodeSparseBatch(alloc: Allocator, index_name: []const u8, entries: []co
     try appendU32LE(&buf, alloc, @intCast(entries.len));
 
     for (entries) |e| {
+        if (e.indices.len != e.values.len) return error.InvalidSparseEmbedding;
         try appendU32LE(&buf, alloc, @intCast(e.doc_key.len));
         try buf.appendSlice(alloc, e.doc_key);
         try appendU64LE(&buf, alloc, e.hash_id);
         try appendU32LE(&buf, alloc, @intCast(e.indices.len));
-        for (e.indices) |idx| {
-            try appendU32LE(&buf, alloc, idx);
-        }
-        for (e.values) |v| {
-            try appendU32LE(&buf, alloc, @bitCast(v));
-        }
+        try appendVectorWords(&buf, alloc, e.indices);
+        try appendVectorWords(&buf, alloc, e.values);
     }
 
     return buf.toOwnedSlice(alloc);
@@ -987,60 +1028,49 @@ pub fn decodeSparseBatch(alloc: Allocator, data: []const u8) !struct {
 
     const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
     off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
+    if (name_len > data.len - off) return error.Truncated;
+    const name = data[off..][0..name_len];
     off += name_len;
-
-    if (off + 4 > data.len) return error.Truncated;
+    if (data.len - off < 4) return error.Truncated;
     const count = std.mem.readInt(u32, data[off..][0..4], .little);
     off += 4;
 
-    var entries = try ArrayList(SparseEntry).initCapacity(alloc, count);
-    errdefer entries.deinit(alloc);
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
+    // At minimum, every row has a key length, hash and nonzero count.
+    if (count > (data.len - off) / 16) return error.Truncated;
+    const index_name = try alloc.dupe(u8, name);
+    errdefer alloc.free(index_name);
+    const entries = try alloc.alloc(SparseEntry, count);
+    var initialized: usize = 0;
+    errdefer {
+        for (entries[0..initialized]) |entry| {
+            alloc.free(entry.doc_key);
+            alloc.free(entry.indices);
+            alloc.free(entry.values);
+        }
+        alloc.free(entries);
+    }
+    for (entries) |*entry| {
+        if (data.len - off < 4) return error.Truncated;
         const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
         off += 4;
-        if (off + key_len > data.len) return error.Truncated;
-        const doc_key = try alloc.dupe(u8, data[off..][0..key_len]);
+        if (key_len > data.len - off or data.len - off - key_len < 12) return error.Truncated;
+        const key = data[off..][0..key_len];
         off += key_len;
-
-        if (off + 8 > data.len) return error.Truncated;
         const hash_id = std.mem.readInt(u64, data[off..][0..8], .little);
         off += 8;
-
-        if (off + 4 > data.len) return error.Truncated;
         const nnz = std.mem.readInt(u32, data[off..][0..4], .little);
         off += 4;
-
-        if (off + nnz * 4 > data.len) return error.Truncated;
-        const indices = try alloc.alloc(u32, nnz);
-        for (0..nnz) |j| {
-            indices[j] = std.mem.readInt(u32, data[off..][0..4], .little);
-            off += 4;
-        }
-
-        if (off + nnz * 4 > data.len) return error.Truncated;
-        const values = try alloc.alloc(f32, nnz);
-        for (0..nnz) |j| {
-            values[j] = @bitCast(std.mem.readInt(u32, data[off..][0..4], .little));
-            off += 4;
-        }
-
-        try entries.append(alloc, .{
-            .doc_key = doc_key,
-            .hash_id = hash_id,
-            .indices = indices,
-            .values = values,
-        });
+        if (nnz > (data.len - off) / (@sizeOf(u32) + @sizeOf(f32))) return error.Truncated;
+        const doc_key = try alloc.dupe(u8, key);
+        errdefer alloc.free(doc_key);
+        const indices = try readVectorWords(u32, alloc, data, &off, nnz);
+        errdefer alloc.free(indices);
+        const values = try readVectorWords(f32, alloc, data, &off, nnz);
+        entry.* = .{ .doc_key = doc_key, .hash_id = hash_id, .indices = indices, .values = values };
+        initialized += 1;
     }
-
-    return .{
-        .index_name = index_name,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
+    if (off != data.len) return error.TrailingData;
+    return .{ .index_name = index_name, .entries = entries };
 }
 
 pub fn decodeShardHeader(alloc: Allocator, data: []const u8) !ShardHeaderEntry {
@@ -1308,6 +1338,38 @@ test "document batch round-trip" {
     try std.testing.checkAllAllocationFailures(alloc, AllocationRunner.run, .{encoded});
 }
 
+test "embedding batch rejects inconsistent widths and owns partial decodes" {
+    const a = std.testing.allocator;
+    const entries = [_]EmbeddingEntry{
+        .{ .doc_key = "a", .hash_id = 0, .vector = &.{ 1, 2 } },
+        .{ .doc_key = "b", .hash_id = 1, .vector = &.{ 3, 4 } },
+    };
+    const wire = try encodeEmbeddingBatch(a, "index", 2, &entries);
+    defer a.free(wire);
+    // A previous writer could silently append a third coordinate to the
+    // last vector without updating the batch's declared dimension.
+    const extra = try std.mem.concat(a, u8, &.{ wire, &.{ 0, 0, 128, 63 } });
+    defer a.free(extra);
+    const Decode = struct {
+        fn run(alloc: Allocator, bytes: []const u8) !void {
+            const decoded = try decodeEmbeddingBatch(alloc, bytes);
+            defer alloc.free(decoded.index_name);
+            for (decoded.entries) |entry| {
+                alloc.free(entry.doc_key);
+                alloc.free(entry.vector);
+            }
+            alloc.free(decoded.entries);
+        }
+    };
+    try std.testing.expectError(error.TrailingData, Decode.run(a, extra));
+    try std.testing.expectError(error.Truncated, Decode.run(a, wire[0 .. wire.len - 1]));
+    try std.testing.expectError(error.InvalidVectorDimensions, encodeEmbeddingBatch(a, "index", 1, &entries));
+    try std.testing.checkAllAllocationFailures(a, Decode.run, .{wire});
+    std.mem.writeInt(u32, wire[11..15], std.math.maxInt(u32), .little);
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.Truncated, Decode.run(denied.allocator(), wire));
+}
+
 test "embedding batch round-trip" {
     const alloc = std.testing.allocator;
 
@@ -1384,6 +1446,41 @@ test "float32 LE cross-backend contract" {
         const decoded: f32 = @bitCast(tc.bits);
         try std.testing.expectEqual(tc.val, decoded);
     }
+}
+
+test "sparse batch validates lengths before allocation and frees partial rows" {
+    const a = std.testing.allocator;
+    const entries = [_]SparseEntry{
+        .{ .doc_key = "one", .hash_id = 1, .indices = &.{ 2, 3 }, .values = &.{ 1.5, 2 } },
+        .{ .doc_key = "two", .hash_id = 2, .indices = &.{5}, .values = &.{7} },
+    };
+    const wire = try encodeSparseBatch(a, "vec", &entries);
+    defer a.free(wire);
+    const Decode = struct {
+        fn run(alloc: Allocator, bytes: []const u8) !void {
+            const decoded = try decodeSparseBatch(alloc, bytes);
+            defer alloc.free(decoded.index_name);
+            for (decoded.entries) |entry| {
+                alloc.free(entry.doc_key);
+                alloc.free(entry.indices);
+                alloc.free(entry.values);
+            }
+            alloc.free(decoded.entries);
+        }
+    };
+    const extra = try std.mem.concat(a, u8, &.{ wire, &.{1} });
+    defer a.free(extra);
+    try std.testing.expectError(error.TrailingData, Decode.run(a, extra));
+    try std.testing.expectError(error.Truncated, Decode.run(a, wire[0 .. wire.len - 1]));
+    try std.testing.expectError(error.InvalidSparseEmbedding, encodeSparseBatch(a, "vec", &.{
+        .{ .doc_key = "bad", .hash_id = 1, .indices = &.{1}, .values = &.{} },
+    }));
+    try std.testing.checkAllAllocationFailures(a, Decode.run, .{wire});
+    std.mem.writeInt(u32, wire[26..30], std.math.maxInt(u32), .little);
+    try std.testing.expectError(error.Truncated, Decode.run(a, wire));
+    std.mem.writeInt(u32, wire[7..11], std.math.maxInt(u32), .little);
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.Truncated, Decode.run(denied.allocator(), wire));
 }
 
 test "sparse batch round-trip" {
@@ -1777,6 +1874,18 @@ test "backup preflight borrowed key value reader validates complete batches with
     const a = std.testing.allocator;
     const payload = try encodeKeyValueBatch(a, &.{ .{ .key = "catalog", .value = "value" }, .{ .key = "schema", .value = "row" } });
     defer a.free(payload);
+    var writer: KeyValueBatchWriter = .{};
+    defer writer.bytes.deinit(a);
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
+    for (0..2) |_| {
+        writer.clearRetainingCapacity();
+        try writer.append(a, "catalog", "value");
+        try writer.append(a, "schema", "row");
+        try std.testing.expectEqualSlices(u8, payload, writer.bytes.items);
+        try std.testing.expectError(error.OutOfMemory, writer.append(denied.allocator(), "big", &@as([1024]u8, @splat('x'))));
+        try std.testing.expectEqual(2, writer.count);
+        try std.testing.expectEqualSlices(u8, payload, writer.bytes.items);
+    }
     for (0..payload.len) |end| {
         if (KeyValueBatchReader.init(payload[0..end])) |_| return error.TestUnexpectedResult else |_| {}
     }

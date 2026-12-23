@@ -393,7 +393,7 @@ pub const VTable = struct {
     cleanupReplicatedTransactionAtOrderedReceipt: *const fn (self: *DB, txn_id: @import("transactions.zig").TxnId, cutoff_timestamp: u64, retained_cutoff_timestamp: u64, identity: db.OrderedApplyReceipt) Outcome(bool),
     getEdges: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, key: []const u8, edge_type: []const u8, direction: @import("../graph/graph.zig").EdgeDirection) Outcome([]@import("../graph/graph.zig").Edge),
     addEnrichment: *const fn (self: *DB, cfg: types.EnrichmentConfig) Outcome(void),
-    upsertEnrichment: *const fn (self: *DB, cfg: types.EnrichmentConfig) Outcome(@import("db/catalog/index_manager.zig").IndexManager.EnrichmentUpsertResult),
+    upsertEnrichments: *const fn (self: *DB, configs: []const types.EnrichmentConfig) Outcome(@import("db/catalog/index_manager.zig").IndexManager.EnrichmentEnsureSummary),
     listDerivedReplayDebt: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome([]db.DerivedReplayDebtStatus),
     waitForCurrentSyncLevelWithCancellation: *const fn (self: *DB, sync_level: types.SyncLevel, cancellation: types.CancellationToken) Outcome(void),
     refreshGraphMetric: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) Outcome(types.GraphMetricStatus),
@@ -696,7 +696,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 87 adds optional, combined LSM status sampling.
 /// Version 90 binds ranked readers to the captured physical key range.
 /// Version 92 adds temporal reduction to the pinned statement callback table.
-pub const descriptor_version: u32 = 92;
+/// Version 93 publishes a slice of enrichment definitions in one catalog operation.
+pub const descriptor_version: u32 = 93;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

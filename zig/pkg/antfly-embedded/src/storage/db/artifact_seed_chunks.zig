@@ -46,6 +46,54 @@ pub fn isProducerInputKey(key: []const u8) bool {
     return false;
 }
 
+/// Validate a persisted input without materializing its vectors or JSON tree.
+/// The producer checks the digest against its live source and recipe on use.
+pub fn validateProducerInput(alloc: Allocator, key: []const u8, bytes: []const u8) !void {
+    const name = seedName(key) orelse return error.InvalidBackupRequest;
+    if (hasSeedPrefix(name, vectors_record_name_prefix)) {
+        if (bytes.len < vectors_header_len or !std.mem.startsWith(u8, bytes, vectors_magic) or
+            bytes[vectors_magic.len + 32] > 1) return error.InvalidBackupRequest;
+        const dims = std.mem.readInt(u32, bytes[vectors_header_len - 8 ..][0..4], .little);
+        const count = std.mem.readInt(u32, bytes[vectors_header_len - 4 ..][0..4], .little);
+        if (dims == 0 or dims > artifact_seeds.max_vector_dims or count > artifact_seeds.max_staged_seed_chunks or
+            bytes.len != (stagedVectorRecordSize(dims, count) orelse return error.InvalidBackupRequest))
+            return error.InvalidBackupRequest;
+        var at: usize = vectors_header_len;
+        var last: ?u32 = null;
+        for (0..count) |_| {
+            const id = std.mem.readInt(u32, bytes[at..][0..4], .little);
+            if (last) |prev| if (id <= prev) return error.InvalidBackupRequest;
+            last = id;
+            at += 4;
+            for (0..dims) |_| {
+                const value: f32 = @bitCast(std.mem.readInt(u32, bytes[at..][0..4], .little));
+                if (!std.math.isFinite(value)) return error.InvalidBackupRequest;
+                at += 4;
+            }
+        }
+        return;
+    }
+    if (hasSeedPrefix(name, extraction_record_name_prefix)) {
+        if (bytes.len <= extraction_magic.len + 32 or !std.mem.startsWith(u8, bytes, extraction_magic))
+            return error.InvalidBackupRequest;
+        return;
+    }
+    if (hasSeedPrefix(name, record_name_prefix)) {
+        const chunks = scalarPayload(bytes) orelse return error.InvalidBackupRequest;
+        if (chunks.len == 0 or chunks[0] != '[' or !try std.json.validate(alloc, chunks)) return error.InvalidBackupRequest;
+        return;
+    }
+    const is_unit = hasSeedPrefix(name, unit_record_name_prefix);
+    const is_repair = hasSeedPrefix(name, repair_record_name_prefix);
+    if (!is_unit and !is_repair and !hasSeedPrefix(name, partial_record_name_prefix)) return error.InvalidBackupRequest;
+    const record = if (is_repair) bytes[(repairPayloadOffset(bytes) catch return error.InvalidBackupRequest)..] else bytes;
+    if (is_repair and !std.mem.eql(u8, bytes[0..32], &chunkRecordDigest(record))) return error.InvalidBackupRequest;
+    const prefix: []const u8 = if (is_unit) unit_magic else partial_magic;
+    if (record.len <= prefix.len + 32 or !std.mem.startsWith(u8, record, prefix)) return error.InvalidBackupRequest;
+    const json = record[prefix.len + 32 ..];
+    if (json[0] != '{' or !try std.json.validate(alloc, json)) return error.InvalidBackupRequest;
+}
+
 pub fn isRepairKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, repair_record_name_prefix);
 }
@@ -64,16 +112,20 @@ fn seedName(key: []const u8) ?[]const u8 {
 }
 
 fn hasSeedPrefix(name: []const u8, comptime prefix: []const u8) bool {
+    return seedSuffix(name, prefix) != null;
+}
+
+fn seedSuffix(name: []const u8, comptime prefix: []const u8) ?[]const u8 {
     const encoded = comptime blk: {
         var bytes: [internal_keys.encodedBodyLen(prefix)]u8 = undefined;
         _ = internal_keys.encodeBody(&bytes, prefix);
         break :blk bytes;
     };
     if (std.mem.startsWith(u8, name, &encoded)) {
-        const end = internal_keys.findComponentTerminator(name, encoded.len) orelse return false;
-        return end > encoded.len and end + 2 == name.len;
+        const end = internal_keys.findComponentTerminator(name, encoded.len) orelse return null;
+        if (end > encoded.len and end + 2 == name.len) return name[encoded.len..end];
     }
-    return false;
+    return null;
 }
 
 fn scalarMetadataKey(alloc: Allocator, doc_key: []const u8, prefix: []const u8, chunk_name: []const u8) ![]u8 {
@@ -338,6 +390,12 @@ test "staged chunk vectors bind their chunk record and embedder revision" {
     const revision: [32]u8 = @splat(9);
     const record = try encodeVectorsAlloc(alloc, chunkRecordDigest("chunks"), revision, 2, &vectors);
     defer alloc.free(record);
+    const key = try vectorsKeyAlloc(alloc, "doc", "vectors");
+    defer alloc.free(key);
+    try validateProducerInput(alloc, key, record);
+    const oversized = try encodeVectorsAlloc(alloc, chunkRecordDigest("chunks"), revision, artifact_seeds.max_vector_dims + 1, &.{});
+    defer alloc.free(oversized);
+    try std.testing.expectError(error.InvalidBackupRequest, validateProducerInput(alloc, key, oversized));
     const bound = StagedVectors.bind(record, "chunks", revision, 2).?;
     const seven = (try bound.vectorAlloc(alloc, 7)).?;
     defer alloc.free(seven);
@@ -559,6 +617,25 @@ pub fn assetKeyAlloc(alloc: Allocator, doc_key: []const u8, asset_name: []const 
     return try list.toOwnedSlice(alloc);
 }
 
+/// Borrow the encoded asset component, excluding the terminator.
+pub fn assetMarkerName(key: []const u8) ?[]const u8 {
+    return seedSuffix(seedName(key) orelse return null, asset_record_name_prefix);
+}
+
+pub fn isBoundAssetMarker(key: []const u8, marker: []const u8) bool {
+    return marker.len == 64 and assetMarkerName(key) != null;
+}
+
+/// A portable marker may also bind the original recipe, input and output.
+/// It is inert until the destination recomputes and verifies all three.
+pub fn matchesAssetState(marker: []const u8, state: []const u8) bool {
+    return (marker.len == 32 or marker.len == 64) and std.mem.eql(u8, marker[0..32], &assetStateDigest(state));
+}
+
+pub fn boundAssetMarker(state: []const u8, receipt: *const [96]u8) [64]u8 {
+    return assetStateDigest(state) ++ assetStateDigest(receipt);
+}
+
 pub fn assetStateDigest(state_value: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(state_value, &digest, .{});
@@ -566,6 +643,11 @@ pub fn assetStateDigest(state_value: []const u8) [32]u8 {
 }
 
 const unit_record_name_prefix = "\x00seeded-unit-chunks\x00";
+
+/// Borrow the encoded consumer name from a complete unit seed key.
+pub fn unitSeedName(key: []const u8) ?[]const u8 {
+    return seedSuffix(seedName(key) orelse return null, unit_record_name_prefix);
+}
 
 /// Record of the accepted unit-scoped chunks of one extraction consumer.
 pub fn unitKeyAlloc(alloc: Allocator, doc_key: []const u8, chunk_name: []const u8) ![]u8 {

@@ -85,6 +85,7 @@ pub fn ownTable(comptime DB: type, owner: *std.atomic.Value(?*anyopaque), own_ta
         .own_table_id = own_table_id,
         .lookup_fn = Impl.lookupOwn,
         .query_fn = Impl.queryOwn,
+        .scan_fn = Impl.scanOwn,
         .row_filter = row_filter,
         .frontier_fn = Impl.frontierOwn,
         .edges_fn = Impl.edgesOwn,
@@ -103,6 +104,10 @@ pub fn Adapter(comptime DB: type) type {
         fn queryOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
             const db = try ownDb(ptr, table_id);
             return query(db, alloc, filter, offset, limit);
+        }
+
+        fn scanOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
+            return queryPage(try ownDb(ptr, table_id), alloc, filter, 0, after, limit);
         }
 
         fn frontierOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 {
@@ -142,17 +147,24 @@ pub fn Adapter(comptime DB: type) type {
                 }
                 out.deinit(alloc);
             }
+            var policy = try db.local_execution.row_policy_gate.enterRawRead();
+            defer policy.release();
+            try db.lockApplySharedForGraphRead();
+            defer db.core.unlockApplyShared();
             const entry = db.core.index_manager.graphIndex(graph_index) orelse return error.ContextGraphUnavailable;
             const dir: graph_mod.EdgeDirection = switch (direction) {
                 .out => .out,
                 .in => .in,
                 .both => .both,
             };
+            const now = entry.index.clock.nowRealtimeNs();
+            var read = try entry.index.beginEdgeReadContext(dir);
+            defer read.deinit();
             var cursor: ?graph_mod.EdgeScanCursor = null;
             defer if (cursor) |*c| c.deinit(alloc);
             var scanned: usize = 0;
             while (out.items.len < limit) {
-                var page = try entry.index.getEdgesByTypesPage(alloc, node, types, dir, cursor, .{ .max_edges = 256, .max_owned_bytes = 512 * 1024, .max_scanned_rows = 4096 });
+                var page = try read.getPage(alloc, node, types, cursor, .{ .max_edges = if (options.include_generated) @min(256, limit - out.items.len) else 256, .max_owned_bytes = 512 * 1024, .max_scanned_rows = 4096 }, now, null);
                 defer graph_mod.GraphIndex.freeEdges(alloc, page.edges);
                 defer if (page.next_cursor) |*next| next.deinit(alloc);
                 scanned += page.scanned_rows;
@@ -169,9 +181,10 @@ pub fn Adapter(comptime DB: type) type {
                 if (cursor) |*c| c.deinit(alloc);
                 cursor = page.next_cursor;
                 page.next_cursor = null;
-                if (cursor == null) break;
-                if (scanned > 64 * 4096) return error.ContextBudgetExceeded;
+                if (cursor == null or out.items.len == limit) break;
+                if (scanned >= 64 * 4096) return error.ContextBudgetExceeded;
             }
+            try policy.checkAt(@intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
             return out.toOwnedSlice(alloc);
         }
 
@@ -218,32 +231,30 @@ pub fn Adapter(comptime DB: type) type {
         }
 
         pub fn query(db: *DB, alloc: Allocator, envelope: []const u8, offset: u32, limit: u32) !context_resolution.Page {
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, envelope, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidContextBinding,
-            };
-            defer parsed.deinit();
-            if (parsed.value != .object) return error.InvalidContextBinding;
-            const search_value = parsed.value.object.get("search") orelse return error.InvalidContextBinding;
-            const scan_value = parsed.value.object.get("scan") orelse .null;
-            const search_filter = try std.json.Stringify.valueAlloc(alloc, search_value, .{});
-            defer alloc.free(search_filter);
-            const scan_filter: []u8 = if (scan_value == .null) try alloc.dupe(u8, "") else try std.json.Stringify.valueAlloc(alloc, scan_value, .{});
-            defer alloc.free(scan_filter);
+            return queryPage(db, alloc, envelope, offset, "", limit);
+        }
+
+        fn queryPage(db: *DB, alloc: Allocator, envelope: []const u8, offset: u32, after: []const u8, limit: u32) !context_resolution.Page {
+            const filters = try context_resolution.queryFilters(alloc, envelope);
+            const search_filter = filters.search orelse return error.InvalidContextBinding;
+            const scan_filter = filters.scan;
+            // Once a table scan starts it stays in primary-key order even
+            // if a text index becomes available between pages.
+            if (after.len != 0) return scanPage(db, alloc, scan_filter, 0, after, limit);
             // Range-only predicates: the storage-evaluated scan filter is the
             // range-aware path (columnar block pruning on relational tables).
             const has_text_pushdown = std.mem.indexOf(u8, search_filter, "\"match\"") != null;
-            if (!has_text_pushdown and scan_filter.len != 0) return scanPage(db, alloc, scan_filter, offset, limit);
+            if (!has_text_pushdown and scan_filter.len != 0) return scanPage(db, alloc, scan_filter, offset, "", limit);
             return queryIndexed(db, alloc, search_filter, offset, limit) catch |err| switch (err) {
                 // No full-text index can serve the prefilter: fall back to a
                 // filtered table scan. Resolution bounds it by the declared
                 // candidate budget and verifies every row exactly.
-                error.UnsupportedQueryRequest => scanPage(db, alloc, scan_filter, offset, limit),
+                error.UnsupportedQueryRequest => scanPage(db, alloc, scan_filter, offset, "", limit),
                 else => err,
             };
         }
 
-        fn scanPage(db: *DB, alloc: Allocator, filter: []const u8, offset: u32, limit: u32) !context_resolution.Page {
+        fn scanPage(db: *DB, alloc: Allocator, filter: []const u8, offset: u32, after: []const u8, limit: u32) !context_resolution.Page {
             const Collect = struct {
                 alloc: Allocator,
                 rows: std.ArrayListUnmanaged(context_resolution.Row) = .empty,
@@ -275,7 +286,7 @@ pub fn Adapter(comptime DB: type) type {
                 }
                 collect.rows.deinit(alloc);
             }
-            db.scanVisit(alloc, "", "", .{ .include_documents = true, .filter_query_json = filter }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
+            db.scanVisit(alloc, after, "", .{ .include_documents = true, .filter_query_json = filter, .resume_from_key = after.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
                 error.Canceled => if (!collect.more) return err,
                 else => return err,
             };
@@ -293,7 +304,9 @@ pub fn Adapter(comptime DB: type) type {
             defer result.deinit();
             const exhausted = result.hits.len < limit or
                 (result.total_hits_relation == .exact and @as(u64, offset) + result.hits.len >= result.total_hits);
-            return copyHits(db, alloc, result.hits, exhausted);
+            var page = try copyHits(db, alloc, result.hits, exhausted);
+            page.indexed_rows = @intCast(result.hits.len);
+            return page;
         }
 
         /// The local commit sequence is a position only within one process:
@@ -307,64 +320,95 @@ pub fn Adapter(comptime DB: type) type {
     };
 }
 
-/// Embedded multi-table reader: resolves table identities to resident DBs.
-/// The registry callback must return a DB that stays open for the read; Lite
-/// table handles outlive the enrichment workers of every table they host.
+/// The owning runtime pins its own DB. Foreign targets must stay pinned
+/// for the full operation, including failed and cancelled reads.
 pub fn Registry(comptime DB: type) type {
     return struct {
         ptr: *anyopaque,
         own: *DB,
         own_table_id: []const u8,
-        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?*DB,
+        own_name: []const u8,
+        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?Target,
         /// Host query engine for snapshot sources declaring a full public
         /// `QueryRequest` (parsing it needs the API layer).
-        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, name: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+
+        pub const Target = struct {
+            db: *DB,
+            name: []const u8,
+            pin: ?struct { lock: *std.Io.RwLock, io: std.Io } = null,
+
+            pub fn release(self: Target) void {
+                if (self.pin) |pin| pin.lock.unlockShared(pin.io);
+            }
+        };
 
         const Self = @This();
         const Impl = Adapter(DB);
 
         pub fn reader(self: *Self) context_resolution.Reader {
-            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
+            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
         }
 
         fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.request_fn.?(self.ptr, alloc, try self.target(table_id), request_json, k);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return self.request_fn.?(self.ptr, alloc, lease.db, lease.name, request_json, k);
         }
 
-        fn target(self: *Self, table_id: []const u8) !*DB {
-            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return self.own;
+        fn target(self: *Self, table_id: []const u8) !Target {
+            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return .{ .db = self.own, .name = self.own_name };
             return self.resolve_fn(self.ptr, table_id) orelse error.ContextSourceTableUnavailable;
         }
 
         fn lookupImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.lookup(try self.target(table_id), alloc, key);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.lookup(lease.db, alloc, key);
         }
 
         fn queryImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.query(try self.target(table_id), alloc, filter, offset, limit);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.query(lease.db, alloc, filter, offset, limit);
+        }
+
+        fn scanImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.queryPage(lease.db, alloc, filter, 0, after, limit);
         }
 
         fn edgesImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.edges(try self.target(table_id), alloc, graph_index, node, types, direction, options);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.edges(lease.db, alloc, graph_index, node, types, direction, options);
         }
 
         fn artifactsImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.artifacts(try self.target(table_id), alloc, key, names);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.artifacts(lease.db, alloc, key, names);
         }
 
         fn searchImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, q: context_resolution.SearchQuery) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.search(try self.target(table_id), alloc, q);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.search(lease.db, alloc, q);
         }
 
         fn frontierImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.frontier(try self.target(table_id), alloc);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.frontier(lease.db, alloc);
         }
     };
 }

@@ -89,6 +89,17 @@ pub fn objectFields(allocator: Allocator, input: []const u8, names: []const []co
     if (try scanner.next() != .end_of_document) return error.UnexpectedToken;
 }
 
+/// Borrow members from a known-valid, duplicate-free object. Trusted
+/// producers can skip nested values with the SIMD path reader. Escaped
+/// keys use the same name decoding as objectFields. For untrusted data,
+/// call objectFields directly to validate skipped values as well.
+pub fn objectFieldsFromValidated(allocator: Allocator, input: []const u8, names: []const []const u8, values: []?[]const u8) !void {
+    @import("path.zig").rawObjectFields(input, names, values) catch |err| switch (err) {
+        error.EscapedKey => return objectFields(allocator, input, names, values),
+        else => return err,
+    };
+}
+
 pub const Scanner = std.json.Scanner;
 pub const validate = std.json.validate;
 pub const validateTyped = @import("validate_typed.zig").validateTyped;
