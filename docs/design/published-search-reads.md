@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1349 at `f4e8b21299` returned 14,391 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1349 passed. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1349 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1396 at `ca618fb7dd` returned 7,736 exact reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1396 passed public checks. Run 1397 failed internal timeout gates. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1396 retired 1,224 decisions. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Controlled performance comparison before default activation.**
   Require unmodified upstream, the same candidate with its timeline off,
@@ -300,6 +300,47 @@ never replay an unconfirmed mutation to collect more samples.
   per roster member, and unchanged participant lists. Both variants
   and all four remaining topology cases passed. Repeat together during
   release qualification.
+
+- [ ] Run 1396 used the same 1393 binary and the final workload
+  from the release ladder with tracing disabled. All 7,736 reads
+  passed over 1,200 rotations, 120,000 rows and 16 shards. All 1,224
+  decisions retired. Peak combined RSS was 2,138,064 KiB. Up to nine
+  commits overlapped an exact scan. The 7,391 accelerated reads had
+  1,436 ms p99 and 345 forced scans had 6,726 ms p99. Write p99 was
+  6,551 ms. No write reached two seconds through batch 800. In the
+  next 200 writes 20 did, then 88 in the final 200 (max 13,111 ms).
+  Mean sampled host load was 19.7 in the first 200 and 20.0 in the last
+  200. Preserve the internal counts of 81 unavailable recovery reads
+  and one deferred acknowledgement. Investigate the late slowdown and
+  repeat the entire release gate under controlled load.
+
+- [ ] Run 1397, identical binary and workload with phase tracing,
+  **failed internal admission** despite 17,939 exact responses and
+  1,224 retired decisions. Four ReadIndex timeouts occurred during
+  seed after 16 and 19 deliveries. Three reported an unapplied commit.
+  At indices 152 and 200 the worker retried RaftApplyWriterUnavailable
+  for more than five seconds. The run also logged two apply timeouts,
+  two uncertain applies, four deferred acknowledgements and 311
+  unavailable recovery reads. Batch p99 was 9,940 ms. Delivery averaged
+  3,094 ms over the final 200 rotations, including 1,011 ms sealing
+  and 1,167 ms coordinator retirement on recorded samples. Metadata
+  revalidation averaged 4 ms. Distinguish this late slowdown from
+  the seed stalls. This is a diagnostic under load, not a controlled
+  comparison. Require both problems to be addressed before activation.
+
+- [x] Run 1398 passed 75 component tests. A sampled participant can
+  rule out a replay, but success on a retry still requires a linearizable
+  observation. A new completion rechecks the participant, leader, mount,
+  owner and applied index before append. For Raft peer reads require a
+  continuous leadership term across ReadIndex and descriptor loading.
+  Bind the exact applied prefix immediately before reading storage and
+  reject changes through final validation. QuePaxa uses its mounted proof.
+- [ ] Build 1399 passed. Run 1400 passed 99 medium reads and 86 reads
+  over 20 rotations on 120,000 rows. All 35 and 44 decisions retired.
+  Seed-inclusive trace maxima were 6,047 ms for decision and 5,472 ms
+  for delivery. A 4.64 s writer gate hold was observed. The trace does
+  not prove which resource caused 1397's earlier failed admissions.
+  Repeat sustained, failure and topology checks after the change.
 
 #### Native reader boundary
 

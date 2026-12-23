@@ -67,6 +67,7 @@ for required in \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
+    "retained read client search cohort participant binds the post-quorum prefix" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
     "retained read client admission retries require an exact unpublished owner rejection" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \

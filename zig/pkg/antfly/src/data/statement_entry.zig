@@ -1003,6 +1003,14 @@ fn requireLiteralControl(control: anytype) !void {
     }
 }
 
+/// A proposal sample can rule out a completed operation, never prove one.
+/// A negative observation must still pass collectCompletion, refreshDecision
+/// and exact-prefix admission. Recheck ambiguous or conflicting samples on
+/// the current leader before returning an outcome to the caller.
+pub fn needsReplayConfirmation(a: std.mem.Allocator, table: []const u8, group: u64, rows: Request, sample: ParticipantProbe) bool {
+    return terminalReplay(a, table, group, rows, sample) catch true;
+}
+
 /// Only a linearizable read at the current leader may satisfy a retry.
 /// Check every requested effect before treating the operation as done.
 pub fn terminalReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows: Request, observed: ParticipantProbe) !bool {

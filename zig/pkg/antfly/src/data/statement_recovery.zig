@@ -133,6 +133,31 @@ pub fn checkContinuation(previous: Proof, current: Proof) !void {
     if (current.applied_index < previous.applied_index) return error.ReadUnavailable;
 }
 
+/// The quorum round must span one Raft leadership and mount. Completed
+/// entries before sampling are allowed. The caller must still validate
+/// the exact sampled prefix after reading the participant.
+pub fn checkParticipantReadStart(before: Proof, sample: Proof) !void {
+    if (before.quepaxa != null or sample.quepaxa != null or before.native != null or sample.native != null or
+        before.local_catalog != sample.local_catalog) return error.ReadUnavailable;
+    try checkContinuation(before, sample);
+}
+
+test "retained read client search cohort participant binds the post-quorum prefix" {
+    const before: Proof = .{ .incarnation = 2, .term = 3, .applied_index = 10, .local_mount = 5, .local_catalog = 9 };
+    var sample = before;
+    sample.applied_index += 1;
+    try checkParticipantReadStart(before, sample);
+    try sample.validate(2, 3, true, 11);
+    try std.testing.expectError(error.ReadUnavailable, sample.validate(2, 3, true, 12));
+    try std.testing.expectError(error.ReadUnavailable, checkParticipantReadStart(sample, before));
+    var replaced = sample;
+    replaced.term += 1;
+    try std.testing.expectError(error.NotLeader, checkParticipantReadStart(before, replaced));
+    replaced = sample;
+    replaced.local_catalog = 10;
+    try std.testing.expectError(error.ReadUnavailable, checkParticipantReadStart(before, replaced));
+}
+
 test "retained read client search cohort recovery continues beyond its own seal on the same leader" {
     const initial: Proof = .{ .incarnation = 2, .term = 3, .applied_index = 10, .local_mount = 5 };
     var sealed = initial;

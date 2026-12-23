@@ -8655,7 +8655,8 @@ pub const DataServer = struct {
                 try @import("statement_recovery.zig").requireExpired(expected.*, held, policy.clock.nowRealtimeNs(), policy.cutoff_ns);
             }
             if ((txn == .resolve or txn == .acknowledge or txn == .acknowledge_many) and
-                (held.phase == .committed or held.phase == .aborted))
+                (held.phase == .committed or held.phase == .aborted) and
+                @import("statement_entry.zig").needsReplayConfirmation(alloc, table_name, group_id, req, held))
             {
                 const current = try readStatementParticipant(self, alloc, group_id, table_name, id, fence, probe_deadline);
                 if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
@@ -21740,12 +21741,16 @@ pub const DataServer = struct {
         defer desc.deinit(alloc);
         const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.view() };
         try target.validate();
+        // ReadIndex and descriptor loading can overlap an idle close. Start
+        // the exact observation interval only after both have completed.
+        const sample = try captureFrozenReadProof(self, group_id);
+        try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
         const result = (try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns)).participant orelse return error.ReadUnavailable;
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-        _ = try self.statementBarrierLocked(group_id, before);
+        _ = try self.statementBarrierLocked(group_id, sample);
         return result;
     }
 

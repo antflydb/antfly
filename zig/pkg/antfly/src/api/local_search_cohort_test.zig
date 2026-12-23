@@ -941,11 +941,19 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqualSlices(u8, seal, planned_seal);
         coordinator_sample.certified = 1;
         const seal_retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = terminal.id, .participants = roster[0..1] } } };
+        try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[0], seal_retry, coordinator_sample));
+        var pending_seal = coordinator_sample;
+        pending_seal.certified = 0;
+        try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[0], seal_retry, pending_seal));
         try std.testing.expect(try ordered.terminalReplay(a, target.table, ids[0], seal_retry, coordinator_sample));
         const retire_retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = terminal.id, .participants = &roster } } };
+        try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[0], retire_retry, pending_seal));
+        try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[1], retire_retry, after_release));
+        try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[0], retire_retry, coordinator_sample));
         try std.testing.expect(!try ordered.terminalReplay(a, target.table, ids[0], retire_retry, coordinator_sample));
         var mixed_retry = seal_retry;
         mixed_retry.deletes = &.{"outside-transaction"};
+        try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[0], mixed_retry, coordinator_sample));
         try std.testing.expectError(error.UnsupportedTimelineEffect, ordered.terminalReplay(a, target.table, ids[0], mixed_retry, coordinator_sample));
         try std.testing.expectError(error.InvalidTimelineDecision, sealing.encodeCompletion(a, target, coordinator_sample));
         try std.testing.expectError(error.IncompleteDelivery, ordered.DecisionPlan.collectCompletion(terminal.id, ids[0], coordinator_sample, Peer{ .expected = terminal.id, .sample = after_release }));
@@ -991,6 +999,7 @@ test "retained read client search cohort intersects native primary pins after co
                     defer applied.deinit(a);
                     try std.testing.expect(applied.retired);
                     after_release.retired = @intFromBool(applied.retired);
+                    try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[1], retire_retry, after_release));
                     try std.testing.expect(try ordered.terminalReplay(a, target.table, ids[1], retire_retry, after_release));
                 }
                 try ordered.apply(a, &right, idle_target, .{ .term = 9, .index = base + offset }, ack, false);
