@@ -107,7 +107,7 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn read(self: *Group, request: operation.RequestContext) !void {
-            return runRequest(void, self, request, quorum, .{self});
+            return runRequest(void, self, request, quorum, .{ self, 0 });
         }
 
         fn readAvailabilityError(err: anyerror) anyerror {
@@ -124,12 +124,17 @@ fn AdapterFor(comptime Group: type) type {
                 error.ApplicationRecoveryRequired,
                 error.NoSpaceLeft,
                 => error.MetadataSnapshotUnavailable,
+                error.ReadCapabilityUnavailable => error.TableTopologyProtocolUpgradeRequired,
                 else => err,
             };
         }
 
-        fn quorum(self: *Group) !void {
-            _ = self.readBarrier() catch |err| return readAvailabilityError(err);
+        fn rankedQuorum(self: *Group) !u64 {
+            return self.ranked_sql.?.barrier(self) catch |err| return readAvailabilityError(err);
+        }
+
+        fn quorum(self: *Group, required: u64) !void {
+            _ = self.readBarrierWithCapabilities(required) catch |err| return readAvailabilityError(err);
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -520,6 +525,10 @@ fn AdapterFor(comptime Group: type) type {
                     activation != null and activation.?.satisfies(self.group.topologyActivation(ProofPolicy.sql_binding.version()))
                 else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restoreTopologyDecoderVersion(required) != null
+                        // The application decoder floor is checked across voters
+                        // at the proposal cut, independent of topology activation.
+                else if (command == .apply_sql_policies and required == topology_protocol.tenant_writer_version)
+                    true
                 else
                     required <= Catalog.table_topology_version;
                 if (!supported) return error.TableTopologyProtocolUpgradeRequired;
@@ -961,6 +970,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
                 .sql_completion_ready, .sql_completion_reference => return operations.callSqlCompletion(&session, a, request, input),
+                // A prefix mismatch proves this proposal was never applied.
+                // Preserve unknown outcomes for the issuer's durable outbox.
                 .sql_completion_reference_mutate => return retryUnapplied(&session, request, mutateSqlCompletion, .{ a, request, input }),
                 .fk_publication_completion => |query| return operations.fkPublicationCompletionJson(&session, a, request, query),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }) catch |err| {
@@ -983,9 +994,19 @@ fn AdapterFor(comptime Group: type) type {
                 .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),
                 .policy_install_snapshot => |query| return operations.policyInstallSnapshotJson(&session, a, request, query),
                 .policy_publication_work => |cursor| return operations.policyPublicationWorkJson(&session, a, request, cursor),
-                .policy_definition_mutate => |command| return retryUnapplied(&session, request, operations.mutatePolicyDefinition, .{ a, request, command }),
-                .policy_publication_begin => |command| return retryUnapplied(&session, request, operations.beginPolicyPublication, .{ a, request, command }),
-                .policy_publication_mutate => |command| return retryUnapplied(&session, request, operations.mutatePolicyPublication, .{ a, request, command }),
+                .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => {
+                    if (!request.setting_admin or (input != .policy_definition_mutate and !request.row_policy_install_authority)) return error.Forbidden;
+                    try session.ensureSubmissionDecoder(request, topology_protocol.sql_row_policy_intent_version);
+                    // A conflicting prefix is retried only before application.
+                    // The shared operations also check the schema, revision,
+                    // immutable owner set and receipt of the committed command.
+                    return switch (input) {
+                        .policy_definition_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyDefinition, .{ a, request, command }),
+                        .policy_publication_begin => |begin| retryUnapplied(&session, request, operations.beginPolicyPublication, .{ a, request, begin }),
+                        .policy_publication_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyPublication, .{ a, request, command }),
+                        else => unreachable,
+                    };
+                },
                 .backup_cohort_read,
                 .backup_cohort_first,
                 .restore_coordinator_read,
@@ -1024,9 +1045,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_type_bindings,
                 .sql_type_outcome,
                 .sql_collation_snapshot,
-                .sql_cast_snapshot,
+                // Cast and routine snapshots must reach the authorized ranked read below.
                 .sql_cast_outcome,
-                .sql_routine_snapshot,
                 .sql_routine_outcome,
                 => return operations.callSqlTypeCatalog(&session, a, request, input),
                 .sql_sequence_prepare,
@@ -1086,7 +1106,11 @@ fn AdapterFor(comptime Group: type) type {
                     if (!request.setting_admin) return error.Forbidden;
                     if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(shard)) return error.InvalidSuccessorPlan;
                     try read(self, request);
-                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard);
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    var query: @import("quepaxa_successor_plan.zig").RepairQuery = .{};
+                    if (self.tenant_profile) |profile| try query.attach(scratch.allocator(), profile);
+                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard, query);
                 },
                 .quepaxa_successor_plan => |query| {
                     if (!request.setting_admin) return error.Forbidden;
@@ -1168,7 +1192,16 @@ fn AdapterFor(comptime Group: type) type {
                 else => {},
             }
             try reads.authorize(request, input);
-            try read(self, request);
+            if (input.requiresSqlSnapshotCapability()) {
+                if (self.ranked_sql) |gate| {
+                    if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
+                    defer gate.readers.unlockShared(self.peer.io);
+                    const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                    return gate.project(self, a, request, input, index);
+                }
+            }
+            const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
+            try runRequest(void, self, request, quorum, .{ self, required });
             const cfg = self.peer.log.config;
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }
@@ -1212,6 +1245,7 @@ fn AdapterFor(comptime Group: type) type {
                     if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
                         intent.serving_state == .serving and initial_placement.supportsHostedVoterCount(intent.peer_node_ids.len)) break;
                 } else return error.UnsupportedOperation;
+                if (try store.hasPendingQuePaxaSuccessor(session.metadata_group_id, group_id)) return error.TableTransitionActive;
             }
 
             var planner = manager.TableManager.init(a);
@@ -1513,6 +1547,7 @@ fn AdapterFor(comptime Group: type) type {
                     .table_topology_protocol_version = Catalog.table_topology_version,
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
                     .runtime_status_graph_relation_drops_supported = true,
+                    .runtime_status_index_capacity_supported = true,
                     .metrics = .{},
                 },
             };
@@ -1637,7 +1672,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .mutate_index_with_context = Adapter.mutateIndex,
         };
     };
-    return .{ .ptr = group, .vtable = &Dispatch.methods, .changefeeds = .{
+    return .{ .ptr = group, .vtable = &Dispatch.methods, .quorum_ranked_sql = group.ranked_sql != null, .changefeeds = .{
         .ptr = group,
         .read_fn = Adapter.readChangefeed,
         .mutate_fn = Adapter.mutateChangefeed,

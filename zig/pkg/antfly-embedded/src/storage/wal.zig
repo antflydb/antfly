@@ -548,6 +548,10 @@ pub const WAL = struct {
     }
 
     /// Append opaque data. Returns assigned LSN. Durable after return.
+    pub fn recordQuePaxaFrame(size: usize) void {
+        @import("write_amplification_trace.zig").Process.record(.quepaxa_bytes, size);
+    }
+
     pub fn append(self: *WAL, data: []const u8) !u64 {
         const result = try self.appendBatch(&.{data});
         return result.first_lsn;
@@ -619,19 +623,21 @@ pub const WAL = struct {
         }
 
         self.mutex.lockUncancelable(self.sync_io);
-        defer self.mutex.unlock(self.sync_io);
-
         while (!request.done) {
             self.completed.waitUncancelable(self.sync_io, &self.mutex);
         }
 
         self.stats.total_wait_ns += self.elapsedSince(wait_started);
+        self.mutex.unlock(self.sync_io);
         if (request.err) |err| {
             if (request.maybe_applied) {
                 if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
             }
             return err;
         }
+        var length: u64 = 0;
+        for (entries) |entry| length +|= entry.len;
+        @import("write_amplification_trace.zig").Process.record(.wal_payload_bytes, length);
         return request.result;
     }
 

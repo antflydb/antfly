@@ -1655,7 +1655,10 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     antfly_imports.storage_boundary.configureSources(refinement_bench_mod, false, false);
     refinement_bench_mod.addImport("sql_parser", sql_parser_mod);
-    refinement_bench_mod.addImport("cypher", cypher_mod);
+    // Share the SQL request and memory contracts with the runtime. Spill
+    // decoding also uses the packed vector codec.
+    antfly_imports.configureRuntimeContracts(refinement_bench_mod);
+    refinement_bench_mod.addImport("antfly_vector", vector_mod);
     refinement_bench_mod.addImport("antfly-json", json_mod);
     refinement_bench_mod.addImport("antfly_platform", platform_mod);
     refinement_bench_mod.addImport("antfly_schema_openapi", schema_openapi_mod);

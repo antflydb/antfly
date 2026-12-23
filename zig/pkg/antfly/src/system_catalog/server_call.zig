@@ -631,6 +631,10 @@ pub const Call = union(enum) {
         };
     }
 
+    pub fn requiresSqlSnapshotCapability(self: @This()) bool {
+        return self == .sql_cast_snapshot or self == .sql_routine_snapshot;
+    }
+
     pub fn isMutation(self: @This()) bool {
         if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;

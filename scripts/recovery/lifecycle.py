@@ -648,6 +648,41 @@ def completed_retirement(plan, checkpoint, *, operator_secret, store) -> str:
     return state["plan_sha256"]
 
 
+def _require_verifiable_phase(kind, phase):
+    _require(
+        phase == "complete"
+        or (phase == "verified" and kind == "retire")
+        or (phase == "cancelled" and kind == "rotate"),
+        "invalid verification phase",
+    )
+
+
+def pin_for_verification(plan, checkpoint, *, phase, operator_secret, store):
+    """Authenticate the requested receipt before opening a store for live checks."""
+    kind = _validate(plan)
+    _require_verifiable_phase(kind, phase)
+    _require(store, "missing lifecycle store binding")
+    _require(
+        isinstance(operator_secret, bytes) and len(operator_secret) == 32,
+        "invalid operator secret",
+    )
+    path = Path(checkpoint)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        pin = CheckpointPin(path)
+        cursor = LockedCheckpoint(
+            path, directory, operator_secret, _initial(plan, kind, store)
+        )
+        _require(
+            cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
+        )
+        pin.check()
+        return pin
+    finally:
+        os.close(directory)
+
+
 def advance(
     db,
     plan,
@@ -677,15 +712,8 @@ def advance(
         type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
     )
     if verify_phase is not None:
-        _require(
-            not (dry_run or reclaim or cancel)
-            and (
-                verify_phase == "complete"
-                or (verify_phase == "verified" and kind == "retire")
-                or (verify_phase == "cancelled" and kind == "rotate")
-            ),
-            "invalid verification phase",
-        )
+        _require(not (dry_run or reclaim or cancel), "invalid verification phase")
+        _require_verifiable_phase(kind, verify_phase)
     initial = _initial(plan, kind, store)
     if dry_run:
         return initial

@@ -24,6 +24,22 @@ const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 
+/// Both normal enrollment and offline voter replacement must resolve
+/// the owner from the destination replica, including its node ID.
+pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool) !storage.ApplyStore {
+    var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
+    if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
+    var projection_owner: [192]u8 = undefined;
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+        store_cfg.directory_keyring = .{
+            .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
+            .keyring_path = keyring_path,
+            .create_if_missing = pending,
+        };
+    }
+    return storage.ApplyStore.init(a, store_cfg);
+}
+
 pub fn Host(comptime voters: usize, comptime Application: type) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
     const Peer = quepaxa.Peer(Log);
@@ -87,17 +103,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer self.log.deinit();
             const projection = try std.fs.path.join(a, &.{ root, "metadata" });
             defer a.free(projection);
-            var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
-            if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
-            var projection_owner: [192]u8 = undefined;
-            if (try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
-                store_cfg.directory_keyring = .{
-                    .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
-                    .keyring_path = keyring_path,
-                    .create_if_missing = self.genesis.pending,
-                };
-            }
-            self.store = try storage.ApplyStore.init(a, store_cfg);
+            self.store = try openProjection(a, projection, cfg, context, self.genesis.pending);
             errdefer self.store.deinit();
             self.http = transport.StdHttpExecutor.init(a, executor_config);
             errdefer self.http.deinit();

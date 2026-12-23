@@ -863,7 +863,7 @@ the old `ANTFLY_PGWIRE_SELINUX_SEED_FILE` setting, symlinks, an all-zero seed
 and files of the wrong size. The signing key stays with the listener.
 Metadata receives the verifier and policy snapshot.
 
-Upgrade participating metadata readers to decoder 358 before enrollment.
+Upgrade participating metadata readers to decoder 359 before enrollment.
 Standalone startup enrolls the first authority. For key or policy changes,
 set `ANTFLY_PGWIRE_SELINUX_ROTATE_EPOCH` to the current epoch and restart
 with the replacement. To withdraw the signer, remove the socket and seed

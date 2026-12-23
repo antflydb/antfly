@@ -175,6 +175,8 @@ pub const Request = struct {
         inline for (@typeInfo(types.RelationalRowQuery).@"struct".field_names) |field| {
             const omit = if (comptime std.mem.eql(u8, field, "text_filter"))
                 query.text_filter == null
+            else if (comptime std.mem.eql(u8, field, "tenant_vector"))
+                query.tenant_vector == null
             else if (comptime std.mem.eql(u8, field, "require_normalized_visibility"))
                 !query.require_normalized_visibility
             else if (comptime std.mem.eql(u8, field, "normalization_transaction_micros"))

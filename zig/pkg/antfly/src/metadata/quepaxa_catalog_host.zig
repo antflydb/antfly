@@ -15,6 +15,7 @@
 
 //! Mount a durable catalog replica on a metadata peer listener.
 const catalog = @import("quepaxa_catalog.zig");
+const topology_protocol = @import("topology_protocol.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const replica = @import("quepaxa_replica_host.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
@@ -23,6 +24,11 @@ pub const Profile = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     mode: enum { provision, recover } = .recover,
+    // A cold replacement changes the peer transport generation on all
+    // three disks. Older binaries must reject this configuration.
+    voter_generation: ?[32]u8 = null,
+    /// Requires explicit activation before serving cast or routine snapshots.
+    quorum_ranked_sql: bool = false,
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
@@ -47,7 +53,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = @import("topology_protocol.zig").consensus_proof_version;
+    pub const decoder_version = @max(topology_protocol.tenant_writer_version, topology_protocol.consensus_proof_version);
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

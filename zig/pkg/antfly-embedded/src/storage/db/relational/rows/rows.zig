@@ -58,6 +58,27 @@ pub const ForeignKeyValidationPage = Types.reader_values.ForeignKeyValidationPag
 pub const ForeignKeyReplayBoundary = Types.reader_values.ForeignKeyReplayBoundary;
 pub const NullabilityReplayBoundary = Types.reader_values.NullabilityReplayBoundary;
 
+// Scoped automatic requests carry the routing equality first. Recognize
+// only complete, half-open tenant spans. This is an access-path hint only.
+fn tenantSpan(request: Request) bool {
+    if (request.row_filter == null or request.conditions.len == 0) return false;
+    const lo = request.primary_lower orelse return false;
+    const hi = request.primary_upper orelse return false;
+    if (!lo.inclusive or hi.inclusive) return false;
+    const first = request.conditions[0];
+    if (first.op != .eq or first.value != .string) return false;
+    const tenant = first.value.string;
+    if (tenant.len == 0 or tenant.len > 256) return false;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    var buffer: [encoder.calcSize(256) + 3]u8 = undefined;
+    @memcpy(buffer[0..2], "t/");
+    const n = encoder.encode(buffer[2..], tenant).len + 2;
+    buffer[n] = '/';
+    if (!std.mem.eql(u8, lo.key, buffer[0 .. n + 1])) return false;
+    buffer[n] = '0';
+    return std.mem.eql(u8, hi.key, buffer[0 .. n + 1]);
+}
+
 pub const Reader = struct {
     pub fn orderedApplyReceipt(self: *Reader) !?Types.types.OrderedApplyReceipt {
         return Source.apply_receipts.readOrderedApplyReceiptTxn(&self.read);
@@ -211,6 +232,10 @@ pub const Reader = struct {
             const requested = if (!bound.inclusive) prefix else (try internal.nextPrefixAlloc(owned, prefix)) orelse return error.InvalidRelationalRowsRequest;
             if (std.mem.order(u8, requested, upper) == .lt) upper = requested;
         }
+        // Secondary bounds address the index. Retain the intersection of
+        // the requested primary span and shard ownership independently.
+        const primary_lower = lower;
+        const primary_upper = upper;
         if (request.index) |name| {
             if (!request.allowsIndex(name)) return error.Forbidden;
             const pinned = indexes orelse return error.IndexNotFound;
@@ -264,7 +289,8 @@ pub const Reader = struct {
         var planner_candidates: usize = 0;
         var planner_records: usize = 0;
         const has_allowed_candidates = if (request.allowed_indexes) |allowed| allowed.len != 0 else true;
-        if (request.auto_index and has_allowed_candidates and request.primary_lower == null and request.primary_upper == null) {
+        const scoped = request.auto_index and tenantSpan(request) and !conditions[0].tuple.keys[0].fold_ascii;
+        if (request.auto_index and has_allowed_candidates and (scoped or (request.primary_lower == null and request.primary_upper == null))) {
             if (indexes) |pinned| {
                 if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
                 const raw_head = try read.get(catalog.head_key);
@@ -302,6 +328,10 @@ pub const Reader = struct {
                     // while reapplying predicate bounds to the remaining range.
                     if (request.index) |name| if (!std.mem.eql(u8, candidate.name, name)) continue;
                     if (candidate.tuple.keys.len == 0) continue;
+                    if (scoped) {
+                        const lead = candidate.tuple.keys[0];
+                        if (lead.expression != null or lead.fold_ascii or lead.ordinal != conditions[0].tuple.keys[0].ordinal) continue;
+                    }
                     var equality_count: usize = 0;
                     var candidate_values: [32]Value = @splat(.null);
                     for (candidate.tuple.keys) |key| {
@@ -322,6 +352,9 @@ pub const Reader = struct {
                         };
                     }
                     if (equality_count == 0 and !has_range) continue;
+                    // A tenant-only prefix does no better than the routed
+                    // primary scan and would add a lookup per visible row.
+                    if (scoped and equality_count < 2 and !has_range) continue;
                     // Reject unusable access paths without touching durable
                     // readiness records or evaluating partial-index proofs.
                     @memset(implication, false);
@@ -445,8 +478,8 @@ pub const Reader = struct {
             .exact_index_tuple = exact_index_tuple,
             .lower = lower,
             .upper = upper,
-            .owned_lower = owned_lower,
-            .owned_upper = owned_upper,
+            .owned_lower = if (scoped and selected_index != null) primary_lower else owned_lower,
+            .owned_upper = if (scoped and selected_index != null) primary_upper else owned_upper,
             .fields = fields,
             .cypher_presence_fields = presence,
             .cypher_projection = projection,

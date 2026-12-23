@@ -151,6 +151,7 @@ const catalog_voter = @import("quepaxa_catalog_host.zig");
 const CliConfig = struct {
     agent_profile_path: ?[]const u8 = null,
     catalog_profile_path: ?[]const u8 = null,
+    rebuild_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
     experimental: bool = false,
@@ -174,6 +175,7 @@ const CliConfig = struct {
     secret_store_paths: std.ArrayListUnmanaged([]const u8) = .empty,
     auth_enabled: ?bool = null,
     help: bool = false,
+    check_tenant_upgrade: bool = false,
 
     pub fn deinit(self: *CliConfig, alloc: std.mem.Allocator) void {
         self.secret_store_paths.deinit(alloc);
@@ -1055,6 +1057,8 @@ pub fn runFromIterator(
         printUsage(argv0);
         return;
     }
+    if (cli.check_tenant_upgrade) return;
+    if (cli.rebuild_profile_path != null and cli.catalog_profile_path == null) return error.InvalidArguments;
     if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
@@ -1411,12 +1415,15 @@ pub fn runFromIterator(
             .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
         });
         defer catalog_io.deinit();
+        const recovery = @import("quepaxa_rebuild.zig");
+        if (cli.rebuild_profile_path) |plan| return recovery.rebuild(alloc, catalog_io.io(), plan, profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        const scoped = try recovery.peerKey(alloc, catalog_io.io(), resolved.replica_root_dir, profile.value, key);
         const catalog_options: CatalogOptions = .{
             .profile = profile.value,
             .node = node,
             .peers = peers,
             .root = resolved.replica_root_dir,
-            .key = key,
+            .key = scoped,
             .storage_context = storageKernelContextHandle(storage_kernel_context),
             .peer = peer,
             .admin = admin,
@@ -1622,6 +1629,7 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
     host.voter.catalog.allow_five_voter_shards = options.profile.five_voter_shards;
     host.voter.catalog.allow_reallocation = options.profile.repair_placements;
+    host.voter.catalog.tenant_profile = options.allocation.tenant_isolation;
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
     const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api, options.peers);
     defer restore.close();
@@ -1786,6 +1794,20 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--quepaxa-agents")) {
             if (cfg.agent_profile_path != null) return error.InvalidArguments;
             cfg.agent_profile_path = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--check-tenant-upgrade")) {
+            // A disposable candidate pod can prove it knows the tenant
+            // contracts before mounting a volume or loading credentials.
+            const protocol = args.next() orelse return error.InvalidArguments;
+            if (!std.mem.eql(u8, protocol, "tenant-v1") and !std.mem.eql(u8, protocol, "quepaxa-recovery-v1") and !std.mem.eql(u8, protocol, "quepaxa-ranked-sql-v1")) return error.UnsupportedTenantProtocol;
+            if (args.next() != null) return error.InvalidArguments;
+            cfg.check_tenant_upgrade = true;
+            return cfg;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-rebuild")) {
+            if (cfg.rebuild_profile_path != null) return error.InvalidArguments;
+            cfg.rebuild_profile_path = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-catalog")) {
@@ -2311,6 +2333,8 @@ fn printUsage(argv0: []const u8) void {
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
+        \\  --check-tenant-upgrade <name>  Check tenant-v1, quepaxa-recovery-v1 or quepaxa-ranked-sql-v1 offline
+        \\  --quepaxa-rebuild <file>       Rebuild one offline catalog voter from both locked survivors and exit
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --native-backup-keyring <path> Absolute path to the encrypted backup catalog keyring

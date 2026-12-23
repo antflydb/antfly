@@ -68,6 +68,7 @@ pub const MetadataStatus = struct {
     /// process's current codec during a rolling upgrade.
     runtime_status_protocol_ready_version: u16 = 0,
     runtime_status_graph_relation_drops_supported: bool = false,
+    runtime_status_index_capacity_supported: bool = false,
     /// Highest dense-native storage protocol durably activated by the
     /// metadata state machine after every table-serving store advertised it.
     /// Once non-zero, legacy table stores can no longer be admitted.

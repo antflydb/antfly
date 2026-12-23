@@ -8246,7 +8246,9 @@ test "socket idle timeouts retry admitted requests without extending total deadl
         .{ .replay_safe = true, .deadline_ms = 50 },
     }) |case| {
         var server = try TestServer.start(a, io, &.{
-            .{ .method = case.method, .path = "/", .max_uses = 1, .respond = .{ .delay_ns = 150 * std.time.ns_per_ms, .disconnect_before_response = true } },
+            // Serve the next attempt as soon as the client times out. A
+            // fixed delay can consume the retry's own idle timeout, too.
+            .{ .method = case.method, .path = "/", .max_uses = 1, .respond = .{ .wait_for_disconnect_ms = 5_000 } },
             .{ .method = case.method, .path = "/", .respond = .{ .body = "recovered" } },
         });
         defer server.deinit();

@@ -515,7 +515,7 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         timeout=5,
     )
     ready.raise_for_status()
-    assert ready.json()["activated_version"] >= 349
+    assert ready.json()["activated_version"] >= 350
 
     def read(request):
         return _publication_catalog_read(url, request)
@@ -547,7 +547,7 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         for root in roots:
             withheld.enter_context(_withhold_publication_signer(root))
         result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
-        # The abort decision is durable, but decoder 349 requires the
+        # The abort decision is durable, but decoder 350 requires the
         # terminal proof before metadata can hand off to collection. Never
         # replay ROLLBACK on the indeterminate pgwire result.
         assert result.returncode != 0 and "ERROR:  40003:" in result.stderr, result

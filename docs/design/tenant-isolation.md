@@ -7,6 +7,8 @@ and [source knowledge](source-knowledge.md#contribution-access-on-shared-entitie
 for the requirements on shared evidence.
 
 See the [gateway contract](tenant-gateway.md) for issuer and rollout responsibilities.
+The [placement controller](tenant-placement-controller.md) keeps the same
+authorization checks across owner changes and secondary index reads.
 
 ## Security contract
 
@@ -23,6 +25,24 @@ The configured string column must equal `auth_attribute('tenant_id')`.
 Other restrictive policies and credential filters still apply. A matching
 permissive policy must also exist. Approve a shared reference table separately
 and only when every authorized tenant may read every row.
+
+Use [SET TENANT KEY](../reference/auth.md#declaring-a-tenant-key) to express
+that invariant on a new or existing table. The SQL compiler constructs both
+predicates from a single column identifier and a fixed authenticated claim.
+Admin admission validates the bound policy and catalog revision. The same
+metadata proposal stores the definition and begins a topology-fenced
+publication. A lost receipt can be reconciled by repeating the declaration
+on the same table ID. A serving matching key succeeds without incrementing
+the generation. A different definition under that name is a conflict.
+Keep the relation offline until owner acknowledgement and inventory
+enrollment. A policy declaration never changes the encoding of old keys.
+
+For a tenant-keyed SQL insert without an explicit storage ID, generate an
+opaque row identity under the authenticated tenant prefix. Logical primary
+keys and unique constraints continue to use native SQL enforcement.
+Require the owner in every uniqueness domain before admitting writes.
+Retain explicit storage IDs for existing integrations and validate their
+prefix on each write. Both paths check the proposed tenant column.
 
 Use separate authorization domains for ordinary application documents and
 for collections with mixed contribution permissions. The document dispatcher
@@ -49,6 +69,14 @@ and policy tables private, including on other listeners and older nodes.
    the credential grant. A grant revision, primary version or content digest
    change invalidates the request. Changes committed after the final check can
    race network delivery. A later revocation cannot recall delivered bytes.
+
+When preparing a write or discovering an integrity read, reverse-resolve
+physical table names at a single catalog revision. Some older tables in
+`default.public` have no reverse entry. For each such table, resolve the
+literal name at that revision and check the returned physical identity.
+A write also requires the ID from its prepared catalog snapshot. Reject
+unbound generated `table:` names. These checks confer no permissions and
+leave the serving policy and tenant enrollment requirements in place.
 
 ### PostgreSQL wire protocol
 
@@ -97,7 +125,10 @@ connection-owned set of catalog observations. Each command must match
 the same native transaction guard and grant incarnation. Describe and
 Execute both use the restricted resolver. Only Execute records a write
 target and charges the statement budget. An execution failure invalidates
-the block. ROLLBACK and disconnect discard uncommitted state.
+the block. ROLLBACK and disconnect discard uncommitted state. When a
+commit conflict or lost lease returns the wire session to idle, the socket
+also drops its transaction guard, grant pin and overlay bookkeeping.
+Only the durable coordinator can resolve an uncertain outcome.
 
 The native SQL session stages rows and read predicates. A later statement
 on the same connection overlays staged rows on its snapshot. The profile
@@ -115,16 +146,25 @@ the owner checks the final image as an insert with SELECT visibility.
 The original absence predicate prevents replacing a concurrently created
 row. An update to an existing row keeps its version and digest predicates.
 A managed target also contributes its original stream head predicate,
-coalesced change events and posting updates. Intermediate
-images from the private overlay never appear on the stream. The private participant inherits the transaction's producer identity.
+coalesced change events and posting updates. Each statement that stages
+writes retains the original stream heads of its managed inputs and the
+owner records of routed inputs. Repeated references must agree. COMMIT
+includes one predicate per head and owner, including absence if no record
+existed yet. A source also written in the block shares the target's head
+predicate. A concurrent insert or handoff therefore aborts the entire copy
+with a serialization failure. Only a duplicate user key produces a unique
+constraint violation.
+Intermediate images from the private overlay never appear on the stream.
+The private participant inherits the transaction's producer identity.
 The coordinator validates a single origin across all participants
 before sealing this complete list for recovery. A lost acknowledgement
 requires reconciliation using the returned transaction ID.
 
 Prepared plans cache syntax. Executing a bound statement reauthenticates its
 authority at execution time. A buffered portal retains its original grant
-alongside the catalog and permission observations. Delivery checks that
-same grant at the protocol's validation boundaries, including resumption.
+alongside the catalog, permission and routing observations. Delivery checks
+the grant at protocol validation boundaries, including resumption. For routed
+reads it also rechecks the owner and both logical and physical policies.
 Grant replacement invalidates the result even if the audience is unchanged.
 See the [listener example](../reference/auth.md#tenant-pgwire-reads).
 
@@ -709,10 +749,38 @@ The server accepts no tenant-supplied executable or file path.
 
 ### Retrieval and indexes
 
+See [tenant placement](tenant-placement.md) for the coverage contract,
+work budgets, independent index preferences and optional primary range
+transitions. Tenant keys do not require a consensus group per customer.
+The published policy pins all physical owner descriptors. To introduce
+new group boundaries, prepare the layout on an unserved destination
+before publication. Moving replicas within a group preserves its identity.
+
+#### Shared relational storage
+
+SQL can use a shared relational index such as `(account, status, created_at)`
+when `account` is the configured tenant column. On a protected relation
+the adapter supplies the authenticated equality first. It keeps contradictory
+caller predicates, the primary span and the signed owner proof. Each input
+of a join goes through its own binding. A shared reference has no synthetic
+tenant predicate. The additional condition never displaces a caller condition
+at the wire limit.
+
+For a complete tenant span the storage reader considers READY indexes whose
+first key matches the binary tenant equality and whose next key narrows the
+search. It probes costs in the pinned snapshot. It retains the intersection
+of the requested primary span and shard ownership separately from the
+secondary bounds. Every secondary hit must fall in that intersection and
+pass the primary row policy before projection. An ordered primary request,
+point lookup or continuation keeps its primary path. SQL still owns final
+ordering across shards. No per-customer catalog entries are needed.
+
+#### Document and knowledge retrieval
+
 | Path | Visibility and freshness |
 | --- | --- |
 | Document query | Bounded ReadIndex scan of the selected prefix with an owner proof and credential filter. Score text and vectors and compute metrics from the admitted primary images. |
-| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before ranking. |
+| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before delivery. |
 | Document graph search | Build the adjacency map and angular index in the request arena. Keys identify nodes. Missing targets cannot bridge components. Use exact mode for exhaustive ranking. |
 | Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
 | Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
@@ -720,7 +788,7 @@ The server accepts no tenant-supplied executable or file path.
 | [Reader-specific resolution](source-knowledge.md#reader-specific-resolution) | Versions 6 and 7 build semantic candidates only after the last ACL intersection. Version 7 also binds a bounded scoring expression to the publication. Both named contributions must survive for a curation decision to apply. |
 | External authority | Optional extension for versions 5 through 7 for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
 
-The document posting directory lives in the private control table under
+The original document posting directory lives in the private control table under
 `c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
 and each normalized term or angular bucket has a posting list. Changes
 to both directions commit with the primary write and stream head. A
@@ -742,7 +810,59 @@ A bounded exact baseline is important for comparing candidate recall. A
 general persistent HBC or full-text index needs a matching generation of
 owner-visible postings at every shard, including after a split or rebuild.
 A stale index may omit an eligible row even when final hydration is correct.
-Keep general index routes closed until they can prove coverage at that cut.
+The typed document route can use an operator-selected native text filter
+or cosine HBC index when the owner can prove coverage at that cut. Every
+owner acknowledges the predicate. Keep general raw index routes closed.
+
+#### Checkpointed tenant postings
+
+With `adaptive_search`, the dispatcher writes the private `i2/` directory.
+The first participating stream sequence identifies the generation. Its
+schema version, coverage checkpoint and counters live in the same stream
+head as the change sequence. A schema change starts a fresh generation on
+the next write. Earlier records cannot supply current candidates. Readers
+that understand the extended head refuse to downgrade it to the old layout.
+Upgrade serving nodes before activating this option.
+
+Only a writer with whole-tenant visibility and no credential filter can
+advance coverage. A bounded, authorized key scan consumes a contiguous
+prefix of primary keys with reverse records in this generation or changes
+in this transaction. It stops at the first gap. Only an empty continuation
+proves exhaustion, including across shard boundaries. Writes behind the
+checkpoint maintain their own postings. A competing dispatcher commit
+invalidates the head predicate. Control records, primary rows, grant and
+stream head participate in the same transaction. Direct storage edits
+outside the dispatcher invalidate these assumptions.
+
+Small lists are inline. Larger lists split into 32 stable buckets by
+document key. Splitting one list reads at most 128 inline keys plus the
+pending edits. A subsequent edit reads and rewrites just its bucket and
+directory. The directory commits to the count, serialized length and
+SHA-256 digest of each nonempty bucket. Missing or inconsistent pages
+fail the query. The reader compares the stream version, sequence and
+digest again before delivery. A promotion is durable and lazy. Other lists
+move as they receive changes, without a stop-the-world copy. Cold lists
+can fold back into inline storage under a lower watermark. The physical
+units are private records in the shared store. Primary range placement is
+an independent opt-in for Raft and QuePaxa.
+Removing the last entry deletes the page and any empty directory under
+the same head predicate. Deleting a document also removes its reverse
+record, including in a multi-table transaction.
+
+The planner normally re-reads each candidate by key. For an unfiltered
+whole-tenant reader, at least 64 candidates covering at least half of a
+tenant with at most 512 documents can use one authorized range read.
+The result is intersected with the candidate set. If a candidate is
+missing, the reader retries with individual primary lookups. This avoids
+treating a short range page as proof that a candidate was deleted.
+
+The policy and grant checks apply equally to a scan and to indexed
+hydration. Authorization never depends on heat estimates, index counters
+or token matches. A bounded, node-local activity table evicts estimates on
+collision and only affects promotion. Per-query diagnostics require current
+whole-tenant visibility. Recall auditing runs the same scorer over an
+exhaustive authorized scan and compares the top K IDs under the stream
+fence. It is optional because this extra scan can exceed the normal limits.
 
 ### Tenant replication and write handoff
 
@@ -779,11 +899,20 @@ could mean either deletion or restricted access.
    commit either precedes the handoff and forces replay, or fails its
    condition. A repeat of a completed cutover reads the durable result.
 
-This protocol transfers one tenant's write access between physical tables.
+This one-way protocol transfers one tenant's write access between physical tables.
 It does not change names or route clients. Require uniform, upgraded
 dispatchers, prevent administrative writes, schema changes and restores
 during replication, and redirect application traffic after confirmation.
 Source reads remain subject to the original policies.
+
+For an opt-in reversible migration, configure a `partitioned` source and
+enroll a single protected destination for the tenant before the first
+transfer. The [online owner protocol](tenant-placement.md#online-owner-changes)
+reuses the merge scan, suffix and grant checks. It adds an epoch, reader
+validation, conditional writes against the observed owner version and a
+deployment generation for the worker. Never reinterpret a legacy permanent
+handoff as a reversible one. Keep both policies installed while either
+table contains data.
 
 ### Migration and recovery
 
@@ -792,6 +921,21 @@ existing owner installation protocol. Start with a verified floor, exercise
 two tenants with colliding local IDs, and test loss of a grant during a
 request. Retain the last approved boundary during rollback. A missing owner
 or a partially installed generation must deny access.
+
+For an existing SQL table with a verified tenant column, use the
+[online conversion](../reference/auth.md#converting-an-existing-sql-table-online).
+Keep the table ID, constraints and maintained indexes. A page conditionally
+deletes each old physical key and inserts the equivalent image under its
+tenant prefix in the same transaction as the grant guard and checkpoint.
+A separate validation pass activates prefix reads per tenant. The change
+preserves logical keys and changes physical identifiers. Mixed scans remain
+policy-filtered after interruption. The permanent table barrier requires
+signed, scoped new identities even during cancellation and rolling
+upgrades. Preflight reports logical primary key eligibility. Document
+migrations require explicit mapping of old IDs, available only through
+operator lookup and paginated export. A table- and generation-checked
+acknowledgement starts a retention window before explicit, bounded
+collection. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
 
 Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
 for exports. For a fixed key space use the
@@ -893,10 +1037,15 @@ replicated capacity independently before sizing a deployment.
 
 The [tenant tool endpoint](../reference/auth.md#tenant-mcp-tools) terminates
 dispatch before the general MCP handler. Each JSON-RPC request authenticates
-independently. Tool calls carry the exact live grant into document admission.
-The dispatcher checks that observation before execution, includes the
-grant predicate in a batch commit and revalidates before delivering results.
-Discovery conveys no durable authority. The server retains no agent state,
+independently. The API acquires a local tenant slot before reading the grant
+or parsing JSON. Authorized calls, including discovery, also reserve the
+configured cluster quota. A nested document operation shares those leases
+and their deadline. It checks the original grant at admission and includes
+the grant predicate in a batch commit. It releases the cluster quota before
+the final ownership, policy and grant checks. This keeps a revocation during
+a slow quota write from delivering a buffered document. Discovery releases
+its own reservation and checks the grant again. Discovery conveys no durable
+authority. The server retains no agent state,
 model context, prompts or resumable tool sessions.
 
 The Worker adapter forwards the caller credential over a fixed service
@@ -916,6 +1065,7 @@ plus three data processes. The SDK probe runs inside the mounted SQL tests.
 ```sh
 (cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
 (cd zig && ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test db-index-race-vopr-test)
+(cd zig && zig build antfly-api-sql-privileges-runtime-test production-cluster-authenticated-tenant-vopr-test)
 (cd zig && ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest e2e/antfly/test_tenant_failover.py -k 'tenant_pgwire or tenant_gateway_sql_writes or tenant_native_sql_writes or tenant_tools')
 ```
 

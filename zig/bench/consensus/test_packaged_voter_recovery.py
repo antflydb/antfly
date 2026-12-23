@@ -276,6 +276,22 @@ def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
     with pytest.raises(AssertionError):
         check()
     del resources[2]["voter_recovery"]
+    for role, name in (
+        ("graph_forward", "links"),
+        ("graph_reverse", "links"),
+        ("change_journal", "change_journal"),
+    ):
+        copies[2].update(lsm_scope=role, index_name=name)
+        with pytest.raises(AssertionError):
+            check()
+        resources[2]["components"] = [
+            dict(resources[1]["components"][0], role=role, member=name)
+        ]
+        check()
+        resources[2]["components"][0]["member"] = "other"
+        with pytest.raises(AssertionError):
+            check()
+        resources[2]["components"][0]["member"] = name
     uses.pop()
     with pytest.raises(AssertionError):
         check()
@@ -400,3 +416,153 @@ def test_rotation_roster_requires_every_voter_and_predecessor(
     roster[1] += 1
     with pytest.raises(ValueError, match="coverage"):
         runner.require_roster(scenario, roster, retained, archives)
+
+
+def _rotation_with_artifacts(rewrapped):
+    from copy import deepcopy
+
+    rows = []
+
+    def directory(ref, owner, retained=False):
+        old = retained and not rewrapped
+        key = "old" if old else "new"
+        row = dict(
+            resource=dict(ref=ref, format="directory_key"),
+            directory_use="retained" if retained else "live_voter",
+            sha256=f"{key}/{owner}",
+            components=[
+                dict(
+                    role="directory",
+                    envelope=dict(member=owner, key_reference=key),
+                    key_reference=key,
+                    key_version=None,
+                    matched_retiring_keys=[key] if old else [],
+                )
+            ],
+        )
+        if not retained:
+            row["voter_recovery"] = dict(
+                cluster="one", rollout="test", voter="voter", store_id=owner
+            )
+        rows.append(row)
+        return row
+
+    def file(parent, path, fmt, **fields):
+        component = deepcopy(parent["components"][0])
+        component.update(fields)
+        rows.append(
+            dict(
+                resource=dict(ref=parent["resource"]["ref"] + "/" + path, format=fmt),
+                sha256=path,
+                components=[component],
+            )
+        )
+
+    table = directory("live/table-db", "live")
+    journal = directory("live/table-db/change_journal", "journal")
+    directory("history", "quepaxa-history-archive/file", True)
+    offline = directory("retired/table-db", "offline", True)
+    archived = directory("retired/table-db/change_journal", "archived", True)
+    file(
+        offline,
+        "indexes/links/forward/runs/7.tbl",
+        "directory_index_artifact",
+        role="graph_forward",
+        member="links",
+    )
+    file(archived, "manifest.bin", "directory_manifest_artifact")
+    file(
+        table,
+        "indexes/links/reverse/runs/5.tbl",
+        "directory_index_artifact",
+        role="graph_reverse",
+        member="links",
+    )
+    file(journal, "manifest.bin", "directory_manifest_artifact")
+    if rewrapped:
+        rows[-1]["sha256"] = "new manifest"
+        file(journal, "wal/2.log", "directory_wal_segment")
+    else:
+        file(journal, "wal/1.log", "directory_wal_segment")
+        file(journal, "manifest-1.journal", "directory_manifest_artifact")
+    return dict(scopes=[dict(resources=rows)])
+
+
+def test_rotation_counts_retained_artifacts_without_inflating_roster():
+    before, after = _rotation_with_artifacts(False), _rotation_with_artifacts(True)
+    after["scopes"][0]["resources"].reverse()
+    assert runner.rotation_summary(before, after) == dict(
+        voters=1,
+        live_directories=2,
+        retained_directories=3,
+        sealed_journals=1,
+        dependencies_before=5,
+        dependencies_after=0,
+        live_artifacts_before=4,
+        live_artifacts_after=3,
+        retained_artifacts=2,
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "owner",
+        "key",
+        "version",
+        "retirement",
+        "stale",
+        "missing",
+        "changed",
+        "role",
+        "receipt",
+        "classification",
+        "orphan",
+        "format",
+        "parent",
+        "duplicate",
+    ],
+)
+def test_rotation_rejects_misbound_or_lost_artifacts(fault):
+    before, after = _rotation_with_artifacts(False), _rotation_with_artifacts(True)
+    rows = after["scopes"][0]["resources"]
+    retired = next(
+        row
+        for row in rows
+        if row["resource"]["ref"] == "retired/table-db/change_journal/manifest.bin"
+    )
+    live = rows[-1]
+    component = live["components"][0]
+    if fault == "owner":
+        component["envelope"]["member"] = "other"
+    elif fault == "key":
+        component["key_reference"] = "other"
+    elif fault == "version":
+        component["key_version"] = "other"
+    elif fault == "retirement":
+        retired["components"][0]["matched_retiring_keys"] = ["old"]
+    elif fault == "stale":
+        previous = before["scopes"][0]["resources"]
+        next(row for row in previous if row["resource"] == retired["resource"])[
+            "components"
+        ][0]["matched_retiring_keys"] = []
+    elif fault == "missing":
+        rows.remove(retired)
+    elif fault == "changed":
+        retired["sha256"] = "different"
+    elif fault == "role":
+        retired["components"][0]["role"] = "graph_reverse"
+    elif fault == "receipt":
+        live["voter_recovery"] = rows[0]["voter_recovery"]
+    elif fault == "classification":
+        live["directory_use"] = "live_voter"
+    elif fault == "orphan":
+        live["resource"]["ref"] = "other/wal/2.log"
+    elif fault == "format":
+        live["resource"]["format"] = "afe"
+    elif fault == "parent":
+        live["components"] = rows[0]["components"]
+    elif fault == "duplicate":
+        rows.append(live)
+    with pytest.raises(ValueError):
+        runner.rotation_summary(before, after)

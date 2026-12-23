@@ -2390,6 +2390,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            400 => return if (std.mem.eql(u8, resp.body, "invalid text stats request")) error.InvalidQueryRequest else remotePreflightError(resp.body),
             403 => return error.Forbidden,
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),

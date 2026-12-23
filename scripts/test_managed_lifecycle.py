@@ -2110,3 +2110,141 @@ def test_staged_migration_must_preserve_file_and_count(change):
     lifecycle._validate_transition(staged, complete)
     with pytest.raises(ValueError, match="changed"):
         lifecycle._validate_transition(staged, dict(complete, **change))
+
+
+@pytest.mark.parametrize(
+    "kind,phase",
+    [
+        ("migrate", "complete"),
+        ("rotate", "complete"),
+        ("rotate", "cancelled"),
+        ("recover", "complete"),
+        ("retire", "verified"),
+        ("retire", "complete"),
+    ],
+)
+def test_managed_verify_rechecks_receipt_without_progress(
+    tmp_path, monkeypatch, kind, phase
+):
+    import managed_lifecycle
+    from recovery import lifecycle, managed
+
+    directory = tmp_path / "db"
+    (directory / "embedded").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    (tmp_path / "ring").write_text("{}")
+    plan_file = tmp_path / "plan"
+    checkpoint = tmp_path / "checkpoint"
+    active = "cc" * 16
+    progress = {}
+    if kind == "rotate":
+        plan = rotation()
+        if phase == "cancelled":
+            active = plan["expected_file_id"]
+            progress = dict(cancelled_version=None)
+        else:
+            progress = dict(file_id=active, rows=2)
+    elif kind == "migrate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            schema={"name": "docs"},
+            source="source.lite",
+            source_sha256="00" * 32,
+        )
+        progress = dict(file_id=active, rows=1)
+    else:
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id=active,
+            version=None,
+            envelope_sha256="00" * 32,
+        )
+    plan_file.write_text(json.dumps(plan))
+    args = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(secret),
+        "--options",
+        str(options),
+        "verify",
+        "--phase",
+        phase,
+        "--plan",
+        str(plan_file),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+    db = Mock()
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    db.list_tables.return_value = ["docs"]
+    keys = dict(file_id=active, file_wrapping_key_id="new", field_wrapping_key_id="new")
+    table.key_dependencies.return_value = keys
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", presence="file", version=active),
+            dict(
+                role="retired",
+                presence="missing"
+                if (kind, phase) == ("retire", "complete")
+                else "file",
+                version=None,
+            ),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=bytes(32)))]
+        )
+    )
+
+    with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
+        managed_lifecycle.run(args)
+    assert not checkpoint.exists()
+    initial = lifecycle._initial(plan, kind, managed.store_identity(directory, None))
+
+    def write(state):
+        checkpoint.write_bytes(lifecycle._checkpoint_bytes(state, secret.read_bytes()))
+        checkpoint.chmod(0o600)
+
+    write(initial)
+    with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
+        managed_lifecycle.run(args)
+    checkpoint.write_text("{}")
+    with pytest.raises(ValueError, match="unauthenticated"):
+        managed_lifecycle.run(args)
+    af.open.assert_not_called()
+    state = dict(initial, phase=phase, **progress)
+    write(state)
+    before = checkpoint.stat()
+    assert managed_lifecycle.run(args) == state
+    if kind == "recover" or phase == "verified":
+        table.verify_retired_file.assert_called_once()
+    keys["file_id"] = "dd" * 16
+    with pytest.raises(ValueError, match="active file changed"):
+        managed_lifecycle.run(args)
+    assert checkpoint.stat().st_mtime_ns == before.st_mtime_ns
+    assert os.path.samestat(checkpoint.stat(), before)
+
+    def swap(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(checkpoint.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(checkpoint)
+        return nullcontext(db)
+
+    af.open.side_effect = swap
+    with pytest.raises(ValueError, match="checkpoint changed before resume"):
+        managed_lifecycle.run(args)
+    table.rekey_field.assert_not_called()
+    db.migrate_plaintext_table.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()

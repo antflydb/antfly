@@ -14,6 +14,7 @@ import tempfile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from recovery.key_dependency import DIRECTORY_REPORTS  # noqa: E402
 from recovery.quepaxa import data_store_count  # noqa: E402
 
 
@@ -59,7 +60,67 @@ def rotation_summary(before, after, *, scenario=None):
         by_ref = {row["resource"]["ref"]: row for row in rows}
         if not by_ref or len(by_ref) != len(rows):
             raise ValueError("empty or duplicate rotation inventory")
-        return by_ref
+        # Old envelope-only drill fixtures omit the resource format.
+        parents = {
+            ref: row
+            for ref, row in by_ref.items()
+            if row["resource"].get("format", "directory_key") == "directory_key"
+        }
+        live = 0
+        retained = {}
+        for ref, row in by_ref.items():
+            if ref in parents:
+                continue
+            if (
+                row["resource"]["format"] not in DIRECTORY_REPORTS
+                or "directory_use" in row
+                or "voter_recovery" in row
+                or len(row["components"]) != 1
+                or not row.get("sha256")
+                or any(part in ("", ".", "..") for part in ref.split("/"))
+            ):
+                raise ValueError("invalid rotation artifact")
+            # ReplicaIndexes appends the relative file name to the owner's
+            # reference. An independent journal is nested under its table but
+            # uses its own key. Owners and keys can recur on different disks.
+            prefix = ref.rpartition("/")[0]
+            while prefix and prefix not in parents:
+                prefix = prefix.rpartition("/")[0]
+            if not prefix:
+                raise ValueError("missing rotation artifact owner")
+            parent = parents[prefix]
+            envelope, transfer = directory(parent)
+            (item,) = row["components"]
+            if (
+                transfer
+                or item["role"]
+                not in ("directory", "graph_forward", "graph_reverse", "change_journal")
+                or any(
+                    item.get(field) != envelope.get(field)
+                    for field in (
+                        "envelope",
+                        "key_reference",
+                        "key_version",
+                        "matched_retiring_keys",
+                    )
+                )
+            ):
+                raise ValueError("rotation artifact differs from directory")
+            if parent["directory_use"] == "retained":
+                # Rewrapping changes only the envelope. File membership,
+                # ciphertext, index role and content identity must survive.
+                retained[ref] = (
+                    prefix,
+                    row["resource"],
+                    row["sha256"],
+                    item["role"],
+                    item.get("member"),
+                )
+            else:
+                # Writes and compaction can change the live file set while
+                # the validated voter and its wrapping key remain unchanged.
+                live += 1
+        return parents, live, retained
 
     def directory(row):
         components = {item["role"]: item for item in row["components"]}
@@ -67,7 +128,10 @@ def rotation_summary(before, after, *, scenario=None):
             raise ValueError("invalid directory components")
         return components.pop("directory"), components
 
-    original, current = inventory(before), inventory(after)
+    original, live_before, retained_before = inventory(before)
+    current, live_after, retained_after = inventory(after)
+    if retained_before != retained_after:
+        raise ValueError("retained artifact inventory changed")
     if original.keys() != current.keys():
         raise ValueError("rotation inventory changed")
     voters = Counter()
@@ -131,14 +195,21 @@ def rotation_summary(before, after, *, scenario=None):
         raise ValueError("missing voter or archive evidence")
     if scenario is not None:
         require_roster(scenario, voters, retained, journals)
-    return dict(
+    summary = dict(
         voters=len(voters),
         live_directories=len(current) - retained,
         retained_directories=retained,
         sealed_journals=journals,
-        dependencies_before=retained,
+        dependencies_before=retained + len(retained_before),
         dependencies_after=0,
     )
+    if live_before or live_after or retained_before:
+        summary.update(
+            live_artifacts_before=live_before,
+            live_artifacts_after=live_after,
+            retained_artifacts=len(retained_before),
+        )
+    return summary
 
 
 def exercise(binary, mode, scenario):

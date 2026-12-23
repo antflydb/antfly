@@ -19,7 +19,7 @@
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
 const request_identity = @import("../replication/request_identity.zig");
-const writes = @import("../api/table_writes.zig");
+const writes = @import("antfly_source_root").antfly_sources.table_writes;
 const catalog = @import("../api/table_catalog.zig");
 const group_ops = @import("../api/internal_group_operations.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -636,17 +636,17 @@ pub const TableHost = struct {
         return control(entry.work.ptr, a, table, command, context);
     }
 
-    pub fn submitSqlLock(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
-        try sql_locks.validateBatch(req);
+    /// Only the private policy owner may supply the immutable catalog
+    /// bundle. Ordinary routed batches cannot enter this port.
+    pub fn installPolicy(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
+        try validatePolicyControl(req, fence);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
     }
 
-    /// Install an immutable policy bundle fetched by the receiving voter.
-    pub fn installRowPolicy(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
-        if (req.row_policy_publication == null) return error.InvalidBatchRequest;
-        try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
+    pub fn submitSqlLock(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
+        try sql_locks.validateBatch(req);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
@@ -1839,16 +1839,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol or ack.kind != .source_ack or
                     ack.source_group_id != group or ack.range_start.len != 0 or ack.range_end.len != 0 or ack.history_policy != null or
                     !std.meta.eql(req, types.BatchRequest{ .sync_level = .write, .split_checkpoint = ack })) return error.UnsupportedTableCommand;
+            } else if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+                if (self.binding.native_first or work_token != null or identity != null or parent_generation) return error.UnsupportedTableCommand;
+                try validatePolicyControl(req, fence);
             } else if (req.sql_lock) |command| {
                 if (self.binding.native_first or self.sql_lock_authorizer == null or req.sync_level != .write or
                     work_token != null or identity != null or command.native_control != null) return error.UnsupportedTableCommand;
                 try sql_locks.validateBatch(req);
                 try validateSqlLockRoute(command, fence);
-            } else if (req.row_policy_publication) |install| {
-                if (self.binding.native_first or work_token != null or identity != null or
-                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
-                try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
-                if (install.table_id != fence.table_id or install.owner_group_id != group) return error.TopologyChanged;
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -3493,6 +3491,37 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
         return error.TopologyChanged;
 }
 
+fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFence) !void {
+    try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
+    const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
+    if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
+        fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+}
+
+test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls" {
+    const fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 1,
+        .table_id = 2,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+    };
+    var req: types.BatchRequest = .{
+        .row_policy_publication = .{ .table_id = 2, .owner_group_id = 3, .expected_generation = 5, .expected_catalog_epoch = 9, .expected_phase = .pending_install, .expected_descriptor_digest = @splat(7) },
+        .row_policy_install_bundle = "{}",
+    };
+    try validatePolicyControl(req, fence);
+    try std.testing.expectEqual(protocol.batch_coupled_schema_policy_protocol_version, writeProtocol(req, 0));
+    try std.testing.expectEqual(public_write_decoder_version, writeProtocol(req, public_write_decoder_version));
+    var host: TableHost = undefined;
+    try std.testing.expectError(error.UnsupportedTableCommand, TableHost.routed(&host, std.testing.allocator, fence, "docs", req, .{}));
+    req.row_policy_publication.?.owner_group_id = 4;
+    try std.testing.expectError(error.TopologyChanged, validatePolicyControl(req, fence));
+    req.row_policy_publication.?.owner_group_id = 3;
+    req.deletes = &.{"a"};
+    try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
+}
+
 fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
     return protocol.withExactEnvelopeFloor(
         try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req),
@@ -3504,7 +3533,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // Qualify cancellation before preparing a split so losing a voter after
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
-    if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
+    if (req.row_policy_publication != null) return @max(protocol.batch_coupled_schema_policy_protocol_version, minimum);
     if (req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;

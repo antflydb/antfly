@@ -863,6 +863,7 @@ pub const MetadataHABindRequest = extern struct {
     port: ?*const anyopaque = null,
 };
 
+pub extern fn antfly_metadata_apply_store_copy_ha_checkpoint(store: ?*anyopaque, donor: ?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_bind_ha(store: ?*anyopaque, request: *const MetadataHABindRequest) callconv(.c) Status;
 
 pub const MetadataProjectionRequest = extern struct {

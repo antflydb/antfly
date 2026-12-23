@@ -102,6 +102,11 @@ pub const Purpose = enum {
     normalize_select,
     integrity,
     sql_write,
+    tenant_sql_v1,
+
+    pub fn sqlMutation(self: Purpose) bool {
+        return self == .sql_write or self == .tenant_sql_v1;
+    }
 
     pub fn requiresWritePermission(self: Purpose) bool {
         return self != .ordinary;
@@ -378,8 +383,8 @@ pub fn sign(
         route.validate() catch return error.InvalidRowPolicyPrincipal;
         if (scope.table_id != route.child_id) return error.InvalidRowPolicyPrincipal;
     }
-    if ((scope.purpose == .sql_write and scope.access != .write) or
-        (scope.purpose != .ordinary and scope.purpose != .sql_write and scope.access != .read)) return error.InvalidRowPolicyPrincipal;
+    if ((scope.purpose.sqlMutation() and scope.access != .write) or
+        (scope.purpose != .ordinary and !scope.purpose.sqlMutation() and scope.access != .read)) return error.InvalidRowPolicyPrincipal;
     if (!validName(pinned.principal) or !validName(scope.table) or !validName(scope.database) or
         pinned.roles.len > maximum_roles or pinned.auth_revision == 0 or scope.table_id == 0 or
         scope.policy_generation == 0 or scope.catalog_epoch == 0)
@@ -493,8 +498,8 @@ fn decodeAuthenticated(alloc: std.mem.Allocator, secret: []const u8, issuer: []c
 fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
     if (!std.meta.eql(value.partition, scope.partition)) return error.Forbidden;
     if (value.partition) |route| route.validate() catch return error.Forbidden;
-    if ((value.purpose == .sql_write and value.access != .write) or
-        (value.purpose != .ordinary and value.purpose != .sql_write and value.access != .read) or
+    if ((value.purpose.sqlMutation() and value.access != .write) or
+        (value.purpose != .ordinary and !value.purpose.sqlMutation() and value.access != .read) or
         (scope.purpose != .ordinary and value.purpose != scope.purpose)) return error.Forbidden;
     if (!validName(value.principal) or !validName(value.table) or !validName(value.database) or
         value.roles.len > maximum_roles or value.auth_revision == 0 or

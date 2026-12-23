@@ -54,10 +54,14 @@ def test_embeddinggemma2_availability_requires_complete_bundle(tmp_path, missing
 
 def test_embeddinggemma2_model_dir_uses_managed_variant_path(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert e2e_conftest._embeddinggemma2_model_dir() == (
-        tmp_path
-        / ".antfly/inference/models/google/embeddinggemma-2--antfly-b093c73188527d2b"
-    )
+    models = tmp_path / ".antfly/inference/models/google"
+    current = models / "embeddinggemma-2/bf16-safetensors-bundle-v1"
+    legacy = models / "embeddinggemma-2--antfly-b093c73188527d2b"
+    assert e2e_conftest._embeddinggemma2_model_dir() == current
+    legacy.mkdir(parents=True)
+    assert e2e_conftest._embeddinggemma2_model_dir() == legacy
+    current.mkdir(parents=True)
+    assert e2e_conftest._embeddinggemma2_model_dir() == current
 
 
 def test_embeddinggemma2_download_uses_quickstart_bundle(tmp_path, monkeypatch):
@@ -1070,6 +1074,42 @@ def _replicated_cluster_snapshot(table_id=7, groups=(71, 72, 73)):
     }
 
 
+def _topology_cluster(*, data_backend="raft", nodes=range(4, 7), **attrs):
+    return SimpleNamespace(
+        data_backend=data_backend,
+        data_node_ids=nodes,
+        assert_processes_alive=lambda: None,
+        **attrs,
+    )
+
+
+@pytest.mark.parametrize("data_backend", ["raft", "quepaxa"])
+def test_cluster_placement_requires_the_selected_voter_pool(data_backend):
+    snapshots = [_replicated_cluster_snapshot(groups=(71,)) for _ in range(3)]
+    cluster = _topology_cluster(
+        backend="quepaxa",
+        data_backend=data_backend,
+        nodes=range(4, 10),
+        repair_placements=True,
+        table_ids={},
+        metadata_snapshots=lambda: snapshots,
+    )
+    for snapshot in snapshots:
+        snapshot["merged_group_statuses"][0].update(
+            leader_known=data_backend == "raft", voter_set_known=True
+        )
+    topology = backups.ThreeByThreeBackupCluster.fully_replicated_topology
+    assert topology(cluster, "docs", shard_count=1, replica_count=3) == (7, {71})
+    assert topology(cluster, "docs", shard_count=1, node_ids=(7, 8, 9)) is None
+    assert topology(cluster, "docs", shard_count=1, node_ids=(4, 5, 6)) == (7, {71})
+    # Correct placement and healthy counts cannot stand in for a current
+    # quorum report from every catalog replica after voter retirement.
+    snapshots[2]["merged_group_statuses"][0].update(
+        leader_known=False, voter_set_known=False
+    )
+    assert topology(cluster, "docs", shard_count=1, node_ids=(4, 5, 6)) is None
+
+
 def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch):
     response = SimpleNamespace(
         status_code=200,
@@ -1077,10 +1117,9 @@ def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch
         json=lambda: {"table_id": 8},
     )
     monkeypatch.setattr(backups.requests, "get", lambda *_args, **_kwargs: response)
-    cluster = SimpleNamespace(
+    cluster = _topology_cluster(
         data_api_urls=["http://data/db/v1"],
         table_ids={"docs": 7},
-        assert_processes_alive=lambda: None,
         metadata_snapshots=lambda: [
             _replicated_cluster_snapshot(table_id=8, groups=(81, 82, 83))
             for _ in range(3)
@@ -1097,8 +1136,7 @@ def test_cluster_replication_returns_topology_without_a_second_probe():
     observations = iter(
         [[_replicated_cluster_snapshot() for _ in range(3)], [None] * 3]
     )
-    cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None,
+    cluster = _topology_cluster(
         metadata_snapshots=lambda: next(observations),
         table_ids={},
     )
@@ -1129,8 +1167,7 @@ def test_cluster_replication_requires_matching_ready_topology_on_every_node(defe
         snapshots[2]["merged_group_statuses"][0]["healthy_voter_reports"] = 2
     else:
         snapshots[2] = None
-    cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None,
+    cluster = _topology_cluster(
         metadata_snapshots=lambda: snapshots,
         table_ids={},
     )

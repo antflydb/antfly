@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inspect or advance one offline managed store under a maintenance fence."""
+"""Inspect, verify or advance one offline managed store under a maintenance fence."""
 
 import argparse
 import json
@@ -69,8 +69,16 @@ def run(argv=None):
         help="completed local retire operation for a missing predecessor (repeatable)",
     )
     step = commands.add_parser("advance")
-    step.add_argument("--plan", required=True, type=Path)
-    step.add_argument("--checkpoint", required=True, type=Path)
+    verify = commands.add_parser(
+        "verify",
+        help="recheck an authenticated receipt against live storage without advancing",
+    )
+    verify.add_argument(
+        "--phase", required=True, choices=("complete", "verified", "cancelled")
+    )
+    for command in (step, verify):
+        command.add_argument("--plan", required=True, type=Path)
+        command.add_argument("--checkpoint", required=True, type=Path)
     step.add_argument("--dry-run", action="store_true")
     action = step.add_mutually_exclusive_group()
     action.add_argument("--cancel", action="store_true")
@@ -89,21 +97,21 @@ def run(argv=None):
             directory_owner=args.directory_owner,
             directory_keyring=args.directory_keyring,
         )
-    if args.command == "advance":
+    if args.command != "inspect":
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
-        flags = dict(
-            cancel=args.cancel,
-            reclaim=args.reclaim,
-            store=managed.store_identity(directory, args.directory_owner),
-        )
-        preview = lifecycle.advance(
-            None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
-        )
-        if args.dry_run:
-            if not current_generations(plan_sources):
-                raise ValueError("managed plan changed during preview")
-            return preview
+        flags = dict(store=managed.store_identity(directory, args.directory_owner))
+        if args.command == "verify":
+            flags["verify_phase"] = args.phase
+        else:
+            flags.update(cancel=args.cancel, reclaim=args.reclaim)
+            preview = lifecycle.advance(
+                None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
+            )
+            if args.dry_run:
+                if not current_generations(plan_sources):
+                    raise ValueError("managed plan changed during preview")
+                return preview
     if not (directory / "embedded").is_dir():
         raise ValueError("expected existing embedded directory")
     options, operator, observed = managed_inputs(
@@ -111,7 +119,7 @@ def run(argv=None):
     )
     if mount:
         observed.extend(pin_file(args.directory_keyring))
-    if args.command == "advance":
+    if args.command != "inspect":
         observed.extend(plan_sources)
     secret = read_secret(operator)
 
@@ -119,7 +127,7 @@ def run(argv=None):
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
         if (
-            args.command == "advance"
+            args.command != "inspect"
             and managed.store_identity(directory, args.directory_owner)
             != flags["store"]
         ):
@@ -145,7 +153,17 @@ def run(argv=None):
 
     if args.checkpoint.resolve().is_relative_to(directory):
         raise ValueError("keep lifecycle checkpoints outside the store")
-    pin = lifecycle.CheckpointPin(args.checkpoint)
+    if args.command == "verify":
+        pin = lifecycle.pin_for_verification(
+            plan,
+            args.checkpoint,
+            phase=args.phase,
+            operator_secret=secret,
+            store=flags["store"],
+        )
+        check()
+    else:
+        pin = lifecycle.CheckpointPin(args.checkpoint)
     with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         check()

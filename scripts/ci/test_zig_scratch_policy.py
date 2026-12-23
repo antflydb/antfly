@@ -1438,12 +1438,13 @@ class HybridProofPolicy(unittest.TestCase):
         method = "negotiatedRootVerifierTxn"
         self.assertCountEqual(
             [owner for owner, name in operations(store, {method}) if name == method],
-            [ack, *native],
+            [ack],
         )
         for name in native:
-            self.assertIn(
-                "trycontract.verifyNativePq(receipt,verifierorelsereturnerror.InvalidGenerationPublication)",
-                function_flow(store, name),
+            flow = function_flow(store, name)
+            self.assertLess(
+                flow.index("constverifier=tryself.requiredOwnerVerifierTxn("),
+                flow.index("trycontract.verifyNativePq(receipt,verifier)"),
             )
         self.assertIn(
             "constack_verifier=if(group_work.ackedandstore_work.ackedandsigned.mldsa87==null)"
@@ -1544,21 +1545,32 @@ class HybridProofPolicy(unittest.TestCase):
             token.value
             for token in tokens((root / "metadata/topology_protocol.zig").read_text())
         )
+        # The main branch tenant writer barrier and the first managed-file
+        # operation must never share an activation number after a merge.
+        extensions = re.findall(r"pubconst(\w+_version):u16=(\d+);", protocol)
+        assigned = [
+            (name, int(number)) for name, number in extensions if int(number) >= 282
+        ]
+        self.assertEqual(
+            assigned[:2],
+            [("tenant_writer_version", 282), ("managed_table_file_version", 283)],
+        )
+        self.assertEqual(len(assigned), len({number for _, number in assigned}))
         for key, bindings in (
             (
                 "Policy",
                 {
-                    "native_restore": ("native_restore_mldsa87_version", 304),
-                    "managed_file": ("managed_file_installation_pq_version", 338),
-                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 339),
-                    "sql_binding": ("sql_binding_pq_version", 340),
-                    "index_publication": ("index_ack_pq_version", 341),
-                    "fk_generation": ("fk_generation_pq_version", 343),
-                    "native_initial_child": ("native_initial_child_version", 346),
-                    "logical_collection": ("logical_collection_pq_version", 348),
-                    "logical_capture": ("logical_capture_pq_version", 349),
-                    "schema_validation": ("schema_validation_pq_version", 350),
-                    "native_reporter": ("native_reporter_pq_version", 354),
+                    "native_restore": ("native_restore_mldsa87_version", 305),
+                    "managed_file": ("managed_file_installation_pq_version", 339),
+                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 340),
+                    "sql_binding": ("sql_binding_pq_version", 341),
+                    "index_publication": ("index_ack_pq_version", 342),
+                    "fk_generation": ("fk_generation_pq_version", 344),
+                    "native_initial_child": ("native_initial_child_version", 347),
+                    "logical_collection": ("logical_collection_pq_version", 349),
+                    "logical_capture": ("logical_capture_pq_version", 350),
+                    "schema_validation": ("schema_validation_pq_version", 351),
+                    "native_reporter": ("native_reporter_pq_version", 355),
                 },
             ),
             (
@@ -1566,16 +1578,16 @@ class HybridProofPolicy(unittest.TestCase):
                 {
                     "replication_bootstrap": (
                         "replication_bootstrap_mldsa87_version",
-                        305,
+                        306,
                     ),
-                    "initial_child": ("initial_child_mldsa87_version", 320),
+                    "initial_child": ("initial_child_mldsa87_version", 321),
                     "signed_manifest": (
                         "native_restore_manifest_required_version",
-                        321,
+                        322,
                     ),
                     "replication_receipts": (
                         "replication_receipts_mldsa87_version",
-                        342,
+                        343,
                     ),
                 },
             ),
@@ -2077,6 +2089,36 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             flow = function_flow(journal, method)
             self.assertLess(flow.index("validateUnbound("), flow.index("install("))
 
+    def test_catalog_rebuild_inherits_replica_protection(self):
+        src = ROOT / "antfly/src/metadata"
+        rebuild = (src / "quepaxa_rebuild.zig").read_text()
+        seed = function_flow(rebuild, "seed")
+        replay = function_flow(rebuild, "rebuild")
+        self.assertNotIn("WAL.open(", seed)
+        self.assertNotIn("exportHotStandbyCheckpoint(", rebuild)
+        self.assertLess(seed.index("replica_wal.zig"), seed.index("log.copyDecisions("))
+        self.assertLess(
+            seed.index("replica.openProjection("),
+            seed.index("fresh.copyHotStandbyCheckpoint("),
+        )
+        self.assertLess(
+            seed.index("catalog.verifiedAppliedIndex("),
+            seed.index("genesis.finishReplacement("),
+        )
+        store = (src / "storage/apply_store.zig").read_text()
+        for name in ("copyHotStandbyCheckpoint", "importHotStandbyCheckpoint"):
+            self.assertIn("self.importCheckpointRows(", function_flow(store, name))
+        self.assertLess(
+            replay.index("rebuilt.log.applyOne("),
+            replay.index("publish(io,rebuilt.genesis.dir"),
+        )
+        self.assertIn(
+            "openProjection(",
+            function_flow(
+                (src / "quepaxa_replica_host.zig").read_text(), "openOnRouter"
+            ),
+        )
+
     def test_journal_enrollment_precedes_recovery_and_plaintext_selection(self):
         src = ROOT / "antfly/src"
         for path, function, admission, use in (
@@ -2197,7 +2239,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for name, access in (("lookup", "self"), ("pointMutation", "x")):
             flow = function_flow(source, name)
             read = flow.index(f"{access}.server.lookupVisibleDocument(")
-            end = flow.index(f".read_index,{access}.context,{access}.caller)", read)
+            end = flow.index(f".read_index,{access}.context,{access}.caller.*)", read)
             self.assertIn(f"{access}.key(", flow[:read])
             self.assertIn(f".row_policy_principal_proof={access}.proof", flow[:end])
             self.assertIn('.row_policy_database="default"', flow[:end])

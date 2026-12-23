@@ -694,6 +694,25 @@ pub fn appendJsonFieldName(
     try out.append(alloc, ':');
 }
 
+fn binaryFilterForWire(json: []const u8, cached: ?*const filter_predicate.Parsed, has_bindings: bool) ?*const filter_predicate.Parsed {
+    // Shards expand doc-filter bindings over JSON filters only.
+    if (has_bindings or json.len == 0) return null;
+    const parsed = cached orelse return null;
+    return if (parsed.matches(json)) parsed else null;
+}
+
+/// Released owners understand the admitted JSON but may reject the binary
+/// representation. Remove only the borrowed caches on a retry. Keep both
+/// predicates and the independent verification policy unchanged.
+pub fn retryWithJsonFilters(req: *db_mod.types.SearchRequest) bool {
+    const bound = req.doc_filter_bindings.len > 0;
+    if (binaryFilterForWire(req.filter_query_json, req.parsed_filter, bound) == null and
+        binaryFilterForWire(req.exclusion_query_json, req.parsed_exclusion, bound) == null) return false;
+    req.parsed_filter = null;
+    req.parsed_exclusion = null;
+    return true;
+}
+
 fn appendFilterWireField(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -705,10 +724,7 @@ fn appendFilterWireField(
     has_bindings: bool,
 ) !void {
     if (json.len == 0) return;
-    const parsed = cached orelse return appendJsonFieldString(alloc, out, first, json_name, json);
-    // Shards expand doc-filter bindings over JSON filters only.
-    if (has_bindings) return appendJsonFieldString(alloc, out, first, json_name, json);
-    if (!parsed.matches(json)) return appendJsonFieldString(alloc, out, first, json_name, json);
+    const parsed = binaryFilterForWire(json, cached, has_bindings) orelse return appendJsonFieldString(alloc, out, first, json_name, json);
     const bytes = try filter_predicate.encodeTreeAlloc(alloc, parsed.exact);
     defer alloc.free(bytes);
     const encoder = std.base64.url_safe_no_pad.Encoder;

@@ -3700,6 +3700,8 @@ def backup_plan(voter_plan, tmp_path):
         "replaced_after_restart",
         "missing_after_restart",
         "other_source_envelope",
+        "live_envelope",
+        "retained_envelope",
         "source_family",
         "source_alias",
         "source_unversioned",
@@ -3835,6 +3837,14 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
         proof["destination_groups"][0]["voters"][0].update(
             envelope_sha256="cd34" * 16, reopened_envelope_sha256="cd34" * 16
         )
+    elif fault in ("live_envelope", "retained_envelope"):
+        ref = "live-1" if fault == "live_envelope" else "generation"
+        digest = next(
+            copy["expected_sha256"] for copy in local["copies"] if copy["ref"] == ref
+        )
+        proof["destination_groups"][0]["voters"][0].update(
+            envelope_sha256=digest, reopened_envelope_sha256=digest
+        )
     elif fault == "reused_drill":
         second["native_primary_restore"] = first["native_primary_restore"]
     elif fault == "retiring_key":
@@ -3851,6 +3861,8 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
     for scope_row in result["scopes"]:
         assert scope_row["status"] != evidence.UNVERIFIED, scope_row.get("reason")
     recovery = result["fleet"]["backup_recovery"]
+    if fault in ("live_envelope", "retained_envelope"):
+        assert recovery.get("reason") == "reused native primary restore envelope"
     if fault and fault != "different_version":
         assert recovery["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result

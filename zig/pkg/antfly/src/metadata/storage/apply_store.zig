@@ -13053,7 +13053,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         const peer: Driver.Peer = .{ .alloc = alloc, .io = std.testing.io, .log = .{ .config = .{ .group = group_id } } };
         var driver: Driver = .{ .peer = &peer, .store = &store };
         for (0..16) |_| {
-            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa);
+            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa, null);
             if (try store.quepaxaPlacementGenesis(alloc, group_id, shard)) |found| {
                 var placed = found;
                 placed.deinit();
@@ -14051,7 +14051,7 @@ test "relational index publication native reporter retirement bounds every commi
     try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_restart = .{ .request = request, .progress = last.?.digest } });
 
     // A released cursor can finish at its original floor. After enrolling
-    // the same physical owner, version 354 requires both signatures even
+    // the same physical owner, the native reporter floor requires both signatures even
     // for exact lost-reply retries of the previous registration.
     var upgrade: topology_protocol.Activation = .{ .version = ProofPolicy.native_reporter.version() - 1, .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, upgrade, .{}) });
@@ -20252,6 +20252,7 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
         source.apply_mutex.unlock(source.io_impl.io());
         try std.testing.expectError(error.MetadataHAOutboxPending, busy);
         try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, checkpoint));
+        try std.testing.expectError(error.MetadataHAOutboxPending, target.copyHotStandbyCheckpoint(io, &source));
     }
     {
         var source = try ApplyStore.init(alloc, .{ .root_dir = source_root });
@@ -20264,6 +20265,17 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
         var restored = try ApplyStore.init(alloc, .{ .root_dir = restored_root });
         defer restored.deinit();
         try restored.importHotStandbyCheckpoint(io, checkpoint, artifact.size_bytes);
+        {
+            const copy_root = try std.fs.path.join(scratch, &.{ root, "replica" });
+            var replica_store = try ApplyStore.init(alloc, .{ .root_dir = copy_root });
+            defer replica_store.deinit();
+            try replica_store.copyHotStandbyCheckpoint(io, &source);
+            try std.testing.expectError(error.MetadataHACheckpointTargetNotEmpty, replica_store.copyHotStandbyCheckpoint(io, &source));
+            const copy_file = try std.fs.path.join(scratch, &.{ root, "replica.bin" });
+            const copied = try replica_store.exportHotStandbyCheckpoint(io, copy_file);
+            try std.testing.expectEqual(artifact.size_bytes, copied.size_bytes);
+            try std.testing.expectEqualSlices(u8, &artifact.sha256, &copied.sha256);
+        }
         const private = try restored.store.get(alloc, "\x00\x00__metadata__:private_fixture");
         defer alloc.free(private);
         try std.testing.expectEqualStrings("private-reservation-proof", private);
@@ -21888,6 +21900,71 @@ pub const ApplyStore = struct {
     /// its authenticated artifact digest and every owner proof are verified.
     pub fn importHotStandbyCheckpoint(self: *ApplyStore, io: std.Io, path: []const u8, size_bytes: u64) !void {
         if (size_bytes < 8) return error.InvalidMetadataHACheckpoint;
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        var magic: [8]u8 = undefined;
+        if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
+        const policies = try metadata_hot_standby.ProofPolicies.fromCheckpoint(&magic);
+        var source: CheckpointFileRows = .{ .io = io, .file = file, .size_bytes = size_bytes };
+        try self.importCheckpointRows(io, policies, &source);
+    }
+
+    const CheckpointRow = struct { key: []const u8, value: []const u8, owned: ?[]u8 = null };
+
+    const CheckpointFileRows = struct {
+        io: std.Io,
+        file: std.Io.File,
+        size_bytes: u64,
+        offset: u64 = 8,
+
+        fn next(self: *@This(), alloc: std.mem.Allocator) !?CheckpointRow {
+            if (self.offset == self.size_bytes) {
+                var extra: [1]u8 = undefined;
+                if (try self.file.readPositionalAll(self.io, &extra, self.offset) != 0) return error.InvalidMetadataHACheckpoint;
+                return null;
+            }
+            var header: [12]u8 = undefined;
+            if (self.size_bytes - self.offset < header.len or try self.file.readPositionalAll(self.io, &header, self.offset) != header.len) return error.InvalidMetadataHACheckpoint;
+            self.offset += header.len;
+            const key_len = std.mem.readInt(u32, header[0..4], .little);
+            const value_len = std.mem.readInt(u64, header[4..12], .little);
+            const length = std.math.add(u64, key_len, value_len) catch return error.InvalidMetadataHACheckpoint;
+            if (key_len == 0 or length > metadata_hot_standby.max_row_bytes or length > self.size_bytes - self.offset) return error.InvalidMetadataHACheckpoint;
+            const bytes = try alloc.alloc(u8, @intCast(length));
+            errdefer alloc.free(bytes);
+            if (try self.file.readPositionalAll(self.io, bytes, self.offset) != bytes.len) return error.InvalidMetadataHACheckpoint;
+            self.offset += length;
+            return .{ .key = bytes[0..key_len], .value = bytes[key_len..], .owned = bytes };
+        }
+    };
+
+    /// Transfer an exclusively held donor cut directly into a fresh replica.
+    /// Borrow each row until the next cursor advance, with no plaintext spool.
+    pub fn copyHotStandbyCheckpoint(self: *ApplyStore, io: std.Io, donor: *ApplyStore) !void {
+        if (self == donor) return error.MetadataHACheckpointTargetNotEmpty;
+        var txn = try donor.pinHotStandbyCheckpoint(donor.io_impl.io());
+        defer txn.abort();
+        try verifyRelationCheckpointTxn(donor.alloc, &txn);
+        const policies = try donor.hotStandbyProofPolicies(&txn);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        const PinnedRows = struct {
+            it: *@TypeOf(cursor),
+            started: bool = false,
+
+            fn next(rows: *@This(), _: std.mem.Allocator) !?CheckpointRow {
+                const entry = if (rows.started) try rows.it.next() else try rows.it.first();
+                rows.started = true;
+                const row = entry orelse return null;
+                _ = try metadata_hot_standby.checkpointHeader(row.key.len, row.value.len);
+                return .{ .key = row.key, .value = row.value };
+            }
+        };
+        var source: PinnedRows = .{ .it = &cursor };
+        try self.importCheckpointRows(io, policies, &source);
+    }
+
+    fn importCheckpointRows(self: *ApplyStore, io: std.Io, policies: metadata_hot_standby.ProofPolicies, source: anytype) !void {
         self.apply_mutex.lockUncancelable(io);
         defer self.apply_mutex.unlock(io);
         {
@@ -21897,51 +21974,40 @@ pub const ApplyStore = struct {
             defer cursor.close();
             if (try cursor.first() != null) return error.MetadataHACheckpointTargetNotEmpty;
         }
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-        var magic: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
-        const policies = try metadata_hot_standby.ProofPolicies.fromCheckpoint(&magic);
         var seen_floors: metadata_hot_standby.ProofPolicies = .{};
-        var offset: u64 = 8;
+        var current = try source.next(self.alloc);
+        defer if (current) |row| {
+            if (row.owned) |buf| self.alloc.free(buf);
+        };
         var previous: ?[]u8 = null;
         defer if (previous) |key| self.alloc.free(key);
-        while (offset < size_bytes) {
+        while (current != null) {
             var txn = try self.store.beginWriteTxn();
             var committed = false;
             defer if (!committed) txn.abort();
             var rows: usize = 0;
             var batch_bytes: usize = 0;
-            while (rows < 128 and batch_bytes < 1024 * 1024 and offset < size_bytes) : (rows += 1) {
-                var header: [12]u8 = undefined;
-                if (size_bytes - offset < header.len or try file.readPositionalAll(io, &header, offset) != header.len) return error.InvalidMetadataHACheckpoint;
-                offset += header.len;
-                const key_len = std.mem.readInt(u32, header[0..4], .little);
-                const value_len = std.mem.readInt(u64, header[4..12], .little);
-                const length = std.math.add(u64, key_len, value_len) catch return error.InvalidMetadataHACheckpoint;
-                if (key_len == 0 or length > metadata_hot_standby.max_row_bytes or length > size_bytes - offset) return error.InvalidMetadataHACheckpoint;
-                const bytes = try self.alloc.alloc(u8, @intCast(length));
-                defer self.alloc.free(bytes);
-                if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.InvalidMetadataHACheckpoint;
-                const key = bytes[0..key_len];
+            while (rows < 128 and batch_bytes < 1024 * 1024 and current != null) : (rows += 1) {
+                const row = current.?;
+                const key = row.key;
                 if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
                 if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
-                try policies.observeFloor(&seen_floors, group_ids.main_metadata_group_id, .{ .key = key, .value = bytes[key_len..] }, error.InvalidMetadataHACheckpoint);
+                try policies.observeFloor(&seen_floors, group_ids.main_metadata_group_id, .{ .key = key, .value = row.value }, error.InvalidMetadataHACheckpoint);
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
                 if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
                 const next_key = try self.alloc.dupe(u8, key);
                 if (previous) |before| self.alloc.free(before);
                 previous = next_key;
-                try txn.put(key, bytes[key_len..]);
-                offset += length;
-                batch_bytes += bytes.len;
+                try txn.put(key, row.value);
+                batch_bytes += key.len + row.value.len;
+                if (row.owned) |buf| self.alloc.free(buf);
+                current = null;
+                current = try source.next(self.alloc);
             }
             try self.commitUntrackedRelationTxn(&txn);
             committed = true;
         }
-        var extra: [1]u8 = undefined;
-        if (try file.readPositionalAll(io, &extra, offset) != 0) return error.InvalidMetadataHACheckpoint;
         {
             var read = try self.store.beginReadTxn();
             defer read.abort();
@@ -24674,6 +24740,11 @@ pub const ApplyStore = struct {
             try restoreStagingLocksTableTxn(&txn, group_id, request.table_id) or
             try self.fkGenerationTableLockedTxn(&txn, group_id, request.table_id)) return error.RowPolicyCatalogChanged;
         const identity = try self.policyTableSchemaTxn(a, &txn, group_id, request.table_id);
+        if (!request.enable) {
+            for (try system_catalog_storage.loadPolicies(a, &txn, group_id)) |record| {
+                if (record.table_id == request.table_id and record.tenant_writer_version != 0) return error.RowPolicyUnsupported;
+            }
+        }
         if (request.enable and identity.is_partition) return error.RowPolicyUnsupported;
         if (request.enable and (identity.has_indexes or identity.has_schema_search)) return error.RowPolicyUnsupported;
         if (request.enable and identity.has_graph and !try self.relationalTopologyStoresAtLeastTxn(&txn, group_id, metadata_table_manager.graph_row_policy_protocol_version))
@@ -24810,6 +24881,12 @@ pub const ApplyStore = struct {
         if ((try self.systemCatalogMeta(alloc, group_id)).revision != command.expected_revision) return error.RowPolicyCatalogChanged;
         var admitted = command;
         admitted.publication = null;
+        admitted.enable_on_put = false;
+        if (command.change == .put and command.change.put.tenant_writer_version != 0) {
+            if (!command.enable_on_put) return error.InvalidRowPolicyRecord;
+            admitted.version = sql_policies.writer_barrier_version;
+        }
+        if (command.enable_on_put and command.change != .put) return error.InvalidRowPolicyRecord;
         const table_id = switch (command.change) {
             .put => |record| record.table_id,
             .drop => |identity| identity.table_id,
@@ -24821,12 +24898,13 @@ pub const ApplyStore = struct {
         var publication: ?std.json.Parsed(sql_policies.PublicationCommand) = null;
         defer if (publication) |*value| value.deinit();
         if (status.value) |prior| {
-            if (prior.phase == .active) {
-                const begin_bytes = try self.sqlPolicyBeginCommandJson(alloc, group_id, .{ .table_id = table_id, .enable = true, .expected_revision = command.expected_revision });
-                defer alloc.free(begin_bytes);
-                publication = try std.json.parseFromSlice(sql_policies.PublicationCommand, alloc, begin_bytes, .{});
-                admitted.publication = publication.?.value.change.begin;
-            } else if (prior.phase != .disabled) return error.RowPolicyCatalogChanged;
+            if (prior.phase != .active and prior.phase != .disabled) return error.RowPolicyCatalogChanged;
+        }
+        if (command.enable_on_put or (status.value != null and status.value.?.phase == .active)) {
+            const begin_bytes = try self.sqlPolicyBeginCommandJson(alloc, group_id, .{ .table_id = table_id, .enable = true, .expected_revision = command.expected_revision, .expected_incarnation = command.expected_incarnation });
+            defer alloc.free(begin_bytes);
+            publication = try std.json.parseFromSlice(sql_policies.PublicationCommand, alloc, begin_bytes, .{});
+            admitted.publication = publication.?.value.change.begin;
         }
         var output: std.Io.Writer.Allocating = .init(alloc);
         defer output.deinit();
@@ -26070,8 +26148,8 @@ pub const ApplyStore = struct {
         return try @import("../hybrid_proof.zig").enrolledKey(id, raw);
     }
 
-    /// Signing hints, admission and standby replay share one activation cut.
-    /// Even before activation an enrolled verifier must be intact.
+    /// Only an already acknowledged historical observation may omit its
+    /// countersignature. An enrolled verifier must still be intact.
     fn negotiatedRootVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, comptime policy: ProofPolicy) !?*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
         if (enrolled.pq_key_id == null) return enrolledKeyRowTxn(txn, group, enrolled);
@@ -31755,8 +31833,8 @@ pub const ApplyStore = struct {
             proof.authority != .native or !std.mem.eql(u8, &proof.authority.native, &authority) or
             proof.reporter_incarnation != initialized.reporter_incarnation or signed_boot.generation != initialized.boot_generation or
             !std.mem.eql(u8, &signed_boot.instance, &initialized.binding.native_instance)) return error.InvalidGenerationPublication;
-        const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, ProofPolicy.native_initial_child);
-        try contract.verifyNativePq(receipt, verifier orelse return error.InvalidGenerationPublication);
+        const verifier = try self.requiredOwnerVerifierTxn(txn, group, proof.identity, ProofPolicy.native_initial_child);
+        try contract.verifyNativePq(receipt, verifier);
     }
 
     fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
@@ -34985,8 +35063,8 @@ pub const ApplyStore = struct {
             proof.reporter_incarnation != current.reporter_incarnation or proof.authority != .native or
             !std.mem.eql(u8, &proof.authority.native, &current.binding_digest) or
             !std.mem.eql(u8, &try proof.identity.digest(), &try current.identity.digest())) return error.InvalidGenerationPublication;
-        const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, contract.NativeProof.hybrid_policy.?);
-        try contract.verifyNativePq(receipt, verifier orelse return error.InvalidGenerationPublication);
+        const verifier = try self.requiredOwnerVerifierTxn(txn, group, proof.identity, contract.NativeProof.hybrid_policy.?);
+        try contract.verifyNativePq(receipt, verifier);
     }
 
     fn requireNativeFkPlanReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, plan: anytype, receipt: anytype) !void {
@@ -49032,15 +49110,7 @@ pub const ApplyStore = struct {
                 };
                 const range = try decodeRangeRecord(self.alloc, encoded_range);
                 defer metadata_table_manager.freeRange(self.alloc, range);
-                if (range.table_id != record.table_id or
-                    range.restore_backup_id.len == 0 or range.restore_location.len == 0 or
-                    !std.mem.eql(u8, record.backup_id, range.restore_backup_id) or
-                    !std.mem.eql(u8, record.artifact_backup_id, range.restore_artifact_backup_id) or
-                    !std.mem.eql(u8, record.location, range.restore_location) or
-                    !std.mem.eql(u8, record.snapshot_path, range.restore_snapshot_path) or
-                    !std.mem.eql(u8, record.artifact_sha256, range.restore_artifact_sha256) or
-                    record.native_manifest_size_bytes != range.restore_native_manifest_size_bytes or
-                    !std.mem.eql(u8, record.native_manifest_sha256, range.restore_native_manifest_sha256)) return;
+                if (!record.matchesRange(&range)) return;
                 var key_buf: [224]u8 = undefined;
                 const key = try restoreProgressKeyForGroup(&key_buf, group_id, record.table_id, record.node_id, record.group_id);
                 const value = try encodeRestoreProgressRecord(self.alloc, record);
@@ -62819,18 +62889,80 @@ pub const ApplyStore = struct {
 
     /// Plan from one catalog snapshot. A persisted plan takes precedence so
     /// health changes cannot redirect an in-progress sealed handoff.
-    pub fn quepaxaReplacementCandidateJson(self: *ApplyStore, alloc: std.mem.Allocator, metadata_group: u64, group: u64) ![]u8 {
+    pub fn quepaxaReplacementCandidateJson(self: *ApplyStore, alloc: std.mem.Allocator, metadata_group: u64, group: u64, query: successor_plan.RepairQuery) ![]u8 {
         if (!group_ids.isDataGroupId(group)) return error.InvalidSuccessorPlan;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &.{}, null);
+        if (query.after != null or query.failures.len != 0 or query.rebalance) return error.InvalidSuccessorPlan;
+        var snapshot = try RepairSnapshot.init(a, query);
+        defer snapshot.placement.deinit(a);
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &snapshot);
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
-    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, failures: []const successor_plan.StoreObservation, loads: ?*const std.AutoHashMapUnmanaged(u64, usize)) !?successor_plan.Plan {
+    const TenantPlacement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
+
+    // The private grant relation is additional to the 4096 application
+    // and staging tables. A reserved pool still excludes shared ranges
+    // if all the tables in the projection use other whole-table pools.
+    fn compileRepairPlacement(a: std.mem.Allocator, query: successor_plan.RepairQuery) !TenantPlacement.Plan {
+        if (query.pools.len > 4096 or query.keyed_tables.len +| query.dedicated.len > 4097) return error.InvalidSuccessorPlan;
+        for (query.dedicated) |target| if (target.table_id == 0 or target.pool_index >= query.pools.len) return error.InvalidSuccessorPlan;
+        const rules = try a.alloc(TenantPlacement.Rule, query.pools.len);
+        for (rules, query.pools) |*rule, pool| {
+            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = if (pool.partition_only) .partition else .dedicated };
+        }
+        const policy = TenantPlacement.Policy{ .overrides = rules };
+        defer a.free(rules);
+        try policy.validate(true);
+        return TenantPlacement.Plan.init(a, policy);
+    }
+
+    // A repair page reads one catalog cut. A healthy page needs only
+    // voter point reads. Decode the store inventory lazily, once even if
+    // many pools cannot currently replace a voter. Keep all group-specific
+    // role, pool, historical-root and version checks below.
+    const RepairSnapshot = struct {
+        arena: std.mem.Allocator,
+        query: successor_plan.RepairQuery,
+        placement: TenantPlacement.Plan,
+        inventory: ?[]const metadata.StoreRecord = null,
+        loads: ?*const std.AutoHashMapUnmanaged(u64, usize) = null,
+
+        fn init(a: std.mem.Allocator, query: successor_plan.RepairQuery) !RepairSnapshot {
+            return .{ .arena = a, .query = query, .placement = try compileRepairPlacement(a, query) };
+        }
+
+        fn liveStores(snapshot: *RepairSnapshot, owner: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64) ![]const metadata.StoreRecord {
+            if (snapshot.inventory) |stores| return stores;
+            const a = snapshot.arena;
+            const prefix = try listingStorePrefix(a, metadata_group);
+            var cursor = try txn.openForwardPrefixCursor(prefix);
+            defer cursor.close();
+            var stores: std.ArrayList(metadata.StoreRecord) = .empty;
+            var entry = try cursor.seekAtOrAfter(prefix);
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                const store = try decodeStoredHeader(a, row.value);
+                if (!store.live or store.drain_requested or store.api_url.len == 0 or store.raft_url.len == 0 or
+                    store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0) or
+                    successor_plan.StoreObservation.matchesAny(store, snapshot.query.failures)) continue;
+                const node = (try owner.loadNodeRecordTxn(txn, metadata_group, store.node_id)) orelse continue;
+                defer metadata_table_manager.freeNode(owner.alloc, node);
+                if (metadata_table_manager.nodeLifecycleActive(node.lifecycle)) try stores.append(a, store);
+            }
+            snapshot.inventory = stores.items;
+            return stores.items;
+        }
+    };
+
+    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, snapshot: *RepairSnapshot) !?successor_plan.Plan {
+        const query = snapshot.query;
+        const placement = snapshot.placement;
+        const failures = query.failures;
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
@@ -62866,7 +62998,14 @@ pub const ApplyStore = struct {
         } else genesis.value;
         if (current.members.len != table.desired_replica_count) return null;
 
+        const pool = for (query.dedicated) |target| {
+            if (target.table_id == range.table_id) break query.pools[target.pool_index].node_ids;
+        } else if (std.mem.indexOfScalar(u64, query.keyed_tables, range.table_id) != null)
+            placement.pool(range.start_key, range.end_key orelse "")
+        else
+            &.{};
         var retired: ?usize = null;
+        var move: ?usize = null;
         const planner = @import("../placement_planner.zig");
         const surviving_count = current.members.len - 1;
         var survivor_domains: [initial_placement.max_hosted_voters]planner.CandidateDomain = undefined;
@@ -62888,6 +63027,7 @@ pub const ApplyStore = struct {
             if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
                 !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
                 record.api_url.len == 0 or record.raft_url.len == 0) return null;
+            if (!placement.allows(pool, member.node_id)) move = index;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -62896,7 +63036,7 @@ pub const ApplyStore = struct {
             };
             survivors += 1;
         }
-        const balancing_loads = if (retired == null) loads orelse return null else null;
+        const balancing_loads = if (retired == null and move == null) snapshot.loads orelse return null else null;
         var removed_domain: ?planner.CandidateDomain = null;
         if (balancing_loads) |counts| {
             // All original members are healthy, so these arrays still follow roster order.
@@ -62904,13 +63044,17 @@ pub const ApplyStore = struct {
             for (current.members, 0..) |member, index| {
                 if ((counts.get(member.node_id) orelse 0) > (counts.get(current.members[hottest].node_id) orelse 0)) hottest = index;
             }
-            retired = hottest;
+            move = hottest;
             removed_domain = survivor_domains[hottest];
-            survivors -= 1;
-            survivor_nodes[hottest] = survivor_nodes[survivors];
-            survivor_domains[hottest] = survivor_domains[survivors];
         }
-        const retire_index = retired.?;
+        // Repair failed roots first, then enforce the tenant pool before balancing.
+        const retire_index = retired orelse move orelse return null;
+        if (retired == null) {
+            if (survivors != current.members.len) return null;
+            survivors -= 1;
+            survivor_nodes[retire_index] = survivor_nodes[survivors];
+            survivor_domains[retire_index] = survivor_domains[survivors];
+        }
         if (survivors != surviving_count) return null;
 
         // A removed root can register under another node or store ID.
@@ -62934,17 +63078,10 @@ pub const ApplyStore = struct {
         }
 
         var available: std.ArrayList(metadata.StoreRecord) = .empty;
-        const rows = try docstore.DocStore.scanPrefixTxn(a, txn, try listingStorePrefix(a, metadata_group));
-        for (rows) |row| {
-            const store = try decodeStoredHeader(a, row.value);
-            if (!store.live or store.drain_requested or store.api_url.len == 0 or store.raft_url.len == 0 or
-                store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0) or
-                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) continue;
-            const node = (try self.loadNodeRecordTxn(txn, metadata_group, store.node_id)) orelse continue;
-            defer metadata_table_manager.freeNode(self.alloc, node);
-            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle)) continue;
-            if (root_incarnations.contains(store.replica_root_incarnation) or root_keys.contains(store.replica_root_public_key) or
-                successor_plan.StoreObservation.matchesAny(store, failures)) continue;
+        for (try snapshot.liveStores(self, txn, metadata_group)) |store| {
+            if (!placement.allows(pool, store.node_id) or
+                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role) or
+                root_incarnations.contains(store.replica_root_incarnation) or root_keys.contains(store.replica_root_public_key)) continue;
             if (try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, store.node_id) == 0)
                 try available.append(a, store);
         }
@@ -63021,7 +63158,8 @@ pub const ApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
+        var snapshot = try RepairSnapshot.init(a, query);
+        defer snapshot.placement.deinit(a);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var loads: std.AutoHashMapUnmanaged(u64, usize) = .empty;
@@ -63040,15 +63178,20 @@ pub const ApplyStore = struct {
                 if (!count.found_existing) count.value_ptr.* = 0;
                 count.value_ptr.* += 1;
             }
+            snapshot.loads = &loads;
         }
+        const keys = try docstore.DocStore.scanPrefixKeysPageTxn(a, &txn, prefix, query.after, 64);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
         var page: successor_plan.PlanPage = .{};
-        for (rows) |row| {
-            const group = std.fmt.parseInt(u64, row.key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
-            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query.failures, if (query.rebalance) &loads else null)) orelse continue;
-            page = .{ .after = row.key, .plan = plan };
-            break;
+        for (keys) |key| {
+            // A successful plan borrows this group's roster until encoding.
+            _ = scratch.reset(.retain_capacity);
+            const group = std.fmt.parseInt(u64, key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
+            page.after = key;
+            page.plan = try self.quepaxaReplacementCandidateTxn(scratch.allocator(), &txn, metadata_group, group, true, &snapshot);
+            if (page.plan != null) break;
         }
-        if (page.plan == null and rows.len != 0) page.after = rows[rows.len - 1].key;
         return std.json.Stringify.valueAlloc(alloc, page, .{});
     }
 
@@ -63104,6 +63247,17 @@ pub const ApplyStore = struct {
         }
         if (page.plan == null and rows.len != 0) page.after = rows[rows.len - 1].key;
         return std.json.Stringify.valueAlloc(alloc, page, .{});
+    }
+
+    /// Historical plans remain queryable. Only a reservation made
+    /// against the currently serving epoch can block a range transition.
+    pub fn hasPendingQuePaxaSuccessor(self: *ApplyStore, metadata_group: u64, group: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const current = try self.latestQuePaxaSuccessorCutTxn(&txn, metadata_group, group);
+        const epoch = if (current) |cut| cut.predecessor_epoch + 1 else 1;
+        var key: [192]u8 = undefined;
+        return try stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null;
     }
 
     pub fn getQuePaxaSuccessorPlan(self: *ApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(successor_plan.Plan) {
@@ -67515,6 +67669,90 @@ fn initialFkRootGeneration(
 fn decodePlacementIntent(alloc: std.mem.Allocator, encoded: []const u8) !raft_reconciler.PlacementIntent {
     var pos: usize = 0;
     return try readPlacementIntent(alloc, encoded, &pos);
+}
+
+test "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page" {
+    const a = std.testing.allocator;
+    const catalog = group_ids.main_metadata_group_id;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/repair", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    try store.applyStandaloneCommand(catalog, .{ .initialize_metadata_incarnation = @splat('1') });
+    for (1..33) |node| {
+        try store.applyStandaloneCommand(catalog, .{ .register_node = .{ .node_id = node } });
+        try store.applyStandaloneCommand(catalog, .{ .register_store = .{
+            .node_id = node,
+            .store_id = node + 100,
+            .reporter_incarnation = node,
+            .replica_root_incarnation = node + 200,
+            .replica_root_public_key = @splat(@intCast(node)),
+            .raft_url = "http://data.local:10000",
+            .api_url = "http://data.local:10001",
+        } });
+    }
+    for (8..10) |id| try store.applyStandaloneCommand(catalog, .{ .upsert_table = .{
+        .table_id = id,
+        .name = if (id == 8) "waiting" else "ready",
+        .schema_json = "{}",
+        .desired_replica_count = 3,
+    } });
+    const voters = [_]u64{ 1, 2, 3 };
+    for (700..764) |group| {
+        const id: u64 = if (group == 763) 9 else 8;
+        var from: [8]u8 = undefined;
+        var to: [8]u8 = undefined;
+        try store.applyStandaloneCommand(catalog, .{ .upsert_range = .{
+            .group_id = group,
+            .table_id = id,
+            .start_key = if (group == 700 or id == 9) "" else try std.fmt.bufPrint(&from, "{d}", .{group}),
+            .end_key = if (group >= 762) null else try std.fmt.bufPrint(&to, "{d}", .{group + 1}),
+        } });
+        var initial: [3]raft_reconciler.PlacementIntent = undefined;
+        for (voters, &initial) |node, *intent| {
+            intent.* = .{
+                .record = .{ .group_id = group, .replica_id = node, .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
+                .store_id = node + 100,
+                .peer_node_ids = &voters,
+            };
+        }
+        const bytes = try std.json.Stringify.valueAlloc(a, initial_placement.Command{
+            .table_id = id,
+            .group_id = group,
+            .placements = &initial,
+        }, .{});
+        defer a.free(bytes);
+        try store.applyStandaloneCommand(catalog, .{ .apply_initial_placements = bytes });
+    }
+
+    // All 64 groups need relocation. Only the last pool has a spare
+    // among the 32 stores. Don't retain the inventory for every miss.
+    var prefix_buf: [192]u8 = undefined;
+    const prefix = try placementGenesisPrefixForGroup(&prefix_buf, catalog);
+    const keys = try store.store.scanPrefixKeysPage(a, prefix, null, 64);
+    defer {
+        for (keys) |key| a.free(key);
+        a.free(keys);
+    }
+    try std.testing.expectEqual(64, keys.len);
+    const buffer = try a.alloc(u8, 512 * 1024);
+    defer a.free(buffer);
+    var bounded: std.heap.FixedBufferAllocator = .init(buffer);
+    const bytes = try store.quepaxaRepairCandidatePageJson(bounded.allocator(), catalog, .{
+        .pools = &.{
+            .{ .tenant_id = "waiting", .node_ids = &.{ 35, 36, 37 } },
+            .{ .tenant_id = "ready", .node_ids = &.{ 1, 2, 4 } },
+        },
+        .dedicated = &.{ .{ .table_id = 8, .pool_index = 0 }, .{ .table_id = 9, .pool_index = 1 } },
+    });
+    const page = try std.json.parseFromSlice(successor_plan.PlanPage, a, bytes, .{});
+    defer page.deinit();
+    const plan = page.value.plan orelse return error.MissingSuccessorPlan;
+    try std.testing.expectEqualStrings(keys[63], page.value.after.?);
+    try std.testing.expectEqual(763, plan.group);
+    try std.testing.expectEqual(4, plan.successor[2].node_id);
 }
 
 test "native Raft return cutover atomically replaces placement and survives a snapshot" {
@@ -103551,8 +103789,16 @@ fn runManagedHiddenTableRecovery() !void {
             wrong_receipt.digest[0] ^= 1;
             try std.testing.expectError(error.SnapshotPayloadIdentityConflict, wal_owner.beginCohortCompaction(local_metadata, wrong_receipt, &admission, null));
             try std.testing.expectEqual(checkpoint_index, wal_owner.store.compactedIndex());
+            // Refusing a fold must leave the sealed receipt reusable. A retry
+            // with the exact reported budget can publish the same cut.
+            admission.max_bytes = 0;
+            try std.testing.expect((try wal_owner.beginCohortCompaction(local_metadata, local_receipt, &admission, null)) == null);
+            try std.testing.expect(admission.observed_bytes > 0);
+            try std.testing.expectEqual(checkpoint_index, wal_owner.store.compactedIndex());
+            admission.max_bytes = admission.observed_bytes;
             const compact = (try wal_owner.beginCohortCompaction(local_metadata, local_receipt, &admission, null)) orelse return error.TestUnexpectedResult;
             defer compact.deinit();
+            try std.testing.expectEqual(admission.max_bytes, compact.owned_bytes);
             for (0..500) |_| {
                 if (compact.isComplete()) break;
                 try io.sleep(.fromMilliseconds(2), .awake);

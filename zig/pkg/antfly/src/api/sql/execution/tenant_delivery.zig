@@ -54,7 +54,7 @@ pub fn authorizeReplication(x: docs.Access, cuts: *Policies) !void {
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
     if (!x.entry.raw_changes or !x.grant.raw_changes or !cut.whole_tenant or
         x.caller.gateway_policy != null or x.filter != null or
-        !try http.tablePermissionCurrentlyAllowed(x.caller, name, .replicate)) return error.Forbidden;
+        !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .replicate)) return error.Forbidden;
 }
 
 const Record = struct {

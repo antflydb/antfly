@@ -435,7 +435,7 @@ pub fn loadPolicies(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group
 /// deterministic apply path checks revision and table identity again; it does
 /// not activate policy enforcement merely by storing a definition.
 pub fn applyPolicyCommand(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, command: policies.Command, command_hash: [32]u8, on_full: enum { reject, skip }) !void {
-    if (command.version != 1 and command.version != policies.capacity_checked_version) return error.InvalidRowPolicyRecord;
+    if (command.version != 1 and command.version != policies.capacity_checked_version and command.version != policies.writer_barrier_version) return error.InvalidRowPolicyRecord;
     const meta = try readMeta(alloc, txn, group_id);
     if (meta.revision != command.expected_revision) return;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -460,11 +460,13 @@ pub fn applyPolicyCommand(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
             if (publication != null and (publication.?.value.phase == .pending_install or publication.?.value.phase == .serving_install or publication.?.value.phase == .pending_disable or publication.?.value.phase == .serving_disable)) return error.RowPolicyCatalogChanged;
             const table = (try getById(a, txn, group_id, .table, record.table_id)) orelse return error.TableNotFound;
             defer table.deinit();
+            if (record.tenant_writer_version != 0 and (command.version != policies.writer_barrier_version or command.publication == null)) return error.InvalidRowPolicyRecord;
             const owner = try lookupPolicyName(a, txn, group_id, record.table_id, record.name);
             if (owner != null and owner.? != record.id) return error.InvalidRowPolicyRecord;
             const existing = try policyById(a, txn, group_id, record.id);
             if (existing) |prior| {
                 if (owner == null) return error.InvalidRowPolicyRecord;
+                if (prior.tenant_writer_version != 0) return error.RowPolicyCatalogChanged;
                 if (prior.table_id != record.table_id or !std.mem.eql(u8, prior.name, record.name) or record.generation != try std.math.add(u64, prior.generation, 1)) return error.RowPolicyCatalogChanged;
             } else {
                 if (owner != null) return error.InvalidRowPolicyRecord;
@@ -491,7 +493,7 @@ pub fn applyPolicyCommand(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
             defer if (publication) |*value| value.deinit();
             if (publication != null and (publication.?.value.phase == .pending_install or publication.?.value.phase == .serving_install or publication.?.value.phase == .pending_disable or publication.?.value.phase == .serving_disable)) return error.RowPolicyCatalogChanged;
             const prior = (try policyById(a, txn, group_id, identity.id)) orelse return error.RowPolicyCatalogChanged;
-            if (prior.generation != identity.generation or prior.table_id != identity.table_id) return error.RowPolicyCatalogChanged;
+            if (prior.tenant_writer_version != 0 or prior.generation != identity.generation or prior.table_id != identity.table_id) return error.RowPolicyCatalogChanged;
             try @import("authorization_storage.zig").policyDependency(a, txn, group_id, prior, false);
             try putPolicyCount(txn, group_id, std.math.sub(u32, try policyCount(txn, group_id), 1) catch return error.InvalidRowPolicyRecord);
             try txn.delete(try policyNameKeyAlloc(a, group_id, prior.table_id, prior.name));
@@ -607,6 +609,7 @@ fn applyPolicyPublicationCommandWithNextId(alloc: std.mem.Allocator, txn: *docst
             var selected: std.ArrayList(policies.Record) = .empty;
             defer selected.deinit(a);
             for (records) |record| if (record.table_id == incoming.table_id) {
+                if (incoming.phase == .pending_disable and record.tenant_writer_version != 0) return error.RowPolicyCatalogChanged;
                 if (record.schema_version != incoming.schema_version or !std.mem.eql(u8, &record.schema_digest, &incoming.schema_digest)) return error.RowPolicyCatalogChanged;
                 try selected.append(a, record);
             };

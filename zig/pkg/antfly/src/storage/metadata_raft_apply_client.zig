@@ -299,6 +299,10 @@ pub const RaftApplyStore = struct {
         _ = io; // IO is performed by the owning native metadata runtime.
         return self.projection(@import("hot_standby/metadata_effects.zig").CheckpointArtifact, .{ .kind = .export_ha_checkpoint, .key = .fromSlice(path) });
     }
+    pub fn copyHotStandbyCheckpoint(self: *RaftApplyStore, io: std.Io, donor: *RaftApplyStore) !void {
+        _ = io;
+        try statusToError(abi.antfly_metadata_apply_store_copy_ha_checkpoint(self.handle, donor.handle));
+    }
     pub fn importHotStandbyCheckpoint(self: *RaftApplyStore, io: std.Io, path: []const u8, size_bytes: u64) !void {
         _ = io;
         _ = try self.projection(bool, .{ .kind = .import_ha_checkpoint, .key = .fromSlice(path), .arg0 = size_bytes });
@@ -1338,8 +1342,12 @@ pub const RaftApplyStore = struct {
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
     }
-    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64) ![]u8 {
-        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_replacement_candidate = group }, @import("../metadata/quepaxa_successor_plan.zig").max_bytes);
+    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
+        const request: contract.CatalogProjectionRequest = if (query.pools.len == 0)
+            .{ .quepaxa_replacement_candidate = group }
+        else
+            .{ .quepaxa_pool_candidate = .{ .group = group, .query = query } };
+        return self.rawCatalogProjection(a, metadata_group, request, @import("../metadata/quepaxa_successor_plan.zig").max_bytes);
     }
     pub fn quepaxaRepairCandidatePageJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
@@ -1352,6 +1360,9 @@ pub const RaftApplyStore = struct {
     pub fn pendingQuePaxaSuccessorJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, after: ?[]const u8) ![]u8 {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
         return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_pending_successor = after }, successor.max_bytes + successor.PlanPage.max_cursor_bytes + 128);
+    }
+    pub fn hasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_has_pending_successor = group });
     }
     pub fn getQuePaxaSuccessorPlan(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(@import("../metadata/quepaxa_successor_plan.zig").Plan) {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");

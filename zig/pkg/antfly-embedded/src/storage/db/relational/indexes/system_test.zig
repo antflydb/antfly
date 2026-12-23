@@ -13788,3 +13788,70 @@ test "relational index system standby replays marked upload stages in order" {
         try std.testing.expectEqual(@as(usize, 0), (try transport.recoveryInventory(&read, namespace)).count);
     }
 }
+
+test "relational index system tenant automatic ranges retain primary ownership and row policy" {
+    var directory = try @import("../../../../common/test_directory.zig").TestDirectory.init("relational-tenant-pushdown");
+    defer directory.cleanup();
+    var db = try db_mod.DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false });
+    defer db.close();
+    try db.setSchemaJson(alloc,
+        \\{"version":1,"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"owner_label","keys":[{"column":"account"},{"column":"label"}]},{"name":"global_label","keys":[{"column":"label"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"account":{"type":"keyword"},"label":{"type":"keyword"}},"additionalProperties":false}}}}
+    );
+    const doc = "{\"account\":\"a\",\"label\":\"x\"}";
+    try db.batch(.{ .writes = &.{
+        .{ .key = "t/YQ/one", .value = doc },
+        .{ .key = "t/YQ/deny", .value = doc },
+        .{ .key = "t/Yg/misplaced", .value = doc },
+        .{ .key = "t/Yg/two", .value = "{\"account\":\"b\",\"label\":\"x\"}" },
+        .{ .key = "t/YQ/other", .value = "{\"account\":\"a\",\"label\":\"y\"}" },
+    } });
+    _ = try readyIndex(&db, "owner_label");
+    _ = try readyIndex(&db, "global_label");
+    const Policy = struct {
+        fn check(ctx: *anyopaque, _: std.mem.Allocator, key: []const u8, _: @import("../../algebraic/relational_row_codec.zig").OrdinalRowView) !bool {
+            const calls: *usize = @ptrCast(@alignCast(ctx));
+            calls.* += 1;
+            try std.testing.expect(std.mem.startsWith(u8, key, "t/YQ/"));
+            return !std.mem.endsWith(u8, key, "deny");
+        }
+    };
+    var calls: usize = 0;
+    var request: rows.Request = .{
+        .auto_index = true,
+        .primary_lower = .{ .key = "t/YQ/" },
+        .primary_upper = .{ .key = "t/YQ0", .inclusive = false },
+        .row_filter = .{ .context = &calls, .matches = Policy.check },
+        .fields = &.{"label"},
+        .conditions = &.{
+            .{ .column = "account", .op = .eq, .value = .{ .string = "a" }, .collation = "binary" },
+            .{ .column = "label", .op = .eq, .value = .{ .string = "x" } },
+        },
+    };
+    var reader = try db.beginRelationalRows(alloc, request);
+    defer reader.deinit();
+    try std.testing.expectEqualStrings("owner_label", reader.index.?.name);
+    var page = try reader.nextPage(alloc, std.testing.io, .{ .time_ns = std.time.ns_per_s });
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.rows.len);
+    try std.testing.expectEqualStrings("t/YQ/one", page.rows[0].key);
+    try std.testing.expectEqual(2, calls);
+    try std.testing.expectEqual(3, page.records_examined);
+    // Neither a tenant prefix nor the owner's mandatory equality grants
+    // permission to probe an otherwise excluded secondary index.
+    const restricted = [_][]const []const u8{ &.{}, &.{"global_label"} };
+    for (restricted) |allowed| {
+        var primary_only = request;
+        primary_only.allowed_indexes = allowed;
+        var fallback = try db.beginRelationalRows(alloc, primary_only);
+        defer fallback.deinit();
+        try std.testing.expect(fallback.index == null);
+        var filtered = try fallback.nextPage(alloc, std.testing.io, .{ .time_ns = std.time.ns_per_s });
+        defer filtered.deinit();
+        try std.testing.expectEqual(1, filtered.rows.len);
+        try std.testing.expectEqualStrings("t/YQ/one", filtered.rows[0].key);
+    }
+    request.primary_lower = .{ .key = "t/YQ/deny", .inclusive = false };
+    var resumed = try db.beginRelationalRows(alloc, request);
+    defer resumed.deinit();
+    try std.testing.expect(resumed.index == null);
+}

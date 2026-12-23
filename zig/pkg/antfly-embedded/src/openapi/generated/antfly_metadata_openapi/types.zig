@@ -2636,6 +2636,8 @@ pub const ClusterDataReplicaStatus = struct {
     node_id: u64,
     replica_id: u64,
     peer_node_ids: ?[]const u64 = null,
+    /// Non-voting members still assigned to this group. Separate from the voting peer list.
+    learner_node_ids: ?[]const u64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2644,6 +2646,7 @@ pub const ClusterDataReplicaStatus = struct {
         .{ "node_id", "node_id", false },
         .{ "replica_id", "replica_id", false },
         .{ "peer_node_ids", "peer_node_ids", true },
+        .{ "learner_node_ids", "learner_node_ids", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2666,6 +2669,10 @@ pub const ClusterDataReplicaStatus = struct {
         try jw.write(self.replica_id);
         if (self.peer_node_ids) |value| {
             try jw.objectField("peer_node_ids");
+            try jw.write(value);
+        }
+        if (self.learner_node_ids) |value| {
+            try jw.objectField("learner_node_ids");
             try jw.write(value);
         }
         try jw.endObject();

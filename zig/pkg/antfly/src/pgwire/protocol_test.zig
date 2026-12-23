@@ -123,6 +123,7 @@ const Mock = struct {
     stream_detaches: usize = 0,
     stream_validations: usize = 0,
     revoke_after_commit: bool = false,
+    transaction_detaches: usize = 0,
     unknown_commit: bool = false,
     cursor_revoked: bool = false,
     buffered_filter_changed: bool = false,
@@ -436,7 +437,7 @@ const Mock = struct {
         const self: *Mock = @ptrCast(@alignCast(raw));
         self.authentications += 1;
         if (self.fail_auth or !std.mem.eql(u8, user, "tester") or !std.mem.eql(u8, password, "secret")) return error.Unauthorized;
-        return .{ .context = self, .release = release, .renewable = self.renewable_auth };
+        return .{ .context = self, .release = release, .detach_transaction = detachTransaction, .renewable = self.renewable_auth };
     }
     fn refresh(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, token: []const u8) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
@@ -716,6 +717,10 @@ const Mock = struct {
     fn releaseResult(raw: *anyopaque) void {
         const self: *Mock = @ptrCast(@alignCast(raw));
         self.result_releases += 1;
+    }
+    fn detachTransaction(raw: *anyopaque) void {
+        const self: *Mock = @ptrCast(@alignCast(raw));
+        self.transaction_detaches += 1;
     }
     fn disconnect(raw: *anyopaque, _: backend.Identity, _: ?[]const u8) void {
         const self: *Mock = @ptrCast(@alignCast(raw));
@@ -1633,6 +1638,7 @@ test "pgwire stale portal detaches without failing the current lease" {
     var mock: Mock = .{ .stream_rows = 2, .stream_lease_lost = true };
     var output = try run(&mock, input.written(), .{});
     defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.transaction_detaches);
     const observed = try tags(std.testing.allocator, output.written());
     defer std.testing.allocator.free(observed);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, observed, "E"));
@@ -2261,6 +2267,7 @@ test "pgwire unknown commit cannot publish held cursor rows" {
     var mock: Mock = .{ .stream_rows = 5, .unknown_commit = true };
     var output = try run(&mock, input.written(), .{});
     defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.transaction_detaches);
     const messages = try tags(std.testing.allocator, output.written());
     defer std.testing.allocator.free(messages);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, messages, "D"));

@@ -1610,3 +1610,87 @@ test "an ordered imported prefix survives successor installation and cold reopen
     expected.snapshot_base = null;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
 }
+
+test "offline survivors preserve a hidden fast quorum despite a competing vote" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    for (0..48) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var disks: [3]TestWal = @splat(.{ .allocator = a });
+        defer for (&disks) |*d| d.deinit();
+        var logs: [3]Log = undefined;
+        var live: usize = 0;
+        defer for (logs[0..live]) |*l| l.deinit();
+        for (&logs, &disks, 1..) |*l, *d, node| {
+            l.* = try Log.create(a, d, .{ .node = node, .members = .{ 1, 2, 3 }, .group = 7, .epoch = 1, .ordered_membership = true, .incarnation = @splat(5), .application = 9 });
+            live += 1;
+        }
+        // The preferred proposer saw both durable replies and then lost
+        // its disk without communicating the decision to either survivor.
+        const chosen = Log.digest(1, "chosen");
+        const witness: usize = 1 + seed % 2;
+        const competing = 3 - witness;
+        var fast = try logs[0].proposeWithPayload(1, chosen, 1, "chosen");
+        try logs[witness].retain(chosen, 1, "chosen");
+        for ([_]usize{ 0, witness }) |i| {
+            const reply = try logs[i].record(try fast.request(i, random));
+            _ = try fast.receive(i, reply);
+        }
+        try std.testing.expectEqual(chosen, fast.decided.?);
+        var alt = try logs[competing].proposeWithPayload(1, Log.digest(2, "other"), 2, "other");
+        _ = try logs[competing].record(try alt.request(competing, random));
+        for (1..3) |i| {
+            const cfg = logs[i].config;
+            logs[i].deinit();
+            logs[i] = try Log.recover(a, &disks[i], cfg);
+        }
+        const cut = try logs[competing].settleOfflinePair(a, &logs[witness], random);
+        try std.testing.expectEqual(1, cut.index);
+        for (logs[1..]) |*log| try std.testing.expectEqual(chosen, (try log.decision(try log.slot(1))).?);
+    }
+}
+
+test "offline majority rebuild survives interrupted decisions and prefix import" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    for (0..48) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var disks: [3]TestWal = @splat(.{ .allocator = a });
+        defer for (&disks) |*d| d.deinit();
+        var logs: [3]Log = undefined;
+        var live: usize = 0;
+        defer for (logs[0..live]) |*l| l.deinit();
+        for (&logs, &disks, 1..) |*l, *d, node| {
+            l.* = try Log.create(a, d, .{ .node = node, .members = .{ 1, 2, 3 }, .group = 7, .epoch = 1, .ordered_membership = true, .incarnation = @splat(5), .application = 9 });
+            live += 1;
+        }
+        const lost = seed % 3;
+        const x = &logs[(lost + 1) % 3];
+        const y = &logs[(lost + 2) % 3];
+        for (1..5) |i| {
+            const value = Log.digest(i, "committed");
+            try x.catchUp(y.config.node, try x.slot(i), value, i, "committed");
+            if (i <= seed % 5) try y.catchUp(x.config.node, try y.slot(i), value, i, "committed");
+        }
+        const next = Log.digest(5, "unannounced");
+        try x.retain(next, 5, "unannounced");
+        var p = try x.propose(5, next);
+        _ = try x.record(try p.request(x.local, random));
+        const anchor = try x.settleOfflinePair(a, y, random);
+        try std.testing.expectEqual(5, anchor.index);
+        try std.testing.expectEqualDeep(anchor, try y.settleOfflinePair(a, x, random));
+        try std.testing.expectError(error.InvalidConfiguration, x.settleOfflinePair(a, x, random));
+        const fresh = &logs[lost];
+        try fresh.copyDecisions(a, x, random.intRangeAtMost(u64, 0, anchor.index));
+        const cfg = fresh.config;
+        fresh.deinit();
+        fresh.* = try Log.recover(a, &disks[lost], cfg);
+        try fresh.copyDecisions(a, y, anchor.index);
+        try std.testing.expectEqualDeep(anchor.hash, fresh.prefix_hash);
+        try std.testing.expectEqual(@as(?u64, 5), try fresh.receipt(5, next));
+        fresh.config.incarnation = @splat(8);
+        try std.testing.expectError(error.ReplicaManifestMismatch, fresh.copyDecisions(a, x, 5));
+    }
+}

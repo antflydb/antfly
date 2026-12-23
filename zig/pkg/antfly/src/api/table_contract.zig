@@ -2124,6 +2124,40 @@ test "table contract rejects unknown fields in closed nested index objects" {
     }
 }
 
+test "table contract preserves boolean hard separators in chunked indexes" {
+    const a = std.testing.allocator;
+    const values = [_]std.json.Value{ .{ .bool = true }, .{ .bool = false }, .null, .{ .integer = 1 }, .{ .string = "true" } };
+    for (values) |value| {
+        const body = try std.json.Stringify.valueAlloc(a, .{
+            .type = "embeddings",
+            .dimension = 3,
+            .chunker = .{
+                .provider = "antfly",
+                .model = "fixed",
+                .text = .{ .target_tokens = 4, .separator = " ", .hard_separator = value },
+            },
+        }, .{});
+        defer a.free(body);
+        if (value != .bool and value != .null) {
+            try std.testing.expectError(error.InvalidCreateIndexRequest, parseCreateIndexRequest(a, "dense", body));
+            continue;
+        }
+        const normalized = try parseCreateIndexRequest(a, "dense", body);
+        defer a.free(normalized);
+        const created = try indexes_api.encodeCreatedIndexConfig(a, "dense", normalized);
+        defer a.free(created);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, created, .{});
+        defer parsed.deinit();
+        const text = parsed.value.object.get("chunker").?.object.get("text").?.object;
+        try std.testing.expectEqualStrings(" ", text.get("separator").?.string);
+        if (value == .null) {
+            try std.testing.expect(!text.contains("hard_separator"));
+        } else {
+            try std.testing.expectEqual(value.bool, text.get("hard_separator").?.bool);
+        }
+    }
+}
+
 test "table contract treats nullable nested index fields as omitted" {
     const config_json = try parseCreateIndexRequest(
         std.testing.allocator,

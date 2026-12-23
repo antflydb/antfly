@@ -4236,7 +4236,7 @@ const LocalStandaloneMetadata = struct {
                 return store.sqlPolicyPublicationWorkJson(alloc, group_ids.main_metadata_group_id, after_table_id);
             },
             .policy_definition_mutate => |command| {
-                if (!context.setting_admin) return error.Forbidden;
+                if (!context.setting_admin or (command.enable_on_put and !context.row_policy_install_authority)) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.RowPolicyUnsupported;
                 if (!self.localPolicyPublicationSupported()) return error.RowPolicyUnsupported;
                 if (command.version != 1) return error.InvalidRowPolicyRecord;

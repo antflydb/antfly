@@ -16,7 +16,6 @@
 //! Drive admitted QuePaxa splits through authenticated data-shard controls.
 const std = @import("std");
 const planning = @import("reconciler.zig");
-const api = @import("api.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const ReadCut = @import("quepaxa_catalog.zig").ReadCut;
 const ApiHttpClient = @import("../api/http_client.zig").ApiHttpClient;
@@ -152,7 +151,7 @@ pub const Reconciler = struct {
 };
 
 pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
-    if (planner.config.disable_shard_alloc or planner.config.max_shard_size_bytes == 0) return;
+    if (planner.config.disable_shard_alloc or !planner.config.hasRangeWork()) return;
     var cut: ?ReadCut = null;
     var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
     defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
@@ -161,10 +160,11 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
     defer manager.deinit();
     for (snapshot.tables) |table| try manager.upsertTable(table);
     for (snapshot.ranges) |range| try manager.upsertRange(range);
-    var lookup = MedianLookup(@TypeOf(group.*)){ .group = group, .snapshot = &snapshot, .cut = cut.?, .client = client };
-    planner.setMedianKeyLookup(.{ .ptr = &lookup, .vtable = &.{ .fetch_median_key = @TypeOf(lookup).fetch } });
-    defer planner.setMedianKeyLookup(null);
+    const Lookup = AdmissionLookup(@TypeOf(group.*));
+    var lookup = Lookup{ .group = group, .cut = cut.?, .client = client, .tables = snapshot.tables };
     var plan = try planner.computePlan(&manager, &.{}, &.{}, .{
+        .topology_guard = .init(group.store, cut.?.group),
+        .quepaxa_guard = .{ .ptr = &lookup, .can_merge = Lookup.canMerge, .split_key = Lookup.splitKey },
         .tables = snapshot.tables,
         .ranges = snapshot.ranges,
         .placement_intents = snapshot.placement_intents,
@@ -175,7 +175,20 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         .merge_transitions = snapshot.merge_transitions,
     });
     defer plan.deinit(planner.alloc);
-    if (plan.split_admissions.len == 0) return;
+    if (plan.split_admissions.len == 0) {
+        if (!group.allow_online_merge_admissions) return;
+        // Only admit a new demotion at this observed catalog cut. The
+        // online merge controller owns retries and all later phases.
+        for (plan.merge_upserts) |record| {
+            if (record.phase != .prepare or record.online != null) continue;
+            try group.ensureOnlineMergeReady();
+            const random: std.Random.IoSource = .{ .io = group.peer.io };
+            const committed = try group.publishWorkAfter(work, cut.?, random.interface().int(u128) | 1, .{ .upsert_merge_transition = record });
+            _ = try group.waitForApplied(committed);
+            return;
+        }
+        return;
+    }
     const admission = plan.split_admissions[0];
     var arena = std.heap.ArenaAllocator.init(planner.alloc);
     defer arena.deinit();
@@ -189,35 +202,47 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
     _ = try group.waitForApplied(receipt);
 }
 
-fn MedianLookup(comptime Group: type) type {
+fn AdmissionLookup(comptime Group: type) type {
     return struct {
         group: *Group,
-        snapshot: *const api.AdminSnapshot,
         cut: ReadCut,
         client: *ApiHttpClient,
+        tables: []const stores.TableRecord,
 
-        fn fetch(raw: *anyopaque, a: std.mem.Allocator, group_id: u64) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const snapshot = self.snapshot;
-            const metadata_group = snapshot.status.metadata_group_id;
-            var arena = std.heap.ArenaAllocator.init(self.client.alloc);
-            defer arena.deinit();
-            const source = (try admittedAssignment(arena.allocator(), self.group.store, metadata_group, group_id, null, snapshot.placement_intents)) orelse return null;
-            // A reserved successor can seal this configuration before its placement
-            // changes. Admission must stay at this catalog cut so a concurrent
-            // reservation cannot race this check and strand either operation.
-            if (try self.group.store.getQuePaxaSuccessorPlan(self.client.alloc, metadata_group, group_id, source.source_epoch orelse 1)) |reserved| {
-                reserved.deinit();
-                return null;
-            }
+        // A successor can seal the serving configuration before its
+        // placement changes. Both transitions publish only at our read
+        // cut, so a later reservation also invalidates the proposal.
+        fn available(self: *@This(), a: std.mem.Allocator, intents: []const PlacementIntent) !?Assignment {
+            const id = intents[0].record.group_id;
+            if (try self.group.store.hasPendingQuePaxaSuccessor(self.cut.group, id)) return null;
+            const source = (try admittedAssignment(a, self.group.store, self.cut.group, id, null, intents)) orelse return null;
             const count = source.genesis.members.len;
             if (!placement.supportsHostedVoterCount(count) or (count == 5 and !self.group.allow_five_voter_shards)) return null;
-            const table = for (snapshot.tables) |table| {
+            const table = for (self.tables) |table| {
                 if (table.table_id == source.genesis.table_id) break table;
             } else return null;
             if (table.desired_replica_count != count) return null;
-            const voters = try activeVoters(arena.allocator(), self.group.store, metadata_group, source.genesis);
+            return source;
+        }
+
+        fn canMerge(raw: *anyopaque, intents: []const PlacementIntent) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.group.allow_online_merge_admissions) return false;
+            var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
+            defer arena.deinit();
+            const source = (try self.available(arena.allocator(), intents)) orelse return false;
+            return !(try self.group.store.getTableTransitionFence(self.cut.group, source.genesis.table_id)).active();
+        }
+
+        fn splitKey(raw: *anyopaque, a: std.mem.Allocator, intents: []const PlacementIntent, boundary: ?[]const u8) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
+            defer arena.deinit();
+            const source = (try self.available(arena.allocator(), intents)) orelse return null;
+            const group_id = source.genesis.group_id;
+            const voters = try activeVoters(arena.allocator(), self.group.store, self.cut.group, source.genesis);
             if (!try readinessQuorum(self.group.store, self.client, group_id, voters, source.readiness(self.cut))) return null;
+            if (boundary) |key| return try a.dupe(u8, key);
             for (voters) |candidate| {
                 const voter = candidate orelse continue;
                 const key = self.client.fetchGroupDbMedianKey(voter.endpoint, group_id) catch |err| switch (@as(anyerror, err)) {
@@ -230,7 +255,7 @@ fn MedianLookup(comptime Group: type) type {
                 }
                 return null;
             }
-            return error.ReadUnavailable;
+            return null;
         }
     };
 }

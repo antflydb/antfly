@@ -155,9 +155,19 @@ pub fn projectGraphRelationDrops(statuses: anytype, supported: bool, ready_versi
     };
 }
 
+// Strict JSON readers can predate this extension even when they support
+// framed records. Project only the outgoing heartbeat, never local state.
+pub fn projectIndexCapacity(statuses: anytype, supported: bool, ready_version: u16) void {
+    if (supported and profileSatisfies(ready_version, framed_index_status_record_version)) return;
+    for (statuses) |*status| for (status.indexes) |*index| {
+        index.capacity_blocked = false;
+        index.floor_shortfall_bytes = null;
+    };
+}
+
 pub fn requiresFramedIndexStatus(statuses: anytype) bool {
     for (statuses) |status| for (status.indexes) |index| {
-        if (index.graph_counts_pending) return true;
+        if (index.graph_counts_pending or index.capacity_blocked) return true;
         for (index.source_replay) |source| if (source.producer_complete) return true;
     };
     return false;

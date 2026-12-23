@@ -519,6 +519,9 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     defer storage_schema.freeSchema(a, current);
     try std.testing.expectEqual(storage_schema.storage_format_version, current.decoded_format_version);
     try std.testing.expect(current.requires_deferred_constraints);
+    // v39 added per-column type IDs and a registry. Produce the real
+    // v32 layout instead of trimming bytes from today's frame.
+    try std.testing.expect(!current.requires_uuid_defaults);
     const bytes = try storage_schema.test_support.serializeSchemaAtVersion(a, runtime, 32);
     defer a.free(bytes);
     const restored = try storage_schema.deserializeSchema(a, bytes);

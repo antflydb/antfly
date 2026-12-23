@@ -6445,6 +6445,7 @@ pub const Backend = struct {
         self.write_stats.manifest_checkpoints += @intFromBool(persisted.checkpoint);
         self.write_stats.manifest_edits += @intFromBool(bytes != 0 and !persisted.checkpoint);
         self.write_stats.manifest_bytes += bytes;
+        wal_trace.Process.record(.manifest_bytes, bytes);
         if (bytes != 0) self.publishManifestHint();
         self.write_stats.manifest_ns += self.writeStatsElapsedNs(start_ns);
         self.current_manifest_bytes = persisted.total;
@@ -6562,6 +6563,7 @@ pub const Backend = struct {
         self.write_stats.wal_append_records += 1;
         self.write_stats.wal_append_entries += @intCast(state.entryCount());
         self.write_stats.wal_append_bytes += append_result.bytes;
+        wal_trace.Process.record(.lsm_wal_bytes, append_result.bytes);
         self.disk_usage_hint.wal_append_bytes.store(self.write_stats.wal_append_bytes, .monotonic);
         self.write_stats.wal_segment_syncs += append_result.segment_syncs;
         self.write_stats.wal_index_syncs += append_result.index_syncs;
@@ -6781,6 +6783,7 @@ pub const Backend = struct {
         for (output_runs) |run| {
             self.write_stats.flush_output_runs += 1;
             self.write_stats.flush_output_bytes += run.size_bytes;
+            wal_trace.Process.record(.flush_bytes, run.size_bytes);
             if (run.path != null) {
                 self.write_stats.table_file_writes += 1;
                 self.write_stats.table_file_bytes += run.size_bytes;
@@ -6807,6 +6810,7 @@ pub const Backend = struct {
             }
         }
         self.write_stats.compaction_output_bytes +|= output_bytes;
+        wal_trace.Process.record(.compaction_bytes, output_bytes);
         self.write_stats.compaction_max_output_bytes = @max(self.write_stats.compaction_max_output_bytes, output_bytes);
     }
 
@@ -6814,6 +6818,7 @@ pub const Backend = struct {
         self.write_stats.compactions +|= 1;
         self.write_stats.compaction_input_bytes +|= input_bytes;
         self.write_stats.compaction_output_bytes +|= output_bytes;
+        wal_trace.Process.record(.compaction_bytes, output_bytes);
         self.write_stats.compaction_ns +|= elapsed_ns;
         self.write_stats.compaction_max_input_bytes = @max(self.write_stats.compaction_max_input_bytes, input_bytes);
         self.write_stats.compaction_max_output_bytes = @max(self.write_stats.compaction_max_output_bytes, output_bytes);

@@ -2547,9 +2547,18 @@ def match_backup_recovery(
     # Derive the required set from the independently reconciled inventories.
     # A manifest represents the complete repository restore, not one blob.
     required = {}
-    for scope_id, (entry, report, _) in reports.items():
+    for scope_id, (entry, report, scan) in reports.items():
         if entry["audit"] not in (LOCAL, S3) or "archive_recoveries" in entry:
             continue
+        # A fresh drill must not claim a live or retained directory as
+        # its destination. Use the same authenticated bindings as fleet
+        # reconciliation, including envelopes referenced only by artifacts.
+        if primary and entry["audit"] == LOCAL and scan is not None:
+            reserved_envelopes.update(
+                digest
+                for digest, binding in scan.envelope_bindings
+                if isinstance(digest, str) and binding[0] == "directory_key"
+            )
         completed = timestamp(report["completed_at"])
         for pin in entry.get("tenant_backups", ()):
             if rolling and version != 2:

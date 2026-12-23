@@ -60,7 +60,15 @@ def check_directory_manifest(
         else:
             assert row["directory_use"] == "retained" and "voter_recovery" not in row
             key = retained[ref]
-        roles = {"directory": key}
+        # Keep derived adjacency keys separate even when both directions
+        # have the same wrapping key and index name.
+        lsm_scope = copy.get("lsm_scope")
+        directory_role = (
+            lsm_scope
+            if lsm_scope in ("graph_forward", "graph_reverse", "change_journal")
+            else "directory"
+        )
+        roles = {directory_role: key}
         if "snapshot_index" in copy.get("quepaxa_history", {}):
             assert ref in retained
             transfer = transfers[ref]
@@ -72,8 +80,14 @@ def check_directory_manifest(
             role = component["role"]
             assert role in roles
             expected_key = roles.pop(role)
-            if role == "directory":
+            if role == directory_role:
                 assert component["envelope"]["member"] == copy["owner"]
+                member = (
+                    copy.get("source_pin")
+                    if copy["format"] == "directory_source_artifact"
+                    else copy.get("index_name")
+                )
+                assert component.get("member") == member
             else:
                 assert component["envelope"] == transfer["transfer_dependencies"][role]
             assert component["key_reference"] == expected_key

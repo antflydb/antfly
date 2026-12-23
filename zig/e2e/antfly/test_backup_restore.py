@@ -1768,15 +1768,18 @@ class ThreeByThreeBackupCluster:
             index + 4, self.data_ports[index], self.data_raft_ports[index]
         )
 
+    def _data_volume(self, node_id: int) -> Path:
+        # A replacement outside the initial roster starts under the fixture root.
+        return (
+            self.data_volumes[node_id - 4]
+            if node_id in self.data_node_ids
+            else self.root
+        )
+
     def _data_node_command(
         self, node_id: int, api_port: int, peer_port: int
     ) -> list[str]:
-        volume_index = node_id - 4
-        volume = (
-            self.data_volumes[volume_index]
-            if 0 <= volume_index < len(self.data_volumes)
-            else self.root
-        )
+        volume = self._data_volume(node_id)
         command = [
             *self.data_command_prefix,
             "--config",
@@ -1807,7 +1810,7 @@ class ThreeByThreeBackupCluster:
             str(volume / f"data-{node_id}-snapshots"),
         ]
         if self.data_health_ports:
-            command.extend(["--health-port", str(self.data_health_ports[volume_index])])
+            command.extend(["--health-port", str(self.data_health_ports[node_id - 4])])
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
         if self.auth_enabled:
@@ -1998,7 +2001,7 @@ class ThreeByThreeBackupCluster:
         for node_id in self.data_node_ids if nodes is None else nodes:
             proof = _store_root_proof(
                 self.cli_binary,
-                self.data_volumes[node_id - 4],
+                self._data_volume(node_id),
                 node_id,
                 incarnation,
             )
@@ -2155,10 +2158,15 @@ class ThreeByThreeBackupCluster:
         return False
 
     def fully_replicated_topology(
-        self, table_name: str, *, shard_count: int = 3, replica_count: int | None = None
+        self,
+        table_name: str,
+        *,
+        shard_count: int = 3,
+        replica_count: int | None = None,
+        node_ids: Iterable[int] | None = None,
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(self.data_node_ids)
+        expected_node_ids = set(self.data_node_ids if node_ids is None else node_ids)
         expected_count = (
             len(expected_node_ids) if replica_count is None else replica_count
         )
@@ -2207,7 +2215,10 @@ class ThreeByThreeBackupCluster:
                 if isinstance(status, dict)
                 and int(status.get("group_id", 0)) in group_ids
             }
-            if self.data_backend == "quepaxa":
+            # The initial admission file survives voter retirement. When
+            # moving replicas, use the current voter reports for the exact
+            # placement on every catalog replica instead.
+            if self.data_backend == "quepaxa" and not self.repair_placements:
                 if not all(
                     (
                         self.data_volumes[node_id - 4]
@@ -2219,7 +2230,10 @@ class ThreeByThreeBackupCluster:
                 ):
                     return None
             elif set(statuses) != group_ids or any(
-                status.get("leader_known") is not True
+                status.get("leader_known") is not (self.data_backend == "raft")
+                or (
+                    self.data_backend == "quepaxa" and not status.get("voter_set_known")
+                )
                 or status.get("voter_count_known") is not True
                 or int(status.get("voter_count", 0)) != expected_count
                 or int(status.get("healthy_voter_reports", 0)) < expected_count
@@ -2592,7 +2606,7 @@ class ThreeByThreeBackupCluster:
         for attribute in ("data_procs", "metadata_procs"):
             try:
                 stop_processes(list(reversed(getattr(self, attribute))))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - rethrow all failures after both roles stop
                 failures.append(error)
             else:
                 setattr(self, attribute, [])
