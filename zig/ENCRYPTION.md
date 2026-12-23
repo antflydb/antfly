@@ -5236,8 +5236,76 @@ the primary, including repair generations. Hard links share digest work
 and keep separate references. Missing or duplicate members, incomplete
 publications and mismatched owners or scopes block verification.
 Preserve the exact inventory and audit digest in the fleet plan. An
-envelope-only inventory cannot establish this file coverage. Audit
-sealed checkpoints, manifests and external indexes separately.
+envelope-only inventory cannot establish this file coverage. The mounted
+recovery check repeats this comparison for each inventory scope, so
+another scope cannot supply a missing receipt. A newly added member also
+blocks clearance. The scanner recognizes live, frozen and staged table
+roots from their physical layout. Dropping the coverage flag from a table
+with secondary members leaves the audit incomplete.
+
+For live LEANN indexes the standalone `leann.store` and replicated
+`leann.replica` graphs bind to artifact IDs 0 and 1 respectively. Their
+companion LSM uses the dense compatibility scope. For segmented LSMs the
+collector reads candidate identities from the descriptor and journal
+headers. The native verifier authenticates the descriptor, checkpoints,
+journals and rotation links. The first journal starts at the checkpoint
+sequence plus one. For each link, the successor starts at the predecessor's
+first sequence plus its verified frame count. A live store can also have
+a sealed manifest alongside its mutable WAL and runs.
+
+The native `storage verify-directory-manifest` command takes a kind and
+two unsigned numbers after the keyring. For an inherited index, include
+`--lsm-scope` and `--index-name` on every check.
+
+| Kind | First number | Second number |
+|---|---|---|
+| `descriptor` | Current checkpoint ID | Checkpoint sequence |
+| `checkpoint` | Checkpoint ID | Checkpoint sequence |
+| `journal` | Segment ID | First sequence |
+| `next` | Source segment ID | Next segment ID |
+| `sealed` | 0 | 0 |
+
+Descriptor and link receipts authenticate the control bytes and report
+zero AES-GCM frames. Every receipt binds the physical digest and parent
+envelope. CI checks the native manifest, index, WAL and LSM scope enums
+against the retirement verifier's accepted identities.
+
+Supply `--retained-index-checkpoint FILE SHA256 SEQUENCE` once per older
+checkpoint in a segmented set to the Raft or QuePaxa collector or
+stopped-voter export.
+Use the digest and sequence recorded at the original checkpoint cut.
+Missing, changed, duplicate and unused pins block collection.
+
+A published native dense index can retain a compatibility checkpoint and
+its first journal after removing the descriptor, runs and WAL. In this
+case the collector requires a posting store, exactly one pair with matching
+IDs and a nonzero first sequence. The CLI authenticates the journal header
+and verifies the checkpoint at the preceding sequence under the same
+index key. This accounts for residual dependencies without reactivating
+the compatibility store.
+
+For a detached native snapshot with a single `primary-lsm/directory.key`
+and sibling sealed text, graph or sparse indexes, run the following on
+an immutable physical snapshot. Use absolute paths. The `original` entry
+in the profiles file must identify the same keyring used for collection.
+
+```sh
+python3 scripts/collect_vector_inventory.py --sealed-indexes \
+  --primary "$snapshot/primary-lsm" --owner "$owner" --antfly "$antfly" \
+  --keyring "$ring" --recovery-profile original > "$inventory"
+python3 scripts/verify_retained_backup_keys.py "$inventory" \
+  --antfly "$antfly" --keyring-profiles "$profiles" \
+  --directory-envelope-root "$snapshot" --retiring-key "$key_id" \
+  --require-key-descriptors
+```
+
+Keep the inventory outside the snapshot. Each sealed LSM receipt covers
+its manifest and runs together. Text segments have separate receipts.
+Exit status 1 from verification indicates a remaining key dependency
+and 2 indicates incomplete verification. This scoped audit must accompany
+full native archive verification. Use native archive inspection for
+archived vector projections and LEANN graphs. Inventory external indexes
+separately.
 
 Local [cold-restart tests](e2e/antfly/test_backup_restore.py) on encrypted
 APFS with the stripped Debug CLI `8e0f23c14403` exercised graph indexes,
@@ -5246,6 +5314,22 @@ eight initial and backfill cases passed. Each successful inventory audit
 matched primary references against the fleet key index. Both chunked
 vector replacement cases also passed with a mixed-key quorum and an
 inaccessible old disk.
+
+The stripped Debug CLI `bb23a4ec790b` passed four graph cases and ten
+vector cases on encrypted APFS across Raft and QuePaxa. The vector
+matrix covered resident, backfill, immediate, generated and chunked
+admission. Generated-vector recovery can append posting coverage on
+either backend. The test reopens the recovered voter to fence those
+appends before auditing exact WAL boundaries, with the embedding
+provider unavailable throughout replay.
+
+The QuePaxa document and relational rotation drills passed with the
+same CLI. The document drill included sealed
+text checkpoints, retained segments, an independently rewrapped archive
+and three replacement replicas in one fleet plan. The old table key
+remained required. The old outer archive key cleared after rewrap.
+Omitting the text WAL checkpoint from the detached audit blocked
+verification.
 
 The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
 protection decision for all its files. Query operators, lake segment
@@ -15614,11 +15698,28 @@ backoff. Denial releases the concurrency permit and preserves the original
 authorization error. Revocation stops cascade fallback and partial results.
 These checks cannot recall inputs a provider already received.
 
+The [Cypher policy test](e2e/antfly/test_cypher_search.py) with stripped
+Debug CLI `bb23a4ec790b` verified row removal and reinstatement on one
+and two shards, with and without a graph label predicate. The test waits
+for SQL to observe the published policy revision and then checks MATCH,
+semantic and hybrid search against the same populated index and session.
+The DDL response alone acknowledges a draft. It cannot establish when
+revocation took effect on each reader.
+
 New relational index source acceptance and completion require the activated
 ML-DSA-87 protocol. Standby replay can retain an identical prior record.
 The stripped Debug publication and policy suites passed 87 and 49 tests
 respectively. This covers the index activation boundary and historical
 fixture replay. Other proof families require their own qualification.
+
+The [encrypted replacement test](e2e/antfly/test_sql_boot_enrollment.py)
+with stripped Debug CLI `bb23a4ec790b` passed on Raft and QuePaxa. The
+incoming SQL owner resumed a stopped-voter rotation after a lost reply.
+The inventory matched the five rewrapped session, table and change
+journal envelopes. Quorum recovery preserved the enrolled SQL key pin
+and adopted the original private table. Separate tests covered Raft pin
+promotion, a missing signer, clean and crash reopen, and schema validation
+after restart.
 
 The offline managed lifecycle test reopened the database between stages,
 simulated lost replies and reclaimed a local predecessor after verification.

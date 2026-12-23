@@ -1608,8 +1608,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
 def _rewrap_replacement_primaries(cluster, node, groups):
     from test_backup_restore import (
         _raft_wal_directories,
-        _session_directory,
-        _table_directory_stores,
+        _rewrap_stopped_groups,
         _verify_directory_key,
     )
 
@@ -1617,7 +1616,6 @@ def _rewrap_replacement_primaries(cluster, node, groups):
     identity = (replica / "root_identity.checkpoint").read_bytes()
     setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
     old = cluster.process_env[setting]
-    old_id = json.loads(Path(old).read_text())["active"]
     new = cluster.root / f"replacement-{node}.json"
     new.touch(mode=0o600)
     new.write_text(
@@ -1625,34 +1623,12 @@ def _rewrap_replacement_primaries(cluster, node, groups):
             {"active": "next", "keys": [{"id": "next", "key": os.urandom(32).hex()}]}
         )
     )
-    stores = set()
-    directories = [_session_directory(replica, identity)]
-    for group in groups:
-        directories.extend(
-            _table_directory_stores(replica, group, identity, cluster.backend)
-        )
-    for directory, owner in directories:
-        previous = _verify_directory_key(
-            cluster.cli_binary, directory, owner, old, old_id
-        )
-        command = [
-            cluster.cli_binary,
-            "storage",
-            "rewrap-directory-primary",
-            directory,
-            owner,
-            old,
-            new,
-        ]
-        subprocess.run(command, capture_output=True, check=True, timeout=15)
-        current = _verify_directory_key(
-            cluster.cli_binary, directory, owner, new, "next"
-        )
-        assert current["store_id"] == previous["store_id"]
-        assert current["sha256"] != previous["sha256"]
-        _verify_directory_key(cluster.cli_binary, directory, owner, old, None)
-        stores.add(current["store_id"])
-    assert len(stores) == 5
+    stores, invoke = _rewrap_stopped_groups(cluster, replica, groups, old, new)
+    assert len({row["store_id"] for row in stores.values()}) == 5
+    inventory = json.loads(invoke("--inventory-profile", "rotated"))
+    assert {
+        row["sha256"] for row in inventory["copies"] if row["format"] == "directory_key"
+    } == {store["sha256"] for store in stores.values()}
     if cluster.backend == "raft":
         ((directory, owner),) = _raft_wal_directories(
             replica, node, groups[:1], identity

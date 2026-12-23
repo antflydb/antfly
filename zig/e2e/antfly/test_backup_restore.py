@@ -4472,6 +4472,32 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
         assert {
             Path(row["envelope"]) for row in copies if row.get("lsm_scope") == scope
         } == primaries
+        for envelope in primaries:
+            kinds = {
+                row.get("kind")
+                for row in copies
+                if row.get("lsm_scope") == scope and Path(row["envelope"]) == envelope
+            }
+            assert (
+                "sealed" in kinds or {"descriptor", "checkpoint", "journal"} <= kinds
+            ), (scope, kinds)
+    manifests = {
+        path
+        for envelope in primaries
+        for path in envelope.parent.rglob("manifest*")
+        if "indexes" in path.relative_to(envelope.parent).parts
+        and path.is_file()
+        and (path.name == "manifest.bin" or path.name.startswith("manifest-"))
+    }
+    assert manifests == {
+        Path(item["path"])
+        for item in copies
+        if item["format"] == "directory_manifest_artifact"
+    } | {
+        Path(item["path"]) / "manifest.bin"
+        for item in copies
+        if item["format"] == "directory_index_checkpoint"
+    }
     # Every physical index member must retain its primary key dependency.
     primary_ring = Path(cluster.process_env[prefix + "PRIMARY_KEYRING"])
     active_key = json.loads(primary_ring.read_text())["active"]
@@ -4982,13 +5008,13 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
         )
         assert check(order, docs) == chunks
         if order == keys:
-            if cluster.backend == "quepaxa":
-                # Catch-up of generated projections can append a posting
-                # coverage record after replaying the source vector log.
-                previous = _restart_index_voters(
-                    cluster, group, markers, verify, rotate=False, previous=previous
-                )
-                assert check(order, docs) == chunks
+            # Either backend can append a posting coverage record during
+            # projection catch-up. Reopen once more to fence that tail before
+            # requiring exact committed extents on every replica.
+            previous = _restart_index_voters(
+                cluster, group, markers, verify, rotate=False, previous=previous
+            )
+            assert check(order, docs) == chunks
             # Inspect the recovered generation with the successor rings
             # while the embedding provider still rejects all work.
             previous = _restart_index_voters(
@@ -6620,8 +6646,14 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
 
 def _rewrap_replacement_primary(cluster, group, node, ring, successor):
     root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+    return _rewrap_stopped_groups(cluster, root, (group,), ring, successor)
+
+
+def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
+    root = root.resolve(strict=True)
+    key_id = json.loads(successor.read_text())["active"]
     identity = (root / "root_identity.checkpoint").read_bytes()
-    plan = cluster.root / f"rotation-{node}.json"
+    plan = cluster.root / f"rotation-{root.name}.json"
     command = [
         sys.executable,
         "-B",
@@ -6634,8 +6666,7 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
         root,
         "--root-id",
         identity[12:28].hex(),
-        "--group",
-        str(group),
+        *(arg for group in groups for arg in ("--group", str(group))),
         "--current",
         ring,
         "--successor",
@@ -6649,25 +6680,29 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
 
     plan.write_bytes(invoke())
     before = json.loads(plan.read_bytes())["stores"]
-    assert len(before) == 3
+    count = 1 + 2 * len(groups)
+    assert len(before) == count
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
     assert set(json.loads(invoke())["pending"]) == set(before)
     # Discard the first reply. A new process must recover progress from
     # authenticated envelopes, without trusting the caller's cursor.
     invoke("--max-envelopes", "1")
     partial = json.loads(invoke())
-    assert len(partial["pending"]) == 2
-    final = json.loads(invoke("--max-envelopes", "2"))
+    assert len(partial["pending"]) == count - 1
+    final = json.loads(invoke("--max-envelopes", str(count - 1)))
     assert final["phase"] == "rewrapped" and not final["pending"]
-    assert json.loads(invoke("--max-envelopes", "3")) == final
+    assert json.loads(invoke("--max-envelopes", str(count))) == final
     for name, row in final["stores"].items():
         assert row["store_id"] == before[name]["store_id"]
-        assert row["wrapping_key_id"] == "replacement"
+        assert row["wrapping_key_id"] == key_id
         assert row["sha256"] != before[name]["sha256"]
-    for path, owner in (
-        *_table_directory_stores(root, group, identity, cluster.backend),
-        _session_directory(root, identity),
-    ):
+    directories = [_session_directory(root, identity)]
+    for group in groups:
+        directories.extend(
+            _table_directory_stores(root, group, identity, cluster.backend)
+        )
+    for path, owner in directories:
+        _verify_directory_key(cluster.cli_binary, path, owner, successor, key_id)
         _verify_directory_key(
             cluster.cli_binary, path, owner, ring, None, require_unavailable=True
         )
@@ -9278,6 +9313,78 @@ def _exercise_relational_merge(cluster):
         )
 
 
+def _audit_sealed_text_indexes(binary, work, primary, owner, ring, segments):
+    scripts = REPO_ROOT.parent / "scripts"
+    inventory = work / "sealed-indexes.json"
+    profiles = work / "sealed-index-profiles.json"
+    profiles.write_text(json.dumps({"original": {"keyring": str(ring)}}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            scripts / "collect_vector_inventory.py",
+            "--sealed-indexes",
+            "--antfly",
+            binary,
+            "--primary",
+            primary,
+            "--owner",
+            owner,
+            "--keyring",
+            ring,
+            "--recovery-profile",
+            "original",
+        ],
+        capture_output=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stderr
+    copies = json.loads(result.stdout)["copies"]
+    assert {
+        Path(row["path"]) for row in copies if row.get("kind") == "text_segment"
+    } == {p.resolve() for p in segments}
+    assert {
+        row["lsm_scope"]
+        for row in copies
+        if row["format"] == "directory_index_checkpoint"
+    } == {"text_catalog", "text_wal"}
+    inventory.write_bytes(result.stdout)
+    command = [
+        sys.executable,
+        "-B",
+        scripts / "verify_retained_backup_keys.py",
+        inventory,
+        "--antfly",
+        binary,
+        "--keyring-profiles",
+        profiles,
+        "--directory-envelope-root",
+        primary.parent,
+        "--retiring-key",
+        "table-original",
+        "--require-key-descriptors",
+    ]
+    verified = subprocess.run(command, capture_output=True, timeout=90)
+    assert verified.returncode == 1, (verified.stderr, verified.stdout[:600])
+    report = json.loads(verified.stdout)
+    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
+        (row["ref"] for row in copies), "requires_key"
+    )
+    _check_voter_fleet(inventory, [primary.parent], report, ["table-original"], 1)
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[row for row in copies if row.get("lsm_scope") != "text_wal"],
+            )
+        )
+    )
+    missing = subprocess.run(command, capture_output=True, timeout=90)
+    assert missing.returncode == 2
+    (coverage,) = json.loads(missing.stdout)["directory_envelope_coverage"]
+    assert coverage["reason"] == "incomplete_secondary_inventory"
+
+
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
@@ -9618,8 +9725,17 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     timeout=30,
                 )
             )
-            assert len(manifest["copies"]) == len(receipts) == 18
-            for copy_row in manifest["copies"]:
+            envelopes = [
+                item for item in manifest["copies"] if item["format"] == "directory_key"
+            ]
+            assert len(envelopes) == len(receipts) == 18
+            if storage_mode == "document":
+                assert {
+                    Path(row["envelope"])
+                    for row in manifest["copies"]
+                    if row.get("kind") == "text_segment"
+                } == {stores[0][0] / "directory.key" for stores in primary_stores}
+            for copy_row in envelopes:
                 profile, receipt = receipts.pop(Path(copy_row["path"]))
                 assert copy_row["recovery_profile"] == profile
                 assert copy_row["owner"] == receipt["key_dependency"]["member"]
@@ -9823,6 +9939,14 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         int((captured_text / directory / "manifest.bin").is_file())
                         + len(list((captured_text / directory / "runs").glob("*.tbl")))
                         for directory in ("index", "wal")
+                    )
+                    _audit_sealed_text_indexes(
+                        binary,
+                        cluster.root,
+                        archived.resolve(),
+                        archive_owner,
+                        primary_ring,
+                        segments,
                     )
                     projection_cipher_counts = primary["projection_ciphers"]
                     assert projection_cipher_counts["aes256_gcm_artifacts"] == (
@@ -10198,6 +10322,25 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         }
                     )
                 )
+                monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+                from collect_vector_inventory import ReplicaIndexes
+                from recovery.index_controls import secondary_root
+                from verify_retained_backup_keys import directory_envelope_members
+
+                if (archived.parent / "indexes").is_dir():
+                    retirement_roots[0] = archived.resolve().parent
+                indexes = ReplicaIndexes(Path(binary), profiles)
+                for row in list(retirement_copies):
+                    key = Path(row["path"])
+                    if key.parent.name not in ("table-db", "primary-lsm"):
+                        continue
+                    root = secondary_root(key)
+                    if key.parent.name == "primary-lsm" and root != retirement_roots[0]:
+                        continue
+                    cut = directory_envelope_members(root, track_payloads=True)
+                    indexes.extend(retirement_copies, cut[2], {root: row})
+                    assert directory_envelope_members(root, track_payloads=True) == cut
+                indexes.finish()
                 command = [
                     sys.executable,
                     "-B",
@@ -10223,7 +10366,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     result = subprocess.run(command, capture_output=True, timeout=30)
                     assert result.returncode == expected_exit, (
                         result.returncode,
-                        result.stdout,
+                        json.loads(result.stdout).get("directory_envelope_coverage")
+                        if result.stdout
+                        else None,
                         result.stderr,
                     )
                     return json.loads(result.stdout)
@@ -10233,7 +10378,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     entry["ref"]
                     for entry in report["copies"]
                     if entry["status"] == "requires_key"
-                } == {"retained-primary", "retained-native:1"}
+                } == {
+                    row["ref"]
+                    for row in retirement_copies
+                    if row["ref"].startswith("retained-")
+                }
                 assert [
                     (root["status"], root["envelope_count"])
                     for root in report["directory_envelope_coverage"]
@@ -10241,8 +10390,20 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 report = audit(retirement_copies[1:], 2)
                 assert report["directory_envelope_coverage"][0][
                     "unlisted_envelopes"
-                ] == ["directory.key"]
-                report = audit(retirement_copies[:-1], 2)
+                ] == [
+                    str(
+                        archived.resolve().relative_to(retirement_roots[0])
+                        / "directory.key"
+                    )
+                ]
+                report = audit(
+                    [
+                        row
+                        for row in retirement_copies
+                        if row["ref"] != "voter-6-change_journal"
+                    ],
+                    2,
+                )
                 assert report["directory_envelope_coverage"][-1][
                     "unlisted_envelopes"
                 ] == ["change_journal/directory.key"]
@@ -11162,10 +11323,7 @@ def _check_voter_retirement(
         assert decisions["inspection"]["dependencies"] == []
         assert [
             item["ref"] for item in decisions["table-original"]["dependencies"]
-        ] == [
-            "retained-primary",
-            "retained-native:1",
-        ]
+        ] == [row["ref"] for row in copies if row["ref"].startswith("retained-")]
         if expected_exit == 1:
             assert decisions["inspection"]["status"] == "verified_clear", fleet
             assert decisions["table-original"]["status"] == "retirement_dependency", (
