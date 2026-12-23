@@ -6045,9 +6045,20 @@ fn runRelationReconciliationRound(service: anytype) !void {
                 // Preserve the existing SQL catalog during rolling upgrades;
                 // optional dependency adoption waits for its own all-member
                 // decoder floor after the original live root is available.
-                switch (try self.prepareActivation(metadata_topology_protocol.foreign_key_directory_version, leader_cut)) {
+                const active = switch (try self.prepareActivation(metadata_topology_protocol.foreign_key_directory_version, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
-                    .ready => {},
+                    .ready => |value| value,
+                };
+                // Existing clusters may never need another schema upgrade.
+                // Once publication work is settled, converge old batch-end
+                // cursors under the same all-member and leader-term checks.
+                if (active.version < metadata_topology_protocol.entry_catalog_revision_version and
+                    work.foreign_key_backfill == null and work.garbage == null)
+                {
+                    switch (try self.prepareActivation(metadata_topology_protocol.entry_catalog_revision_version, leader_cut)) {
+                        .appended => |receipt| return .{ .activated = receipt },
+                        .ready => {},
+                    }
                 }
                 return .idle;
             };
@@ -16433,6 +16444,10 @@ test "metadata service table topology protocol checks the command's required ver
         .metadata_raft_local_node_id = 7,
         .metrics = .{},
     };
+    status.table_topology_protocol_version = metadata_topology_protocol.quepaxa_successor_plan_version;
+    try std.testing.expect(!tableTopologyProtocolCompatible(status, 42, 7, incarnation, metadata_topology_protocol.entry_catalog_revision_version));
+    status.table_topology_protocol_version = metadata_topology_protocol.current_version;
+    try std.testing.expect(tableTopologyProtocolCompatible(status, 42, 7, incarnation, metadata_topology_protocol.entry_catalog_revision_version));
     const pinned_restore_version = metadata_topology_protocol.pinned_restore_job_version;
     status.table_topology_protocol_version = pinned_restore_version - 1;
     try std.testing.expect(!tableTopologyProtocolCompatible(status, 42, 7, incarnation, pinned_restore_version));
@@ -22649,6 +22664,17 @@ test "relation reconciliation worker activates and publishes verified roots in r
         }
     }
     try std.testing.expect(dependency_ready);
+    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    // A cluster that already serves the previous decoder floor upgrades
+    // without another user DDL and keeps its published relation root.
+    for (0..8) |_| {
+        svc.relation_reconciliation_worker.next_round_at_ns = 0;
+        try svc.runRound();
+        if ((try store.topologyActivation(group)).?.version >= metadata_topology_protocol.entry_catalog_revision_version) break;
+    } else return error.CatalogRevisionUpgradeDidNotConverge;
+    const upgraded = (try store.topologyActivation(group)).?;
+    try std.testing.expectEqual(metadata_topology_protocol.entry_catalog_revision_version, upgraded.version);
+    try std.testing.expectEqual(proof.membership_fingerprint, upgraded.membership_fingerprint);
     try std.testing.expectEqualDeep(rebuilt.root, (try store.relationReconciliationWork(group)).root);
     // A live producer mutation invalidates the old candidate cut, then the
     // worker builds, verifies, swaps and collects its replacement.
@@ -22685,7 +22711,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     }, .{});
     defer a.free(stale_activation);
     try std.testing.expectError(error.NotLeader, svc.proposeTopologyActivationWithReceipt(stale_activation, stale_membership));
-    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    try std.testing.expectEqualDeep(upgraded, (try store.topologyActivation(group)).?);
     const reply = try catalog_operations.call(&svc, a, .{ .setting_admin = true }, replace_call);
     defer a.free(reply);
     var result = try std.json.parseFromSlice(catalog_calls.RelationReplacementResult, a, reply, .{});
@@ -22717,7 +22743,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     try std.testing.expect(dropped.relations[0] == null);
     // A legacy-shaped source write must inherit, never downgrade, the
     // namespace's activated occupancy floor after the index is retired.
-    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    try std.testing.expectEqualDeep(upgraded, (try store.topologyActivation(group)).?);
     svc.lockRuntime();
     defer svc.unlockRuntime();
     try std.testing.expectEqual(@as(usize, 0), svc.raft.host.host.runtime_host.groups.getPtr(group).?.tracked_proposal_receipts.count());
