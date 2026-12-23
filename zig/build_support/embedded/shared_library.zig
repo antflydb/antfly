@@ -31,9 +31,9 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
 }
 
 // The server's symbol link is built separately from the stripped C ABI.
-fn nativeLinuxX86Symbols(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool) bool {
-    return !strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
-        target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu;
+fn nativeLinuxSymbols(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool) bool {
+    return !strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == target.cpu.arch and
+        target.os.tag == .linux and target.abi == .gnu;
 }
 
 pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
@@ -42,8 +42,10 @@ pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profil
     strip: bool,
     sanitize_thread: bool = false,
 }, fallback: u64) u64 {
-    if (nativeLinuxX86Symbols(host, target, profile.optimize, profile.strip))
-        return @max(fallback, 14 * 1024 * 1024 * 1024);
+    if (nativeLinuxSymbols(host, target, profile.optimize, profile.strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 14 * 1024 * 1024 * 1024);
+        // ARM64 keeps the larger native fast reservation below.
+    }
     if (profile.inference_optimize == .fast and !profile.sanitize_thread and
         Arm64GnuRelease.matches(host, target, profile.optimize, profile.strip))
         return @max(fallback, Arm64GnuRelease.inference);
@@ -139,8 +141,10 @@ pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize
     if (!strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
         target.os.tag == .macos and target.cpu.arch == .aarch64)
         return @max(fallback, 33 * 1024 * 1024 * 1024);
-    if (nativeLinuxX86Symbols(host, target, optimize, strip))
-        return @max(fallback, 19 * 1024 * 1024 * 1024);
+    if (nativeLinuxSymbols(host, target, optimize, strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 19 * 1024 * 1024 * 1024);
+        if (target.cpu.arch == .aarch64) return @max(fallback, 34 * 1024 * 1024 * 1024);
+    }
     // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.
     if (strip and optimize == .fast and host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl)

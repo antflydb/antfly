@@ -432,11 +432,23 @@ ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
 36 GiB fallback for that product build.
 
 The release workflow links the server with symbols, preserves that exact
-binary for symbolication, and strips the distributed copy. On ARM64 Linux
-targeting GNU, the unstripped ReleaseFast CLI peaked at 4,461,297,664 bytes
-in [run 51164809789](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974233).
-It reserves 5 GiB, which fits alongside the 20 GiB storage kernel. The
-stripped CLI retains its 4 GiB reservation.
+binary for symbolication, and strips the distributed copy. The successful
+[ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
+recorded the following compiler peaks for the unstripped fast build.
+
+| Compiler | Peak (GB) | Reservation (GiB) |
+| --- | ---: | ---: |
+| API | 34.63 | 36 |
+| Storage engine | 32.26 | 34 |
+| Inference core | 23.40 | 36 |
+| Distributed | 18.11 | 19 |
+| Serverless | 11.04 | 12 |
+| CLI | 4.65 | 5 |
+
+Inference retains the larger native fast reservation measured on the Spark.
+With a 36 GiB budget the distributed, serverless and CLI steps can still
+run together. The API, storage engine and inference core compile separately.
+The stripped CLI retains its 4 GiB reservation.
 
 The [Linux x86_64 symbol build](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974183)
 peaked at 19.51 GB for the API, 18.46 GB for storage and 12.96 GB for
