@@ -3378,6 +3378,11 @@ pub const ColumnTable = opaque {
         return @import("protected_column_sql.zig").execute(a, self.table().state(), token, true, sql, parameters);
     }
 
+    /// Revalidate the same signed proof before releasing serialized results.
+    pub fn confirmProtectedRead(self: *ColumnTable, token: []const u8) !void {
+        try self.table().state().authorized(token, .read, true);
+    }
+
     const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
 
     pub const RangeOptions = struct {

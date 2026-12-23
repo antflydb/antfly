@@ -702,6 +702,18 @@ secret, the historical file and field wrapping keys, and current principal
 and catalog revisions. A plaintext backup selecting a managed table fails.
 [Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
 
+For a named relational table, `antfly_db_protected_select_json` reads
+only public columns. Use `antfly_db_protected_select_decrypted_json`
+to query private columns with a current signed read and decrypt proof.
+Both functions take the directory handle, table name, proof, read-only SQL,
+a JSON array of positional parameters and an output buffer. The proof's
+column projection applies to expressions and filters as well as output.
+The result uses the SQL JSON envelope, with `bytea` cells represented as
+PostgreSQL hex text. Treat the entire result as plaintext and release it
+with `antfly_buffer_free_zero`. On error the output buffer stays empty.
+Request a new proof after advancing the authorization revision or catalog
+epoch, including on the restored handle.
+
 To check which keys a recovered managed table still needs, call
 `antfly_db_protected_key_dependencies` or the Python method
 `table.key_dependencies(operator_secret=secret)`. The owner reopens the

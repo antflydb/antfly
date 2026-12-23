@@ -187,16 +187,31 @@ pub fn antfly_db_protected_select_json(ptr: ?*anyopaque, name: Slice, token: Sli
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_select_json), .{ .name = "antfly_db_protected_select_json" }), .{ ptr, name, token, sql, parameters, out_ptr });
     const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
     out.* = .{};
-    return call(ptr, false, .{ name.bytes(), token.bytes(), sql.bytes(), parameters.bytes(), out }, select);
+    return call(ptr, false, .{ name.bytes(), token.bytes(), sql.bytes(), parameters.bytes(), false, out }, select);
 }
-fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8, params: []const u8, out: *Buffer) !void {
+
+pub fn antfly_db_protected_select_decrypted_json(ptr: ?*anyopaque, name: Slice, token: Slice, sql: Slice, parameters: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_select_decrypted_json), .{ .name = "antfly_db_protected_select_decrypted_json" }), .{ ptr, name, token, sql, parameters, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), token.bytes(), sql.bytes(), parameters.bytes(), true, out }, select);
+}
+fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8, params: []const u8, decrypt: bool, out: *Buffer) !void {
     const t = try catalog.getProtected(root, name);
     if (t != .relational) return error.UnsupportedProtectedSql;
     var args = try std.json.parseFromSlice([]const std.json.Value, root.alloc, if (params.len == 0) "[]" else params, .{});
     defer args.deinit();
-    var result = try t.relational.queryPublic(root.alloc, proof, sql, args.value);
+    var result = if (decrypt)
+        try t.relational.queryProtected(root.alloc, proof, sql, args.value)
+    else
+        try t.relational.queryPublic(root.alloc, proof, sql, args.value);
     defer result.deinit();
-    out.* = try api.stringifyJson(result.output);
+    var encoded = try api.stringifyJson(result.output);
+    errdefer api.antfly_buffer_free_zero(&encoded);
+    // Encoding a large result can outlive the signed read proof.
+    if (decrypt) try t.relational.confirmProtectedRead(proof);
+    out.* = encoded;
 }
 
 pub fn antfly_db_protected_key_dependencies(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
@@ -418,7 +433,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {
@@ -497,6 +512,16 @@ test "capi named protected table enrollment guards ordinary access and database 
     try std.testing.expect(std.mem.indexOf(u8, rows.ptr.?[0..rows.len], "visits") != null);
     try std.testing.expectEqual(Code.invalid_argument, antfly_db_protected_select_json(root, name, clinician, .fromSlice("SELECT notes FROM vitals"), .fromSlice("[]"), &rejected));
 
+    const select_private = Slice.fromSlice("SELECT notes FROM vitals WHERE visits = $1");
+    const arguments = Slice.fromSlice("[3]");
+    try std.testing.expect(antfly_db_protected_select_decrypted_json(root, name, reader, select_private, arguments, &rejected) != .ok);
+    try std.testing.expect(rejected.ptr == null and rejected.len == 0);
+    var decrypted: Buffer = .{};
+    defer api.antfly_buffer_free_zero(&decrypted);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_select_decrypted_json(root, name, clinician, select_private, arguments, &decrypted));
+    const decoded = try std.json.parseFromSliceLeaky(std.json.Value, temp, decrypted.ptr.?[0..decrypted.len], .{});
+    try std.testing.expectEqualStrings("\\x707269766174652d6d61726b657200ff", decoded.object.get("rows").?.array.items[0].array.items[0].string);
+
     const documents = Slice.fromSlice("reports");
     const doc_schema =
         \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reviewer","write_role":"author","decrypt_role":"doctor"}}
@@ -534,5 +559,7 @@ test "capi named protected table enrollment guards ordinary access and database 
     try std.testing.expectEqualStrings(public.bytes(), visible.ptr.?[0..visible.len]);
     try std.testing.expect(no_private.ptr == null);
     try std.testing.expectEqual(Code.ok, antfly_db_set_protected_table_revisions(root, 8, 5));
+    try std.testing.expect(antfly_db_protected_select_decrypted_json(root, name, clinician, select_private, arguments, &rejected) != .ok);
+    try std.testing.expect(rejected.ptr == null and rejected.len == 0);
     try std.testing.expect(antfly_db_protected_delete(root, name, author, key) != .ok);
 }

@@ -423,6 +423,29 @@ backups.
 See [the native SQL contract](../../../zig/CAPI.md#database-sql) for
 savepoints, supported isolation, and unknown commit outcomes.
 
+### Reading encrypted relational columns
+
+For an enrolled relational table in a configured directory database,
+`db.protected_table("reports").select(...)` exposes only public columns by
+default. To include protected columns, pass `decrypt=True` and a signed
+read proof granting decryption of every private column used in the query.
+The proof's projection also applies to predicates and expressions.
+
+```python
+reports = db.protected_table("reports")
+result = reports.select(
+    signed_read_proof,
+    "SELECT notes, octet_length(notes) FROM reports WHERE visits = $1",
+    [4],
+    decrypt=True,
+)
+```
+
+Direct `bytea` results use PostgreSQL hex text such as `\x00ff`.
+With `raw=True`, the result is the JSON response as bytes. Treat either
+result as plaintext. A native library without decrypted SQL support
+raises `UnsupportedError` if you request it.
+
 ## Cypher and SQL graph composition
 
 `graph_catalog_json`, `cypher_json`, and `graph_write_status` expose durable named graphs, Cypher queries and mutations, and

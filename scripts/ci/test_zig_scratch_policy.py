@@ -1233,6 +1233,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         page = function_flow(adapter, "next")
         self.assertIn(".sensitive_bytes=secrets", page[page.index("revealSqlPage(") :])
 
+    def test_named_sql_requires_opt_in_and_revalidates_before_delivery(self):
+        api = (ROOT / "antfly-embedded/src/capi/protected_api.zig").read_text()
+        public = function_flow(api, "antfly_db_protected_select_json")
+        private = function_flow(api, "antfly_db_protected_select_decrypted_json")
+        self.assertIn("parameters.bytes(),false,out},select)", public)
+        self.assertIn("parameters.bytes(),true,out},select)", private)
+        query = function_flow(api, "select")
+        self.assertIn("if(decrypt)tryt.relational.queryProtected(", query)
+        encode = query.index("tryapi.stringifyJson(result.output)")
+        release = query.index("out.*=encoded;")
+        self.assertIn(
+            "errdeferapi.antfly_buffer_free_zero(&encoded)", query[encode:release]
+        )
+        self.assertIn(
+            "if(decrypt)tryt.relational.confirmProtectedRead(proof)",
+            query[encode:release],
+        )
+
     def test_managed_column_selection_is_bound_before_point_and_range_reads(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         cut = function_flow(server, "signManagedSqlCut")

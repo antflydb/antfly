@@ -444,6 +444,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedFieldRequired,
         error.ProtectedFieldTooLarge,
         error.UndefinedColumn,
+        error.UnknownColumn,
         error.LiteFileKeyRequired,
         error.InvalidLiteWriteCipherPolicy,
         error.LiteWriteCipherPolicyMismatch,

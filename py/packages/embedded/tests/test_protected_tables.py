@@ -917,6 +917,21 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
         columns = [column["name"] for column in selected["columns"]]
         assert {"attachment", "notes"}.isdisjoint(columns)
         assert [row[columns.index("visits")] for row in selected["rows"]] == ["4"]
+        query = "SELECT notes, octet_length(notes) FROM reports WHERE visits = $1"
+        expected = [[r"\x" + notes.hex(), str(len(notes))]]
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(decrypt, "SELECT notes FROM reports")
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(read, query, [4], decrypt=True)
+        assert table.select(second, query, [4], decrypt=True)["rows"] == expected
+        assert table.select(first, "SELECT attachment FROM reports", decrypt=True)["rows"] == [[r"\x"]]
+        filtered = "SELECT visits FROM reports WHERE octet_length(notes) > 0"
+        assert table.select(decrypt, filtered, decrypt=True)["rows"] == [["4"]]
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(first, filtered, decrypt=True)
+        if independent_roles:
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(attachment_only, "SELECT notes FROM reports", decrypt=True)
         db.backup_to_file(archive, keyring=archive_key)
 
     encoded = archive.read_bytes()
@@ -959,9 +974,15 @@ else:
         if independent_roles:
             assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
             assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+        raw = table.select(second, query, [4], decrypt=True, raw=True)
+        assert isinstance(raw, bytes) and json.loads(raw)["rows"] == expected
         db.set_protected_table_revisions(8, 4)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get_columns(second, "row", decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(second, query, [4], decrypt=True)
+        renewed = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=2, auth_revision=8)
+        assert table.select(renewed, query, [4], decrypt=True)["rows"] == expected
 
 
 def test_document_decryption_redacts_independently_protected_siblings(require_native, tmp_path):

@@ -63,3 +63,17 @@ def test_pinned_import_never_falls_back_to_an_unpinned_library(monkeypatch: pyte
     monkeypatch.setattr(_ffi, "get_lib", lambda: lib)
     with Database(1) as db, pytest.raises(errors.UnsupportedError):
         db.import_encrypted_file("retained.afe", keyring="ring", source_sha256="a" * 64)
+
+
+def test_decrypted_select_never_falls_back_to_public_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = _LibraryWithout("antfly_db_protected_select_decrypted_json")
+    _ffi._configure(lib)  # type: ignore[arg-type]
+    assert lib.antfly_db_protected_select_json.argtypes is not None
+    monkeypatch.setattr(lib, "antfly_db_close", lambda handle: None)
+    monkeypatch.setattr(_ffi, "get_lib", lambda: lib)
+    with Database(1) as db:
+        table = db.protected_table("reports")
+        with pytest.raises(errors.UnsupportedError):
+            table.select("proof", "SELECT * FROM reports", decrypt=True)
+        with pytest.raises(TypeError, match="decrypt must be a bool"):
+            table.select("proof", "SELECT * FROM reports", decrypt="false")  # type: ignore[arg-type]

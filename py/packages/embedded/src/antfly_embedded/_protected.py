@@ -36,6 +36,8 @@ def protected_call(
 ) -> list[bytes | None]:
     function = getattr(root._lib, "antfly_db_" + operation, None)
     wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
+    if function is None and operation == "protected_select_decrypted_json":
+        raise errors.UnsupportedError(message="This native library does not support decrypted SQL on protected tables")
     if function is None or wipe is None:
         raise errors.UnsupportedError(message="This native library does not expose named protected tables")
     handle = root._acquire()
@@ -344,11 +346,26 @@ class ProtectedTable:
     def delete(self, proof: str | bytes, key: str | bytes) -> None:
         protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))
 
-    def select(self, proof: str | bytes, sql: str, parameters: Sequence[Any] = (), *, raw: bool = False) -> Any:
-        """Query the public relational columns using a signed read proof."""
+    def select(
+        self,
+        proof: str | bytes,
+        sql: str,
+        parameters: Sequence[Any] = (),
+        *,
+        decrypt: bool = False,
+        raw: bool = False,
+    ) -> Any:
+        """Query public columns, or opt in to authorized private columns with decrypt=True.
+
+        The signed read proof must grant decryption. Its column projection
+        also restricts filters and expressions. Direct bytea results use
+        PostgreSQL hexadecimal text. Treat the returned data as plaintext.
+        """
+        if not isinstance(decrypt, bool):
+            raise TypeError("decrypt must be a bool")
         (value,) = protected_call(
             self._root,
-            "protected_select_json",
+            "protected_select_decrypted_json" if decrypt else "protected_select_json",
             self._name,
             encode_text(proof),
             encode_text(sql),
