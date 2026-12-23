@@ -529,7 +529,7 @@ func (o adminOps) audit(ctx context.Context, cursor string) (any, error) {
 	}
 	prefix := "ocr:" + reviewHash([]byte(o.collection.Table)) + ":event:"
 	base, _, _ := strings.Cut(o.collection.tableURL, "/tables/")
-	raw, e := corpusRawRequestContext(context.WithValue(ctx, reviewCredential{}, os.Getenv("GREPSTEIN_REVIEW_API_KEY")), o.client, "POST", base+"/tables/"+os.Getenv("GREPSTEIN_REVIEW_TABLE")+"/documents", map[string]any{"from": prefix + cursor, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"id", "action", "page", "reviewer", "at", "event"}, "limit": 50}, nil)
+	raw, e := corpusRawRequestContext(context.WithValue(ctx, reviewCredential{}, os.Getenv("GREPSTEIN_REVIEW_API_KEY")), o.client, "POST", base+"/tables/"+os.Getenv("GREPSTEIN_REVIEW_TABLE")+"/documents", map[string]any{"from": prefix + cursor, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"id", "action", "page", "reviewer", "at", "event", "verification"}, "limit": 50}, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -681,14 +681,15 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 				state = "unknown"
 			}
 			counts[state]++
-			if state == "accepted" || state == "recovered" {
+			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
+			if !partial && (state == "accepted" || state == "recovered") {
 				continue
 			}
 			page, _ := prov["page_number"].(float64)
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial", "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
 		}
 	}
 	if len(docs) < 4 {

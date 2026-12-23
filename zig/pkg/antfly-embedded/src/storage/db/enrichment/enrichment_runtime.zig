@@ -32034,7 +32034,23 @@ fn preservesTranscript(a: Allocator, before: document_extraction_mod.Unit, after
     if (pdf_evidence.nativeStamp(text)) |id| if (document_extraction_mod.identifiersConflict(id, after.text)) return false;
     // A token subsequence does not preserve row/column identity. Require
     // the same non-whitespace sequence when table markup is present.
-    const grid = std.ascii.findIgnoreCase(text, "<table") != null or std.mem.count(u8, text, "|") >= 2;
+    if (std.mem.count(u8, text, "|") >= 2) {
+        // Pipe tables encode row boundaries as newlines. Flattening the
+        // rows can preserve every token while moving a value to a new row.
+        var rows = std.mem.tokenizeAny(u8, text, "\r\n");
+        var replacements = std.mem.tokenizeAny(u8, after.text, "\r\n");
+        while (rows.next()) |line| {
+            const replacement = replacements.next() orelse return false;
+            var cells = std.mem.tokenizeAny(u8, line, &std.ascii.whitespace);
+            var values = std.mem.tokenizeAny(u8, replacement, &std.ascii.whitespace);
+            while (cells.next()) |cell| {
+                if (!std.mem.eql(u8, cell, values.next() orelse return false)) return false;
+            }
+            if (values.next() != null) return false;
+        }
+        return replacements.next() == null;
+    }
+    const grid = std.ascii.findIgnoreCase(text, "<table") != null;
     var saved = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
     var next = std.mem.tokenizeAny(u8, after.text, &std.ascii.whitespace);
     while (saved.next()) |word| {
@@ -32190,6 +32206,11 @@ test "content aware OCR in-place evidence guard refuses missing text, cells and 
     old.text = @constCast("| 12 | 25 |");
     next.text = @constCast("| 12 | 4 | 25 |");
     try std.testing.expect(!try preservesTranscript(a, old, next));
+    old.text = @constCast("| 12 |\n| 25 |");
+    next.text = @constCast("| 12 | | 25 |");
+    try std.testing.expect(!try preservesTranscript(a, old, next));
+    next.text = @constCast("|  12 |\r\n| 25  |");
+    try std.testing.expect(try preservesTranscript(a, old, next));
     try std.testing.expect(enrichmentErrorDisposition(error.OcrEvidenceRegression) == .terminal_request);
 }
 

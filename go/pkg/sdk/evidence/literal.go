@@ -34,8 +34,8 @@ const maxBytes = 2 << 20
 const maxCells = 65536
 
 type cell struct {
-	table, row, col int
-	span, text      string
+	table, row, col  int
+	span, text, role string
 }
 type projection struct {
 	body  string
@@ -68,7 +68,7 @@ func PreserveLiteral(before, after string) error {
 		for i < len(next.cells) && earlier(next.cells[i], prior) {
 			i++
 		}
-		if i == len(next.cells) || earlier(prior, next.cells[i]) || prior.span != next.cells[i].span || !contains(next.cells[i].text, prior.text) {
+		if i == len(next.cells) || earlier(prior, next.cells[i]) || prior.span != next.cells[i].span || prior.role != next.cells[i].role || !sameTokens(next.cells[i].text, prior.text) {
 			return fmt.Errorf("table %d row %d column %d lost or changed", prior.table, prior.row, prior.col)
 		}
 		i++
@@ -86,6 +86,12 @@ func earlier(a, b cell) bool {
 	return a.col < b.col
 }
 
+// Extra tokens can change a value (for example, a separate minus sign).
+// Ordered containment in both directions requires identical cell tokens.
+func sameTokens(before, after string) bool {
+	return contains(before, after) && contains(after, before)
+}
+
 func sameRows(before, after string) bool {
 	// Keep row boundaries and ignore differences in spacing within a row.
 	for row := range strings.Lines(before) {
@@ -94,7 +100,7 @@ func sameRows(before, after string) bool {
 		}
 		var other string
 		other, after, _ = strings.Cut(after, "\n")
-		if !contains(row, other) || !contains(other, row) {
+		if !sameTokens(row, other) {
 			return false
 		}
 	}
@@ -218,7 +224,7 @@ func project(text string) (projection, error) {
 				if t.Data != tag {
 					return p, bad
 				}
-				p.cells = append(p.cells, cell{table, row, col, span, content.String()})
+				p.cells = append(p.cells, cell{table, row, col, span, content.String(), tag})
 				content.Reset()
 				tag = ""
 			}

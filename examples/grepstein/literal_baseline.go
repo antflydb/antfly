@@ -63,7 +63,7 @@ func loadLiteralBaseline(ctx context.Context, client *http.Client, tableURL stri
 	}
 	ref.failures = len(old.Pages)
 	remaining := 8 << 20
-	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, nil, *old.Attempted, true, old.Pages, &old, func(n int, text string) error {
+	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, nil, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string) error {
 		// Bound both backing bytes and per-page entries, including blank pages.
 		if len(text)+16 > remaining {
 			return fmt.Errorf("%s: baseline window too large", record.ID)

@@ -129,7 +129,8 @@
               node(result,"p",name+" · "+state+" · "+(status?.doc_count??"unknown")+" records");
             }
           }
-          if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page].join(" · "));
+          if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page,
+            event.verification && event.verification.artifact+" generation "+event.verification.generation].filter(Boolean).join(" · "));
           const details=node(result,"details");
           details.open=!["compare","overview","usage","cost","audit"].includes(action);
           node(details,"summary","Response details");

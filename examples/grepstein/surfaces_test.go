@@ -643,6 +643,7 @@ func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T
 			for i := range hits {
 				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}}
 			}
+			hits[0].(map[string]any)["_source"] = map[string]any{"provenance": map[string]any{"page_number": 1, "quality": map[string]any{"version": 1, "status": "accepted"}, "tasks": map[string]string{"ocr": "partial"}}}
 			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":`)
 			json.NewEncoder(w).Encode(hits)
 			fmt.Fprint(w, `}}]}`)
@@ -658,7 +659,7 @@ func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T
 			continue
 		}
 		b, _ := json.Marshal(result)
-		if err != nil || strings.Contains(string(b), `"partial_inventory":1`) != (count > 100) || !strings.Contains(string(b), `"unknown":100`) {
+		if err != nil || strings.Contains(string(b), `"partial_inventory":1`) != (count > 100) || !strings.Contains(string(b), `"unknown":99`) || !strings.Contains(string(b), `"partial":true`) {
 			t.Fatal(err, string(b))
 		}
 	}
