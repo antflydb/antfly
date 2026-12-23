@@ -1130,7 +1130,7 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
                 {key: {"enabled": True, "revision": 1, "audience_id": "red", **fields}},
             )
 
-    def sql(statement, params=None, expected=200, *, limit=None):
+    def sql(statement, params=None, expected=200, *, limit=None, recover=False):
         body = {"statement": statement, "parameters": params or []}
         if limit is not None:
             body["limit"] = limit
@@ -1140,6 +1140,19 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
             json=body,
             timeout=30,
         )
+        # Only a tenant transaction carries a request-bound durable receipt.
+        # Ask again with the exact same body after an explicit unknown result.
+        # A timeout, a generic refusal, or another unknown remains a failure.
+        if (
+            recover
+            and expected == 200
+            and statement == "COMMIT TENANT TRANSACTION $1 ON $2"
+            and response.status_code == 503
+            and response.json() == {"error": "tenant mutation outcome unknown"}
+        ):
+            response = requests.post(
+                base + "/sql", auth=(username, password), json=body, timeout=30
+            )
         assert response.status_code == expected, (
             statement,
             response.status_code,
@@ -1153,8 +1166,8 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
         )
         return response.json()
 
-    def command(name, data, expected=200, *, table="tenant_docs"):
-        result = sql(name + " $1 ON $2", [data, table], expected)
+    def command(name, data, expected=200, *, table="tenant_docs", recover=False):
+        result = sql(name + " $1 ON $2", [data, table], expected, recover=recover)
         if expected == 200:
             return json.loads(result["rows"][0][0])
 
@@ -1958,11 +1971,12 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
             "parameters": [_native_key("t0", f"row{number}")],
         }
 
-    def commit(items, expected=200):
+    def commit(items, expected=200, *, recover=False):
         return command(
             "COMMIT TENANT TRANSACTION",
             {"id": "wide", "statements": items},
             expected,
+            recover=recover,
         )
 
     anchors = [insert(name, 0) for name in tables]
@@ -1975,9 +1989,31 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     log = "READ TENANT LOG"
     for name in tables:
         assert command(log, {}, table=name)["head"] == 0
-    result = commit(items)
+    result = commit(items, recover=True)
     assert result["rows_affected"] == 4096
-    assert result["status"] == "committed"
+    assert result["status"] in ("committed", "committed_pending", "recorded"), result
+
+    # A durable decision or recovered receipt can precede follower delivery.
+    # Prove visibility without issuing another mutation that could repair it.
+    def visible():
+        for name, anchor in zip(tables, anchors, strict=True):
+            expected_head = 32 if name == tables[0] else 1
+            head = command(log, {}, table=name)["head"]
+            assert head in (0, expected_head), (name, head)
+            if not head:
+                return False
+            rows = sql(f"SELECT label FROM {name} WHERE _id=$1", anchor["parameters"])[
+                "rows"
+            ]
+            if not rows:
+                return False
+            assert rows == [["batch"]], (name, rows)
+        return True
+
+    if result["status"] == "committed":
+        assert visible()
+    else:
+        assert wait_until(visible, timeout_s=45), c.debug_logs()
     assert commit(items)["status"] == "recorded"
     for name in tables[1:]:
         assert command(log, {}, table=name)["head"] == 1
