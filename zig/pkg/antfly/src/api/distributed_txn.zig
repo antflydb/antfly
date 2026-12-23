@@ -3348,7 +3348,10 @@ fn executeMultiTableCommitOnce(
             try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
             // The abort above is durable even when this invocation is a replay.
             return switch (err) {
-                error.TopologyChanged, error.CatalogGenerationChanged, error.TableNotFound => .{ .conflict = .{ .table_name = conflict_table, .key = "", .message = "topology changed", .phase = .prepare, .retryable = true } },
+                // As for BEGIN: a fresh ID has no older execution, so a moved
+                // range stays a definite refusal callers can re-prepare.
+                error.TopologyChanged => if (options.retain_terminal) .{ .conflict = .{ .table_name = conflict_table, .key = "", .message = "topology changed", .phase = .prepare, .retryable = true } } else error.TopologyChanged,
+                error.CatalogGenerationChanged, error.TableNotFound => .{ .conflict = .{ .table_name = conflict_table, .key = "", .message = "topology changed", .phase = .prepare, .retryable = true } },
                 else => error.TransactionPrepareAbortedUnavailable,
             };
         };
@@ -8399,6 +8402,9 @@ fn consumerTests() type {
         test "data raft ordered history distributed txn coordinator groups by range and commits all participants" {
             const FakeCatalog = struct {
                 var snapshots: usize = 0;
+                /// Set during PREPARE to move the docs split point, so the
+                /// post-PREPARE epoch check observes a changed topology.
+                var moved: bool = false;
                 fn iface() table_catalog.CatalogSource {
                     return .{
                         .ptr = undefined,
@@ -8418,8 +8424,8 @@ fn consumerTests() type {
                         .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .metrics = .{} },
                         .tables = @constCast((&[_]metadata_table_manager.TableRecord{ .{ .table_id = 7, .name = "docs", .placement_role = "data" }, .{ .table_id = 8, .name = "audit", .placement_role = "data" } })[0..]),
                         .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{
-                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:m" },
-                            .{ .group_id = 7002, .table_id = 7, .start_key = "doc:m", .end_key = null },
+                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = if (moved) "doc:n" else "doc:m" },
+                            .{ .group_id = 7002, .table_id = 7, .start_key = if (moved) "doc:n" else "doc:m", .end_key = null },
                             .{ .group_id = 8001, .table_id = 8, .start_key = "", .end_key = null },
                         })[0..]),
                         .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
@@ -8437,6 +8443,7 @@ fn consumerTests() type {
                 ambiguous_labelled_begin: bool = false,
                 topology_changed_begin: bool = false,
                 topology_changed_follower: bool = false,
+                move_range_on_prepare: bool = false,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8464,7 +8471,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin or self.topology_changed_follower,
+                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin or self.topology_changed_follower or self.move_range_on_prepare,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8494,6 +8501,7 @@ fn consumerTests() type {
 
                 fn prepare(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnPrepareRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.move_range_on_prepare) FakeCatalog.moved = true;
                     if (req.route_fence) |fence| {
                         try std.testing.expectEqual(group_id, fence.route.group_id);
                         try std.testing.expectEqual(@as(u64, if (group_id == 8001) 8 else 7), fence.table_id);
@@ -8621,6 +8629,26 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(usize, 0), moved_follower.prepares.items.len);
                     try std.testing.expect(moved_follower.resolves.items.len != 0);
                     for (moved_follower.resolves.items) |resolve| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, resolve.status);
+                }
+                {
+                    // Every participant prepares, then the docs range moves.
+                    // After the durable abort a fresh ID keeps the definite
+                    // TopologyChanged; a retained ID keeps its retryable
+                    // prepare-phase conflict.
+                    defer FakeCatalog.moved = false;
+                    var moved_prepare: Recorder = .{ .move_range_on_prepare = true };
+                    defer moved_prepare.deinit(a);
+                    try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), moved_prepare.worker(), @splat(33), 10, 11, &labelled, .write, null, .{}));
+                    try std.testing.expect(moved_prepare.prepares.items.len != 0);
+                    try std.testing.expect(moved_prepare.resolves.items.len != 0);
+                    for (moved_prepare.resolves.items) |resolve| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, resolve.status);
+                    FakeCatalog.moved = false;
+                    var retained_prepare: Recorder = .{ .move_range_on_prepare = true };
+                    defer retained_prepare.deinit(a);
+                    const outcome = try executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), retained_prepare.worker(), @splat(34), 10, 11, &labelled, .write, null, .{ .retain_terminal = true });
+                    try std.testing.expect(outcome == .conflict);
+                    try std.testing.expectEqual(@as(?ParticipantPhase, .prepare), outcome.conflict.phase);
+                    try std.testing.expect(outcome.conflict.retryable);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
