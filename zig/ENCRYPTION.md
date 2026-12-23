@@ -11855,6 +11855,69 @@ python3 zig/bench/consensus/hosted_catalog_recovery.py "$ANTFLY_METADATA" \
 
 [Hosted replacement drill](bench/consensus/hosted_catalog_recovery.py)
 
+#### Resuming a stopped data voter's primary key rotation
+
+Use [rewrap_stopped_voter.py](../scripts/rewrap_stopped_voter.py) for
+Raft or QuePaxa data voters with local, single-key primary keyrings.
+Before stopping a voter, confirm the surviving voters can serve every
+affected group. Keep the stopped voter fenced throughout the operation.
+Obtain its root identity and complete group list from the approved
+placement inventory. Check that the mounted disk belongs to that voter.
+
+The following Bash example uses a Raft voter. For QuePaxa, set
+`--backend quepaxa`. Repeat `--group` for every enrolled table group.
+Use separate private keyring files with distinct IDs and key material.
+Keep the plan outside the replica directory.
+
+```bash
+voter=(python3 scripts/rewrap_stopped_voter.py --antfly "$ANTFLY"
+  --backend raft --root "$REPLICA" --root-id "$ROOT_ID"
+  --group "$GROUP_ID" --current "$CURRENT_RING" --successor "$NEXT_RING")
+"${voter[@]}" > "$PLAN"
+```
+
+Review the plan's group list, store IDs, old envelope digests, and
+keyring fingerprints. Preserve the exact plan bytes. Pin their SHA-256
+in the operator's approved rollout before running the following commands.
+
+```bash
+resume=("${voter[@]}" --plan "$PLAN" --expect-plan-sha256 "$APPROVED_SHA256")
+"${resume[@]}"
+"${resume[@]}" --max-envelopes 3
+```
+
+Without a write limit the command only inspects the disk. A positive
+limit permits up to 128 envelope replacements per call. Check `pending`
+and repeat with the same approved plan until `phase` is `rewrapped`.
+After a lost response, repeat the inspection. The tool checks every
+table, change journal and API session envelope before writing. It
+authenticates each changed envelope with the successor key and checks
+its original store ID and protection policy. It also requires the old
+keyring to return the specific unavailable-key diagnostic. An unrelated
+read error stops the batch. Unlisted table groups,
+staged generations and additional nested envelopes require separate
+reconciliation. Keep both keyrings available through verification.
+
+Restart the voter with the successor primary keyring. Verify membership,
+quorum reads, local rows and affected indexes before stopping another
+voter. Rewrapping preserves the data keys. It leaves the consensus WAL,
+apply projections, snapshots, retained copies and inaccessible disks
+under their own key policies. A completed rewrap does not authorize
+retirement. Include all those dependencies in the fleet inventory.
+
+Local qualification used the stripped Debug CLI `8e0f23c14403` and
+disposable encrypted APFS volumes. The [lost-volume test](e2e/antfly/test_backup_restore.py)
+passed for generated and chunked vector indexes on Raft and QuePaxa.
+After losing one disk and admitting its replacement, each case rewrote
+the source rows, disabled inference, then rotated the replacement first
+and the two surviving voters in sequence. Both online peers served
+read-index requests during each outage. Each voter resumed after a
+discarded one-envelope response and reopened under the successor
+primary keyring. The three voters then recovered together and served
+the revised rankings without new inference. This covers rotation after
+the replacement committed. The drill did not change membership during
+a rewrap or establish that the lost disk's key can be retired.
+
 #### Rewrapping QuePaxa table keys
 
 Stop one data voter at a time. For every enrolled group on that voter, run

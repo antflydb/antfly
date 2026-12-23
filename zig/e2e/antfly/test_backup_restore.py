@@ -6474,7 +6474,100 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         )
         assert check(successors, docs | fresh) == updated
         assert not cluster.data_volumes[outgoing - 4].exists()
+        # Rotate the new owner first. Each subsequent stop must leave a
+        # serving quorum, including voters already on the successor key.
+        from test_encrypted_volume_recovery import keyring
+
+        successor = keyring(cluster.root / "replacement-primary.json", "replacement")
+        for node in [incoming, *sorted(successors - {incoming})]:
+            assert wait_until(admitted, timeout_s=30)
+            proc = cluster.data_procs[node - 4]
+            proc.kill()
+            proc.wait(timeout=10)
+            online = sorted(successors - {node})
+            _assert_local_rows_at(
+                cluster,
+                cluster.last_metadata_snapshots[0],
+                [cluster.data_urls[n - 4] for n in online],
+                topology,
+                docs | fresh,
+                consistency="read_index",
+            )
+            _rewrap_replacement_primary(cluster, group, node, ring, successor)
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"] = (
+                str(successor)
+            )
+            cluster.restart_crashed_node(metadata=False, index=node - 4)
+            assert wait_until(admitted, timeout_s=30)
+            assert check(successors, docs | fresh) == updated
+            assert provider.stats() == cut
+        ring = successor
+        for node in successors:
+            proc = cluster.data_procs[node - 4]
+            proc.kill()
+            proc.wait(timeout=10)
+            audit(node)
+        cluster.restart_crashed_nodes(
+            metadata=False, indices=[n - 4 for n in successors]
+        )
+        assert check(successors, docs | fresh) == updated
+        assert not cluster.data_volumes[outgoing - 4].exists()
     return cut
+
+
+def _rewrap_replacement_primary(cluster, group, node, ring, successor):
+    root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+    identity = (root / "root_identity.checkpoint").read_bytes()
+    plan = cluster.root / f"rotation-{node}.json"
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/rewrap_stopped_voter.py",
+        "--antfly",
+        cluster.cli_binary,
+        "--backend",
+        cluster.backend,
+        "--root",
+        root,
+        "--root-id",
+        identity[12:28].hex(),
+        "--group",
+        str(group),
+        "--current",
+        ring,
+        "--successor",
+        successor,
+    ]
+
+    def invoke(*args):
+        result = subprocess.run([*command, *args], capture_output=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    plan.write_bytes(invoke())
+    before = json.loads(plan.read_bytes())["stores"]
+    assert len(before) == 3
+    command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
+    assert set(json.loads(invoke())["pending"]) == set(before)
+    # Discard the first reply. A new process must recover progress from
+    # authenticated envelopes, without trusting the caller's cursor.
+    invoke("--max-envelopes", "1")
+    partial = json.loads(invoke())
+    assert len(partial["pending"]) == 2
+    final = json.loads(invoke("--max-envelopes", "2"))
+    assert final["phase"] == "rewrapped" and not final["pending"]
+    assert json.loads(invoke("--max-envelopes", "3")) == final
+    for name, row in final["stores"].items():
+        assert row["store_id"] == before[name]["store_id"]
+        assert row["wrapping_key_id"] == "replacement"
+        assert row["sha256"] != before[name]["sha256"]
+    for path, owner in (
+        *_table_directory_stores(root, group, identity, cluster.backend),
+        _session_directory(root, identity),
+    ):
+        _verify_directory_key(
+            cluster.cli_binary, path, owner, ring, None, require_unavailable=True
+        )
 
 
 def _exercise_raft_replacement(
