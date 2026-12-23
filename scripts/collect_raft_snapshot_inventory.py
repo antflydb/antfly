@@ -99,6 +99,7 @@ def collect(
     antfly=None,
     keyring_profiles=None,
     retained_wals=(),
+    retained_checkpoints=(),
 ):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
     roots = {}
@@ -117,7 +118,9 @@ def collect(
     recovery = _profiles(voter_profiles, roots, "snapshot")
     if not profiles and (antfly is not None or keyring_profiles is not None):
         raise ValueError("vector verification requires --table")
-    indexes = ReplicaIndexes(antfly, keyring_profiles, retained_wals)
+    indexes = ReplicaIndexes(
+        antfly, keyring_profiles, retained_wals, retained_checkpoints
+    )
     primaries = {}
     inputs = []
     copies = []
@@ -227,6 +230,7 @@ def main():
             antfly=args.antfly,
             keyring_profiles=args.keyring_profiles,
             retained_wals=args.retained_vector_wal,
+            retained_checkpoints=args.retained_index_checkpoint,
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))

@@ -25,7 +25,7 @@ from itertools import chain
 from pathlib import Path
 
 from recovery.archives import repository_member_digest
-from recovery.index_controls import VectorInventory, native_member
+from recovery.index_controls import SecondaryInventory, VectorInventory, native_member
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     MANAGED_PRIMARY_FORMAT,
@@ -390,6 +390,8 @@ class SnapshotPaths:
         self.namespaces = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
+        self.secondary = SecondaryInventory()
+        self.secondary_scopes = []
         self.inherited_journals = {}
         self.checkpoints = {}
         self.trees = {}
@@ -398,6 +400,10 @@ class SnapshotPaths:
         # Non-restored scopes may overlap. A later scope must never
         # silently replace a commitment from an earlier audit.
         inventory.vectors.validate()
+        # Overlapping scopes cannot complete each other's index inventories.
+        if inventory.secondary.primaries:
+            self.secondary_scopes.append(inventory.secondary)
+        self.secondary_scopes.extend(inventory.secondary_scopes)
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
         for target, pins in (
@@ -459,6 +465,7 @@ class SnapshotPaths:
     def register(self, base, item, audit):
         path = base / item["path"]
         self.paths.add(path)
+        self.secondary.register(base, item, audit)
         if identity := native_member(path):
             self.vectors.register(path, identity, item, audit)
         if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
@@ -718,6 +725,8 @@ def verify_mounted_files(
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest.digest())
     checkpoints.verify()
+    for index_scope in (inventory.secondary, *inventory.secondary_scopes):
+        index_scope.verify(observed)
     if not trees.keys() <= observed.keys():
         raise ValueError("incomplete mounted inventory trees")
     for aggregate in aggregates:

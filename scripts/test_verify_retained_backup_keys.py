@@ -405,6 +405,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
+        ("unmarked_secondary", 2, "incomplete_secondary_inventory"),
         ("omitted_vector", 2, "incomplete_vector_inventory"),
         ("orphan_control", 2, "incomplete_vector_inventory"),
         ("unfinished_vector", 2, "incomplete_vector_inventory"),
@@ -506,8 +507,9 @@ def test_directory_envelope_coverage(
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
     (index_wal / "wal.protection").touch()
-    if scenario == "omitted_secondary":
-        entries[0]["secondary_index_version"] = 1
+    if scenario in ("omitted_secondary", "unmarked_secondary"):
+        if scenario == "omitted_secondary":
+            entries[0]["secondary_index_version"] = 1
         (index_wal / "wal").mkdir()
         (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
     if scenario in PROTECTED_STORES:
@@ -1608,6 +1610,13 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
 @pytest.mark.parametrize(
     ("kind", "mode", "exit_code", "status"),
     [
+        ("sealed", "verified", 1, "uses_retiring_archive_cipher"),
+        ("sealed", "wrong_count", 2, "unverified"),
+        ("sealed", "wrong_sequence", 2, "unverified"),
+        ("descriptor", "verified", 1, "uses_retiring_archive_cipher"),
+        ("next", "verified", 1, "uses_retiring_archive_cipher"),
+        ("next", "wrong_sequence", 2, "unverified"),
+        ("descriptor", "wrong_count", 2, "unverified"),
         ("journal", "verified", 1, "uses_retiring_archive_cipher"),
         ("checkpoint", "verified", 1, "uses_retiring_archive_cipher"),
         ("journal", "wrong_sequence", 2, "unverified"),
@@ -1615,7 +1624,7 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
         ("journal", "wrong_envelope", 2, "unverified"),
     ],
 )
-def test_directory_manifest_audit_covers_both_formats(
+def test_directory_manifest_audit_covers_controls_and_payloads(
     tmp_path, monkeypatch, capsys, kind, mode, exit_code, status
 ):
     artifact = tmp_path / "manifest"
@@ -1623,6 +1632,11 @@ def test_directory_manifest_audit_covers_both_formats(
     keyring = tmp_path / "keyring"
     for path in (artifact, envelope, keyring):
         path.write_bytes(b"retained")
+    size = {"descriptor": 64, "next": 56}.get(kind, 8)
+    artifact.write_bytes(bytes(size))
+    manifest_id = 0 if kind == "sealed" else 4
+    sequence = 5 if kind == "next" else 0
+    frames = 0 if kind in ("descriptor", "next") else 1
     inventory = tmp_path / "inventory.json"
     inventory.write_text(
         json.dumps(
@@ -1638,8 +1652,8 @@ def test_directory_manifest_audit_covers_both_formats(
                         "envelope_sha256": "bb" * 32,
                         "owner": "primary",
                         "kind": kind,
-                        "manifest_id": 4,
-                        "sequence": 0,
+                        "manifest_id": manifest_id,
+                        "sequence": sequence,
                     }
                 ],
             }
@@ -1655,21 +1669,21 @@ def test_directory_manifest_audit_covers_both_formats(
             "primary",
             str(keyring),
             kind,
-            "4",
-            "0",
+            str(manifest_id),
+            str(sequence),
         ]
         report = dict(
             format="directory_manifest_artifact",
-            size_bytes=8,
+            size_bytes=size,
             store_id="cc" * 16,
             wrapping_key_id="key",
             kind=kind,
-            manifest_id=4,
-            sequence=int(mode == "wrong_sequence"),
+            manifest_id=manifest_id,
+            sequence=sequence + int(mode == "wrong_sequence"),
             sha256="aa" * 32,
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
             envelope_cipher="aes256-gcm",
-            aes256_gcm_frames=2 if mode == "wrong_count" else 1,
+            aes256_gcm_frames=2 if mode == "wrong_count" else frames,
         )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
@@ -1691,9 +1705,9 @@ def test_directory_manifest_audit_covers_both_formats(
     if mode == "verified":
         assert result["envelope_cipher"] == "aes256-gcm"
         assert result["manifest_cipher_counts"] == {
-            "aes256-gcm": 1,
+            "aes256-gcm": frames,
         }
-        assert result["sequence"] == 0
+        assert result["sequence"] == sequence
     else:
         assert "manifest_cipher_counts" not in result
 

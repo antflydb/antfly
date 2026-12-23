@@ -60,9 +60,8 @@ from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
-    SECONDARY_SUFFIXES,
-    secondary_members,
-    secondary_candidate,
+    SecondaryInventory,
+    secondary_root,
     wal_member_path,
     VectorInventory,
     native_member,
@@ -134,6 +133,7 @@ WAL_CIPHERS = {
 MANIFEST_CIPHERS = {
     "aes256_gcm_frames": "aes256-gcm",
 }
+MANIFEST_KINDS = ("journal", "checkpoint", "descriptor", "next", "sealed")
 INDEX_ARTIFACT_KINDS = (
     "text_segment",
     "leann_graph",
@@ -518,7 +518,7 @@ def inventory(raw):
             )
         if fmt in ("directory_index_wal", "directory_index_control"):
             if (
-                copy.get("kind") not in ("exact_vector", "source_vector", "hbc_posting")
+                copy.get("kind") not in CONTROL_SEGMENT_KINDS
                 or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
                 or fmt == "directory_index_wal"
                 and any(
@@ -553,11 +553,14 @@ def inventory(raw):
                 f"invalid source control identity or envelope digest at index {i}"
             )
         if fmt == "directory_manifest_artifact" and (
-            copy.get("kind") not in ("journal", "checkpoint")
+            copy.get("kind") not in MANIFEST_KINDS
             or type(copy.get("manifest_id")) is not int
-            or not 0 < copy["manifest_id"] < 2**64
+            or not 0 <= copy["manifest_id"] < 2**64
+            or (copy["manifest_id"] == 0) != (copy["kind"] == "sealed")
+            or (copy["kind"] == "sealed" and copy.get("sequence") != 0)
             or type(copy.get("sequence")) is not int
             or not 0 <= copy["sequence"] < 2**64
+            or (copy["kind"] == "next" and copy["sequence"] <= copy["manifest_id"])
             or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
         ):
             raise ValueError(
@@ -1892,8 +1895,16 @@ def verify_directory_artifact(
             or ((is_index_control or is_source_control) and not initial.st_size)
             or (is_index and not initial.st_size)
             or (
+                copy["format"] == "directory_manifest_artifact"
+                and copy["kind"] in ("descriptor", "next")
+                and (
+                    sum(counts.values()) != 0
+                    or initial.st_size != (64 if copy["kind"] == "descriptor" else 56)
+                )
+            )
+            or (
                 not is_wal
-                and copy.get("kind") == "checkpoint"
+                and copy.get("kind") in ("checkpoint", "sealed")
                 and sum(counts.values()) != 1
             )
         ):
@@ -3347,8 +3358,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     or track_payloads
                     or directory.name in INDEX_DIRECTORIES
                     or item.name.endswith(VECTOR_SUFFIXES)
-                    or (item.name == "wal.protection" or secondary_candidate(item.name))
-                    and "indexes" in directory.parts
+                    or "indexes" in directory.parts
                 ):
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
@@ -3437,38 +3447,14 @@ def check_vector_coverage(root, generations, copies, results, inventory_dir):
 
 
 def check_secondary_coverage(root, generations, copies, results, inventory_dir):
-    primaries = {}
-    declared = {}
+    inventory = SecondaryInventory()
     for item, result in zip(copies, results, strict=True):
         if "disposition" in item:
             continue
         source = inventory_dir / item["path"]
-        path = Path(os.path.abspath(source))
-        if not path.is_relative_to(root):
-            continue
-        if "secondary_index_version" in item:
-            primaries[path.parent] = item
-        elif path.name.endswith(SECONDARY_SUFFIXES):
-            declared.setdefault(path, []).append((source, item, result))
-    for primary, path, identity in secondary_members(generations, primaries):
-        parent = primaries[primary]
-        expected = dict(
-            identity,
-            owner=parent["owner"],
-            envelope_sha256=parent["sha256"],
-            recovery_profile=parent.get("recovery_profile"),
-        )
-        if len(declared.get(path, ())) != 1:
-            raise ValueError("missing or duplicated index member")
-        ((source, item, result),) = declared[path]
-        if (
-            result["status"] == "unverified"
-            or any(item.get(k) != v for k, v in expected.items())
-            or source.resolve(strict=True) != path
-            or (inventory_dir / item["envelope"]).resolve(strict=True)
-            != primary / "directory.key"
-        ):
-            raise ValueError("secondary index member differs from primary")
+        if Path(os.path.abspath(source)).is_relative_to(root):
+            inventory.register(inventory_dir, item, result)
+    inventory.verify(generations)
 
 
 def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
@@ -3845,7 +3831,9 @@ def main(argv=None):
             directory_snapshots[root] = None
     for copy in copies:
         if "secondary_index_version" in copy:
-            primary = Path(os.path.abspath(args.inventory.parent / copy["path"])).parent
+            primary = secondary_root(
+                Path(os.path.abspath(args.inventory.parent / copy["path"]))
+            )
             if not any(primary.is_relative_to(root) for root in directory_snapshots):
                 parser.error(
                     "secondary index inventory requires a covering directory root"

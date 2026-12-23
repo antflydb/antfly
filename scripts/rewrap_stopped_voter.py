@@ -27,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from collect_vector_inventory import ReplicaIndexes, RetainedWals
+from collect_vector_inventory import ReplicaIndexes
 from recovery.drills import verify_denial_diagnostic
 from recovery.evidence import (
     VerificationError,
@@ -169,7 +169,11 @@ def primary_inventory(args, root, selected, entries, snapshots):
     binary = shutil.which(args.antfly)
     require(binary is not None, "missing recovery CLI")
     indexes = ReplicaIndexes.for_keyring(
-        Path(binary), args.inventory_profile, args.successor, args.retained_vector_wal
+        Path(binary),
+        args.inventory_profile,
+        args.successor,
+        args.retained_vector_wal,
+        args.retained_index_checkpoint,
     )
     copies = []
     primaries = {}
@@ -186,8 +190,11 @@ def primary_inventory(args, root, selected, entries, snapshots):
         copies.append(row)
         if directory.name == "table-db":
             primaries[directory] = row
-    for _, _, generations, _ in snapshots.values():
-        indexes.extend(copies, generations, primaries)
+    for directory, (_, _, generations, _) in snapshots.items():
+        # Each scan already covers one table and all its repair generations.
+        # Still reject stray vector files in the independent session store.
+        owners = {directory: primaries[directory]} if directory in primaries else {}
+        indexes.extend(copies, generations, owners)
     indexes.finish()
     manifest = dict(version=1, copies=copies)
     inventory(json.dumps(manifest))
@@ -370,7 +377,7 @@ def run(argv=None):
         "--inventory-profile",
         help="inspect completed rotation and emit a retained-key inventory using this named profile",
     )
-    RetainedWals.add_arguments(parser)
+    ReplicaIndexes.add_retained_arguments(parser)
     parser.add_argument("--expect-plan-sha256")
     parser.add_argument(
         "--max-envelopes",
@@ -386,7 +393,11 @@ def run(argv=None):
         "expected a pinned plan for bounded execution",
     )
     require(
-        (args.inventory_profile is None and not args.retained_vector_wal)
+        (
+            args.inventory_profile is None
+            and not args.retained_vector_wal
+            and not args.retained_index_checkpoint
+        )
         or (
             args.inventory_profile and args.plan is not None and not args.max_envelopes
         ),

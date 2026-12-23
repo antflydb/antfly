@@ -92,6 +92,17 @@ def inherited_journal_marker(envelope):
     return envelope.parent / "change_journal" / "wal.protection"
 
 
+def table_primary(directory):
+    """Recognize a live, frozen or staged table independently of its inventory."""
+    return (
+        re.fullmatch(
+            r"table-db(?:\.frozen-import-[0-9a-f]{64})?(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?",
+            directory.name,
+        )
+        is not None
+    )
+
+
 def enrollment_envelopes(marker):
     """Return independent keys required by a physical enrollment marker."""
     if marker.name == "table-directory-key.enrolled":
@@ -153,10 +164,7 @@ def enrollment_envelopes(marker):
             table = table.parent
         elif table.name.startswith(".repair-shadow-"):
             return (directory / "directory.key",)
-        if re.fullmatch(
-            r"table-db(?:\.frozen-import-[0-9a-f]{64})?(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?",
-            table.name,
-        ):
+        if table_primary(table):
             return (table / "directory.key",)
     independent = {
         "api-transaction-sessions",

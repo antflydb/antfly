@@ -15,7 +15,12 @@
 
 """Native index member and checkpoint identities shared by recovery and retirement."""
 
+import os
 import re
+import stat
+from pathlib import Path
+
+from .evidence import file_generation, table_primary
 
 from .key_dependency import ARCHIVE_CIPHERS, valid_cipher_count
 
@@ -35,6 +40,7 @@ INDEX_DIRECTORIES = {
 }
 
 
+LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
 SECONDARY_SUFFIXES = (".seg", ".log", ".tbl")
 LSM_SUBDIRECTORIES = {
     "index": "text_catalog",
@@ -45,11 +51,147 @@ LSM_SUBDIRECTORIES = {
 
 
 def secondary_candidate(name):
-    return name.endswith(SECONDARY_SUFFIXES) or ".tmp-" in name or name.endswith(".tmp")
+    return (
+        name in LEANN_FILES
+        or name == "manifest.bin"
+        or name.startswith("manifest-")
+        or name.endswith(SECONDARY_SUFFIXES)
+        or ".tmp-" in name
+        or name.endswith(".tmp")
+    )
+
+
+def _control_prefix(path, generations):
+    # Interpret these bytes only as candidate identities. The native verifier
+    # checks the MAC and exact file digest before any dependency can clear.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or file_generation(info) != generations[path]:
+            raise ValueError("changed secondary index control")
+        return stream.read(32)
+
+
+def _lsm_identity(store, parts, generations):
+    if len(parts) == 2:
+        scope = LSM_SUBDIRECTORIES.get(parts[1])
+    elif len(parts) == 1:
+        scope = (
+            "hbc_compatibility"
+            if store / "posting-segments" in generations
+            or any(store / name in generations for name in LEANN_FILES)
+            else "sparse"
+        )
+    else:
+        scope = None
+    if not scope:
+        raise ValueError("unknown secondary index store")
+    return dict(lsm_scope=scope, index_name=parts[0])
+
+
+def _manifest_members(store, members, generations):
+    descriptor = store / "manifest.bin"
+    if descriptor not in members:
+        # A native dense generation drops its compatibility LSM descriptor
+        # and data lanes on publication. A retained checkpoint and its first
+        # journal still require separate authenticated receipts. Both bind
+        # the same ID and the journal commits to the successor sequence.
+        if (
+            store / "posting-segments" not in generations
+            or store / "runs" in generations
+            or store / "wal" in generations
+            or len(members) != 2
+        ):
+            raise ValueError("missing secondary index manifest")
+        checkpoint, journal = sorted(members)
+        match = re.fullmatch(r"manifest-([1-9][0-9]*)[.]checkpoint", checkpoint.name)
+        if not match or journal != checkpoint.with_suffix(".journal"):
+            raise ValueError("unpaired dense compatibility checkpoint")
+        number = int(match[1])
+        raw = _control_prefix(journal, generations)
+        first = int.from_bytes(raw[16:24], "little")
+        if (
+            len(raw) < 24
+            or raw[:8] != b"AFDMSEG1"
+            or int.from_bytes(raw[8:16], "little") != number
+            or not first
+        ):
+            raise ValueError("invalid dense compatibility journal")
+        identity = dict(format="directory_manifest_artifact", manifest_id=number)
+        yield checkpoint, dict(identity, kind="checkpoint", sequence=first - 1)
+        yield journal, dict(identity, kind="journal", sequence=first)
+        return
+    header = _control_prefix(descriptor, generations)
+    if header[:8] == b"AFDMCK04":
+        if len(members) != 1:
+            raise ValueError("mixed sealed and segmented secondary index")
+        if store / "wal.protection" in generations:
+            # A live writer can start from a materialized checkpoint. Verify
+            # this control and its mutable WAL and runs separately.
+            yield (
+                descriptor,
+                dict(
+                    format="directory_manifest_artifact",
+                    kind="sealed",
+                    manifest_id=0,
+                    sequence=0,
+                ),
+            )
+        else:
+            yield store, dict(format="directory_index_checkpoint")
+        return
+    if header[:8] != b"AFDMSET1" or generations[descriptor][2] != 64:
+        raise ValueError("invalid secondary index descriptor")
+    checkpoint, first, sequence = (
+        int.from_bytes(header[i : i + 8], "little") for i in (8, 16, 24)
+    )
+    if (
+        not checkpoint
+        or not first
+        or store / f"manifest-{checkpoint}.checkpoint" not in members
+    ):
+        raise ValueError("missing current secondary index checkpoint")
+    fmt = "directory_manifest_artifact"
+    yield (
+        descriptor,
+        dict(format=fmt, kind="descriptor", manifest_id=checkpoint, sequence=sequence),
+    )
+    links, journals = {}, {}
+    for path in members - {descriptor}:
+        match = re.fullmatch(
+            r"manifest-([1-9][0-9]*)[.](journal|checkpoint|next)", path.name
+        )
+        if not match or int(match[1]) >= 2**64:
+            raise ValueError("invalid secondary index manifest member")
+        number, kind = int(match[1]), match[2]
+        identity = dict(format=fmt, kind=kind, manifest_id=number)
+        if kind == "checkpoint":
+            # Historical checkpoints need an independently supplied sequence.
+            if number == checkpoint:
+                identity["sequence"] = sequence
+        else:
+            raw = _control_prefix(path, generations)
+            magic = b"AFDMSEG1" if kind == "journal" else b"AFDMNXT1"
+            if raw[:8] != magic or int.from_bytes(raw[8:16], "little") != number:
+                raise ValueError("secondary manifest header differs from filename")
+            value = identity["sequence"] = int.from_bytes(raw[16:24], "little")
+            if kind == "journal":
+                journals[number] = value
+            elif value <= number:
+                raise ValueError("invalid secondary index manifest link")
+            else:
+                links[number] = value
+        yield path, identity
+    if journals.get(first) != sequence + 1:
+        raise ValueError("secondary index journal differs from checkpoint")
+    if any(src not in journals or dst not in journals for src, dst in links.items()):
+        raise ValueError("missing linked secondary index journal")
 
 
 def secondary_members(generations, primaries):
     """Identify mounted secondary files, including retained repair generations."""
+    manifests = {}
+    payloads = []
     for path in generations:
         if not secondary_candidate(path.name):
             continue
@@ -64,6 +206,24 @@ def secondary_members(generations, primaries):
             continue  # A user-supplied index name can contain a file suffix.
         if ".tmp-" in path.name or path.name.endswith(".tmp"):
             raise ValueError("unfinished secondary index publication")
+        if path.name in LEANN_FILES:
+            if len(parts) != 2:
+                raise ValueError("unexpected LEANN graph location")
+            yield (
+                primary,
+                path,
+                dict(
+                    format="directory_index_artifact",
+                    kind="leann_graph",
+                    index_name=parts[0],
+                    artifact_id=LEANN_FILES[path.name],
+                ),
+            )
+            continue
+        if path.name == "manifest.bin" or path.name.startswith("manifest-"):
+            group = manifests.setdefault((primary, path.parent), (parts[:-1], set()))
+            group[1].add(path)
+            continue
         if len(parts) not in (3, 4) or not re.fullmatch("[0-9]+", path.stem):
             raise ValueError("unknown secondary index member")
         name, lane = parts[0], parts[-2]
@@ -83,27 +243,163 @@ def secondary_members(generations, primaries):
             )
             continue
         store = path.parent.parent
-        if len(parts) == 4:
-            scope = LSM_SUBDIRECTORIES.get(parts[1])
-        else:
-            # The native verifier checks the derived scope against the
-            # ciphertext. Never retry with a different role on failure.
-            scope = (
-                "hbc_compatibility"
-                if store / "posting-segments" in generations
-                else "sparse"
-            )
-        if not scope or store / "wal.protection" not in generations:
-            raise ValueError("unknown or unenrolled secondary index store")
+        payloads.append((primary, store, path, parts, number, lane))
+    sealed = set()
+    for (primary, store), (parts, members) in manifests.items():
+        scope = _lsm_identity(store, parts, generations)
+        for path, identity in _manifest_members(store, members, generations):
+            if path == store:
+                sealed.add(store)
+            elif store / "wal.protection" not in generations:
+                raise ValueError("unenrolled secondary index manifest")
+            yield primary, path, dict(identity, **scope)
+    for primary, store, path, parts, number, lane in payloads:
+        if store in sealed:
+            if lane != "runs" or path.suffix != ".tbl":
+                raise ValueError("unexpected sealed secondary index payload")
+            continue  # Native checkpoint verification authenticates every run.
+        if store / "wal.protection" not in generations:
+            raise ValueError("unenrolled secondary index store")
+        scope = _lsm_identity(store, parts[:-2], generations)
         if lane == "wal" and path.suffix == ".log" and number:
             identity = dict(format="directory_wal_segment", lane="main", segment=number)
         elif lane == "runs" and path.suffix == ".tbl":
+            if (primary, store) not in manifests:
+                raise ValueError("missing secondary index run manifest")
             identity = dict(
                 format="directory_index_artifact", kind="lsm_run", artifact_id=number
             )
         else:
             raise ValueError("unexpected secondary index lane")
-        yield primary, path, dict(identity, index_name=name, lsm_scope=scope)
+        yield primary, path, dict(identity, **scope)
+
+
+def _linked_journal(link, declared):
+    ((_, control, _),) = declared.get(link, ())
+    if control.get("kind") != "next":
+        raise ValueError("invalid secondary journal link")
+    target = link.with_name(f"manifest-{control['sequence']}.journal")
+    ((_, successor, _),) = declared.get(target, ())
+    return successor
+
+
+def secondary_root(envelope):
+    primary = envelope.parent
+    # A native snapshot stores the sealed indexes beside primary-lsm.
+    return primary.parent if primary.name == "primary-lsm" else primary
+
+
+def check_detached_indexes(root, generations):
+    """A detached sealed projection has no live metadata or repair lanes."""
+    indexes = root / "indexes"
+    families = {}
+    for path in generations:
+        if not path.is_relative_to(indexes) or path == indexes:
+            continue
+        parts = path.relative_to(indexes).parts
+        name = parts[0]
+        lanes = families.setdefault(name, set())
+        if path.is_dir():
+            continue
+        if parts[1:] == ("manifest.bin",):
+            lanes.add("sparse")
+        elif (
+            len(parts) == 3
+            and parts[2] == "manifest.bin"
+            and parts[1] in LSM_SUBDIRECTORIES
+        ):
+            lanes.add(parts[1])
+        elif len(parts) == 3 and parts[1] == "segments" and path.suffix == ".seg":
+            lanes.add("index")
+            if path.parent.parent / "index/manifest.bin" not in generations:
+                raise ValueError("missing sealed text catalog")
+        elif len(parts) in (3, 4) and parts[-2] == "runs" and path.suffix == ".tbl":
+            continue  # secondary_members checks the manifest and numeric run ID.
+        else:
+            raise ValueError(f"unexpected sealed index member: {path}")
+    if not families or any(
+        lanes not in ({"sparse"}, {"index", "wal"}, {"forward", "reverse"})
+        for lanes in families.values()
+    ):
+        raise ValueError("incomplete sealed index family")
+
+
+class SecondaryInventory:
+    """Replay the same ownership and completeness rules on each mounted cut."""
+
+    def __init__(self):
+        self.primaries = {}
+        self.declared = {}
+
+    def register(self, base, item, result):
+        source = base / item["path"]
+        path = Path(os.path.abspath(source))
+        marked = "secondary_index_version" in item
+        # A legacy or truncated inventory can lose the coverage flag. The
+        # physical table layout still requires all its index dependencies.
+        if marked or (
+            item["format"] == "directory_key"
+            and (table_primary(path.parent) or path.parent.name == "primary-lsm")
+        ):
+            owner_root = secondary_root(path)
+            if owner_root in self.primaries:
+                if (
+                    not marked
+                    and "secondary_index_version" not in self.primaries[owner_root]
+                ):
+                    return  # Duplicate envelopes are checked by the directory audit.
+                raise ValueError("duplicate index owner")
+            self.primaries[owner_root] = dict(item, path=source)
+        elif (
+            secondary_candidate(path.name)
+            or item["format"] == "directory_index_checkpoint"
+        ):
+            if "envelope" in item:
+                item = dict(item, envelope=base / item["envelope"])
+            self.declared.setdefault(path, []).append((source, item, result))
+
+    def verify(self, generations):
+        if not self.primaries:
+            return
+        primaries, declared = self.primaries, self.declared
+        for root, parent in primaries.items():
+            if parent["path"].parent.name == "primary-lsm" and (
+                "secondary_index_version" in parent or root / "indexes" in generations
+            ):
+                check_detached_indexes(root, generations)
+        for primary, path, identity in secondary_members(generations, primaries):
+            parent = primaries[primary]
+            if "secondary_index_version" not in parent:
+                raise ValueError("missing physical index coverage declaration")
+            expected = dict(
+                identity,
+                owner=parent["owner"],
+                envelope_sha256=parent["sha256"],
+                recovery_profile=parent.get("recovery_profile"),
+            )
+            if len(declared.get(path, ())) != 1:
+                raise ValueError("missing or duplicated index member")
+            ((source, item, result),) = declared[path]
+            if identity.get("kind") == "journal":
+                # An authenticated link binds the next ID. The number of verified
+                # frames determines that journal's first valid sequence.
+                link = path.with_suffix(".next")
+                if link in generations:
+                    successor = _linked_journal(link, declared)
+                    count = result.get("manifest_cipher_counts", {}).get("aes256-gcm")
+                    if (
+                        type(count) is not int
+                        or successor.get("sequence") != identity["sequence"] + count
+                    ):
+                        raise ValueError("discontinuous secondary index journal")
+            if (
+                result["status"] == "unverified"
+                or any(item.get(k) != v for k, v in expected.items())
+                or source.resolve(strict=True) != path
+                or item["envelope"].resolve(strict=True)
+                != Path(os.path.abspath(parent["path"]))
+            ):
+                raise ValueError("secondary index member differs from primary")
 
 
 def native_member(path):

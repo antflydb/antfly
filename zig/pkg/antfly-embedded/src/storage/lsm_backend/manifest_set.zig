@@ -289,8 +289,9 @@ pub fn verifyRetainedLink(raw: []const u8, scope: *const Protection, id: u64) !v
 }
 
 pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection, bytes: []const u8) !@import("wal_cipher.zig").Suite {
-    const encoding = sealed_manifest.version(bytes);
-    if (!sealed_manifest.isManagedVersion(encoding) or bytes.len > max_sealed_manifest_bytes) return error.InvalidManifest;
+    // The checkpoint reader enforces the exact encoding for managed and
+    // parent-derived directory scopes. Never admit an unprotected scope.
+    if ((!scope.managed and scope.runs == null) or bytes.len > max_sealed_manifest_bytes) return error.InvalidManifest;
     const plain = try sealed_manifest.open(allocator, scope, bytes);
     defer {
         std.crypto.secureZero(u8, plain);

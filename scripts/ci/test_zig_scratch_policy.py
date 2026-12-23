@@ -15,6 +15,7 @@
 
 """Flag direct scratch writers and storage key envelope bypasses for review."""
 
+import ast
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -2527,6 +2528,48 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_retirement_inventory_tracks_native_index_formats(self):
+        """New native scopes and wire kinds need a retirement decision in CI."""
+        scripts = ROOT.parents[1] / "scripts"
+        registry = {}
+        for path in ("verify_retained_backup_keys.py", "recovery/index_controls.py"):
+            for stmt in ast.parse((scripts / path).read_text()).body:
+                if isinstance(stmt, ast.Assign) and isinstance(
+                    stmt.value, (ast.Tuple, ast.Dict)
+                ):
+                    name = stmt.targets[0]
+                    if isinstance(name, ast.Name) and name.id in {
+                        "MANIFEST_KINDS",
+                        "INDEX_ARTIFACT_KINDS",
+                        "INDEX_LSM_SCOPES",
+                        "CONTROL_SEGMENT_KINDS",
+                    }:
+                        registry[name.id] = ast.literal_eval(stmt.value)
+
+        src = ROOT / "antfly-embedded/src"
+        backup = (src / "common/backup_files.zig").read_text()
+        bindings = (src / "storage/lsm_backend/wal_cipher.zig").read_text()
+        for owner, key in (
+            ("DirectoryManifestArtifact", "MANIFEST_KINDS"),
+            ("DirectoryIndexArtifact", "INDEX_ARTIFACT_KINDS"),
+            ("DirectoryIndexWal", "CONTROL_SEGMENT_KINDS"),
+            ("IndexLsmScope", "INDEX_LSM_SCOPES"),
+        ):
+            with self.subTest(owner=owner):
+                if owner == "IndexLsmScope":
+                    source = bindings.split("pub const IndexLsmScope =", 1)[1]
+                else:
+                    source = backup.split(f"pub const {owner} = struct", 1)[1].split(
+                        "pub const Kind =", 1
+                    )[1]
+                names = []
+                for token in tokens(source):
+                    if token.value in ("pub", "}"):
+                        break
+                    if token.value not in ("enum", "{", ","):
+                        names.append(token.value)
+                self.assertCountEqual(names, registry[key])
+
     def test_online_source_storage_inherits_the_mount(self):
         db = ROOT / "antfly-embedded/src/storage/db"
         # Publication, both ends of transfer, and online replay share the

@@ -416,3 +416,156 @@ def test_retained_extent_requires_approved_historical_control(
         return
     row = next(row for row in run()["copies"] if row["path"] == str(wal))
     assert row["committed_bytes"] == 54 and "control_ref" not in row
+
+
+def test_native_leann_graph_inventory(tmp_path, capsys):
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    ring = root / "ring"
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(dict(active="new", keys=[dict(id="new", key=secrets.token_hex(32))]))
+    )
+    with af.open(
+        primary,
+        storage=af.Storage.DIRECTORY,
+        directory_owner="primary",
+        directory_keyring=ring,
+    ) as db:
+        db.add_index(
+            dict(
+                name="profiles",
+                kind="dense_vector",
+                config_json=json.dumps(
+                    dict(field="embedding", dims=3, external=True, algorithm="leann")
+                ),
+            )
+        )
+        db.batch(
+            [af.WriteIntent(key="one", value=b'{"_embeddings":{"profiles":[1,0,0]}}')],
+            timestamp=1,
+        )
+        db.run_until_idle()
+    (graph,) = primary.rglob("leann.store")
+    envelope = primary / "directory.key"
+    journal = primary / "change_journal/wal.protection"
+    parent = dict(
+        path=str(envelope),
+        ref="primary",
+        format="directory_key",
+        owner="primary",
+        sha256=collector.file_sha256(envelope).hex(),
+        recovery_profile="current",
+        inherited_journal_marker_sha256=collector.file_sha256(journal).hex(),
+    )
+    indexes = collector.ReplicaIndexes.for_keyring(binary, "current", ring)
+    copies = [parent]
+    snapshot = retention.directory_envelope_members(primary)
+    indexes.extend(copies, snapshot[2], {primary: parent})
+    indexes.finish()
+    (member,) = [row for row in copies if row.get("kind") == "leann_graph"]
+    assert Path(member["path"]) == graph
+    assert member["artifact_id"] == 0 and member["index_name"] == "profiles"
+    profiles = root / "profiles.json"
+    profiles.write_text(json.dumps(dict(current=dict(keyring=str(ring)))))
+    source = root / "inventory.json"
+    args = [
+        str(source),
+        "--antfly",
+        str(binary),
+        "--keyring-profiles",
+        str(profiles),
+        "--retiring-key",
+        "new",
+        "--directory-envelope-root",
+        str(primary),
+        "--require-key-descriptors",
+    ]
+
+    def audit():
+        source.write_text(json.dumps(dict(version=1, copies=copies)))
+        capsys.readouterr()
+        code = retention.main(args)
+        return code, json.loads(capsys.readouterr().out)
+
+    code, report = audit()
+    assert code == 1, [
+        (item["ref"], item.get("reason"))
+        for item in report["copies"]
+        if item.get("reason")
+    ]
+    assert all(row["status"] == "requires_key" for row in report["copies"])
+    member["artifact_id"] = 1
+    assert audit()[0] == 2
+    copies.remove(member)
+    assert audit()[0] == 2
+
+
+@pytest.mark.parametrize("lanes", [("forward", "reverse"), ("index", "wal"), ("",)])
+def test_detached_index_members_must_remain_complete(tmp_path, lanes):
+    from recovery.index_controls import check_detached_indexes
+
+    root = tmp_path.resolve()
+    index = root / "indexes" / "example"
+
+    def check():
+        check_detached_indexes(root, retention.directory_envelope_members(root)[2])
+
+    for lane in lanes:
+        (index / lane).mkdir(parents=True)
+        (index / lane / "manifest.bin").touch()
+    check()
+    extra = index / "future-format"
+    extra.touch()
+    with pytest.raises(ValueError, match="unexpected sealed"):
+        check()
+    extra.unlink()
+    (index / lanes[-1] / "manifest.bin").unlink()
+    with pytest.raises(ValueError, match="incomplete sealed"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "missing", "wrong_id", "zero", "truncated", "mixed", "sparse", "live"],
+)
+def test_native_dense_retained_manifest_pair(tmp_path, fault):
+    import struct
+    from recovery.index_controls import secondary_members
+
+    root = tmp_path.resolve()
+    store = root / ".repair-shadow-fresh-11-1/indexes/dense"
+    store.mkdir(parents=True)
+    if fault != "sparse":
+        (store / "posting-segments").mkdir()
+    if fault == "live":
+        (store / "wal").mkdir()
+    (store / "wal.protection").touch()
+    (store / "manifest-3.checkpoint").touch()
+    if fault != "missing":
+        header = struct.pack(
+            "<8sQQ32x",
+            b"AFDMSEG1",
+            4 if fault == "wrong_id" else 3,
+            0 if fault == "zero" else 31,
+        )
+        (
+            store / ("manifest-4.journal" if fault == "mixed" else "manifest-3.journal")
+        ).write_bytes(header[:17] if fault == "truncated" else header)
+    generations = retention.directory_envelope_members(root)[2]
+    members = secondary_members(generations, {root})
+    if fault:
+        with pytest.raises(ValueError):
+            list(members)
+        return
+    assert [
+        (row["kind"], row["sequence"], row["lsm_scope"]) for _, _, row in members
+    ] == [
+        ("checkpoint", 30, "hbc_compatibility"),
+        ("journal", 31, "hbc_compatibility"),
+    ]

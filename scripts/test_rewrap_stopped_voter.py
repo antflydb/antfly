@@ -455,6 +455,8 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
             store = indexes / location
             store.mkdir(parents=True)
             (store / "wal.protection").touch()
+            (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(32))
+            expected[str(store / "manifest.bin")] = scope
             if scope == "hbc_compatibility":
                 (store / "posting-segments").mkdir()
             for member in ("wal/00000000000000000001.log", "runs/5.tbl"):
@@ -524,3 +526,219 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
             check_secondary_coverage(*args)
     else:
         check_secondary_coverage(*args)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "descriptor",
+        "checkpoint",
+        "journal",
+        "link",
+        "sequence",
+        "unused",
+        "unpinned",
+        "digest",
+        "omitted",
+        "gap",
+    ],
+)
+def test_replica_manifest_inventory(voter, fault):
+    import struct
+    import sys
+    from verify_retained_backup_keys import check_secondary_coverage
+
+    primary = voter.paths[1]
+    store = primary / ".repair-shadow-12-0/indexes/links/forward"
+    store.mkdir(parents=True)
+    (store / "wal.protection").touch()
+    files = {
+        "manifest.bin": struct.pack("<8sQQQ32x", b"AFDMSET1", 5, 6, 30),
+        "manifest-5.checkpoint": b"current",
+        "manifest-2.checkpoint": b"retained",
+        "manifest-6.journal": struct.pack("<8sQQ32x", b"AFDMSEG1", 6, 31),
+        "manifest-6.next": struct.pack("<8sQQ32x", b"AFDMNXT1", 6, 7),
+        "manifest-7.journal": struct.pack("<8sQQ32x", b"AFDMSEG1", 7, 33),
+    }
+    for name, content in files.items():
+        (store / name).write_bytes(content)
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    cmd = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "current"]
+    digest = hashlib.sha256(b"retained").hexdigest()
+    if fault != "unpinned":
+        cmd.extend(
+            [
+                "--retained-index-checkpoint",
+                str(store / "manifest-2.checkpoint"),
+                "00" * 32 if fault == "digest" else digest,
+                "18",
+            ]
+        )
+    if fault == "unused":
+        cmd.extend(["--retained-index-checkpoint", str(store / "missing"), digest, "1"])
+    if fault in ("descriptor", "journal", "checkpoint"):
+        (
+            store
+            / {
+                "descriptor": "manifest.bin",
+                "journal": "manifest-7.journal",
+                "checkpoint": "manifest-5.checkpoint",
+            }[fault]
+        ).unlink()
+    if fault == "link":
+        (store / "manifest-6.next").write_bytes(
+            struct.pack("<8sQQ32x", b"AFDMNXT1", 6, 6)
+        )
+    if fault == "sequence":
+        (store / "manifest-6.journal").write_bytes(
+            struct.pack("<8sQQ32x", b"AFDMSEG1", 6, 32)
+        )
+    if fault not in (None, "omitted", "gap"):
+        with pytest.raises(ValueError, match="checkpoint|journal|manifest"):
+            rotate.run(cmd)
+        return
+    copies = rotate.run(cmd)["copies"]
+    rows = {
+        item["path"]: item
+        for item in copies
+        if item["format"] == "directory_manifest_artifact"
+    }
+    assert set(rows) == {str(store / name) for name in files}
+    assert all(item["lsm_scope"] == "graph_forward" for item in rows.values())
+    assert rows[str(store / "manifest-5.checkpoint")]["sequence"] == 30
+    assert rows[str(store / "manifest-2.checkpoint")]["sequence"] == 18
+    if fault == "omitted":
+        copies.remove(rows[str(store / "manifest-6.next")])
+    results = [
+        dict(
+            status="requires_key",
+            manifest_cipher_counts={"aes256-gcm": 1 if fault == "gap" else 2},
+        )
+        for item in copies
+    ]
+    args = (
+        primary,
+        rotate.directory_envelope_members(primary)[2],
+        copies,
+        results,
+        voter.root,
+    )
+    if fault:
+        with pytest.raises(ValueError):
+            check_secondary_coverage(*args)
+    else:
+        check_secondary_coverage(*args)
+
+
+@pytest.mark.parametrize("fault", [None, "owner", "mixed", "no_profile"])
+def test_sealed_index_manifest_inherits_primary(voter, monkeypatch, fault):
+    import sys
+    import collect_vector_inventory as collector
+    from verify_retained_backup_keys import check_secondary_coverage
+
+    primary = voter.paths[1]
+    store = primary / "indexes/words/index"
+    (store / "runs").mkdir(parents=True)
+    (store / "runs/2.tbl").write_bytes(b"run")
+    (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(24))
+    if fault == "mixed":
+        (store / "manifest-1.journal").touch()
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    envelope = primary / "directory.key"
+
+    def probe(command, timeout):
+        assert list(map(str, command[1:])) == [
+            "storage",
+            "verify-directory-index-checkpoint",
+            str(store),
+            str(envelope),
+            command[5],
+            str(voter.rings[1]),
+            "--lsm-scope",
+            "text_catalog",
+            "--index-name",
+            "words",
+        ]
+        return dict(
+            format="directory_index_checkpoint",
+            lsm_scope="text_catalog",
+            index_name="words",
+            manifest_cipher="aes256-gcm",
+            sha256="31" * 32,
+            envelope_sha256="00" * 32
+            if fault == "owner"
+            else hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        )
+
+    monkeypatch.setattr(collector, "native_report", probe)
+    generations = rotate.directory_envelope_members(primary)[2]
+    if fault == "no_profile":
+        with pytest.raises(ValueError, match="recovery profile"):
+            collector.ReplicaIndexes(None, None).extend(
+                [], generations, {primary: dict(recovery_profile="current")}
+            )
+        return
+    cmd = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "current"]
+    if fault:
+        with pytest.raises(ValueError, match="sealed"):
+            rotate.run(cmd)
+        return
+    copies = rotate.run(cmd)["copies"]
+    (row,) = [item for item in copies if item["format"] != "directory_key"]
+    assert row["path"] == str(store) and row["sha256"] == "31" * 32
+    check_secondary_coverage(
+        primary,
+        generations,
+        copies,
+        [dict(status="requires_key")] * len(copies),
+        voter.root,
+    )
+
+
+@pytest.mark.parametrize("late", ["segment", "manifest", "staging", "overlap"])
+def test_remounted_secondary_coverage_requires_same_generation(voter, late):
+    import sys
+    from recovery.snapshots import SnapshotPaths, verify_mounted_files
+
+    primary = voter.paths[1]
+    segments = primary / "indexes/words/segments"
+    segments.mkdir(parents=True)
+    (segments / "1.seg").write_bytes(b"original")
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    command = [
+        *voter.command,
+        "--antfly",
+        sys.executable,
+        "--inventory-profile",
+        "current",
+    ]
+    copies = rotate.run(command)["copies"]
+
+    def snapshot(items):
+        pins = SnapshotPaths()
+        for row in items:
+            pins.register(voter.root, row, {"status": "requires_key"})
+        return pins
+
+    mounted = SnapshotPaths()
+    mounted.include(snapshot(copies))
+
+    def check():
+        return verify_mounted_files(
+            {voter.root: "restored"}, {"restored"}, mounted.envelopes, inventory=mounted
+        )
+
+    assert check()["verified_payloads"] == 1
+    if late == "segment":
+        (segments / "2.seg").write_bytes(b"unlisted")
+    elif late == "manifest":
+        (segments.parent / "manifest-3.checkpoint").touch()
+    elif late == "staging":
+        (segments / "1.seg.tmp-3").touch()
+    else:
+        mounted.include(
+            snapshot([row for row in copies if row["format"] == "directory_key"])
+        )
+    with pytest.raises(ValueError, match="index member|secondary index"):
+        check()

@@ -29,10 +29,20 @@ from recovery.encrypted_indexes import (
     file_sha256,
     native_vector_files,
 )
-from recovery.index_controls import checkpoint_members, native_member, secondary_members
+from recovery.index_controls import (
+    check_detached_indexes,
+    checkpoint_members,
+    native_member,
+    secondary_members,
+)
 from recovery.evidence import inherited_journal_marker, pin_inventory_file
 from recovery.generations import path_absent, current_generations, recovery_generation
-from verify_retained_backup_keys import inventory, load_recovery_profiles
+from verify_retained_backup_keys import (
+    inventory,
+    load_recovery_profiles,
+    native_report,
+    directory_envelope_members,
+)
 
 
 class RetainedWals:
@@ -114,9 +124,33 @@ class ReplicaIndexes:
             help="Named keyrings used by verify_retained_backup_keys.py",
         )
 
-        RetainedWals.add_arguments(parser)
+        ReplicaIndexes.add_retained_arguments(parser)
 
-    def __init__(self, binary, profiles, retained_wals=()):
+    @staticmethod
+    def add_retained_arguments(parser):
+        RetainedWals.add_arguments(parser)
+        parser.add_argument(
+            "--retained-index-checkpoint",
+            action="append",
+            nargs=3,
+            default=[],
+            metavar=("FILE", "SHA256", "SEQUENCE"),
+            help="pin a retained index checkpoint outside the active manifest",
+        )
+
+    def __init__(self, binary, profiles, retained_wals=(), retained_checkpoints=()):
+        self.checkpoints = {}
+        for name, digest, sequence in retained_checkpoints:
+            path = Path(name).absolute()
+            if (
+                path in self.checkpoints
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+                or not re.fullmatch("0|[1-9][0-9]{0,19}", sequence)
+                or int(sequence) >= 2**64
+            ):
+                raise ValueError("invalid or duplicate historical index checkpoint")
+            self.checkpoints[path] = (digest, int(sequence))
+
         self.retained = RetainedWals(retained_wals)
         if (binary is None) != (profiles is None):
             raise ValueError("supply --antfly and --keyring-profiles together")
@@ -129,11 +163,13 @@ class ReplicaIndexes:
             self.inputs.update([recovery_generation(binary), config])
 
     @classmethod
-    def for_keyring(cls, binary, profile, ring, retained_wals=()):
+    def for_keyring(
+        cls, binary, profile, ring, retained_wals=(), retained_checkpoints=()
+    ):
         """Use a single already approved keyring for a stopped primary cohort."""
         if not isinstance(profile, str) or not profile.strip():
             raise ValueError("expected a recovery profile name")
-        result = cls(None, None, retained_wals)
+        result = cls(None, None, retained_wals, retained_checkpoints)
         result.binary = binary
         result.profiles = {profile: {"keyring": ring}}
         result.inputs.update([recovery_generation(binary), recovery_generation(ring)])
@@ -184,10 +220,20 @@ class ReplicaIndexes:
         for primary, path, identity in sorted(
             secondary_members(generations, primaries)
         ):
-            _, digest = pin_inventory_file(
-                path, generations[path], self.secondary_files
-            )
             parent = primaries[primary]
+            if identity["format"] == "directory_index_checkpoint":
+                digest = self.sealed_digest(path, parent, identity)
+            else:
+                _, digest = pin_inventory_file(
+                    path, generations[path], self.secondary_files
+                )
+            if identity.get("kind") == "checkpoint" and "sequence" not in identity:
+                pin = self.checkpoints.pop(path, None)
+                if pin is None or pin[0] != digest:
+                    raise ValueError(
+                        f"missing or changed retained index checkpoint: {path}"
+                    )
+                identity["sequence"] = pin[1]
             copies.append(
                 dict(
                     **identity,
@@ -201,7 +247,40 @@ class ReplicaIndexes:
                 )
             )
 
+    def sealed_digest(self, path, parent, identity):
+        profile = parent["recovery_profile"]
+        if self.binary is None or profile not in self.profiles:
+            raise ValueError("sealed index checkpoint needs CLI and recovery profile")
+        ring = self.profiles[profile]["keyring"]
+        if ring not in self.inputs:
+            self.inputs.update([recovery_generation(ring)])
+        report = native_report(
+            [
+                self.binary,
+                "storage",
+                "verify-directory-index-checkpoint",
+                path,
+                parent["path"],
+                parent["owner"],
+                ring,
+                "--lsm-scope",
+                identity["lsm_scope"],
+                "--index-name",
+                identity["index_name"],
+            ],
+            120,
+        )
+        if (
+            any(report.get(k) != v for k, v in identity.items())
+            or report.get("envelope_sha256") != parent["sha256"]
+            or report.get("manifest_cipher") != "aes256-gcm"
+        ):
+            raise ValueError("sealed checkpoint differs from physical owner")
+        return report["sha256"]
+
     def finish(self):
+        if self.checkpoints:
+            raise ValueError("unused historical index checkpoint")
         self.retained.finish()
         if not current_generations(self.inputs.items()):
             raise ValueError("vector recovery inputs changed during replica collection")
@@ -332,6 +411,49 @@ def _probe(binary, primary, owner, ring, item, command, *args):
     return report
 
 
+def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
+    """Attach a native snapshot's sibling indexes to its archived primary key."""
+    if primary.name != "primary-lsm" or not primary.is_absolute() or not owner.strip():
+        raise ValueError("expected a physical native primary-lsm checkpoint and owner")
+    root = primary.parent
+    snapshot = directory_envelope_members(root, track_payloads=True)
+    envelopes, required, generations, _ = snapshot
+    envelope = primary / "directory.key"
+    if (
+        envelopes != {envelope}
+        or not required <= envelopes
+        or root / "indexes" not in generations
+    ):
+        raise ValueError("expected one sealed index owner")
+    if any(native_member(path) for path in generations):
+        raise ValueError("use native archive inspection for vector projections")
+    check_detached_indexes(root, generations)
+    indexes = ReplicaIndexes.for_keyring(binary, profile, ring)
+    _, digest = pin_inventory_file(envelope, generations[envelope], {})
+    row = dict(
+        ref=ref_prefix + "primary-lsm/directory.key",
+        format="directory_key",
+        path=str(envelope),
+        owner=owner,
+        recovery_profile=profile,
+        sha256=digest,
+    )
+    copies = [row]
+    indexes.extend(copies, generations, {root: row})
+    indexes.finish()
+    if len(copies) == 1 or any(
+        item["format"] != "directory_index_checkpoint"
+        and item.get("kind") != "text_segment"
+        for item in copies[1:]
+    ):
+        raise ValueError("expected sealed secondary index files")
+    if directory_envelope_members(root, track_payloads=True) != snapshot:
+        raise ValueError("sealed index generation changed")
+    manifest = dict(version=1, copies=copies)
+    inventory(json.dumps(manifest))
+    return manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", type=Path, required=True)
@@ -340,9 +462,29 @@ def main():
     parser.add_argument("--keyring", type=Path, required=True)
     parser.add_argument("--recovery-profile")
     parser.add_argument("--ref-prefix", default="")
+    parser.add_argument(
+        "--sealed-indexes",
+        action="store_true",
+        help="collect native snapshot indexes beside primary-lsm",
+    )
     RetainedWals.add_arguments(parser)
     args = parser.parse_args()
     try:
+        if args.sealed_indexes:
+            if args.retained_vector_wal or not args.recovery_profile:
+                parser.error(
+                    "sealed indexes require a named profile and no vector WAL pins"
+                )
+            result = collect_sealed_indexes(
+                args.antfly,
+                args.primary,
+                args.owner,
+                args.keyring,
+                args.recovery_profile,
+                args.ref_prefix,
+            )
+            print(json.dumps(result, indent=2))
+            return
         retained = RetainedWals(args.retained_vector_wal)
         result = collect(
             args.antfly,

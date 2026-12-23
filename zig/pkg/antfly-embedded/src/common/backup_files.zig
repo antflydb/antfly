@@ -490,7 +490,7 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
 }
 
 pub const DirectoryManifestArtifact = struct {
-    pub const Kind = enum { journal, checkpoint };
+    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -511,6 +511,36 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     var input = artifact.file.reader(io, &buffer);
     const size = artifact.file_stat.size;
     const evidence: manifest_set.CipherVerification = switch (request.kind) {
+        .sealed => block: {
+            if (request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
+            if (size > manifest_set.max_sealed_manifest_bytes) return error.BackupInputLimitExceeded;
+            const wire = try alloc.alloc(u8, @intCast(size));
+            defer alloc.free(wire);
+            if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+            const suite = try manifest_set.verifySealedManifestCipher(alloc, &artifact.protection, wire);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+            break :block .{ .sha256 = digest, .aes256_gcm_frames = @intFromBool(suite == .aes256_gcm) };
+        },
+        .descriptor, .next => block: {
+            // Controls carry a MAC rather than encrypted edit frames. The
+            // receipt commits to the exact authenticated bytes in either case.
+            const key = &artifact.protection;
+            const length = if (request.kind == .descriptor) manifest_set.descriptorLen(key) else manifest_set.segmentHeaderLen(key);
+            if (size != length or key.runs == null) return error.InvalidManifest;
+            const raw = buffer[0..length];
+            if (try artifact.file.readPositionalAll(io, raw, 0) != length) return error.SourceFileChanged;
+            if (request.kind == .descriptor) {
+                const descriptor = try manifest_set.decodeDescriptor(raw, key);
+                if (descriptor.checkpoint != request.manifest_id or descriptor.sequence != request.sequence) return error.InvalidManifest;
+            } else {
+                try manifest_set.verifyRetainedLink(raw, key, request.manifest_id);
+                if (std.mem.readInt(u64, raw[16..24], .little) != request.sequence) return error.InvalidManifest;
+            }
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+            break :block .{ .sha256 = digest };
+        },
         .journal => try manifest_set.verifyJournalCiphertext(&input.interface, size, &artifact.protection, request.manifest_id, request.sequence),
         .checkpoint => try manifest_set.verifyCheckpointCiphertext(
             alloc,

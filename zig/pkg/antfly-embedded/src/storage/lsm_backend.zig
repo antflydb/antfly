@@ -12479,6 +12479,34 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("index_cipher").?.string);
                 run_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
+                const descriptor_path = try std.fs.path.join(a, &.{ root, "manifest.bin" });
+                defer a.free(descriptor_path);
+                const descriptor_bytes = try std.Io.Dir.cwd().readFileAlloc(io, descriptor_path, a, .limited(65));
+                defer a.free(descriptor_bytes);
+                const descriptor = try manifest_set.decodeDescriptor(descriptor_bytes, &scope);
+                const link_path = try manifest_set.pathAlloc(a, root, 900, .next);
+                defer a.free(link_path);
+                try manifest_set.rotateScoped(a, db.storage.?, root, 900, 901, 1, &scope);
+                for ([_]backups.DirectoryManifestArtifact.Kind{ .descriptor, .next }) |kind| {
+                    var control: backups.DirectoryManifestArtifact = .{
+                        .path = if (kind == .descriptor) descriptor_path else link_path,
+                        .envelope = envelope,
+                        .owner = managed.owner,
+                        .keyring = ring_path,
+                        .kind = kind,
+                        .manifest_id = if (kind == .descriptor) descriptor.checkpoint else 900,
+                        .sequence = if (kind == .descriptor) descriptor.sequence else 901,
+                        .lsm_scope = scope_type,
+                        .index_name = scope_name,
+                    };
+                    const report = try backups.verifyDirectoryManifestArtifact(a, io, control, 4096);
+                    defer a.free(report);
+                    control.sequence += 1;
+                    try std.testing.expectError(error.InvalidManifest, backups.verifyDirectoryManifestArtifact(a, io, control, 4096));
+                    control.sequence -= 1;
+                    control.index_name = "another-index";
+                    try std.testing.expectError(wrong_name_error, backups.verifyDirectoryManifestArtifact(a, io, control, 4096));
+                }
                 const segment_id = db.manifest_journal.active_segment;
                 const journal = try manifest_set.pathAlloc(a, root, segment_id, .journal);
                 defer a.free(journal);
@@ -12517,6 +12545,23 @@ fn implementationTests() type {
                 defer a.free(copy);
                 _ = try cut.materialize(io, copy, .none);
 
+                const sealed_path = try std.fs.path.join(a, &.{ copy, "manifest.bin" });
+                defer a.free(sealed_path);
+                var sealed_request: backups.DirectoryManifestArtifact = .{
+                    .path = sealed_path,
+                    .envelope = envelope,
+                    .owner = managed.owner,
+                    .keyring = ring_path,
+                    .kind = .sealed,
+                    .manifest_id = 0,
+                    .sequence = 0,
+                    .lsm_scope = scope_type,
+                    .index_name = scope_name,
+                };
+                const sealed_report = try backups.verifyDirectoryManifestArtifact(a, io, sealed_request, 128 * 1024);
+                defer a.free(sealed_report);
+                sealed_request.index_name = "another-index";
+                try std.testing.expectError(wrong_name_error, backups.verifyDirectoryManifestArtifact(a, io, sealed_request, 128 * 1024));
                 const cut_identity: cuts.IndexCheckpoint = .{ .envelope = envelope, .lsm_scope = scope_type, .index_name = scope_name };
                 for ([_][]const u8{copy}, [_][]const u8{"aes256-gcm"}) |path, manifest_suite| {
                     const report = try cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, cut_identity);
