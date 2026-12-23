@@ -1658,13 +1658,16 @@ test "sequence catalog native declarations share atomic metadata standalone raft
             if (pass == 0) {
                 const incarnation = "01010101010101010101010101010101".*;
                 try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
-                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.current_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
-                defer a.free(activation);
-                try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+                // A predecessor table has no stored column IDs. Current
+                // writers allocate them at definition time, so create it
+                // before activation to exercise read-only discovery.
                 const owner_table: metadata.TableRecord = .{ .table_id = 17, .name = "owner_rows", .schema_json =
                     \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"keyword"},"survivor":{"type":"keyword"}},"additionalProperties":false}}}}
                 };
                 try store.applyStandaloneCommand(group, .{ .upsert_table = owner_table });
+                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.current_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+                defer a.free(activation);
+                try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
                 try adoptRelationWriterForTest(&store, a, group);
                 _ = try publishLiveRelationRootWithCoverageForTest(&store, a, group, .constraint_names);
                 {
@@ -86759,8 +86762,11 @@ test "row-policy coupled schema metadata preserves predecessor through exact own
         var with_index = try std.json.parseFromSlice(std.json.Value, schema_alloc, table.indexes_json, .{});
         defer with_index.deinit();
         const config = try std.json.parseFromSliceLeaky(std.json.Value, schema_alloc, try std.fmt.allocPrint(schema_alloc, "{{\"type\":\"{s}\"}}", .{kind}), .{});
-        try with_index.value.object.put(schema_alloc, "policy_artifact_negative", config);
-        try std.testing.expect(try policyHasUnsupportedArtifactIndexes(schema_alloc, try std.json.Stringify.valueAlloc(schema_alloc, with_index.value, .{})));
+        try with_index.value.object.put(schema_alloc, "policy_artifact", config);
+        const indexes = try std.json.Stringify.valueAlloc(schema_alloc, with_index.value, .{});
+        // Search indexes recheck visibility. A standalone enrichment
+        // index is still unsupported even alongside privacy declarations.
+        try std.testing.expectEqual(std.mem.eql(u8, kind, "enrichment"), try policyHasUnsupportedArtifactIndexes(schema_alloc, indexes));
     }
     var parsed_schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(schema_alloc, table.schema_json);
     defer parsed_schema.deinit(schema_alloc);
