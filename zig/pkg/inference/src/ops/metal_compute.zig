@@ -50611,42 +50611,7 @@ test "metal_compute: DeBERTa specialty cold preplan cancellation accounts partia
     try std.testing.expectEqual(initial.host_mirror_live_bytes, released.host_mirror_live_bytes);
 }
 
-/// Sets one environment variable for the rest of a test and puts the previous
-/// value back on `restore`. Frame switches are read when a frame begins.
-pub const TestEnvOverride = struct {
-    name: [*:0]const u8,
-    old: ?[:0]u8,
-
-    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-    extern "c" fn unsetenv([*:0]const u8) c_int;
-
-    pub fn set(name: [*:0]const u8, value: [*:0]const u8) !TestEnvOverride {
-        const old = if (@import("antfly_platform").env.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, v, 0) else null;
-        _ = setenv(name, value, 1);
-        return .{ .name = name, .old = old };
-    }
-
-    pub fn restore(self: TestEnvOverride) void {
-        if (self.old) |v| {
-            _ = setenv(self.name, v.ptr, 1);
-            std.testing.allocator.free(v);
-        } else {
-            _ = unsetenv(self.name);
-        }
-    }
-};
-
-/// Which route a vendor-batched F32 slot takes at 16 rows and above: the
-/// TensorOps tile inside the frame's compute encoder (the default), or the
-/// vendor matrix product that `ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` keeps.
-pub const TestF32LinearRoute = enum {
-    encoder_tile,
-    vendor_matrix,
-
-    pub fn apply(self: TestF32LinearRoute) !TestEnvOverride {
-        return TestEnvOverride.set("ANTFLY_METAL_DISABLE_F32_ENCODER_MPP", if (self == .vendor_matrix) "1" else "0");
-    }
-};
+pub const TestF32LinearRoute = metal_runtime_mod.TestF32LinearRoute;
 
 test "embeddinggemma2 Metal admitted projection cache survives requests cancellation and unload" {
     for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| {

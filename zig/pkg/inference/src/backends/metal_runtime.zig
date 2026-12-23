@@ -46352,7 +46352,47 @@ test "metal native decoder runtime florence channel attention matches host" {
     }
 }
 
+/// Sets one environment variable for the rest of a test and puts the previous
+/// value back on `restore`. Frame switches are read when a frame begins.
+pub const TestEnvOverride = struct {
+    name: [*:0]const u8,
+    old: ?[:0]u8,
+
+    pub fn set(name: [*:0]const u8, value: [*:0]const u8) !TestEnvOverride {
+        const old = if (@import("antfly_platform").env.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, v, 0) else null;
+        _ = setenv(name, value, 1);
+        return .{ .name = name, .old = old };
+    }
+
+    pub fn restore(self: TestEnvOverride) void {
+        if (self.old) |v| {
+            _ = setenv(self.name, v.ptr, 1);
+            std.testing.allocator.free(v);
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+/// Which route a vendor-batched F32 slot takes at 16 rows and above: the
+/// TensorOps tile inside the frame's compute encoder (the default), or the
+/// vendor matrix product that `ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` keeps.
+pub const TestF32LinearRoute = enum {
+    encoder_tile,
+    vendor_matrix,
+
+    pub fn apply(self: TestF32LinearRoute) !TestEnvOverride {
+        return TestEnvOverride.set("ANTFLY_METAL_DISABLE_F32_ENCODER_MPP", if (self == .vendor_matrix) "1" else "0");
+    }
+};
+
 test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies cancellation and rejected replacement" {
+    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseEmbeddingGemma2SharedSlots(route);
+}
+
+fn exerciseEmbeddingGemma2SharedSlots(route: TestF32LinearRoute) !void {
+    const route_env = try route.apply();
+    defer route_env.restore();
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -46479,7 +46519,9 @@ test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies can
         const after = runtimeMemorySnapshot(runtime);
         try std.testing.expectEqual(prepared.dense_linear_bytes, after.dense_linear_bytes);
         try std.testing.expectEqual(@as(u64, 0), after.frame_retained_bytes);
-        try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + 4, after.mps_dense_linear_active_frame_calls);
+        // From 16 rows the encoder tile takes all four products.
+        const vendor_calls: u64 = if (rows >= 16 and route == .encoder_tile) 0 else 4;
+        try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + vendor_calls, after.mps_dense_linear_active_frame_calls);
         const after_transfer = metal_tensor.memoryStatsSnapshot();
         try std.testing.expectEqual(before_transfer.host_mirror_download_bytes, after_transfer.host_mirror_download_bytes);
         try std.testing.expectEqual(before_transfer.to_host_device_calls, after_transfer.to_host_device_calls);
@@ -46788,6 +46830,12 @@ test "metal native embeddinggemma2 owned shared F32 RMSNorm preserves snapshots 
 }
 
 test "metal native explicit F32 MPS preference prevents Q8 staging and replaces staged slots" {
+    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseExplicitF32MpsPreference(route);
+}
+
+fn exerciseExplicitF32MpsPreference(route: TestF32LinearRoute) !void {
+    const route_env = try route.apply();
+    defer route_env.restore();
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -46863,7 +46911,11 @@ test "metal native explicit F32 MPS preference prevents Q8 staging and replaces 
         try waitFrame(runtime);
         try std.testing.expect(output.isDevice());
         const after_dispatch = runtimeMemorySnapshot(runtime);
-        try std.testing.expectEqual(prepared.mps_dense_linear_active_frame_calls + 1, after_dispatch.mps_dense_linear_active_frame_calls);
+        // The preference is for an F32 slot in place of Q8 staging, which
+        // the assertions above pin. From 16 rows that slot's product runs
+        // on the encoder tile, which returns the vendor product's bits.
+        const vendor_calls: u64 = if (rows >= 16 and route == .encoder_tile) 0 else 1;
+        try std.testing.expectEqual(prepared.mps_dense_linear_active_frame_calls + vendor_calls, after_dispatch.mps_dense_linear_active_frame_calls);
         const after_transfer = metal_tensor.memoryStatsSnapshot();
         try std.testing.expectEqual(before_transfer.host_mirror_download_bytes, after_transfer.host_mirror_download_bytes);
         try std.testing.expectEqual(before_transfer.to_host_device_calls, after_transfer.to_host_device_calls);
@@ -52352,6 +52404,12 @@ pub extern fn antfly_metal_compose_rows(runtime: ?*RawMetalDecodeRuntime, wrappe
 pub extern fn antfly_metal_linear_plan_builds(runtime: ?*RawMetalDecodeRuntime) u64;
 
 test "embeddinggemma2 Metal multiplication plans retain full tiles tails and descriptors across shape switches" {
+    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseEmbeddingGemma2MultiplicationPlans(route);
+}
+
+fn exerciseEmbeddingGemma2MultiplicationPlans(route: TestF32LinearRoute) !void {
+    const route_env = try route.apply();
+    defer route_env.restore();
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -52385,7 +52443,10 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
         }
         const current = antfly_metal_linear_plan_builds(runtime);
         if (iteration == 0) {
-            try std.testing.expectEqual(@as(u64, 4), current);
+            // One plan per row count the vendor product serves. The encoder
+            // tile takes 512, 440 and 128 rows and builds no plan for them,
+            // so only the one-row product has one.
+            try std.testing.expectEqual(@as(u64, if (route == .encoder_tile) 1 else 4), current);
             builds = current;
         } else try std.testing.expectEqual(builds, current);
     }

@@ -11182,10 +11182,20 @@ fn populateVisionViewLifetimeWeights(store: *@import("../ops/native_compute.zig"
     }
 }
 
-fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void {
+fn checkVisionViewLifetimeEncoderTile(cb: ComputeBackend, reference: ComputeBackend) !void {
+    try checkVisionViewLifetime(cb, reference, .encoder_tile);
+}
+
+fn checkVisionViewLifetimeVendorMatrix(cb: ComputeBackend, reference: ComputeBackend) !void {
+    try checkVisionViewLifetime(cb, reference, .vendor_matrix);
+}
+
+fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend, route: @import("../backends/metal_runtime.zig").TestF32LinearRoute) !void {
     const a = std.testing.allocator;
     const metal = @import("../ops/metal_compute.zig");
     const runtime = @import("../backends/metal_runtime.zig");
+    const route_env = try route.apply();
+    defer route_env.restore();
     const compute: *metal.MetalCompute = @ptrCast(@alignCast(cb.ptr));
     compute.require_f32_linears = true;
     const raw = compute.provider_impl.raw_decode_runtime;
@@ -11209,7 +11219,10 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
         const reference_next = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, layer, 1, null);
         reference.free(expected);
         expected = reference_next;
-        try std.testing.expect(runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls >= before.mps_dense_linear_active_frame_calls + 7);
+        // A layer's projections are vendor products with cached views, or
+        // encoder tiles (24 rows) with neither.
+        const vendor_calls = runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls - before.mps_dense_linear_active_frame_calls;
+        if (route == .vendor_matrix) try std.testing.expect(vendor_calls >= 7) else try std.testing.expectEqual(@as(u64, 0), vendor_calls);
         try std.testing.expectEqual(@as(u64, 0), runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity));
     }
     // An external frame owns its completion boundary. Its views must remain
@@ -11219,7 +11232,7 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
     const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1, null);
     defer cb.free(external);
     try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
-    try std.testing.expect(runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
+    try std.testing.expectEqual(route == .vendor_matrix, runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
     try cb.decoderRuntimeSubmitAndWaitFrame();
     try cb.releaseFrameActivationViews();
     const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1, null);
@@ -11233,7 +11246,8 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
 }
 
 test "embeddinggemma2 Metal video vision layers retire completed MPS views and preserve external frame ownership" {
-    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetime);
+    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeEncoderTile);
+    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeVendorMatrix);
 }
 
 test "model aware media audio preflight matches independently prepared feature masks" {
