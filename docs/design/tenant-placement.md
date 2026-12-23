@@ -73,8 +73,10 @@ would be ambiguous across independently advancing shards.
   the specific visible endpoints. Removing one contribution can change
   labels, scores, entity grouping and reachability. Never cache a resolved
   entity across readers solely by tenant or entity ID. Charge admitted
-  evidence rows and payload bytes, including the manifest, access bitmap,
-  directories and lazily loaded vector blocks. A budget error aborts the
+  evidence rows and payload bytes. An explicit `evidence_bytes` limit
+  counts the manifest, access bitmap, directories and lazily loaded vector
+  blocks. With no override the publisher and visibility record have
+  independent limits. A budget error aborts the
   answer. The [knowledge design](source-knowledge.md#reader-specific-resolution)
   defines the publication and revocation protocol.
 

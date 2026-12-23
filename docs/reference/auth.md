@@ -1115,11 +1115,12 @@ before key encoding. Omitted tenants retain the normal defaults.
   and the current minute's count.
 * `candidates` caps unique posting candidates at up to 16,384.
   `index_read_bytes` and `index_write_bytes` each allow up to 16 MiB of
-  adaptive index work per operation. `evidence_rows` and `evidence_bytes`
-  cap knowledge retrieval at up to 65,536 rows and 24 MiB of immutable
-  publisher payloads across the manifest, directories and vector blocks.
-  Each reader’s visibility record has its own 32 KiB limit. Exceeding
-  a budget fails the operation without truncation.
+  adaptive index work per operation. `evidence_rows` caps knowledge
+  retrieval at up to 65,536 rows. By default, the manifest, directories
+  and vector blocks can total 24 MiB, and the reader’s visibility
+  record can use another 32 KiB. Set `evidence_bytes` to limit their
+  combined size to at most 24 MiB. The 32 KiB visibility limit still
+  applies. Exceeding a budget fails the operation without truncation.
 
 Up to 4,096 tenant overrides and 256 nodes per pool are supported.
 The optional `revision` is a 64-character lowercase hexadecimal string

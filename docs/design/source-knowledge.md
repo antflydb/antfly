@@ -426,8 +426,11 @@ Corrections update native projections. To preserve independently queryable histo
 
 The [tenant placement profile](tenant-placement.md) can further limit the
 number of locally admitted evidence rows and the bytes fetched for an
-immutable publication. Charge the manifest and ACL payload before reading
-the directory. Charge lazily loaded blocks against the remaining budget.
+immutable publication. By default the 24 MiB publication limit and each
+reader’s 32 KiB visibility limit are independent. When an operator sets
+`evidence_bytes`, charge the manifest and visibility record to that limit
+before reading the directory. Charge each directory and lazily loaded
+vector block against the remaining budget.
 Reject exhausted requests before releasing results. A larger physical
 partition or dedicated group never changes eligibility or allows reuse of
 a different reader's resolved entities.

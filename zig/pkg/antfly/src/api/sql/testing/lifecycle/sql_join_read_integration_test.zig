@@ -635,12 +635,13 @@ const GrantCampaign = struct {
         return digest;
     }
 
-    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) ![]const u8 {
-        const access = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{}));
+    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) !struct { digest: []const u8, bytes: usize } {
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{});
+        const access = try stagePage(ctx, a, raw);
         const body = try std.json.Stringify.valueAlloc(a, .{ .enabled = true, .revision = 1, .audience_id = "red", .publication = pub1, .access_digest = access, .access_expires = expires }, .{});
         const key1 = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ key1, body }));
-        return access;
+        return .{ .digest = access, .bytes = raw.len };
     }
 
     fn accessCampaign(self: *@This(), ctx: *fixture.Context, basic: *fixture.Context, a: std.mem.Allocator, params: []const Json) !void {
@@ -690,8 +691,8 @@ const GrantCampaign = struct {
         try probe(basic, params, null);
 
         const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
-        // An exact read loads this entire publication. The separate
-        // per-reader bitmap must not reduce the publisher's byte budget.
+        // An exact read loads the entire publication. Charge the bitmap
+        // to an explicit tenant limit along with all published objects.
         const index = @import("../../execution/tenant_index.zig");
         const cut: grants.Cut = .{
             .version = 1,
@@ -699,11 +700,11 @@ const GrantCampaign = struct {
             .audience_id = "red",
             .publication = pub1,
             .grant_key = owner,
-            .access_digest = visibility,
+            .access_digest = visibility.digest,
             .access_expires = expiry,
         };
         const permission = [_]Json{ .{ .string = "alpha" }, .{ .string = "red" }, .{ .string = "handbook" } };
-        const bytes = root_body.len + page_body.len + block_body.len;
+        const bytes = root_body.len + visibility.bytes + page_body.len + block_body.len;
         for ([_]usize{ bytes, bytes - 1 }) |limit| {
             var fence: @import("../../execution/tenant_knowledge.zig").Fence = .{};
             const result = index.search(a, ctx.alloc, metadata, .{}, .{ .vector = &.{ 1, 0 }, .exact = true }, "alpha", cut, &.{&permission}, &fence, "basic:tenant-reader", .{ .evidence_bytes = limit });
@@ -712,6 +713,18 @@ const GrantCampaign = struct {
             } else {
                 try std.testing.expectError(error.SqlProgramLimitExceeded, result);
             }
+        }
+
+        // Enforce the publisher's per-object cap on the manifest itself,
+        // before consulting the visibility record for that publication.
+        {
+            const padded = try a.alloc(u8, (512 << 10) + 1);
+            @memcpy(padded[0..root_body.len], root_body);
+            @memset(padded[root_body.len..], ' ');
+            var oversized = cut;
+            oversized.publication.?.digest = try stagePage(ctx, a, padded);
+            var fence: @import("../../execution/tenant_knowledge.zig").Fence = .{};
+            try std.testing.expectError(error.SqlProgramLimitExceeded, index.search(a, ctx.alloc, metadata, .{}, .{ .vector = &.{ 1, 0 }, .exact = true }, "alpha", oversized, &.{&permission}, &fence, "basic:tenant-reader", .{}));
         }
 
         const gate = &metadata.tenant_release_test;

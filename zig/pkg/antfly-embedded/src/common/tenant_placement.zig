@@ -139,13 +139,22 @@ pub const Limits = struct {
     scan_rows: ?usize = null,
     spill_bytes: ?u64 = null,
     evidence_rows: usize = 65536,
-    evidence_bytes: usize = 24 << 20,
+    evidence_bytes: ?usize = null,
     candidates: usize = 16384,
     index_read_bytes: usize = 16 << 20,
     index_write_bytes: usize = 16 << 20,
     result_bytes: ?usize = null,
     posting_bytes: ?u64 = null,
     timeout_ms: ?u32 = null,
+
+    const max_publication_bytes = 24 << 20;
+
+    /// An explicit operator budget includes the visibility record. Without
+    /// an override, keep the publisher and grant limits independent.
+    pub fn publicationBytes(self: Limits, visibility_bytes: usize) usize {
+        const total = self.evidence_bytes orelse return max_publication_bytes;
+        return total -| visibility_bytes;
+    }
 
     pub fn documentMemory(self: Limits) usize {
         const ceiling = 128 << 20;
@@ -161,7 +170,7 @@ pub const Limits = struct {
     fn validate(self: Limits) !void {
         if (self.cluster_concurrency == 0 or (self.cluster_concurrency orelse 0) > 256 or self.requests_per_minute == 0) return error.InvalidConfig;
         if (self.memory_bytes == 0 or self.scan_rows == 0 or self.evidence_rows == 0 or self.evidence_rows > 65536 or
-            self.evidence_bytes == 0 or self.evidence_bytes > 24 << 20) return error.InvalidConfig;
+            self.evidence_bytes == 0 or (self.evidence_bytes orelse 0) > max_publication_bytes) return error.InvalidConfig;
         if (self.document_units == 0 or self.concurrency == 0 or self.maintenance_concurrency == 0 or self.candidates == 0 or
             self.candidates > 16384 or self.posting_bytes == 0 or self.result_bytes == 0 or self.timeout_ms == 0) return error.InvalidConfig;
         inline for (.{ self.index_read_bytes, self.index_write_bytes }) |n| {
@@ -287,6 +296,17 @@ test "document, tool and worker memory limits only tighten the local ceiling" {
     try std.testing.expectEqual(128 << 20, (Limits{}).documentMemory());
     try std.testing.expectEqual(128 << 20, (Limits{ .memory_bytes = 256 << 20 }).documentMemory());
     try std.testing.expectEqual(8 << 20, (Limits{ .memory_bytes = 8 << 20 }).documentMemory());
+}
+
+test "explicit evidence budgets account for visibility without reducing the legacy maximum" {
+    const maximum = 24 << 20;
+    try std.testing.expectEqual(maximum, (Limits{}).publicationBytes(32 << 10));
+    const limited: Limits = .{ .evidence_bytes = maximum };
+    try limited.validate();
+    try std.testing.expectEqual(maximum - 200, limited.publicationBytes(200));
+    try std.testing.expectEqual(0, (Limits{ .evidence_bytes = 1 }).publicationBytes(200));
+    try std.testing.expectError(error.InvalidConfig, (Limits{ .evidence_bytes = 0 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Limits{ .evidence_bytes = maximum + 1 }).validate());
 }
 
 test "serving clone retains transfer limits and metering" {

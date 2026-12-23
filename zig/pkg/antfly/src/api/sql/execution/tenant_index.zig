@@ -105,6 +105,7 @@ fn fetch(a: A, server: *http.ApiHttpServer, table: S, prefix: S, digest: S, ctx:
     const doc = (try reader.lookup(a, table, key, .{ .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns, .cancellation = ctx.cancellation }, .read_index)) orelse return error.Forbidden;
     if (doc.json.len > 2 << 20) return error.SqlProgramLimitExceeded;
     const envelope = std.json.parseFromSliceLeaky(struct { index_page: S }, a, doc.json, .{}) catch return error.Forbidden;
+    if (envelope.index_page.len > 512 << 10) return error.SqlProgramLimitExceeded;
     var hashed: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(envelope.index_page, &hashed, .{});
     if (!std.mem.eql(u8, &std.fmt.bytesToHex(hashed, .lower), digest)) return error.Forbidden;
@@ -154,7 +155,7 @@ const BlockReader = struct {
             const tmp = self.arena.allocator();
             const block = self.blocks[0];
             const body = try fetch(tmp, self.server, self.table, self.prefix, block.digest, self.ctx);
-            if (body.len > 512 << 10 or body.len > self.remaining) return error.SqlProgramLimitExceeded;
+            if (body.len > self.remaining) return error.SqlProgramLimitExceeded;
             self.remaining -= body.len;
             self.fetched += 1;
             const Payload = struct {
@@ -189,7 +190,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const prefix = if (pub1.tenant_pages) (try scope.Range.init(a, tenant, null)).from else "";
     const root = try fetch(a, server, table, prefix, pub1.digest, ctx);
     var bytes: usize = root.len;
-    if (bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
+    var allowance = limits.publicationBytes(0);
+    if (bytes > allowance) return error.SqlProgramLimitExceeded;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
     const restricted = manifest.version >= 3 and manifest.version <= 7;
     if ((manifest.version >= 4) != (manifest.authority != null)) return error.Forbidden;
@@ -208,8 +210,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
     const access = if (restricted) acl: {
         const payload = try fetch(a, server, table, "", cut.access_digest, ctx);
-        // The SDK caps the publication independently of each grant.
-        // Visibility.read enforces its own 32 KiB control-record limit.
+        allowance = limits.publicationBytes(payload.len);
+        if (bytes > allowance) return error.SqlProgramLimitExceeded;
         break :acl try Visibility.read(a, payload, cut, manifest.rows);
     } else null;
     if ((if (access) |v| v.count else manifest.rows) > limits.evidence_rows) return error.SqlProgramLimitExceeded;
@@ -252,7 +254,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         const tmp = arena.allocator();
         const body = try fetch(tmp, server, table, prefix, digest, ctx);
         bytes += body.len;
-        if (body.len > 512 << 10 or bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
+        if (bytes > allowance) return error.SqlProgramLimitExceeded;
         const page = std.json.parseFromSliceLeaky(Page, tmp, body, .{}) catch return error.Forbidden;
         if (page.generation != pub1.generation or !std.mem.eql(u8, page.collection, pub1.collection) or
             !std.mem.eql(u8, page.tenant_id, tenant) or !std.mem.eql(u8, page.audience_id, cut.audience_id)) return error.Forbidden;
@@ -323,7 +325,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     }
     if (at != manifest.rows or (edges == null and visible != rows.len)) return error.Forbidden;
     if (!paged) return engine.run(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, ctx);
-    var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .prefix = prefix, .ctx = ctx, .remaining = limits.evidence_bytes - bytes };
+    var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .prefix = prefix, .ctx = ctx, .remaining = allowance - bytes };
     defer reader.arena.deinit();
     var query = req;
     // Compact all parallel arrays together. External approval is only a
