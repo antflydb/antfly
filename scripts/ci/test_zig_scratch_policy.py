@@ -2058,19 +2058,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         root = ROOT / "antfly-embedded/src"
         decision = (root / "functions/runtime.zig").read_text()
         setup = function_flow(decision, "generateBatchPartial")
-        self.assertIn("engine.invocation_guard=", setup)
-        self.assertIn(".check=authorizeInvocation", setup)
+        self.assertIn("engine.options.authorization=", setup)
+        self.assertIn(".check_fn=authorizeGeneration", setup)
+        self.assertIn(
+            "tryauthorizeInvocation(@constCast(ptr));",
+            function_flow(decision, "authorizeGeneration"),
+        )
         self.assertIn(
             "tryself.checkRelease();", function_flow(decision, "authorizeInvocation")
         )
         provider = (root / "generating/constrained_runtime.zig").read_text()
         flow = function_flow(provider, "invoke")
         retry = flow.index("while(true){")
-        guard = flow.index(
-            "if(self.runtime.invocation_guard)|guard|tryguard.check(guard.ptr);", retry
-        )
+        guard = flow.index("tryself.runtime.options.authorization.check();", retry)
         self.assertLess(guard, flow.index("generating.executeChainWithOptions("))
         self.assertEqual(flow.count("generating.executeChainWithOptions("), 1)
+        self.assertIn(
+            ".authorization=self.runtime.options.authorization,", flow[guard:]
+        )
 
     def test_restore_graph_progress_inherits_mounted_storage(self):
         db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()

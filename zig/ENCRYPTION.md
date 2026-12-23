@@ -15206,8 +15206,9 @@ each split window, repair or execution lease retry. Guarded typed decisions
 run on the coordinator so worker threads never share a borrowed grant.
 Compatible embedding and generation requests still use packed batches.
 
-Typed decisions, named embedding decisions and rerankers recheck after
-provider quota waits. Remote embedding and reranking attempts repeat this
+Generated decisions pass their authorization callback to the provider
+chain. Typed and generated decisions, named embedding decisions and
+rerankers recheck after provider quota waits. Remote embedding and reranking attempts repeat this
 check on transport retries. Local rerankers also check after each capacity
 backoff. Denial releases the concurrency permit and preserves the original
 authorization error. Revocation stops cascade fallback and partial results.

@@ -372,6 +372,10 @@ pub const Runtime = struct {
         try self.checkRelease();
     }
 
+    fn authorizeGeneration(ptr: *const anyopaque) anyerror!void {
+        try authorizeInvocation(@constCast(ptr));
+    }
+
     pub fn admissionGuard(self: *Runtime) ?quotas.AdmissionGuard {
         if (self.derived_release == null) return null;
         return .{ .ptr = self, .check = authorizeInvocation };
@@ -382,7 +386,9 @@ pub const Runtime = struct {
         const media = batchHasImages(requests);
         const resolved = try self.resolveGenerator(requests[0].decider, source_table, media);
         var engine = self.constrainedRuntime(&resolved.cache);
-        if (self.derived_release != null) engine.invocation_guard = .{ .ptr = self, .check = authorizeInvocation };
+        // Use the chain's control so the same grant gates quota admission,
+        // transport retries, split windows, repair and lease renewal.
+        if (self.derived_release != null) engine.options.authorization = .{ .context = self, .check_fn = authorizeGeneration };
         if (resolved.http) |*client| engine.http = client;
         engine.capability_snapshot = resolved.capabilities;
         engine.required_media = media;

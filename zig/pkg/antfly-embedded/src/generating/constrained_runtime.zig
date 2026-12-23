@@ -55,11 +55,6 @@ pub const Runtime = struct {
     /// Invocation-local allowance checked before each window/repair call.
     input_token_limit: ?u64 = null,
     required_media: bool = false,
-    /// Reauthorize each physical call, including repair and lease refresh.
-    invocation_guard: ?struct {
-        ptr: *anyopaque,
-        check: *const fn (*anyopaque) anyerror!void,
-    } = null,
     invocation_usage: ?struct {
         ptr: *anyopaque,
         record: *const fn (*anyopaque, []const constrained.Item, constrained.Usage) void,
@@ -294,7 +289,7 @@ pub const Runtime = struct {
             try self.runtime.bindExecutionLease(a, &cfg, shape);
             var refreshed = false;
             var result = while (true) {
-                if (self.runtime.invocation_guard) |guard| try guard.check(guard.ptr);
+                try self.runtime.options.authorization.check();
                 const generated = generating.executeChainWithOptions(a, self.runtime.http, &.{.{ .generator = cfg }}, .{
                     .antfly_provider = self.runtime.options.antfly_provider,
                     .provider_runtime = self.runtime.options.provider_runtime,
@@ -305,6 +300,7 @@ pub const Runtime = struct {
                     .execution = self.runtime.options.execution,
                     .request_context = self.runtime.options.request_context,
                     .limits = self.runtime.options.limits,
+                    .authorization = self.runtime.options.authorization,
                     .usage_observer = if (request.usage) |usage| .{ .ptr = usage, .record_fn = recordUsage } else null,
                 }, messages) catch |err| {
                     if (err == error.InferenceCapabilitiesStale and cfg.provider == .antfly and cfg.url.len > 0) {
