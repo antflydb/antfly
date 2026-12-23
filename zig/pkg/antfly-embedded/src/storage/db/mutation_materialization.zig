@@ -6183,10 +6183,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Fulfilled rerun targets remain document-owned metadata.
                     // Delete them beside outputs so resurrection starts with
                     // a fresh generation and tombstone completion can settle.
-                    const is_reprocess_intent = key.len > ctx.document_prefix_len and
-                        (key[ctx.document_prefix_len] == internal_keys.asset_reprocess_intent_kind or
-                            key[ctx.document_prefix_len] == internal_keys.embedding_reprocess_intent_kind);
-                    if (!is_artifact and !is_reprocess_intent and
+                    const is_reprocess_metadata = key.len > ctx.document_prefix_len and switch (key[ctx.document_prefix_len]) {
+                        internal_keys.asset_reprocess_intent_kind, internal_keys.asset_reprocess_receipt_kind, internal_keys.embedding_reprocess_intent_kind => true,
+                        else => false,
+                    };
+                    if (!is_artifact and !is_reprocess_metadata and
                         !std.mem.startsWith(u8, key, ctx.asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_edge_contender_prefix) and

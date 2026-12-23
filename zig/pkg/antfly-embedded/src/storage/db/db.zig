@@ -115174,6 +115174,7 @@ test "db artifact partial extraction seeds record their pages and defer extracti
     const partial =
         \\{"url":"gs://bucket/report.pdf","_artifacts":{"extracted":{"value":{"partial":true,"units":[{"text":"Seeded second page.","page_number":2,"page_label":"ii"}]}}}}
     ;
+    const before = db.pendingWorkStats().enrichment.target_sequence;
     const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = partial }}, .sync_level = .write })).?;
     defer alloc.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"extracted\",\"outcome\":\"accepted\"") != null);
@@ -115198,6 +115199,20 @@ test "db artifact partial extraction seeds record their pages and defer extracti
         defer alloc.free(d_key);
         const record = (try db.core.getStoreValue(alloc, d_key)).?;
         alloc.free(record);
+    }
+
+    // Clearing an obsolete receipt is not a targeted extraction job. Both
+    // the original write and replica apply must schedule the partial seed
+    // even when the previous receipt is absent, including on ticket retry.
+    {
+        const replay = @import("derived/replay_source.zig");
+        const source = db.core.batchExecutionResources().replay_source;
+        const groups = try source.collectEnrichmentDocumentGroups(alloc, before);
+        defer replay.freePendingDocumentGroups(alloc, groups);
+        try std.testing.expectEqual(2, groups.len);
+        for (groups) |group| try std.testing.expectEqual(0, group.first_target_sequence);
+        try source.restoreRetrySelections(alloc, groups);
+        for (groups) |group| try std.testing.expectEqual(0, group.first_target_sequence);
     }
 
     // Unit chunks of pages not yet extracted cannot bind in that write.
@@ -177977,6 +177992,18 @@ test "db successful forced document reprocess retires prior asset consumer debt"
         const issues = try db.listArtifactRepairIssues(a, .asset, "page_text", 0);
         defer types.freeArtifactRepairIssues(a, issues);
         try std.testing.expectEqual(@as(usize, 0), issues.len);
+        if (deferred) {
+            const intent = @import("artifact_reprocess_intent.zig");
+            try std.testing.expect(manifest.reprocess.?.accepted_sequence != null);
+            try db.batch(.{ .deletes = &.{"doc"}, .sync_level = .write });
+            inline for (.{ intent.keyAlloc, intent.receiptKeyAlloc }) |make_key| {
+                const metadata_key = try make_key(a, "doc", "units");
+                defer a.free(metadata_key);
+                const retained = try db.core.getStoreValue(a, metadata_key);
+                defer if (retained) |bytes| a.free(bytes);
+                try std.testing.expect(retained == null);
+            }
+        }
     }
 }
 

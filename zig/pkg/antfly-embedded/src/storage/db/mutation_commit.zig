@@ -2925,6 +2925,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 for (precomputed_generated.artifact_delete_keys) |key| {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
+                    // A receipt in the replay key list selects a newly accepted
+                    // job. Clearing an old target during seed replacement must
+                    // leave the ordinary producer wake intact.
+                    if (internal_keys.isAssetReprocessReceiptKey(key)) continue;
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.precompute_generated_ns, precompute_generated_start_ns);
