@@ -938,9 +938,174 @@ different order. `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
 The server's diarization session (`execution/nemotron3_diarization_session.zig`)
 calls the model's `embed` and `stepLogits`, so served diarization takes the
 same plans, with host features. Its requests are shaped `[1, rows, width]`:
-admission reads the leading dimension as a batch. On Metal a step over 256
-rows runs the F32 query-tile attention kernel;
-`ANTFLY_DIARIZATION_TILE_ATTENTION=0` restores one query row per threadgroup.
+admission reads the leading dimension as a batch.
+
+On Metal the diarizer declares `MetalPolicy.f32_tensor_attention` and
+`dense_conv1d` and runs on F32 Metal 4 TensorOps tiles:
+
+- An F32 linear of 16 rows or more whose output width is a multiple of 64
+  takes the 16x64 `matmul2d` tile inside the open compute encoder
+  (`ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` returns it to the vendor
+  product). This applies to every Metal model with F32 linear slots, not
+  only the diarizer.
+- The plan rules `linear + geluExact -> linearGeluExact` and
+  `linear + add -> linearResidual` fold the consumer into the tile's store.
+  The rule needs the projection as the add's first operand, so the
+  architecture writes its residual adds that way. A backend without the
+  fused entry runs the two ops. `ANTFLY_METAL_DISABLE_F32_AFFINE_EPILOGUES=1`
+  keeps the tile and runs the consumer as its own kernel.
+- Unmasked attention at head width 64 takes
+  `antfly_sdpa_f32_hd64_online_tensor_rows` at every step length
+  (`ANTFLY_METAL_DISABLE_SDPA_F32_TENSOR_ROWS=1` restores the earlier
+  split: one query row per threadgroup up to 256 rows and the F32
+  query-tile kernel above, where `ANTFLY_DIARIZATION_TILE_ATTENTION=0` still
+  selects the one-row kernel).
+- A stride-1 `conv1d` is unfolded and runs through the same linear
+  (`ANTFLY_METAL_DISABLE_DENSE_CONV1D=1` keeps the direct kernel).
+
+The row attention sums its online softmax in another order than the one-row
+kernel and the unfolded convolution associates as the dense schedule does,
+so probabilities move in the last bits; the served spans of the 10 s, 60 s
+and 180 s recordings are byte-identical with every switch on or off. The
+linear tile and its epilogues return the vendor product's bits at these
+shapes.
+
+Host log-mel features for served analysis use a transform with per-stage
+twiddle and bit-reversal tables built by the same recurrence as the loop it
+replaces (identical bits), and split a range across up to 8 workers
+(`ANTFLY_LOG_MEL_THREADS`, 128 frames per worker at least). Parakeet's host
+features take the same code. `ANTFLY_DIARIZATION_STAGE_TRACE=1` prints one
+line per `embed` and `stepLogits` with its start and length; the gaps
+between lines are the host's share of a served recording.
+
+A short step is sensitive to the GPU's performance state. On an M4 Max a
+125-row step takes 5.4 ms of GPU time when it follows the previous one
+directly and 10.3 ms when the device idled 20 ms first; a 380-row step
+12.3 ms against 15 to 18 ms; a 684-row step 21.7 ms either way. The slow
+state starts between 10 and 20 ms of idle and lasts the whole frame. Tiny
+command buffers during the gap do not count as load: a chain of small
+dispatches held across the gap made the following frame slower, so there is
+no warm-hold, and the lever is to keep host work between frames short.
+`ANTFLY_PLAN_BENCH_FRAMES` and `ANTFLY_PLAN_BENCH_GAP_MS` on the opt-in
+plan speed test reproduce both states.
+
+The slow state also outlasts short frames. Ten-second recordings served one
+after another from a freshly loaded model (one 125-row step each, about 6 ms
+of GPU work in a 10 ms request) stay in it for about seven requests, 11.4 ms
+of GPU time per request, and reach 6.1 ms over the next four. Longer
+recordings leave it inside their first request. A request that arrives
+after idle therefore pays the slow state whatever the host does, and a
+measurement of short requests needs more than a few warm-up requests to see
+the steady state.
+
+The host's share of a served request was as large as the device's wait in
+places, so four host costs are gone:
+
+- **Request body.** `std.json` scans a string a byte at a time, and the
+  base64 audio of a 180 s recording took about 17 ms to scan. `chunkText`
+  lifts the first string literal of 64 KiB or more that is printable ASCII
+  with no backslash out of the body, parses the rest with a nonce token in
+  its place and puts the slice back as the media input's `data`
+  (`LiftedJsonString`). A token that lands anywhere else, or any parse
+  failure, falls back to parsing the whole body.
+  `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` always parses the whole body.
+- **Checkpoints.** Every second analysis window published a checkpoint to
+  the memory cache and wrote it to disk (two hashes, a write and an fsync:
+  about 12 ms over a 180 s recording). The memory publication is unchanged.
+  The disk copy bounds the work a crash loses, so it is written at most once
+  per `ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS` of wall time (default 250; 0
+  writes at every boundary) and always at the end of the analysis.
+- **Uploads.** A host input over 64 KiB goes to a private buffer through a
+  blit, which used to be committed and waited for on its own: the features
+  of every advance and the embeddings of every step. Outside a frame a copy
+  of up to 4 MiB is now committed without a wait; the queue runs it before
+  the frame that reads it. This applies to every Metal model.
+  `ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD=1` restores the wait.
+- **Device wake.** After a few milliseconds of idle the device starts a
+  command buffer about half a millisecond after its commit. The analyzer's
+  backend has a `wake` hook (`ComputeBackend.decoderRuntimeWake`: one
+  16-byte fill, committed without a wait) that it calls before computing the
+  features of an analysis's first advance, so the device wakes during that
+  host work. Later advances do not call it: the device is still awake, and
+  the extra command buffer then cost more than it saved.
+  `ANTFLY_METAL_DISABLE_DEVICE_WAKE=1` makes it a no-op.
+
+`ANTFLY_REQUEST_STAGE_TRACE=1` prints one `request_stage:` line for the
+body parse, the input decode and each speaker read, advance, state encode
+and checkpoint of a chunk request. What is left on the host of a 10 s
+request (about 3.5 ms beside 6.2 ms of device time) is model resolution
+(about 1 ms: path canonicalization and manifest reads repeated per request),
+the log-mel features (0.8 ms, of which half is starting and joining its
+workers), the final checkpoint write (0.5 ms) and the HTTP exchange.
+
+Served medians on an M4 Max (ReleaseFast, warm server, requests back to
+back, PyTorch MPS in-process as the reference, milliseconds):
+
+| Input | Antfly | PyTorch MPS | All switches off |
+| --- | --- | --- | --- |
+| GLiNER2.5 sentence | 6.3 to 6.4 | 9.1 to 9.9 | 11.1 |
+| GLiNER2.5 paragraph | 9.4 | 12.4 to 13.0 | 14.6 |
+| GLiNER2.5 passage | 41.6 | 51.4 to 52.0 | 48.6 |
+| Diarizer 10 s | 9.8 to 9.9 | 10.4 to 10.5 | 15.5 |
+| Diarizer 60 s | 62.4 to 62.8 | 66.1 to 66.4 | 90.0 |
+| Diarizer 180 s | 181.3 to 182.6 | 194.6 to 196.0 | 272.6 |
+
+The 10 s row is the steady state after 20 warm-up requests on both sides.
+After 3, a freshly loaded model is still in the slow device state for part
+of the ten timed requests and their median lands between 9.9 and 13.2 ms
+against PyTorch's 10.1; the GLiNER sentence row showed the same state in one
+run of five (9.2 ms). With 100 ms of idle before every request both runtimes
+run in the slow state throughout: 31 against 34 ms for the 10 s recording,
+92 against 105 for 60 s, 219 against 239 for 180 s, 26 against 38 for the
+sentence, 32 against 38 for the paragraph and 76 against 74 for the passage.
+
+### GLiNER2.5 boundary requests on Metal
+
+The boundary path does not record plans; it encodes its own scoped command
+stream (`architectures/gliner/boundary_device_math.zig`). Four changes
+remove device idle time inside a request:
+
+- **Streamed segments.** A segment used to end every 64 dispatches with a
+  submit and a wait, so the device idled while the host encoded the next
+  one. A Metal context now keeps one scope for up to 1,024 dispatches and
+  commits its command stream every 4 without waiting
+  (`ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD`); the head adopts the
+  encoder's open segment (`createAfter`, `adoptSegment`), and the request
+  waits only where it reads results. A short period keeps the device fed
+  when the host falls behind: a Debug passage request took 82 ms at a
+  period of 16 and 62 ms at 4, with 1 to 4 the same.
+  `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STREAMED_SEGMENTS=1` restores
+  fenced segments.
+- **Staged downloads.** The tensors read after a segment are copied to
+  mapped storage inside its frame, so one wait serves them
+  (`ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS=1` gives each
+  download its own command buffer).
+- **Product tile.** `dot_general` of F32 operands against a row-major
+  `[n, k]` right operand used `MPSMatrixMultiplication`, which closes the
+  planned compute encoder for each product: 46 products in a sentence
+  request. From 16 rows and for `n` a multiple of 64 the product now takes
+  the bias-free 16x64 TensorOps tile (`antfly_f32_product_tile16x64`) in
+  the open encoder. The tile returned the vendor product's bits for every
+  measured contraction up to 2048; at 3072 the vendor product sums in
+  another order and values differ by about 1e-5 on unit-scale operands, and
+  below 16 rows it differs at every width. The entry therefore keeps the
+  vendor product below 16 rows and past a contraction of 2048, and the F32
+  linear tile has the same 2048 bound. The GLiNER fused FFN is the one
+  caller that takes the tile for its 3072-wide down projection.
+  `ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE=1` restores the vendor product.
+
+- **Workspace recycling.** Products live in a scope workspace sized for two
+  encoder layers, and a full workspace drained the scope: a submit and a
+  wait every two layers, with the device idle while the host resumed. A
+  streamed scope whose pending device bytes are within 64 MiB now rewinds
+  the workspace cursor instead (`recycle_workspace_pending_bytes`): the
+  earlier products' readers are already encoded and run before anything
+  encoded later overwrites them.
+  `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE=1` restores the
+  drain.
+
+Served entities, spans and scores of the sentence, paragraph and passage
+inputs are byte-identical with each switch on or off.
 
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
