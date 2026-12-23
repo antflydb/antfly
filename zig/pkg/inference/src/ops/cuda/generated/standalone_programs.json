@@ -1019,6 +1019,32 @@
     "bf16": false
   },
   {
+    "family": "dense_q4_0_i8_projection",
+    "file": "dense_q4_0_i8_projection.ptx",
+    "entry": "antfly_quantize_f32_i8_row_tiles",
+    "producer": "dense_q4_0_i8_projection.cu",
+    "exports": [
+      "antfly_quantize_f32_i8_row_tiles",
+      "antfly_dense_q4_0_i8_projection_m16n32",
+      "antfly_dense_q4_0_i8_projection_m32n32",
+      "antfly_dense_q4_0_i8_projection_m48n64",
+      "antfly_dense_q4_0_i8_projection_m64n48",
+      "antfly_dense_q4_0_i8_projection_m80n32",
+      "antfly_gated_pair_q4_0_i8_row_tiles_m16",
+      "antfly_gated_pair_q4_0_i8_row_tiles_m64"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "memorilla",
     "file": "memorilla_tiled_prefill.ptx",
     "entry": "memorilla_gqa_prefill_tiled_f32",

@@ -24,6 +24,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/decode_attention.zig",
     "../../lib/tile/src/decode_attention_online.zig",
     "../../lib/tile/src/dense_bf16_projection.zig",
+    "../../lib/tile/src/dense_q4_0_i8_projection.zig",
     "../../lib/tile/src/fexpr.zig",
     "../../lib/tile/src/gated_delta_recurrence.zig",
     "../../lib/tile/src/gated_delta_step.zig",
