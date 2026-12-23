@@ -55059,9 +55059,10 @@ pub const DB = struct {
         var delivered: usize = 0;
         var remaining_bytes: usize = 16 * 1024 * 1024;
         while (delivered < limit) {
+            try session.checkpoint();
+            if (opts.cancellation) |cancellation| if (cancellation.isCancelled()) return error.Canceled;
+            if (opts.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             if (remaining_bytes == 0) return error.RelationalRowResultTooLarge;
-            // The owner and the linked client both enforce the session's
-            // page target, deadline and cancellation at this boundary.
             var page = try session.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
             defer page.deinit();
             for (page.rows) |row| {
