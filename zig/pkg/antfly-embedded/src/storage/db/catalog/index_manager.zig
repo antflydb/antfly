@@ -1536,6 +1536,8 @@ pub const IndexManager = struct {
     // prevents those appenders and idle maintenance from consuming the same
     // generation number through a delta checkpoint.
     vector_block_base_staging: std.atomic.Value(bool) = .init(false),
+    // Scale down the existing exact-vector WAL cut only in the DB fixture.
+    test_ann_checkpoint_bytes: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     // The owning index's public readiness remains closed from stable-tip
     // vector publication through posting-generation flattening. Siblings keep
     // serving from any generation that independently matches their posting
@@ -4615,6 +4617,11 @@ pub const IndexManager = struct {
         return true;
     }
 
+    pub fn testVectorBlockSnapshot(self: *IndexManager) ?*SharedVectorBlockGeneration {
+        if (!builtin.is_test) @compileError("memory fixture only");
+        return self.acquireVectorBlockGeneration();
+    }
+
     fn acquireVectorBlockGeneration(self: *IndexManager) ?*SharedVectorBlockGeneration {
         if (active_dense_vector_load_session) |session| {
             if (session.context.manager == self) if (session.snapshot_generation) |generation| {
@@ -5137,7 +5144,9 @@ pub const IndexManager = struct {
         const prepared_ns = platform_time.monotonicNs();
         try store.appendEncodedBatch(&encoded, records, .{});
         const committed_ns = platform_time.monotonicNs();
-        if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(false)) {
+        const fixture_cut = builtin.is_test and self.test_ann_checkpoint_bytes != 0 and
+            opened.store.wal_committed_bytes >= self.test_ann_checkpoint_bytes;
+        if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(fixture_cut)) {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
             // the pre-checkpoint mmap/WAL view retained by the builder.

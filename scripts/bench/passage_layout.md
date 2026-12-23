@@ -335,3 +335,90 @@ All tracked allocations and references must return to the starting
 counts at teardown. A rising series before a checkpoint is insufficient
 to establish a leak. Compare samples across multiple checkpoints, check
 retained version counts and inspect the effects of collection and purge.
+
+Use `--sites` on an unstripped Linux build for a separate live allocation
+census at the first, middle and last idle samples. It groups requested
+bytes and block counts by the original allocation return address, even
+if an allocation grows or moves. Resolve each return address minus one
+with `llvm-addr2line -f -C -e <matching non-PIE binary> <address>`.
+Addresses are specific to that binary. The census serializes bookkeeping
+and uses a separate page-backed map. Exclude those runs from timing and
+RSS comparisons.
+
+#### Fixed-cardinality diagnostic results
+
+Each arm used a fresh static aarch64 Linux Debug process, four CPUs and
+a 3 GiB container with 2,048 live documents. Both text and four-bit dense
+indexes were updated for 24 cycles with three seconds of idle time each.
+The comparison changes reclamation policy or allocator in the fixture only.
+All sizes are MiB. The idle columns refer to the final cycle.
+
+| Allocation policy | Forced sync and collection | Live | LSM in-memory | Host charges | Anonymous RSS at idle | Anonymous RSS after close |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Process | No | 87.54 | 63.27 | 65.75 | 223.45 | 204.55 |
+| Process | Yes | 26.22 | 0.05 | 4.23 | 132.95 | 114.16 |
+| Page-backed buckets | No | 87.54 | 63.27 | 65.75 | 485.19 | 14.59 |
+| Page-backed buckets | Yes | 26.22 | 0.05 | 4.23 | 249.80 | 15.56 |
+
+The normal case retained 54.26 MiB of file-backed LSM WAL at the last
+idle sample. The host charge excludes those file lengths. The WAL still
+counts toward retention limits. Live bytes fell by about 61 MiB with
+forced collection, mostly explained by reduced in-memory LSM state.
+The page-backed diagnostic requested 471.67 and 236.41 MiB of backing
+storage respectively. It released the pages on close but raised memory
+use during service. These tests provide no reason to switch the server
+allocator or force a full sync on every update.
+
+No retired vector view remained at an idle sample. All tracked allocations
+and references returned to baseline on close. All four arms missed the
+updated self-match in the top ten on cycle 15, both before and after
+reclamation. The ID-constrained check recovered that vector at cosine one.
+This test distinguishes a retrieval miss from a lost update. It does
+not establish recall quality or account for all memory in a full server.
+
+#### Which WAL retains the updated versions?
+
+The source payload store and the exact-vector serving generation have
+separate checkpoints. Run these commands from `zig` with the same test
+binary. Fresh processes separate the samples. The reverse pair checks
+run order. Zero idle delay removes the timed wait in this attribution
+test. Use the three-second variant above for scheduler measurements.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --cases ann_cut collect
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --cases collect ann_cut
+```
+
+Both cases sync the database and advance deferred source collection.
+`ann_cut` also exercises the existing serving WAL checkpoint at 2 MiB
+instead of waiting for the usual 64 MiB. Only test builds can request
+this lower threshold. The benchmark counts version nodes on the pinned
+serving tree outside the latency measurement. `ann_wal_node_bytes`
+counts the nodes alone. `ann_wal_bytes` measures committed bytes, a
+logical file length that can overlap retained heap chunks. The reported
+checkpoint advances are changes in coverage observed between samples.
+
+| Run order | Serving threshold | Advances | Final nodes | Node MiB | WAL MiB | Live MiB | Charged MiB | Anonymous MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 MiB | 4 | 3,072 | 0.42 | 0.36 | 14.75 | 7.11 | 113.04 |
+| 2 | 64 MiB | 0 | 72,704 | 9.98 | 8.60 | 29.33 | 4.35 | 193.38 |
+| 3 | 64 MiB | 0 | 72,704 | 9.98 | 8.60 | 28.99 | 4.03 | 135.42 |
+| 4 | 2 MiB | 4 | 3,072 | 0.42 | 0.36 | 13.38 | 5.87 | 133.99 |
+
+All four runs retained 1,024 source payloads at the last sample and
+returned the same self-match ranks before and after reclamation. The
+five top-ten misses on cycles 20, 26, 32, 46 and 59 passed the separate
+ID-constrained check. The controls accumulated 71 versions per live
+document in the serving WAL after the initial base. A separate census
+using `--sites --cases collect` attributed 9.98 MiB to
+`vector_wal_view.Node.create`. The checkpoint experiment bounded sampled
+node counts at 16,384 and reduced final requested live bytes in both
+orders. The second pair differed by only 1.43 MiB in anonymous RSS.
+The resource manager's charge even increased as cache usage grew.
+
+These results identify retained state below a checkpoint threshold.
+They do not establish an unbounded leak or size the effect on OfficeQA.
+The extra checkpoints change I/O and cache pressure. Measure those costs
+and search latency before considering a production threshold change.

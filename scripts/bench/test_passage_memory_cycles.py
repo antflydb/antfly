@@ -15,7 +15,7 @@
 
 import unittest
 
-from passage_memory_cycles import summarize
+from passage_memory_cycles import site_totals, summarize
 
 
 def receipt(purge=False):
@@ -74,6 +74,30 @@ class MemoryCycles(unittest.TestCase):
                 samples[-1][field] = 1
                 with self.assertRaisesRegex(ValueError, field):
                     summarize(samples, 2, False)
+
+    def test_census_needs_one_record_per_site_at_each_boundary(self):
+        lines = [
+            'memory_site {"cycle":%d,"return_address":24,"bytes":16,"count":2}' % c
+            for c in (0, 1, 3)
+        ]
+        self.assertEqual(site_totals(lines, 4)[1]["0x18"]["bytes"], 16)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            site_totals(lines[:2], 4)
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            site_totals(lines + lines[:1], 4)
+
+    def test_serving_checkpoint_advances_exclude_initial_base(self):
+        samples = receipt()
+        first, last = [s for s in samples if s["phase"] == "idle"]
+        first["ann_checkpoint_through"] = 16
+        for bad in (None, 15):
+            last["ann_checkpoint_through"] = bad
+            with self.assertRaisesRegex(ValueError, "serving checkpoint"):
+                summarize(samples, 2, False)
+        for cut, expected in ((16, 0), (288, 1)):
+            last["ann_checkpoint_through"] = cut
+            result = summarize(samples, 2, False)
+            self.assertEqual(result["serving_checkpoint_advances"], expected)
 
     def test_requires_measured_purge(self):
         samples = receipt(True)
