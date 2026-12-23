@@ -37588,9 +37588,13 @@ pub const DB = struct {
         errdefer txn.abort();
         try self.requireOnlineArtifactCatalogMutableWithContextLocked(&txn, context);
         try self.requireArtifactReconcileUnfenced(&txn, context);
-        const stamp = try self.core.index_manager.alignRowDerivedArtifactCatalogNoLock(&txn, command.catalogs, configs);
+        const manager = self.core.index_manager;
+        const layout = try manager.prepareIndexCatalogLayout(command.catalogs.indexes, configs);
+        errdefer layout.deinit(manager);
+        const stamp = try manager.alignRowDerivedArtifactCatalogNoLock(&txn, command.catalogs, configs);
         try txn.commit();
-        self.core.index_manager.publishCatalogReaderStamp(stamp);
+        manager.installIndexCatalogLayout(layout);
+        manager.publishCatalogReaderStamp(stamp);
         self.core.index_manager.invalidateWritePlanSnapshot();
     }
 
@@ -114462,6 +114466,120 @@ test "db targeted quarantine retry does not open unrelated failed indexes" {
     try expectRepairCatalogMatchesStore(&db);
 }
 
+fn expectRejectedCatalogRemoval(db: *DB, name: []const u8) !void {
+    const topology = @import("relational/integrity/topology.zig");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("", &digest, .{});
+    const fence = topology.Fence{ .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 1, .role = .backup_snapshot, .namespace = db.core.identity_namespace, .catalog_digest = digest };
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageBegin(&txn, fence);
+        try txn.commit();
+    }
+    // Fail at the catalog write, after the candidate order was computed.
+    const manager = db.core.index_manager;
+    try std.testing.expectError(error.IntegrityTopologyBusy, manager.remove(db.core.store, name));
+    try expectRepairCatalogMatchesStore(db);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageCancel(&txn, fence);
+        try txn.commit();
+    }
+}
+
+test "db targeted quarantine keeps v1 publication identity until a successful catalog commit" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const opts = OpenOptions{ .identity_namespace = .{ .table_id = 1 }, .executor = .{ .backend = .manual }, .start_optional_runtimes = false };
+    const legacy = "AIDX\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x01\x00\x00\x00a\x00\x02\x00\x00\x00{}";
+    {
+        var db = try DB.open(alloc, path_tmp.path(), opts);
+        defer db.close();
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(index_catalog_key, legacy);
+        try @import("artifact_inventory.zig").refresh(&txn);
+        try txn.commit();
+    }
+    var db = try DB.open(alloc, path_tmp.path(), opts);
+    defer db.close();
+    try std.testing.expect(db.core.textIndexEntry("a") != null);
+    try expectRepairCatalogMatchesStore(&db);
+    try expectRejectedCatalogRemoval(&db, "a");
+    try db.addIndex(.{ .name = "b", .kind = .full_text, .config_json = "{}" });
+    try expectRepairCatalogMatchesStore(&db);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(try read.get(index_catalog_key));
+    try std.testing.expectEqual(internal_keys.derivedCoverageGeneration("{}"), (try entries.next()).?.generation);
+    try std.testing.expectEqualStrings("b", (try entries.next()).?.name);
+    try std.testing.expect(try entries.next() == null);
+}
+
+test "db targeted quarantine reopens an older catalog with trailing text definitions" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const opts = OpenOptions{ .identity_namespace = .{ .table_id = 1 }, .executor = .{ .backend = .manual }, .start_optional_runtimes = false };
+    {
+        var db = try DB.open(alloc, path_tmp.path(), opts);
+        defer db.close();
+        try db.core.index_manager.addAllNoBackfill(db.core.store, &.{
+            .{ .name = "a", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "b", .kind = .full_text, .config_json = "{}" },
+            .{ .name = "g", .kind = .graph, .config_json = "{}" },
+        });
+        // Older writers appended a quarantined text index after all live
+        // kinds. The physical inventory already binds this exact ordering.
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const raw = try txn.get(index_catalog_key);
+        var entries = try @import("artifact_catalog_view.zig").Iterator.init(raw);
+        try std.testing.expectEqualStrings("a", (try entries.next()).?.name);
+        const b = entries.offset;
+        try std.testing.expectEqualStrings("b", (try entries.next()).?.name);
+        const g = entries.offset;
+        try std.testing.expectEqualStrings("g", (try entries.next()).?.name);
+        try std.testing.expect(try entries.next() == null);
+        const mixed = try std.mem.concat(alloc, u8, &.{ raw[0..b], raw[g..], raw[b..g] });
+        defer alloc.free(mixed);
+        try txn.put(index_catalog_key, mixed);
+        try @import("artifact_inventory.zig").refresh(&txn);
+        try txn.commit();
+    }
+    {
+        index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+        defer index_manager_mod.test_inject_index_open_error = null;
+        var db = try DB.open(alloc, path_tmp.path(), opts);
+        defer db.close();
+        index_manager_mod.test_inject_index_open_error = null;
+        for ([_][]const u8{ "b", "g", "a" }) |name| {
+            try expectRepairCatalogMatchesStore(&db);
+            const result = try db.retryQuarantinedIndexLoad(name, true);
+            try std.testing.expectEqual(1, result.recovered);
+        }
+        try expectRepairCatalogMatchesStore(&db);
+        try expectRejectedCatalogRemoval(&db, "a");
+        var pin = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        try std.testing.expect(try db.core.index_manager.matchesArtifactInventory(pin.plan().artifact_catalogs.?));
+        try db.addIndex(.{ .name = "c", .kind = .full_text, .config_json = "{}" });
+        try expectRepairCatalogMatchesStore(&db);
+        try std.testing.expect(try db.deleteIndex("a"));
+        try expectRepairCatalogMatchesStore(&db);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.EnrichmentSourceChanged, pin.plan().publicationCatalogDigest(&read));
+    }
+    var db = try DB.open(alloc, path_tmp.path(), opts);
+    defer db.close();
+    try expectRepairCatalogMatchesStore(&db);
+}
+
 test "db targeted quarantine recovery preserves mixed catalog order across DDL" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -114491,26 +114609,9 @@ test "db targeted quarantine recovery preserves mixed catalog order across DDL" 
     // on which definitions happen to be quarantined on this replica.
     try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
     try expectRepairCatalogMatchesStore(&db);
-    const topology = @import("relational/integrity/topology.zig");
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash("", &digest, .{});
-    const fence = topology.Fence{ .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 1, .role = .backup_snapshot, .namespace = db.core.identity_namespace, .catalog_digest = digest };
-    {
-        var txn = try db.core.store.beginWriteTxn();
-        errdefer txn.abort();
-        try topology.stageBegin(&txn, fence);
-        try txn.commit();
-    }
-    // Fail at the catalog write, after the candidate order was computed.
     const manager = db.core.index_manager;
-    try std.testing.expectError(error.IntegrityTopologyBusy, manager.remove(db.core.store, "y"));
+    try expectRejectedCatalogRemoval(&db, "y");
     try std.testing.expectEqual(3, manager.failed_index_loads.get("b").?.catalog_position);
-    {
-        var txn = try db.core.store.beginWriteTxn();
-        errdefer txn.abort();
-        try topology.stageCancel(&txn, fence);
-        try txn.commit();
-    }
     // Each committed removal shifts b by one, including a quarantined predecessor.
     try std.testing.expect(try db.deleteIndex("y"));
     try std.testing.expectEqual(2, manager.failed_index_loads.get("b").?.catalog_position);

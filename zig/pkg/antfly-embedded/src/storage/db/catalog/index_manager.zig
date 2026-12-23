@@ -1756,6 +1756,7 @@ pub const IndexManager = struct {
     cached_own_context: std.atomic.Value(ContextInputs) = .init(.none),
     cached_inbound_context: std.atomic.Value(ContextInputs) = .init(.none),
     status_only_index_configs: []types.IndexConfig,
+    index_catalog_layout: IndexCatalogLayout = .{},
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
     // catalog, status reporting, and drop/recreate keep working while the
@@ -7437,7 +7438,7 @@ pub const IndexManager = struct {
             }
             chunk_dependents_initialized += 1;
         }
-        const catalog_indexes = try serializeCatalog(alloc, self);
+        const catalog_indexes = try self.publicationIndexes(alloc);
         errdefer alloc.free(catalog_indexes);
         const catalog_enrichments = try self.publicationEnrichments(alloc);
         errdefer alloc.free(catalog_enrichments);
@@ -8317,6 +8318,7 @@ pub const IndexManager = struct {
     }
 
     fn clearStatusOnlyIndexConfigs(self: *IndexManager) void {
+        self.installIndexCatalogLayout(.{});
         for (self.status_only_index_configs) |*cfg| cfg.deinit(self.alloc);
         if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
         self.status_only_index_configs = &.{};
@@ -13297,12 +13299,10 @@ pub const IndexManager = struct {
         };
 
         const configs = try deserializeCatalog(self.alloc, data);
+        defer types.freeIndexConfigs(self.alloc, configs);
+        self.installIndexCatalogLayout(try self.prepareIndexCatalogLayout(data, configs));
         txn.abort();
         probe_active = false;
-        defer {
-            for (configs) |*cfg| cfg.deinit(self.alloc);
-            self.alloc.free(configs);
-        }
 
         var parallelism: usize = 1;
         if (comptime builtin.single_threaded or builtin.os.tag == .freestanding) {
@@ -26876,7 +26876,7 @@ pub const IndexManager = struct {
         if (self.failed_index_loads.count() != 0 or self.status_only_index_configs.len != 0) return false;
         var repairs = self.repair_unavailable_indexes.valueIterator();
         while (repairs.next()) |slot| if (slot.blocked()) return false;
-        const indexes = try serializeCatalog(self.alloc, self);
+        const indexes = try self.publicationIndexes(self.alloc);
         defer self.alloc.free(indexes);
         const enrichments = try self.publicationEnrichments(self.alloc);
         defer self.alloc.free(enrichments);
@@ -26934,6 +26934,7 @@ pub const IndexManager = struct {
         };
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
         if (reader_version) |version| self.publishCatalogReaderStamp(version);
         _ = self.write_plan_generation.fetchAdd(1, .release);
     }
@@ -27301,6 +27302,7 @@ pub const IndexManager = struct {
         const reader_version = try self.stampCatalogReaderVersion(&txn, resolver_data);
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
         self.accountForCatalogRemoval(excluded_name);
         self.publishCatalogReaderStamp(reader_version);
         self.truncateResolvers(0);
@@ -27352,6 +27354,87 @@ pub const IndexManager = struct {
             try self.enrichments.appendSlice(self.alloc, configs);
             self.alloc.free(configs);
         }
+    }
+
+    // Physical publication binds exact bytes. Older writers could append
+    // quarantined indexes after all live kinds, and v1 omitted generations.
+    // Remember only the interleaving, never a second copy of the definitions.
+    const IndexCatalogLayout = struct {
+        version: u32 = 2,
+        kinds: []types.IndexKind = &.{},
+
+        pub fn deinit(self: @This(), manager: *IndexManager) void {
+            manager.alloc.free(self.kinds);
+        }
+    };
+
+    /// Called on validated catalog bytes before releasing the load snapshot
+    /// or committing a row catalog alignment. Normal catalogs allocate nothing.
+    pub fn prepareIndexCatalogLayout(self: *IndexManager, data: []const u8, configs: []const types.IndexConfig) !IndexCatalogLayout {
+        if (data.len == 0 and configs.len == 0) return .{};
+        if (data.len < 12 or std.mem.readInt(u32, data[8..12], .little) != configs.len) return error.InvalidIndexCatalog;
+        const version = std.mem.readInt(u32, data[4..8], .little);
+        if (version == 2) {
+            var previous: types.IndexKind = .full_text;
+            for (configs) |cfg| {
+                if (@backingInt(cfg.kind) < @backingInt(previous)) break;
+                previous = cfg.kind;
+            } else return .{};
+        } else if (version != 1) return error.UnsupportedIndexCatalogVersion;
+        const kinds = try self.alloc.alloc(types.IndexKind, configs.len);
+        for (configs, kinds) |cfg, *kind| kind.* = cfg.kind;
+        return .{ .version = version, .kinds = kinds };
+    }
+
+    pub fn installIndexCatalogLayout(self: *IndexManager, layout: IndexCatalogLayout) void {
+        self.index_catalog_layout.deinit(self);
+        self.index_catalog_layout = layout;
+    }
+
+    fn publicationIndexes(self: *IndexManager, alloc: Allocator) ![]u8 {
+        const layout = self.index_catalog_layout;
+        if (layout.version == 2 and layout.kinds.len == 0) return serializeCatalog(alloc, self);
+        if (layout.kinds.len != self.count()) return error.InvalidIndexCatalog;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, "AIDX");
+        try appendU32(&out, alloc, layout.version);
+        try appendU32(&out, alloc, self.count());
+
+        // Rebuild from the current runtime, so changed generations still
+        // invalidate publication. Each kind advances monotonically through
+        // its live entries and any placeholders for unavailable indexes.
+        const Cursor = struct { live: usize = 0, missing: usize = 0, status: usize = 0 };
+        var cursors: [@typeInfo(types.IndexKind).@"enum".field_names.len]Cursor = @splat(.{});
+        for (layout.kinds) |kind| {
+            const cursor = &cursors[@backingInt(kind)];
+            const cfg = entry: {
+                while (cursor.status < self.status_only_index_configs.len) : (cursor.status += 1) {
+                    const candidate = &self.status_only_index_configs[cursor.status];
+                    if (candidate.kind != kind) continue;
+                    const failure = self.failed_index_loads.getPtr(candidate.name) orelse return error.InvalidIndexCatalog;
+                    const position = cursor.live + cursor.missing;
+                    if (failure.catalog_position > position) break;
+                    if (failure.catalog_position < position) return error.InvalidIndexCatalog;
+                    cursor.missing += 1;
+                    cursor.status += 1;
+                    break :entry candidate;
+                }
+                switch (kind) {
+                    inline else => |k| {
+                        const entries = self.indexList(k).items;
+                        if (cursor.live >= entries.len) return error.InvalidIndexCatalog;
+                        cursor.live += 1;
+                        break :entry &entries[cursor.live - 1].config;
+                    },
+                }
+            };
+            if (layout.version == 1) {
+                if (coverageGenerationForConfig(cfg.*) != internal_keys.derivedCoverageGeneration(cfg.config_json)) return error.InvalidIndexCatalog;
+                try appendCatalogDefinition(&out, alloc, cfg.*);
+            } else try appendCatalogConfig(&out, alloc, cfg.*);
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     fn publicationEnrichments(self: *IndexManager, alloc: Allocator) ![]u8 {
@@ -39275,10 +39358,14 @@ fn coverageIdentityForConfig(cfg: types.IndexConfig) IndexManager.CoverageIdenti
 }
 
 fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
+    try appendCatalogDefinition(out, alloc, cfg);
+    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
+}
+
+fn appendCatalogDefinition(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
     try appendStr(out, alloc, cfg.name);
     try out.append(alloc, @backingInt(cfg.kind));
     try appendStr(out, alloc, cfg.config_json);
-    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
 /// Build the proposed index catalog from one snapshot without opening the
