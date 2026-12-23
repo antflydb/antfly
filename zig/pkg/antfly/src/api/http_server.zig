@@ -20837,7 +20837,10 @@ pub const ApiHttpServer = struct {
         var semantic_resolver = self.semanticStatusResolver(query_embedding_security_scope.domain, query_embedding_security_scope.value);
         semantic_resolver.attribution_principal = query_embedding_security_scope.attribution_principal;
         semantic_resolver.attribution_metadata_json = query_embedding_security_scope.attribution_metadata_json;
-        const query_started_ns = resolver.query_started_ns orelse platform_time.monotonicNs();
+        // The public response must measure both endpoints in the same clock
+        // domain. Keep host profiling timestamps independent of this clock.
+        const query_clock = table_catalog.RoutingBudget.initIo(null, self.sharedApiIo());
+        const query_started_ns = resolver.response_started_ns orelse query_clock.nowNs();
         resolver.query_embedding_retry_not_before_ns = 0;
         semantic_resolver.catalog_resolver = resolver;
         semantic_resolver.request_id = resolver.request_id;
@@ -20865,6 +20868,7 @@ pub const ApiHttpServer = struct {
         };
         defer query_req.deinit(alloc);
         query_req.req.public_query_started_ns = query_started_ns;
+        query_req.req.public_query_clock = if (query_clock.io) |*clock| clock else null;
         if (query_req.req.usesInferenceBinding()) {
             if (self.cfg.node_config) |config| query_req.req.inference_binding = .{
                 .connections = &config.connections,
@@ -29439,6 +29443,7 @@ pub const ApiHttpServer = struct {
         query_embedding_retry_not_before_ns: u64 = 0,
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
+        response_started_ns: ?u64 = null,
         native_capture_token: ?[]const u8 = null,
         readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
@@ -30657,6 +30662,7 @@ pub const ApiHttpServer = struct {
         const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse(table_name, raw_body, err);
         defer if (shaped_body) |owned| self.alloc.free(owned);
         const body = shaped_body orelse raw_body;
+        const response_started = table_catalog.RoutingBudget.initIo(null, self.sharedApiIo()).nowNs();
         const public_started = platform_time.monotonicNs();
         const public_active = self.lake_query_metrics.beginPublic(public_started);
         defer public_active.deinit();
@@ -30690,7 +30696,7 @@ pub const ApiHttpServer = struct {
             }
         };
         var bridge: ?Bridge = if (delivery) |target| .{ .server = self, .table_name = table_name, .target = target } else null;
-        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
+        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .response_started_ns = response_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
@@ -31066,6 +31072,7 @@ pub const ApiHttpServer = struct {
                 }
                 fn executeLane(lane: *SourceLane, a: std.mem.Allocator, name: []const u8, query: []const u8) !contextual_operations.OwnedResponse {
                     const runner = lane.runner;
+                    const response_started = table_catalog.RoutingBudget.initIo(null, runner.server.sharedApiIo()).nowNs();
                     const leaf_started = @import("antfly_platform").time.monotonicNs();
                     defer lane.profile.record(&runner.server.lake_query_metrics, .composed_leaf, leaf_started);
                     const leaf_profile = lane.profile.beginLeaf(name);
@@ -31089,7 +31096,7 @@ pub const ApiHttpServer = struct {
                     } else query;
                     var identity = try cloneCatalogIdentity(a, runner.identity);
                     defer if (identity) |*owned| owned.deinit(a);
-                    var resolver = CatalogQueryResolver{ .arena = scratch, .buffered_reads = &lane.reads, .revision = lane.revision, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
+                    var resolver = CatalogQueryResolver{ .arena = scratch, .buffered_reads = &lane.reads, .revision = lane.revision, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started, .response_started_ns = response_started };
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = runner.deadline, .cancellation = lane.cancellation.token() };
                     var binding = binding: {
                         const started = @import("antfly_platform").time.monotonicNs();

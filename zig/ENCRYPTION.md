@@ -16229,6 +16229,21 @@ exercise denial after the second owner read and before publication.
 Both failures preserve the earlier response metadata and discard every
 new aggregate. This logic was verified separately from the packaged drills.
 
+The deterministic cluster tests revoke foreign-table access during graph
+traversal and between results of a global query. Both require HTTP 403
+with only the forbidden error, then restore permission and verify the
+successful response. Both scenarios passed exact replay with the original
+packet comparisons enabled. Query timing uses the coordinator clock through
+local response encoding. Its borrowed clock stays out of remote requests.
+Rebuild the server and storage runtime together after the local query ABI
+change.
+
+```sh
+cd zig
+zig build production-cluster-graph-inflight-authorization-vopr-test \
+  production-cluster-global-query-authorization-vopr-test -j1 -Dstrip=true
+```
+
 Native primary restore drills must use fresh directory envelopes. The
 retirement verifier compares each destination with the authenticated
 envelopes for live voters and retained directories across local scopes,

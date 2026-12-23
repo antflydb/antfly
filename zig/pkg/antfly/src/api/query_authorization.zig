@@ -173,6 +173,7 @@ fn fieldSource(comptime field: RequestField) Source {
         .resolved_doc_filter_wire_context,
         .graph_query_diagnostic_sink,
         .public_query_started_ns,
+        .public_query_clock,
         .require_algebraic_filter_resolution,
         .distributed_text_stats,
         => .reset,

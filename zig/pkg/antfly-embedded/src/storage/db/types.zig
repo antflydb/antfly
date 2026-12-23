@@ -2934,6 +2934,8 @@ pub const SearchRequest = struct {
     execution_deadline_ns: ?u64 = null,
     /// Local coordinator clock, used to include query planning in response timing.
     public_query_started_ns: ?u64 = null,
+    /// Borrowed for the synchronous coordinator call, including local encoding.
+    public_query_clock: ?*const @import("antfly_runtime_abi").io_abi.Borrow = null,
     /// Borrowed listener lifecycle signal. It is request-local and must never
     /// be retained by asynchronous work after query execution returns.
     cancellation: ?CancellationToken = null,
@@ -3041,6 +3043,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "derived_release",
     "execution_deadline_ns",
     "public_query_started_ns",
+    "public_query_clock",
     "cancellation",
     "graph_query_diagnostic_sink",
     "graph_execution_limits",

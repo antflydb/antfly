@@ -4928,6 +4928,32 @@ pub fn encodeQueryResponses(
     return encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, result, null);
 }
 
+test "api query contract response timing preserves a zero-origin coordinator clock locally" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 37 * std.time.ns_per_ms };
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const io: std.Io = .{ .userdata = null, .vtable = &vtable };
+    const clock = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
+    const req: db_mod.types.SearchRequest = .{ .public_query_started_ns = 0, .public_query_clock = &clock };
+    const wire = try @import("query_execution_contract.zig").encodeStorageKernelQueryRequest(a, req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    try std.testing.expect(worker.req.public_query_started_ns == null and worker.req.public_query_clock == null);
+    const controls = @import("../storage/query_controls.zig");
+    controls.applyExecutionOptions(&worker.req, controls.executionOptions(req));
+    var encoded = try encodeQueryResponses(a, "docs", worker.req, .{ .took_ms = 1 }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 });
+    defer encoded.deinit(a);
+    const parsed = try std.json.parseFromSlice(metadata_openapi.QueryResponses, a, encoded.json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.responses.?[0].took == 37);
+}
+
 test "api query contract response timing includes coordinator planning" {
     const a = std.testing.allocator;
     const start = platform_time.monotonicNs() -| (1500 * std.time.ns_per_ms);
@@ -4965,7 +4991,11 @@ pub fn encodeQueryResponsesWithDelivery(
     };
     var meta = execution_meta;
     if (req.public_query_started_ns) |started| {
-        meta.took_ms = @intCast((platform_time.monotonicNs() -| started) / std.time.ns_per_ms);
+        const now = if (req.public_query_clock) |clock| blk: {
+            var receiver = try clock.receive();
+            break :blk @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
+        } else platform_time.monotonicNs();
+        meta.took_ms = @intCast((now -| started) / std.time.ns_per_ms);
     }
     var delivered: ?usize = null;
     var graph_wire_failure: ?anyerror = null;

@@ -4713,11 +4713,13 @@ pub const Fixture = struct {
         );
         defer denied.deinit(self.alloc);
         self.graph_authorization_denied_status = denied.status;
+        // Revoking a previously authorized foreign read aborts the whole
+        // request. No graph nodes, scores or partial response may escape.
         self.graph_authorization_denied_without_leak =
             self.graph_authorization_boundary_observed and
             self.graph_authorization_revoked and
-            denied.status == 200 and
-            try self.graphAuthorizationResponseSound(denied.body, false);
+            denied.status == 403 and
+            std.mem.eql(u8, denied.body, "{\"error\":\"forbidden\"}");
         if (!self.graph_authorization_denied_without_leak) return false;
 
         var restored_permission = try usermgr.Permission.initOwned(
@@ -4741,7 +4743,7 @@ pub const Fixture = struct {
         defer recovered.deinit(self.alloc);
         self.graph_authorization_recovered_status = recovered.status;
         self.graph_authorization_recovered = recovered.status == 200 and
-            try self.graphAuthorizationResponseSound(recovered.body, true);
+            try self.graphAuthorizationResponseSound(recovered.body);
         return self.graph_authorization_recovered;
     }
 
@@ -4799,7 +4801,6 @@ pub const Fixture = struct {
     fn graphAuthorizationResponseSound(
         self: *Fixture,
         body: []const u8,
-        expect_visible: bool,
     ) !bool {
         var parsed = try std.json.parseFromSlice(
             metadata_openapi.QueryResponses,
@@ -4817,12 +4818,6 @@ pub const Fixture = struct {
             else => return false,
         };
         const nodes = node_result.nodes;
-        if (!expect_visible) {
-            return node_result.stats.returned_items == 0 and
-                !node_result.stats.truncated and nodes.len == 0 and
-                std.mem.indexOf(u8, body, "tenant:q") == null and
-                std.mem.indexOf(u8, body, "production-tenant") == null;
-        }
         if (node_result.stats.returned_items != 1 or
             node_result.stats.truncated or nodes.len != 1) return false;
         const node = nodes[0];
@@ -6740,6 +6735,10 @@ pub const Fixture = struct {
         for (self.data_servers[0..self.data_server_count], 0..) |*server, index| {
             if (!self.data_server_live[index]) continue;
             server.beginTeardown();
+            // The fixture owns the external progress drivers and has stopped
+            // them. Wake transport and snapshot workers before draining the
+            // shared scheduler, including when the scenario ended early.
+            if (server.data_raft) |raft| raft.beginTransportShutdown();
         }
         for (self.metadata_listeners[0..self.metadata_listener_count]) |*listener|
             listener.requestStop();

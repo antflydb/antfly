@@ -6359,13 +6359,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     production_cluster_graph_cancellation_transport_vopr_test_step.dependOn(&run_production_cluster_graph_cancellation_transport_vopr_tests.step);
 
-    const production_cluster_graph_inflight_authorization_vopr_tests = b.addTest(.{
+    // Both revocation scenarios instantiate the same full cluster. Share
+    // one compilation while preserving independently runnable replay steps.
+    const graph_revocation = "full cluster production public graph inflight authorization revocation exact replay";
+    const global_revocation = "full cluster production public global query inflight authorization revocation exact replay";
+    const production_revocation_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = full_cluster_vopr_consumer_mod,
-        .filters = &.{"full cluster production public graph inflight authorization revocation exact replay"},
+        .filters = &.{ graph_revocation, global_revocation },
         .max_rss = full_cluster_vopr_max_rss,
     });
-    const run_production_cluster_graph_inflight_authorization_vopr_tests = b.addRunArtifact(production_cluster_graph_inflight_authorization_vopr_tests);
+    const run_production_cluster_graph_inflight_authorization_vopr_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, production_revocation_tests, &.{graph_revocation});
     const production_cluster_graph_inflight_authorization_vopr_test_step = b.step(
         "production-cluster-graph-inflight-authorization-vopr-test",
         "Run in-flight authenticated public cross-table graph revocation, recovery, and exact replay",
@@ -6411,13 +6415,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     production_cluster_global_query_cancellation_vopr_test_step.dependOn(&run_production_cluster_global_query_cancellation_vopr_tests.step);
 
-    const production_cluster_global_query_authorization_vopr_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
-        .filters = &.{"full cluster production public global query inflight authorization revocation exact replay"},
-        .max_rss = full_cluster_vopr_max_rss,
-    });
-    const run_production_cluster_global_query_authorization_vopr_tests = b.addRunArtifact(production_cluster_global_query_authorization_vopr_tests);
+    const run_production_cluster_global_query_authorization_vopr_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, production_revocation_tests, &.{global_revocation});
     const production_cluster_global_query_authorization_vopr_test_step = b.step(
         "production-cluster-global-query-authorization-vopr-test",
         "Revoke live authority between global NDJSON results and prove fail-closed recovery",
@@ -6632,11 +6630,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         run_production_cluster_graph_hydration_vopr_tests,
         run_production_cluster_graph_cancellation_vopr_tests,
         run_production_cluster_graph_cancellation_transport_vopr_tests,
-        run_production_cluster_graph_inflight_authorization_vopr_tests,
         run_production_cluster_graph_stale_snapshot_vopr_tests,
         run_production_cluster_global_query_vopr_tests,
         run_production_cluster_global_query_cancellation_vopr_tests,
-        run_production_cluster_global_query_authorization_vopr_tests,
         run_production_cluster_global_query_transport_vopr_tests,
         run_production_cluster_global_query_owner_restart_vopr_tests,
     }) |run_production_cluster_test| {
