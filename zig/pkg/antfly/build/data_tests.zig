@@ -57,6 +57,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime schema reader",
         "data runtime schema recovery",
         "data runtime hosted FK retirement",
+        "pure context dependency control bypasses only ordinary dense repair writer preflight",
         "pure policy control bypasses only ordinary dense repair writer preflight",
         "native retirement preparation rejects untrusted and malformed requests before metadata or owner access",
         "data runtime native restore phase two rejoins activating descriptor authority",

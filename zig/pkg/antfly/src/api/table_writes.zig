@@ -2519,6 +2519,7 @@ pub const ProvisionedTableWriteCache = struct {
             // Callback contexts are borrowed from the attached write source.
             // Establish the callback barrier before finish/close can drain any
             // worker that publishes a final visibility transition.
+            self.runtime_hook_state.context_closing.store(true, .release);
             self.detachRuntimeHooks();
             if (self.bulk_ingest_session_open) {
                 if (self.auto_bulk_ingest_session_open) {
@@ -2622,6 +2623,7 @@ pub const ProvisionedTableWriteCache = struct {
         leadership_source: ?PromotionLeadershipSourceContract = null,
         context_host: ?*@import("context_host.zig").Host = null,
         context_table_name: []const u8 = "",
+        context_closing: std.atomic.Value(bool) = .init(false),
         context_adapter: @import("antfly_local_sources").storage_db_context_host_json.Host = undefined,
         ttl_binding: server_coordinated_ttl.Binding = .{},
         visibility_binding: server_query_visibility.Binding = .{},
@@ -2643,7 +2645,7 @@ pub const ProvisionedTableWriteCache = struct {
         fn contextCall(ptr: *anyopaque, alloc: std.mem.Allocator, op: @import("antfly_local_sources").storage_db_context_host_json.Op, request: []const u8) anyerror![]u8 {
             const self: *RuntimeHookState = @ptrCast(@alignCast(ptr));
             const host = self.context_host orelse return error.ContextSourceTableUnavailable;
-            return host.call(alloc, @backingInt(op), self.group_id, self.context_table_name, request);
+            return host.callWithCancellation(alloc, @backingInt(op), self.group_id, self.context_table_name, request, .fromAtomic(&self.context_closing));
         }
 
         fn owner(self: *RuntimeHookState) ?db_mod.PromotionOwner {

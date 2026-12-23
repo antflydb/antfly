@@ -282,13 +282,19 @@ fn rejectEmbeddingSearches(a: Allocator, sources: []const ctx.Source) !void {
     }
 }
 
+pub const ProposalOptions = struct {
+    remote: bool = false,
+    /// Borrowed until the synchronous call returns. Retiring owners must be
+    /// able to join their workers even when Raft needs a replacement owner.
+    owner_cancellation: db_types.CancellationToken = .none,
+};
+
 /// Server primitives the host is built on.
 pub const Primitives = struct {
     ptr: *anyopaque,
     /// Propose `command` to `group_id` of `table_name`; returns once applied
-    /// on this replica (the leader). `remote` allows forwarding to a leader
-    /// on another node (cross-group delivery).
-    propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
+    /// on this replica (the leader). Cross-group deliveries can forward.
+    propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, options: ProposalOptions) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
@@ -397,6 +403,10 @@ pub const Host = struct {
 
     /// One context operation for the owner of `group_id`/`table_name`.
     pub fn call(self: *Host, alloc: Allocator, op_raw: u32, group_id: u64, table_name: []const u8, request: []const u8) ![]u8 {
+        return self.callWithCancellation(alloc, op_raw, group_id, table_name, request, .none);
+    }
+
+    pub fn callWithCancellation(self: *Host, alloc: Allocator, op_raw: u32, group_id: u64, table_name: []const u8, request: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
         const op = std.enums.fromInt(host_json.Op, op_raw) orelse return error.InvalidArgument;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -405,7 +415,7 @@ pub const Host = struct {
         switch (op) {
             .propose => {
                 const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, request, .{ .allocate = .alloc_always });
-                try p.propose_fn(p.ptr, alloc, group_id, table_name, command, false);
+                try p.propose_fn(p.ptr, alloc, group_id, table_name, command, .{ .owner_cancellation = cancellation });
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
@@ -424,7 +434,7 @@ pub const Host = struct {
                 // inbox appends are idempotent (keyed by notice digest), so one
                 // proposal per group carries the whole batch.
                 const groups = try p.groups_fn(p.ptr, a, dependent);
-                for (groups) |g| try p.propose_fn(p.ptr, alloc, g, dependent, .{ .inbox = batch }, true);
+                for (groups) |g| try p.propose_fn(p.ptr, alloc, g, dependent, .{ .inbox = batch }, .{ .remote = true, .owner_cancellation = cancellation });
                 return alloc.dupe(u8, "");
             },
             .lookup => {
@@ -765,9 +775,12 @@ test "context host delivers notices to every group of the dependent table" {
     const alloc = std.testing.allocator;
     const Fake = struct {
         proposals: std.ArrayListUnmanaged(struct { group: u64, inbox: usize, remote: bool }) = .empty,
-        fn propose(ptr: *anyopaque, _: Allocator, group_id: u64, _: []const u8, command: command_mod.Command, remote: bool) anyerror!void {
+        closing: ?*std.atomic.Value(bool) = null,
+        fn propose(ptr: *anyopaque, _: Allocator, group_id: u64, _: []const u8, command: command_mod.Command, options: ProposalOptions) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.proposals.append(std.testing.allocator, .{ .group = group_id, .inbox = command.inbox.len, .remote = remote });
+            if (self.closing) |flag| flag.store(true, .release);
+            try options.owner_cancellation.check();
+            try self.proposals.append(std.testing.allocator, .{ .group = group_id, .inbox = command.inbox.len, .remote = options.remote });
         }
         fn isLeader(_: *anyopaque, group_id: u64) bool {
             return group_id == 1;
@@ -808,6 +821,15 @@ test "context host delivers notices to every group of the dependent table" {
     defer alloc.free(leader);
     try std.testing.expectEqualStrings("1", leader);
     try std.testing.expectError(error.ContextDependentUnavailable, host.call(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:404\",\"notice\":\"n\"}"));
+
+    // Close can start after dispatch, either during a local plan or between
+    // groups in a delivery. Both paths borrow the live signal.
+    var closing = std.atomic.Value(bool).init(false);
+    fake.closing = &closing;
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.propose), 10, "docs", "{\"deletes\":[\"01\"]}", .fromAtomic(&closing)));
+    closing.store(false, .release);
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:9\",\"notice\":\"n\"}", .fromAtomic(&closing)));
+    try std.testing.expectEqual(4, fake.proposals.items.len);
 }
 
 var test_collect_calls: usize = 0;
@@ -845,7 +867,7 @@ test "context host caches catalog declarations until the catalog changes" {
             out[1] = .{ .table_id = 9, .name = "docs", .indexes_json = try a.dupe(u8, self.docs_indexes) };
             return out;
         }
-        fn propose(_: *anyopaque, _: Allocator, _: u64, _: []const u8, _: command_mod.Command, _: bool) anyerror!void {}
+        fn propose(_: *anyopaque, _: Allocator, _: u64, _: []const u8, _: command_mod.Command, _: ProposalOptions) anyerror!void {}
         fn isLeader(_: *anyopaque, _: u64) bool {
             return true;
         }

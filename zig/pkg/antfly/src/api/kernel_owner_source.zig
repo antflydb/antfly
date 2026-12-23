@@ -750,6 +750,11 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
     var reader = Source.init(a, root, catalog, barrier);
     _ = reader.withRuntimeStatusCache(&cache);
     defer reader.deinit();
+    if (handoff == .retain) {
+        // A leader's optional seed probe must not create a resident owner.
+        try std.testing.expect(!try reader.hasSeedMappings(2, "docs"));
+        try std.testing.expectEqual(0, reader.ownerCountForTest());
+    }
     if (startup or publish_restore) {
         try reader.startApplyControl(io);
     } else {
@@ -802,6 +807,15 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
         f.done.set(io);
         if (handoff == .discard) {
             try f.closing.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            // An observation during close must fall back to apply-time seed
+            // acceptance without joining the transition or reopening the DB.
+            try std.testing.expect(!try reader.hasSeedMappings(2, "docs"));
+            {
+                Source.lock(&reader.mutex.state);
+                defer reader.mutex.unlock();
+                const owner = reader.entries.items[0];
+                try std.testing.expect(owner.closing and owner.context_callback.proposals_paused.load(.acquire));
+            }
             // The handler has a valid route and can complete a consistency
             // barrier, but the closing root cannot admit another point read.
             for ([_][]const u8{ "", "?consistency=stale" }) |mode| {
@@ -2167,7 +2181,15 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const LeaseAdmission = enum { shared, exclusive, exclusive_if_idle };
 
+    const ContextCallback = struct {
+        source: *ProvisionedKernelOwnerSource,
+        // Opening and closing both prevent ordered apply from borrowing the
+        // owner. Keep the signal alive until the kernel joins its workers.
+        proposals_paused: std.atomic.Value(bool) = .init(true),
+    };
+
     const Entry = struct {
+        context_callback: ContextCallback = .{ .source = undefined },
         group_id: u64,
         table_name: []u8,
         generation: u64,
@@ -6001,6 +6023,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
         entry.closing = true;
+        entry.context_callback.proposals_paused.store(true, .release);
         // Keep the closing owner registered until all storage work has drained.
         // A concurrent open or cleanup must not mistake a removed pointer for
         // permission to reopen, move, or delete the same physical root.
@@ -7199,7 +7222,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         return @intFromBool(self.native_migration_policy.?.authorityPermitted());
     }
 
-    fn runtimeHooksConfig(self: *ProvisionedKernelOwnerSource) abi.RuntimeHooksConfig {
+    fn runtimeHooksConfig(self: *ProvisionedKernelOwnerSource, callback: *ContextCallback) abi.RuntimeHooksConfig {
         return .{
             .artifact_publication_ctx = if (self.artifact_publications != null) self else null,
             .artifact_publication_enqueue_fn = if (self.artifact_publications != null) enqueueArtifactPublication else null,
@@ -7222,7 +7245,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             } else .{},
             .promotion_owner_ctx = if (self.promotion_leadership_source != null) self else null,
             .promotion_owner_fn = if (self.promotion_leadership_source != null) promotionOwner else null,
-            .context = if (self.context_host != null) .{ .callback_ctx = self, .call_fn = contextCall } else .{},
+            .context = if (self.context_host != null) .{ .callback_ctx = callback, .call_fn = contextCall } else .{},
         };
     }
 
@@ -7233,9 +7256,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn contextCall(ptr: ?*anyopaque, op: u32, group_id: u64, table_name: abi.BorrowedBytes, request: abi.BorrowedBytes, consume_ctx: ?*anyopaque, consume: abi.ContextConsumeFn) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const host = self.context_host orelse return .invalid_argument;
-        const out = host.call(self.alloc, op, group_id, table_name.slice(), request.slice()) catch |err| {
+        const out = host.callWithCancellation(self.alloc, op, group_id, table_name.slice(), request.slice(), .fromAtomic(&callback.proposals_paused)) catch |err| {
             std.log.debug("context host call deferred op={d} group_id={d} error={s}", .{ op, group_id, @errorName(err) });
             return kernel_error_identity.statusFromError(err);
         };
@@ -11270,6 +11294,32 @@ pub const ProvisionedKernelOwnerSource = struct {
         var opening: OpeningLookup = undefined;
         const expose_primary = !controls.durable_catalog and controls.native_route == null and !controls.historical_raft_apply and controls.apply_open == null and controls.catalog_observation != null and OpeningLookup.ordinary(raw_descriptor);
         if (expose_primary) opening = .{ .source = self, .group = group_id, .table = table_name, .descriptor = raw_descriptor, .observation = controls.catalog_observation.? };
+        // The kernel may call back before open returns. Initialize the
+        // callback at its final address and never overwrite it while live.
+        entry.* = .{
+            .context_callback = .{ .source = self },
+            .group_id = group_id,
+            .table_name = owned_table_name,
+            .generation = descriptor.lsm_root_generation,
+            .identity = descriptor.identity,
+            .schema_json = owned_schema_json,
+            .indexes_json = owned_indexes_json,
+            .restore_bootstrap_json = owned_restore_bootstrap_json,
+            .initial_child_bootstrap_json = owned_initial_child_bootstrap_json,
+            .initial_range = owned_initial_range,
+            .restore_cancel_recovery = descriptor.restore_cancel_recovery,
+            .restore_ha_replay = descriptor.restore_ha_replay,
+            .table_storage = descriptor.table_storage,
+            .sql_persistence = descriptor.sql_persistence,
+            .restore = owned_restore,
+            .owner = undefined,
+            .opened_for_historical_apply = controls.historical_raft_apply,
+            .restore_scope_digest = scopes.restore,
+            .frozen_population_scope = scopes.frozen,
+            .active_users = 1,
+            .exclusive_pending = false,
+            .exclusive_active = exclusive,
+        };
         const open_request: abi.OpenRequest = .{
             .opening_lookup = if (expose_primary) .{ .ctx = &opening, .change = OpeningLookup.change } else .{},
             .context = self.context.handle,
@@ -11309,7 +11359,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
             },
             .transaction_recovery = self.transactionRecoveryConfig(),
-            .runtime_hooks = self.runtimeHooksConfig(),
+            .runtime_hooks = self.runtimeHooksConfig(&entry.context_callback),
             .has_initial_range = @intFromBool(controls.native_adoption == null and descriptor.initial_range != null),
             .initial_range_start = .fromSlice(if (controls.native_adoption != null) "" else if (descriptor.initial_range) |range| range.start else ""),
             .initial_range_end = .fromSlice(if (controls.native_adoption != null) "" else if (descriptor.initial_range) |range| range.end else ""),
@@ -11369,35 +11419,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.catalog_observations.get(group_id)) |current| opening.observation.eql(current) else false;
         if (foreground_handoff and db_types.write_stall_trace.enabled())
             std.log.info("antfly_stall_owner_open group={d} phase=foreground_handoff at_ns={d}", .{ group_id, platform_time.monotonicNs() });
-        entry.* = .{
-            .group_id = group_id,
-            .table_name = owned_table_name,
-            .generation = descriptor.lsm_root_generation,
-            .identity = descriptor.identity,
-            .schema_json = owned_schema_json,
-            .indexes_json = owned_indexes_json,
-            .apply_handoff_until_ns = .init(if (controls.apply_open != null) platform_time.monotonicNs() +| apply_handoff_timeout_ns else 0),
-            .apply_projection = if (controls.historical_raft_apply) physical.pin() else null,
-            .restore_bootstrap_json = owned_restore_bootstrap_json,
-            .initial_child_bootstrap_json = owned_initial_child_bootstrap_json,
-            .initial_range = owned_initial_range,
-            .restore_cancel_recovery = descriptor.restore_cancel_recovery,
-            .restore_ha_replay = descriptor.restore_ha_replay,
-            .table_storage = descriptor.table_storage,
-            .sql_persistence = descriptor.sql_persistence,
-            .restore = owned_restore,
-            .owner = owner,
-            .opened_for_historical_apply = controls.historical_raft_apply,
-            .restore_scope_digest = scopes.restore,
-            .frozen_population_scope = scopes.frozen,
-            .graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0),
-            .catalog_deferred = catalog_deferred != 0,
-            .active_users = 1,
-            .resident = residency == .resident or foreground_handoff,
-            .exclusive_pending = false,
-            .exclusive_active = exclusive,
-        };
+        entry.owner = owner;
+        entry.apply_handoff_until_ns = .init(if (controls.apply_open != null) platform_time.monotonicNs() +| apply_handoff_timeout_ns else 0);
+        entry.apply_projection = if (controls.historical_raft_apply) physical.pin() else null;
+        entry.graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0);
+        entry.catalog_deferred = catalog_deferred != 0;
+        entry.resident = residency == .resident or foreground_handoff;
         self.entries.appendAssumeCapacity(entry);
+        entry.context_callback.proposals_paused.store(false, .release);
         self.physical_catalogs.retainAdmitted(self.alloc, physical);
         _ = self.owner_cache_misses.fetchAdd(1, .monotonic);
         return .{ .source = self, .entry = entry, .exclusive = exclusive };
@@ -13186,9 +13215,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, null);
     }
 
-    /// Whether the group's table maps document fields to artifact seeds.
+    /// Only a hint for optional leader preparation. A miss leaves seed
+    /// acceptance to apply. A hit still needs a current descriptor and the
+    /// prepared packet's catalog guards. Never load a catalog, cold-open a
+    /// DB or join a closing owner on every ordinary document write.
     pub fn hasSeedMappings(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8) !bool {
-        var lease = try self.acquire(group_id, table_name);
+        var lease = lease: {
+            if (!self.mutex.state.tryLock()) return false;
+            defer self.mutex.unlock();
+            if (self.quiescing or self.mutex.reservations.forGroup(group_id) != null or
+                self.publicationPendingLocked(group_id, table_name)) return false;
+            for (self.entries.items) |entry| {
+                if (entry.group_id != group_id or entry.frozen_population_scope != null or !std.mem.eql(u8, entry.table_name, table_name)) continue;
+                if (!entry.resident or entry.opened_for_historical_apply or entry.catalog_deferred or
+                    entry.sql_persistence != null or entry.restore_scope_digest != null) return false;
+                break :lease self.borrowEntryLocked(entry) catch return false;
+            }
+            return false;
+        };
         defer lease.deinit();
         return lease.owner().hasSeedMappings(table_name);
     }
@@ -17218,6 +17262,34 @@ test "source owner target fence always schedules a status observation" {
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
 }
 
+test "source owner seed mappings are observable without another catalog read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fmt.allocPrint(alloc, "{s}/group-1/table-db", .{root});
+    defer alloc.free(path);
+    var source = ProvisionedKernelOwnerSource.init(alloc, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .initial_range = .{ .start = "", .end = "" },
+        .schema_json = "{\"version\":0}",
+        .indexes_json =
+        \\{"search":{"type":"full_text","artifact_name":"labels","enrichments":[{"name":"labels","kind":"asset","content_type":"text/plain","seed":{"field":"legacy","format":"text","on_missing":"generate"}}]}}
+        ,
+    });
+    defer lease.deinit();
+    try std.testing.expect(!lease.entry.context_callback.proposals_paused.load(.acquire));
+    try std.testing.expect(try source.hasSeedMappings(1, "docs"));
+    try std.testing.expect(!try source.hasSeedMappings(1, "other"));
+    try std.testing.expect(!try source.hasSeedMappings(2, "docs"));
+    try std.testing.expectEqual(1, lease.entry.active_users);
+    try std.testing.expectEqual(1, source.ownerCountForTest());
+}
+
 test "source owner observations require current catalog and physical identity" {
     const Source = ProvisionedKernelOwnerSource;
     var entry: Source.Entry = .{
@@ -17338,7 +17410,8 @@ test "storage owner entity sink bridge preserves curation capability and missing
     var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     _ = source.withRuntimeHooks(null, .{ .ptr = &fixture, .vtable = &.{ .upsert = Fixture.upsert, .upsert_batch = Fixture.batch, .supports_curation = Fixture.supports } }, null);
-    const hooks = source.runtimeHooksConfig();
+    var callback: ProvisionedKernelOwnerSource.ContextCallback = .{ .source = &source };
+    const hooks = source.runtimeHooksConfig(&callback);
     var supported: u8 = 0;
     try std.testing.expectEqual(abi.Status.ok, hooks.entity_sink.supports_curation_fn.?(hooks.entity_sink.callback_ctx, &supported));
     try std.testing.expectEqual(@as(u8, 1), supported);

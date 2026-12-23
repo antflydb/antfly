@@ -2525,7 +2525,7 @@ pub const RaftTableApplyStateMachine = struct {
         return (self.applied_indexes.get(token.group_id) orelse 0) >= token.index;
     }
 
-    fn waitApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken, deadline_ns: u64) !void {
+    fn waitApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken, deadline_ns: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
         lockAtomic(&self.applied_mutex);
         const registered = self.apply_outcomes.get(.{ .group_id = token.group_id, .index = token.index });
         if (registered == null or registered.?.nonce != token.nonce) {
@@ -2539,12 +2539,18 @@ pub const RaftTableApplyStateMachine = struct {
         while (true) {
             const observed = signal.writes.load(.acquire);
             if (try self.applyOutcomeReady(token)) return;
+            if (cancellation) |signal_cancel| if (signal_cancel.isCancelled()) return error.Canceled;
             const now_ns: u64 = @intCast(@max(0, std.Io.Clock.now(.awake, self.apply_outcome_io).nanoseconds));
             if (now_ns >= deadline_ns) return error.Timeout;
             // Epoch-before-state closes completion-before-parking races.
             // The token also fences retirement followed by index reuse.
+            // A retiring context owner joins the worker waiting here. Its
+            // stop flag does not wake the Raft futex, so bound only those
+            // waits. Ordinary writes still park until publication or timeout.
+            const remaining = deadline_ns - now_ns;
+            const wait_ns = if (cancellation != null) @min(remaining, 10 * std.time.ns_per_ms) else remaining;
             try std.Io.futexWaitTimeout(self.apply_outcome_io, u32, &signal.writes.raw, observed, .{
-                .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(deadline_ns - now_ns)) },
+                .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(wait_ns)) },
             });
         }
     }
@@ -3130,6 +3136,14 @@ fn needsDenseRepairWritePreflight(req: antfly.db.types.BatchRequest) bool {
     // The published donor has no serving route. These isolated controls use
     // its retained physical descriptor and the exact scope at ordered apply.
     if (onlineMergeMaintenanceScope(req) != null) return false;
+    // A replay worker can propose its own dependency metadata while the
+    // owner is draining. Reacquiring that owner for dense write pressure
+    // would wait on the worker itself. Keep mixed and malformed batches on
+    // the normal path. Protocol admission and ordered apply still run.
+    if (req.context_dependency != null) {
+        antfly.db.types.validateContextDependencyCommand(req) catch return true;
+        return false;
+    }
     // Policy install controls must progress while their schema/policy gate
     // deliberately defers ordinary writers. This exemption is only pressure
     // admission: private metadata authorization and exact ordered apply remain.
@@ -8825,7 +8839,7 @@ pub const DataServer = struct {
         }
         entry.activation_mutex.unlock();
         activation_locked = false;
-        self.waitForLocalRaftBatchApply(token.?, deadline) catch return error.RaftBatchWriteOutcomeUnknown;
+        self.waitForLocalRaftBatchApply(token.?, deadline, null) catch return error.RaftBatchWriteOutcomeUnknown;
         const outcome = apply_sm.takeRegisteredApplyOutcome(token.?) orelse return error.RaftBatchWriteOutcomeUnknown;
         token = null;
         switch (outcome) {
@@ -8899,9 +8913,13 @@ pub const DataServer = struct {
     /// only, like graph endpoint cleanup.
     // ---- Context-source host primitives (#1634) ----
 
-    fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, remote: bool) anyerror!void {
+    fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, options: antfly.public_api.context_host.ProposalOptions) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = options.owner_cancellation,
+        };
+        if (cancellation.isCancelled()) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
         if (self.data_raft == null) {
@@ -8911,12 +8929,18 @@ pub const DataServer = struct {
         }
         // Returns once the entry applied on the local leader (owner plans) or
         // on the forwarded group's leader (cross-group inbox delivery).
-        try self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
+        self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
             .discovery = .cached,
-            .allow_remote_forward = remote,
-            .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .allow_remote_forward = options.remote,
+            .cancellation = &cancellation,
+            .visibility_cancellation = cancellation.token(),
             .admission_deadline_ns = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-        }, 5 * std.time.ns_per_s);
+        }, 5 * std.time.ns_per_s) catch |err| {
+            // Cancellation abandons the observation, never the accepted
+            // command. Recovery checks durable effects before replanning.
+            if (err == error.RaftBatchWriteOutcomeUnknown and cancellation.isCancelled()) return error.Canceled;
+            return err;
+        };
     }
 
     fn contextIsLeader(ptr: *anyopaque, group_id: u64) bool {
@@ -9075,7 +9099,7 @@ pub const DataServer = struct {
             }, a, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             for (status.proposals) |encoded| {
                 const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, encoded, .{ .allocate = .alloc_always });
-                try contextPropose(server, a, job.group_id, job.table, command, false);
+                try contextPropose(server, a, job.group_id, job.table, command, .{});
             }
             if (status.deliveries.len != 0) {
                 const host = if (server.context_host) |*value| value else return;
@@ -9099,7 +9123,7 @@ pub const DataServer = struct {
                     };
                     for (batch) |d| try acks.append(a, d.ack);
                 }
-                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, false);
+                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, .{});
             }
             if (!status.more) return;
             if (server.dataRaftMonotonicNs() >= budget_end) return;
@@ -20912,7 +20936,7 @@ pub const DataServer = struct {
         while (true) {
             context.ensureActive() catch return accepted;
             const slice_deadline = @min(deadline, self.dataRaftMonotonicNs() +| 10 * std.time.ns_per_ms);
-            apply_sm.waitApplyOutcome(registered, slice_deadline) catch |err| switch (err) {
+            apply_sm.waitApplyOutcome(registered, slice_deadline, null) catch |err| switch (err) {
                 error.Timeout => if (self.dataRaftMonotonicNs() < deadline) continue else return accepted,
                 else => return accepted,
             };
@@ -21809,7 +21833,9 @@ pub const DataServer = struct {
                     .table_name = table_name,
                 }) catch return error.RaftBatchWriteOutcomeUnknown;
                 if (proposal_req.sync_level != .propose) {
-                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns) catch |err| {
+                    const context_cancellation = if (proposal_req.context_dependency != null) route.cancellation else null;
+                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns, context_cancellation) catch |err| {
+                        if (err == error.Canceled and context_cancellation != null) return error.RaftBatchWriteOutcomeUnknown;
                         std.log.warn("data raft batch outcome unknown after proposal group_id={} index={} phase=apply_wait err={s}", .{
                             group_id,
                             index,
@@ -22465,9 +22491,10 @@ pub const DataServer = struct {
         self: *DataServer,
         token: RaftTableApplyStateMachine.ApplyOutcomeToken,
         deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
-        apply_sm.waitApplyOutcome(token, deadline_ns) catch |err| {
+        apply_sm.waitApplyOutcome(token, deadline_ns, cancellation) catch |err| {
             if (err == error.Timeout)
                 self.logRaftBatchApplyTimeout(token.group_id, token.index, apply_sm.appliedIndex(token.group_id));
             return err;
@@ -51299,8 +51326,8 @@ fn consumerTests() type {
         test "data raft apply completion notifications fence reuse deadlines and bounded ownership" {
             const vopr = @import("vopr");
             const alloc = std.testing.allocator;
-            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation };
-            for ([_]Mode{ .before_wait, .completion, .unrelated_wake, .retirement, .reuse, .deadline, .cancellation }) |mode| {
+            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation, owner_close };
+            for ([_]Mode{ .before_wait, .completion, .unrelated_wake, .retirement, .reuse, .deadline, .cancellation, .owner_close }) |mode| {
                 var sim = try vopr.vopr_io.VoprIo.init(.{ .required = .of(&.{ .clock_read, .sleep, .task_scheduling, .synchronization }) });
                 defer sim.deinit();
                 var sm: RaftTableApplyStateMachine = .{
@@ -51323,8 +51350,10 @@ fn consumerTests() type {
                     completed_ns: i96 = -1,
                     replacement: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null,
                     future: ?*std.Io.Future(void) = null,
+                    closing: std.atomic.Value(bool) = .init(false),
                     fn wait(self: *@This()) void {
-                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms) catch |err| {
+                        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.closing };
+                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms, if (self.mode == .owner_close) &cancellation else null) catch |err| {
                             self.failure = err;
                         };
                         self.completed_ns = std.Io.Clock.now(.awake, self.sm.apply_outcome_io).nanoseconds;
@@ -51340,6 +51369,10 @@ fn consumerTests() type {
                             _ = self.sm.takeRegisteredApplyOutcome(unrelated);
                             try self.sm.apply_outcome_io.sleep(.fromMilliseconds(4), .awake);
                         } else try self.sm.apply_outcome_io.sleep(.fromMilliseconds(7), .awake);
+                        if (self.mode == .owner_close) {
+                            self.closing.store(true, .release);
+                            return;
+                        }
                         if (self.mode == .cancellation) {
                             self.future.?.cancel(self.sm.apply_outcome_io);
                             return;
@@ -51380,16 +51413,23 @@ fn consumerTests() type {
                 const expected: ?anyerror = switch (mode) {
                     .retirement, .reuse => error.UnknownGroup,
                     .deadline => error.Timeout,
-                    .cancellation => error.Canceled,
+                    .cancellation, .owner_close => error.Canceled,
                     else => null,
                 };
                 try std.testing.expectEqual(expected, worker.failure);
                 try std.testing.expectEqual(@as(i96, switch (mode) {
                     .before_wait => 0,
                     .deadline => 100 * std.time.ns_per_ms,
+                    .owner_close => 10 * std.time.ns_per_ms,
                     else => 7 * std.time.ns_per_ms,
                 }), worker.completed_ns);
                 sm.cancelRegisteredApplyOutcome(token);
+                if (mode == .owner_close) {
+                    // Abandoning the worker's observation cannot roll back a
+                    // proposal. Its later ordered apply must still progress.
+                    try sm.publishAppliedReady(7, 0, &.{.{ .term = 2, .index = 1, .entry_type = .normal, .data = &.{} }}, 1);
+                    try std.testing.expectEqual(1, sm.appliedIndex(7));
+                }
                 if (worker.replacement) |replacement| {
                     try std.testing.expectEqual(@as(?RaftTableApplyStateMachine.ApplyOutcome, .succeeded), sm.takeRegisteredApplyOutcome(replacement));
                 }
@@ -65076,6 +65116,31 @@ fn implementationTests() type {
                 .schema_validation_authority = true,
                 .fk_generation_publication_authority = true,
             }));
+        }
+
+        test "pure context dependency control bypasses only ordinary dense repair writer preflight" {
+            const request: antfly.db.types.BatchRequest = .{
+                .context_dependency = .{ .puts = &.{.{ .key = "01", .value = "a0" }} },
+                .sync_level = .write,
+            };
+            try antfly.db.types.validateContextDependencyCommand(request);
+            try std.testing.expect(!needsDenseRepairWritePreflight(request));
+            try std.testing.expect(!needsDenseRepairWritePreflight(.{ .context_dependency = .{ .inbox = &.{"notice"} } }));
+            try std.testing.expect(!needsDenseRepairWritePreflight(.{ .context_dependency = .{ .acks = &.{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"} } }));
+
+            var mixed = request;
+            mixed.writes = &.{.{ .key = "row", .value = "{}" }};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.deletes = &.{"row"};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.schema_version = 1;
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.context_dependency.?.inbox = &.{"notice"};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            try std.testing.expect(needsDenseRepairWritePreflight(.{ .context_dependency = .{} }));
         }
 
         test "pure policy control bypasses only ordinary dense repair writer preflight" {
