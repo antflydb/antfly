@@ -4292,6 +4292,15 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             metal_compute_mod.MetalCompute.lightOnPreparedStreamReady(cb, config, batch)) layers else 0;
     } else 0;
     const stream_chunks = prefill_stream_layers != 0 or (if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.lightOnStreamChunksEnabled(cb) else false);
+    // A Qwen3.5 prompt that is one frame used to reach the device only after
+    // the host had encoded every layer of it: about 15 ms of a 0.8B page
+    // prompt with the device idle. Each layer's commands now go to the device
+    // when the layer is encoded; the frame, its storage and its one wait are
+    // unchanged. `ANTFLY_METAL_DISABLE_QWEN35_PREFILL_STREAM_LAYERS=1`
+    // commits the frame whole again.
+    const qwen_prefill_stream_layers = qwen_frame.owns and stream_first_layers == 0 and cb.kind() == .metal and
+        qwen35_forward_frame and !isDecodeStep(decode_context) and trace_sink == null and
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_PREFILL_STREAM_LAYERS");
     if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.setLightOnExpectedStreamFrames(cb, @intCast(lightOnStreamFrameCount(config.num_hidden_layers, stream_first_layers, stream_chunks)));
     // At most one submitted prefix and one active suffix exist. Drain the
     // submitted prefix on every exit before releasing any borrowed context.
@@ -4486,6 +4495,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             // encode and the scheduling of all of it.
             cb.decoderRuntimeStreamFrame();
         }
+        if (qwen_prefill_stream_layers and layer + 1 < config.num_hidden_layers) cb.decoderRuntimeStreamFrame();
         if (lightOnStreamBoundary(layer + 1, config.num_hidden_layers, stream_first_layers, stream_chunks)) {
             try cb.checkExecutionControl();
             // Finish the prior submitted group before promoting this active

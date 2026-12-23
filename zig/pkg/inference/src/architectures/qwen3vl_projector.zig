@@ -2873,6 +2873,19 @@ fn tryLightOnBf16VisionBlock(cb: *const ComputeBackend, weights: *WeightCache, c
     return Cuda.lightOnBf16VisionBlock(cb, input, tensors, positions, rows, cfg.vision_hidden, cfg.intermediate, image_batch, cfg.layer_norm_eps, cfg.rope_theta);
 }
 
+/// A block frame committed whole reaches the device only after the host has
+/// encoded all of it and the system has made every buffer it names resident
+/// (the first block of a pass allocates its scratch new: about 8 ms at 8,320
+/// patches). Each part of a block now goes to the device as it is encoded, so
+/// only the first part waits for either. The frame, its storage and its wait
+/// are unchanged. `ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM=1` commits each
+/// block whole again.
+fn visionBlockStreamPoint(cb: *const ComputeBackend, cfg: Config) void {
+    if (!cfg.is_qwen35 or cb.kind() != .metal) return;
+    if (platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM")) return;
+    cb.decoderRuntimeStreamFrame();
+}
+
 fn encoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -2943,6 +2956,7 @@ fn encoderBlock(
     });
     errdefer cb.free(residual1);
     const attention_residual_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
 
     const ln2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln2", .{layer}) catch |zig017_err| {
         zig017_return_error = zig017_err;
@@ -2970,6 +2984,7 @@ fn encoderBlock(
     });
     defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
     failed_stage = "gelu";
     const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
     const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
@@ -3062,6 +3077,7 @@ fn visionAttention(
     });
     defer if (projected_qkv == null) cb.free(qkv);
     const qkv_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
     var split_rope_ns: u64 = 0;
     failed_stage = "attention";
     const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
