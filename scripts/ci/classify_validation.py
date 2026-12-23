@@ -41,6 +41,7 @@ SDK_PREFIXES = (
     "py/packages/cli/",
     "ts/packages/sdk/",
     "go/pkg/sdk/",
+    "go/pkg/identity/",
     "rs/crates/sdk/",
     "specs/openapi/",
     # Embedded Lite bindings and the conformance cases they all run.
