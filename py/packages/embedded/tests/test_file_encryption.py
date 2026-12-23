@@ -40,6 +40,28 @@ def write_ring(path):
     return path
 
 
+def test_hosted_directory_exports_without_background_scheduler(require_native, tmp_path):
+    source = tmp_path / "source"
+    archive = tmp_path / "snapshot.afe"
+    transfer = write_ring(tmp_path / "transfer.json")
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        profile=af.Profile.HOSTED,
+        directory_owner="hosted",
+        directory_keyring=write_ring(tmp_path / "source.json"),
+    )
+    with af.open(source, **options) as db:
+        db.sql("CREATE TABLE orders (note TEXT NOT NULL)")
+        db.sql("INSERT INTO orders (_id,note) VALUES ('item','preserved')")
+    with af.open(source, mode=af.OpenMode.READONLY, **options) as db:
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(tmp_path / "restored.aflite", file_keyring=write_ring(tmp_path / "reader.json")) as db:
+        db.import_encrypted_file(
+            archive, keyring=transfer, source_sha256=hashlib.sha256(archive.read_bytes()).hexdigest()
+        )
+        assert db.sql("SELECT note FROM orders WHERE _id = 'item'")["rows"] == [["preserved"]]
+
+
 def test_encrypted_owner_authenticates_each_open(require_native, tmp_path):
     path = tmp_path / "source.aflite"
     ring = write_ring(tmp_path / "source.json")

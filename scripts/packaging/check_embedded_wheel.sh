@@ -40,6 +40,7 @@ cd "$repo/py/packages/embedded"
     tests/test_directory_vector_wal_encryption.py \
     tests/test_directory_leann_encryption.py \
     tests/test_protected_tables.py \
+    tests/test_file_encryption.py::test_hosted_directory_exports_without_background_scheduler \
     tests/test_file_encryption.py::test_encrypted_owner_authenticates_each_open \
     tests/test_file_encryption.py::test_encrypted_multitable_archive_recovers_under_independent_keys \
     tests/test_file_encryption.py::test_encrypted_restore_discards_interrupted_primary_generation \

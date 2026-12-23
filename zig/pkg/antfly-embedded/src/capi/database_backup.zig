@@ -115,7 +115,7 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
     defer handle.alloc.free(fences);
     var held: usize = 0;
     defer for (fences[0..held]) |*fence| fence.release();
-    const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+    const io = handle.db.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
     const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
     while (held < count) {
         if (try owners[held].tryEmbeddedBackupReadFence()) |fence| {
@@ -240,7 +240,7 @@ fn exportLimited(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []c
 /// The SDK's explicit plaintext file operation replaces an existing .afb.
 /// Never pass a staging path as encrypted_output for this writer.
 pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const []const u8) !void {
-    const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+    const io = handle.db.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
     var parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
     defer parent.close(io);
     var staged = try Publication.stageReplacement(io, parent, std.fs.path.basename(path));
@@ -255,7 +255,7 @@ pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const [
 
 pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
     const a = handle.alloc;
-    const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+    const io = handle.db.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
     var staged = try @import("../common/backup_files.zig").StagedOutput.create(a, io, path);
     defer staged.deinit(a, io);
     var buffer: [8192]u8 = undefined;
@@ -834,9 +834,13 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
             try populateImage(alloc, &directory_root.?, null, path, ordinal, image, .stage, &reader, directory_keys);
         }
     }
-    if (archive.has_managed) try stageManaged(archive, alloc, directory_root.?.backend_runtime.io().?, path);
+    const managed_io = if (archive.has_managed) blk: {
+        const root = if (directory_root) |*root| root else return error.InvalidBackupRequest;
+        break :blk root.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
+    } else null;
+    if (managed_io) |io| try stageManaged(archive, alloc, io, path);
     try archive.finish();
-    if (archive.has_managed) try verifyManagedChildren(archive, alloc, directory_root.?.backend_runtime.io().?, path);
+    if (managed_io) |io| try verifyManagedChildren(archive, alloc, io, path);
     if (directory_root) |*root| try root.closeFallible();
 }
 
