@@ -1035,6 +1035,14 @@ A retained dependency can persist throughout the restart sequence.
 Only the full check can return `verified_clear` (exit 0). A remaining
 dependency returns exit 1, and unverified evidence returns exit 2.
 
+For inventory and voter plans in version 3 and later, set
+`require_audit_pins` to `true` at the top level to require `report_sha256`
+on every scope across providers. This pins the exact audit bytes independently
+of `inventory_sha256`. A changed report blocks verification even when
+the inventory is unchanged. Compute Engine disk scopes and standalone
+archive recovery require the audit pin. Omit the flag on standalone
+archive plans, which already require all pins.
+
 #### Verifying retained backup recovery
 
 Use **version 5** when retiring keys for a fleet with live directory

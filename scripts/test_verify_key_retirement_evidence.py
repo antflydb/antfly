@@ -1438,6 +1438,41 @@ def test_fleet_recognizes_aws_managed_ebs_default(inventories, resolved):
     )
 
 
+@pytest.mark.parametrize("flag", [False, 1, "true", None, True])
+def test_fleet_pinning_requires_explicit_true_and_complete_pins(inventories, flag):
+    plan, _, write, now = inventories
+    plan["require_audit_pins"] = flag
+    with pytest.raises(ValueError, match="audit digest" if flag is True else "version"):
+        evidence.reconcile(write(), lambda: now)
+
+
+@pytest.mark.parametrize("identity", ["local", "s3", "gcs", "ebs", "vaults", "view"])
+def test_audit_digest_binds_exact_report_and_blocks_clearance(inventories, identity):
+    plan, _, write, now = inventories
+    path = write()
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == identity)
+    report = path.parent / entry["report"]
+    plan["require_audit_pins"] = True
+    for scope in plan["scopes"]:
+        scope["report_sha256"] = hashlib.sha256(
+            (path.parent / scope["report"]).read_bytes()
+        ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR
+    assert manifest_scopes(result)[identity]["report_sha256"] == entry["report_sha256"]
+    report.write_bytes(report.read_bytes() + b" ")
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    # A cross-account view also depends on its owning vault.
+    expected = ["vaults", "view"] if identity == "vaults" else [identity]
+    assert result["fleet"]["unverified_scopes"] == expected
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+    entry["report_sha256"] = None
+    with pytest.raises(ValueError, match="invalid or missing retirement audit digest"):
+        evidence.reconcile(write(), lambda: now)
+
+
 def test_version_three_requires_inventory_and_rechecks_its_digest(inventories):
     plan, reports, write, now = inventories
     path = write()

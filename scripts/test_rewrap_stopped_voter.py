@@ -304,3 +304,107 @@ def test_resume_checks_completed_identity_before_remaining_writes(voter):
     envelope.write_bytes(original)
     assert rotate.run([*voter.command, "--max-envelopes", "4"])["phase"] == "rewrapped"
     assert voter.writes == voter.paths
+
+
+def test_inventory_requires_verified_successor_and_no_writes(voter):
+    import sys
+
+    command = [
+        *voter.command,
+        "--antfly",
+        sys.executable,
+        "--inventory-profile",
+        "active",
+    ]
+    with pytest.raises(ValueError, match="read-only"):
+        rotate.run([*command, "--max-envelopes", "1"])
+    assert not voter.writes
+    rotate.run([*voter.command, "--max-envelopes", "2"])
+    with pytest.raises(ValueError, match="unfinished"):
+        rotate.run(command)
+    assert len(voter.writes) == 2
+    rotate.run([*voter.command, "--max-envelopes", "3"])
+    manifest = rotate.run(command)
+    assert len(manifest["copies"]) == 5
+    assert len(voter.writes) == 5
+    for item, path in zip(manifest["copies"], voter.paths, strict=True):
+        assert item["path"] == str(path / "directory.key")
+        assert (
+            item["ref"]
+            == "12" * 16 + "/" + str(path.relative_to(voter.root)) + "/directory.key"
+        )
+        assert item["recovery_profile"] == "active"
+        assert (
+            item["sha256"]
+            == hashlib.sha256((path / "directory.key").read_bytes()).hexdigest()
+        )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "orphan", "uncommitted", "replaced", "swapped"]
+)
+def test_inventory_binds_vectors_to_rewrapped_table(voter, monkeypatch, fault):
+    import sys
+    import collect_vector_inventory as collector
+
+    primary = voter.paths[1]
+    vectors = primary / "source-vectors"
+    vectors.mkdir()
+    for name in ("CURRENT", "block-2-4.afvb", "wal-7.afvw"):
+        (vectors / name).write_bytes(b"physical")
+    if fault == "orphan":
+        (vectors / "wal-8.afvw").write_bytes(b"unlisted")
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+
+    def probe(binary, directory, owner, ring, index, command, path, kind, *args):
+        assert directory == primary and ring == voter.rings[1]
+        if fault == "replaced":
+            (voter.paths[-1] / "directory.key").write_bytes(b"changed")
+        if fault == "swapped":
+            (voter.paths[0] / "new-file").touch()
+        report = dict(
+            kind=kind,
+            sha256=collector.file_sha256(path).hex(),
+            envelope_sha256=collector.file_sha256(primary / "directory.key").hex(),
+        )
+        if command == "index-control":
+            return dict(
+                report,
+                active_extent=dict(
+                    generation=7, committed_bytes=0 if fault == "uncommitted" else 54
+                ),
+                sealed_extents=[],
+                segments=[
+                    dict(generation=2, shard=4, admission_checksum=2, logical_bytes=12)
+                ],
+            )
+        assert command == "index-wal"
+        return dict(report, generation=7, committed_bytes=54)
+
+    monkeypatch.setattr(collector, "_verify_index_file", probe)
+    command = [
+        *voter.command,
+        "--antfly",
+        sys.executable,
+        "--inventory-profile",
+        "current",
+    ]
+    if fault:
+        expected = {
+            "uncommitted": "active vector WAL needs writer recovery",
+            "orphan": "retained WAL needs independent commit evidence",
+        }.get(fault, "changed")
+        with pytest.raises(ValueError, match=expected):
+            rotate.run(command)
+        return
+    copies = rotate.run(command)["copies"]
+    assert len(copies) == 8
+    by_path = {row["path"]: row for row in copies}
+    parent = by_path[str(primary / "directory.key")]
+    control = by_path[str(vectors / "CURRENT")]
+    assert parent["sha256"] == control["envelope_sha256"]
+    for name in ("block-2-4.afvb", "wal-7.afvw"):
+        row = by_path[str(vectors / name)]
+        assert row["control_ref"] == control["ref"]
+        assert row["envelope_sha256"] == parent["sha256"]
+        assert row["owner"] == parent["owner"]

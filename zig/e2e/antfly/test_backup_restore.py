@@ -1537,6 +1537,7 @@ class ThreeByThreeBackupCluster:
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
+        self.primary_keyrings: dict[int, Path] = {}
         if self.auth_enabled:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
                 AUTH_BOOTSTRAP_PASSWORD
@@ -2363,13 +2364,17 @@ class ThreeByThreeBackupCluster:
                 ports = self._data_listener_ports(index)
                 log = self.data_log_files[index]
                 url, path = self.data_api_urls[index], "/status"
+            env = self.process_env
+            if not metadata and index + 4 in self.primary_keyrings:
+                setting = f"ANTFLY_{self.data_backend.upper()}_PRIMARY_KEYRING"
+                env = {**env, setting: str(self.primary_keyrings[index + 4])}
             for port in ports:
                 self.port_reservations.reserve_requested(port)
             procs[index] = self.port_reservations.handoff_to(
                 ports,
                 lambda: subprocess.Popen(
                     debuggable_command(command),
-                    env=self.process_env,
+                    env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     cwd=REPO_ROOT,
@@ -4084,6 +4089,7 @@ def _assert_table_protection(
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
     for node in nodes:
+        node_ring = cluster.primary_keyrings.get(node, ring)
         home = cluster.data_volumes[node - 4]
         assert home == cluster.root or home.is_mount()
         replica = home / f"data-{node}-replicas"
@@ -4091,7 +4097,7 @@ def _assert_table_protection(
             identity = (replica / "root_identity.checkpoint").read_bytes()
             assert identity.startswith(b"AFROOTI1") and len(identity) == 32
             path, owner = _session_directory(replica, identity)
-            verify_store(path, owner, ring)
+            verify_store(path, owner, node_ring)
             _assert_markers_absent(path, markers)
         if wal_ring:
             for path, owner in _raft_wal_directories(replica, node, groups, identity):
@@ -4109,10 +4115,10 @@ def _assert_table_protection(
                 continue
             table_stores = _table_directory_stores(replica, group, identity, "raft")
             for path, owner in table_stores:
-                verify_store(path, owner, ring)
+                verify_store(path, owner, node_ring)
             _assert_markers_absent(primary, markers)
             if full_text:
-                verify_text_segments(cluster.cli_binary, *table_stores[0], ring)
+                verify_text_segments(cluster.cli_binary, *table_stores[0], node_ring)
     if not ring:
         return {}
     assert (
@@ -4140,8 +4146,7 @@ def _assert_quepaxa_table_protection(
     rosters=None,
     epoch=1,
 ):
-    keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
-    key_id = json.loads(keyring.read_text())["active"]
+    default_ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
     projection_key_id = json.loads(projection_keyring.read_text())["active"]
     journal_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"])
@@ -4163,6 +4168,8 @@ def _assert_quepaxa_table_protection(
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
     for node in nodes:
+        keyring = cluster.primary_keyrings.get(node, default_ring)
+        key_id = json.loads(keyring.read_text())["active"]
         volume = cluster.data_volumes[node - 4]
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
@@ -6314,12 +6321,49 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             replica, group, identity, cluster.backend
         )[0]
         pending = verify_dense_postings(
-            cluster.cli_binary, primary, owner, ring, "generated"
+            cluster.cli_binary,
+            primary,
+            owner,
+            cluster.primary_keyrings.get(node, ring),
+            "generated",
         )
         _assert_markers_absent(replica, markers)
         return pending
 
+    def rotate(node, voters, expected):
+        proc = cluster.data_procs[node - 4]
+        proc.kill()
+        proc.wait(timeout=10)
+        online = sorted(voters - {node})
+        _assert_local_rows_at(
+            cluster,
+            cluster.last_metadata_snapshots[0],
+            [cluster.data_urls[n - 4] for n in online],
+            topology,
+            expected,
+            consistency="read_index",
+        )
+        assert node not in cluster.primary_keyrings
+        rotated[node] = _rewrap_replacement_primary(
+            cluster, group, node, ring, successor
+        )
+        cluster.primary_keyrings[node] = successor
+        cluster.restart_crashed_node(metadata=False, index=node - 4)
+
     if disks:
+        from test_encrypted_volume_recovery import keyring
+
+        successor = keyring(cluster.root / "replacement-primary.json", "replacement")
+        rotated = {}
+        if chunked:
+            # Start the rollout before losing the old voter. The survivor
+            # must serve and transfer state without the old primary key.
+            rotate(min(original), original, docs)
+            assert check(original, docs) == chunks
+            assert provider.stats() == cut
+            assert all(
+                s and roster(s) == original for s in cluster.metadata_snapshots()
+            )
         # Establish a recoverable inventory before simulating permanent
         # loss. The fixture may have just appended to a fresh vector WAL.
         _reopen_before_volume_loss(cluster, outgoing)
@@ -6337,16 +6381,17 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         lost.kill()
         lost.wait(timeout=10)
         if disks:
-            if audit(outgoing):
-                # Catch-up can append a posting coverage record after the
-                # vector replay. Recover that record before pinning the disk.
-                cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
-                assert check(original, docs) == chunks
-                assert provider.stats() == cut
-                lost = cluster.data_procs[outgoing - 4]
-                lost.kill()
-                lost.wait(timeout=10)
-                assert not audit(outgoing)
+            # Catch-up after the initial replay can append to a WAL that
+            # already has a committed prefix. Fence those appends through
+            # the writer before pinning the exact extent of the lost disk.
+            audit(outgoing)
+            cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
+            assert check(original, docs) == chunks
+            assert provider.stats() == cut
+            lost = cluster.data_procs[outgoing - 4]
+            lost.kill()
+            lost.wait(timeout=10)
+            assert not audit(outgoing)
             directories = []
             stores = _assert_table_protection(
                 cluster,
@@ -6355,7 +6400,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
                 selected_nodes=(outgoing,),
                 inventory=directories,
             )
-            _lose_voter_volume(cluster, outgoing, disks[outgoing], stores, directories)
+            lost_scope = _lose_voter_volume(
+                cluster, outgoing, disks[outgoing], stores, directories
+            )
     if not outage or cluster.backend == "raft":
         response = requests.put(
             url,
@@ -6404,11 +6451,21 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
     for node in successors:
         audit(node)
     if disks:
+        key_ids = (
+            {
+                Path(cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"]): "test"
+                for role in ("PRIMARY", "DATA", "WAL")
+            }
+            if cluster.backend == "raft"
+            else {}
+        )
+        key_ids[successor] = "replacement"
         active = _assert_table_protection(
             cluster,
             topology[1],
             markers,
             selected_nodes=successors,
+            raft_key_ids=key_ids,
             quepaxa_epoch=2,
         )
         assert stores.keys().isdisjoint(active)
@@ -6474,39 +6531,43 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         )
         assert check(successors, docs | fresh) == updated
         assert not cluster.data_volumes[outgoing - 4].exists()
-        # Rotate the new owner first. Each subsequent stop must leave a
-        # serving quorum, including voters already on the successor key.
-        from test_encrypted_volume_recovery import keyring
-
-        successor = keyring(cluster.root / "replacement-primary.json", "replacement")
-        for node in [incoming, *sorted(successors - {incoming})]:
+        # Finish the rollout against the admitted roster only.
+        for node in [incoming, *sorted(successors - {incoming} - rotated.keys())]:
             assert wait_until(admitted, timeout_s=30)
-            proc = cluster.data_procs[node - 4]
-            proc.kill()
-            proc.wait(timeout=10)
-            online = sorted(successors - {node})
-            _assert_local_rows_at(
-                cluster,
-                cluster.last_metadata_snapshots[0],
-                [cluster.data_urls[n - 4] for n in online],
-                topology,
-                docs | fresh,
-                consistency="read_index",
-            )
-            _rewrap_replacement_primary(cluster, group, node, ring, successor)
-            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"] = (
-                str(successor)
-            )
-            cluster.restart_crashed_node(metadata=False, index=node - 4)
+            rotate(node, successors, docs | fresh)
             assert wait_until(admitted, timeout_s=30)
             assert check(successors, docs | fresh) == updated
             assert provider.stats() == cut
-        ring = successor
+        assert rotated.keys() == successors
+
+        def stop_and_audit():
+            for node in successors:
+                proc = cluster.data_procs[node - 4]
+                proc.kill()
+                proc.wait(timeout=10)
+            return {node: paths for node in successors if (paths := audit(node))}
+
+        # Catch-up can append after an empty or nonempty CURRENT prefix.
+        # Recover the active tails on every voter before the exact-extent
+        # inventory. Frame authentication alone cannot establish commitment.
+        stop_and_audit()
+        cluster.restart_crashed_nodes(
+            metadata=False, indices=[n - 4 for n in successors]
+        )
+        assert check(successors, docs | fresh) == updated
+        assert provider.stats() == cut
+        assert not stop_and_audit()
+        inventories = []
         for node in successors:
-            proc = cluster.data_procs[node - 4]
-            proc.kill()
-            proc.wait(timeout=10)
-            audit(node)
+            root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+            receipts, inspect = rotated[node]
+            for name, receipt in receipts.items():
+                assert (
+                    file_sha256(root / name / "directory.key").hex()
+                    == receipt["sha256"]
+                )
+            inventories.append(json.loads(inspect("--inventory-profile", "rotated")))
+        _audit_replacement_primaries(cluster, inventories, successor, lost_scope)
         cluster.restart_crashed_nodes(
             metadata=False, indices=[n - 4 for n in successors]
         )
@@ -6568,6 +6629,62 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
         _verify_directory_key(
             cluster.cli_binary, path, owner, ring, None, require_unavailable=True
         )
+    return final["stores"], invoke
+
+
+def _audit_replacement_primaries(cluster, inventories, successor, lost_scope):
+    """Reconcile all three new primary inventories, excluding the lost disk."""
+    assert len(inventories) == 3
+    copies = [row for inventory in inventories for row in inventory["copies"]]
+    envelopes = [row for row in copies if row["format"] == "directory_key"]
+    assert len(envelopes) == 9
+    roots = [
+        Path(row["path"]).parent
+        for row in envelopes
+        if Path(row["path"]).parent.name != "change_journal"
+    ]
+    assert len(set(roots)) == 6
+    assert {
+        Path(row["envelope"]).parent
+        for row in copies
+        if row["format"] == "directory_index_control"
+    } == {root for root in roots if root.name == "table-db"}
+    manifest = cluster.root / "rotated-primaries.json"
+    manifest.write_text(json.dumps(dict(version=1, copies=copies)))
+    profiles = cluster.root / "rotated-primary-profiles.json"
+    profiles.write_text(json.dumps({"rotated": {"keyring": str(successor)}}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+            manifest,
+            "--antfly",
+            cluster.cli_binary,
+            "--keyring-profiles",
+            profiles,
+            "--require-key-descriptors",
+            "--retiring-key",
+            "replacement",
+            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 1, (result.stderr, result.stdout[:1024])
+    report = json.loads(result.stdout)
+    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
+        (row["ref"] for row in copies), "requires_key"
+    )
+    dependencies = _check_voter_fleet(
+        manifest, roots, report, ["replacement"], 1, lost_scope=lost_scope
+    )
+    assert len(dependencies["scopes"][0]["resources"]) == len(copies)
+    (rotated_key,) = dependencies["key_index"]
+    assert rotated_key["key_reference"] == "replacement"
+    assert {row["resource_index"] for row in rotated_key["resources"]} == set(
+        range(len(copies))
+    )
 
 
 def _exercise_raft_replacement(
@@ -7554,7 +7671,14 @@ def _audit_snapshot_keys(
 
 
 def _check_voter_fleet(
-    inventory, roots, report, retiring, expected, *, transfer_scope=None
+    inventory,
+    roots,
+    report,
+    retiring,
+    expected,
+    *,
+    transfer_scope=None,
+    lost_scope=None,
 ):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
@@ -7565,6 +7689,7 @@ def _check_voter_fleet(
         json.dumps(
             {
                 "version": 3,
+                "require_audit_pins": True,
                 "not_before": report["started_at"],
                 "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
@@ -7588,6 +7713,7 @@ def _check_voter_fleet(
                         "inventory_sha256": hashlib.sha256(
                             inventory.read_bytes()
                         ).hexdigest(),
+                        "report_sha256": file_sha256(audit_file).hex(),
                         "report": audit_file.name,
                         "retiring_keys": retiring,
                         "retiring_archive_ciphers": [],
@@ -7616,6 +7742,37 @@ def _check_voter_fleet(
         scope["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
     )
     assert scope["report_sha256"] == hashlib.sha256(audit_file.read_bytes()).hexdigest()
+    if lost_scope is not None:
+        # The live inventory can account for every new envelope and still
+        # lack authority to retire either key across the whole fleet.
+        started, lost = lost_scope
+        combined = json.loads(plan.read_bytes())
+        combined["not_before"] = min(started, combined["not_before"])
+        combined["fleet_retiring_keys"].extend(lost["retiring_keys"])
+        combined["scopes"].append(lost)
+        combined_path = inventory.parent / "including-lost-voter.json"
+        combined_path.write_text(json.dumps(combined))
+        blocked = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+                combined_path,
+                "--dependency-manifest",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        assert blocked.returncode == 2, blocked.stderr
+        outcome = json.loads(blocked.stdout)
+        assert (
+            outcome["status"] == "unverified" and "dependency_manifest" not in outcome
+        )
+        assert outcome["fleet"]["unverified_scopes"] == ["lost"]
+        decisions = {item["key"]: item for item in outcome["fleet"]["keys"]}
+        assert set(decisions) == set(combined["fleet_retiring_keys"])
+        assert all(item["status"] == "unverified" for item in decisions.values())
+        assert decisions["replacement"]["dependencies"]
     return dependencies
 
 
@@ -13174,16 +13331,31 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
         )
         (coverage,) = report["directory_envelope_coverage"]
         assert coverage["path"] == str(replica)
-        return coverage
+        return coverage, report
 
-    coverage = audit(1, "retirement_dependency", "requires_key")
+    coverage, _ = audit(1, "retirement_dependency", "requires_key")
     assert coverage["status"] == "verified" and coverage["envelope_count"] == len(
         stores
     )
     disk.close()
     assert not home.exists()
-    coverage = audit(2, "unverified", "unverified")
+    coverage, lost = audit(2, "unverified", "unverified")
     assert coverage["reason"] == "invalid_directory_envelope_layout"
+
+    audit_file = cluster.root / "lost-voter-audit.json"
+    audit_file.write_text(json.dumps(lost))
+    return lost["started_at"], dict(
+        id="lost",
+        audit="retained-backup-keys",
+        key_dependency_version=1,
+        scope=dict(repository_roots=[], directory_envelope_roots=[str(replica)]),
+        inventory=inventory.name,
+        inventory_sha256=file_sha256(inventory).hex(),
+        report=audit_file.name,
+        report_sha256=file_sha256(audit_file).hex(),
+        retiring_keys=[key_id],
+        retiring_archive_ciphers=[],
+    )
 
 
 class _IndexedHandoff:

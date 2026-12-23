@@ -262,6 +262,12 @@ def read_plan(raw, base):
     fields = {"version", "not_before", "valid_until", "scopes"}
     if isinstance(plan, dict) and plan.get("version") in range(2, 10):
         fields.add("fleet_retiring_keys")
+        if (
+            plan["version"] >= 3
+            and plan.get("require_audit_pins") is True
+            and not (plan["version"] == 3 and "backup_recovery" in plan)
+        ):
+            fields.add("require_audit_pins")
         if plan["version"] >= 3 and "fleet_retiring_archive_ciphers" in plan:
             fields.add("fleet_retiring_archive_ciphers")
         if plan["version"] >= 8 or (
@@ -310,14 +316,6 @@ def read_plan(raw, base):
         if not isinstance(entry, dict):
             raise ValueError("invalid retirement scope")
         expected = required
-        if entry.get("audit") == GCP_DISK:
-            if (
-                plan["version"] < 3
-                or not isinstance(entry.get("report_sha256"), str)
-                or not re.fullmatch("[0-9a-f]{64}", entry["report_sha256"])
-            ):
-                raise ValueError("Compute Engine needs a pinned inventory and audit")
-            expected = required | {"report_sha256"}
         if (
             plan["version"] >= 3
             and entry.get("audit") in (GCS, S3)
@@ -365,15 +363,30 @@ def read_plan(raw, base):
             pins = string_set(entry["raft_snapshot_transfer_scopes"])
             if not pins or not all(valid_transfer_scope(pin) for pin in pins):
                 raise ValueError("invalid Raft snapshot transfer scope pins")
-        if plan["version"] == 3 and "backup_recovery" in plan:
-            if entry.get("audit") not in (LOCAL, S3, GCS) or (
-                entry.get("audit") == GCS and "archive_recoveries" not in entry
+        standalone = plan["version"] == 3 and "backup_recovery" in plan
+        if standalone and (
+            entry.get("audit") not in (LOCAL, S3, GCS)
+            or (entry.get("audit") == GCS and "archive_recoveries" not in entry)
+        ):
+            raise ValueError("standalone backup recovery requires archive scopes")
+        # A pinned inventory identifies the resources. Bind the independent
+        # audit bytes uniformly across storage providers, retaining mandatory
+        # pins for Compute Engine and standalone archive recovery.
+        # Unsolicited report pins must remain invalid. In particular, dropping
+        # backup_recovery must not turn a standalone restore plan into a
+        # successful inventory-only decision.
+        if (
+            standalone
+            or entry.get("audit") == GCP_DISK
+            or plan.get("require_audit_pins")
+        ):
+            digest = entry.get("report_sha256")
+            if (
+                plan["version"] < 3
+                or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
             ):
-                raise ValueError("standalone backup recovery requires archive scopes")
-            if not isinstance(entry.get("report_sha256"), str) or not re.fullmatch(
-                "[0-9a-f]{64}", entry["report_sha256"]
-            ):
-                raise ValueError("standalone backup recovery requires pinned audits")
+                raise ValueError("invalid or missing retirement audit digest")
             expected = expected | {"report_sha256"}
         if "managed_directories" in entry:
             if (

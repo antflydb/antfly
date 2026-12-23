@@ -127,6 +127,17 @@ class ReplicaVectors:
             self.profiles, config = load_recovery_profiles(profiles, {"keyring"})
             self.inputs.update([recovery_generation(binary), config])
 
+    @classmethod
+    def for_keyring(cls, binary, profile, ring, retained_wals=()):
+        """Use a single already approved keyring for a stopped primary cohort."""
+        if not isinstance(profile, str) or not profile.strip():
+            raise ValueError("expected a recovery profile name")
+        result = cls(None, None, retained_wals)
+        result.binary = binary
+        result.profiles = {profile: {"keyring": ring}}
+        result.inputs.update([recovery_generation(binary), recovery_generation(ring)])
+        return result
+
     def extend(self, copies, generations, primaries):
         selected = set()
         for path, generation in generations.items():

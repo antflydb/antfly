@@ -21,11 +21,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+from collect_vector_inventory import ReplicaVectors, RetainedWals
 from recovery.drills import verify_denial_diagnostic
 from recovery.evidence import (
     VerificationError,
@@ -37,7 +39,7 @@ from recovery.evidence import (
 )
 from recovery.generations import current_generations, recovery_generation
 from recovery.key_dependency import EnvelopeDependency
-from verify_retained_backup_keys import directory_envelope_members
+from verify_retained_backup_keys import directory_envelope_members, inventory
 
 
 class InvalidRotation(ValueError):
@@ -74,7 +76,7 @@ def read_ring(path, pins):
     )
 
 
-def targets(root, backend, identity, groups):
+def targets(root, backend, identity, groups, *, snapshots=None):
     require(
         backend in ("raft", "quepaxa")
         and re.fullmatch("[0-9a-f]{32}", identity)
@@ -127,7 +129,10 @@ def targets(root, backend, identity, groups):
             backend, identity, group
         )
     for directory in roots:
-        envelopes, required, _, _ = directory_envelope_members(directory)
+        snapshot = directory_envelope_members(directory)
+        if snapshots is not None:
+            snapshots[directory] = snapshot
+        envelopes, required, _, _ = snapshot
         expected = {directory / "directory.key"}
         if directory != session:
             expected.add(directory / "change_journal" / "directory.key")
@@ -159,6 +164,36 @@ def verify(binary, path, owner, keyring, key_id):
     return row
 
 
+def primary_inventory(args, root, selected, entries, snapshots):
+    """Export only the rotated scope, never a claim about the entire voter."""
+    binary = shutil.which(args.antfly)
+    require(binary is not None, "missing recovery CLI")
+    vectors = ReplicaVectors.for_keyring(
+        Path(binary), args.inventory_profile, args.successor, args.retained_vector_wal
+    )
+    copies = []
+    primaries = {}
+    for directory, owner in selected.items():
+        name = str(directory.relative_to(root))
+        row = dict(
+            ref=f"{args.root_id}/{name}/directory.key",
+            format="directory_key",
+            path=str(directory / "directory.key"),
+            owner=owner,
+            sha256=entries[name]["sha256"],
+            recovery_profile=args.inventory_profile,
+        )
+        copies.append(row)
+        if directory.name == "table-db":
+            primaries[directory] = row
+    for _, _, generations, _ in snapshots.values():
+        vectors.extend(copies, generations, primaries)
+    vectors.finish()
+    manifest = dict(version=1, copies=copies)
+    inventory(json.dumps(manifest))
+    return manifest
+
+
 def reconcile(args, root, fd):
     pins = {}
     old, prior = read_ring(args.current, pins)
@@ -167,7 +202,12 @@ def reconcile(args, root, fd):
         old["id"] != new["id"] and prior != successor, "expected distinct wrapping keys"
     )
     del prior, successor
-    selected = targets(root, args.backend, args.root_id, args.group)
+    # Reuse the coverage walk for vector discovery. It pins all directory
+    # entries, envelopes, enrollment markers and native vector members.
+    snapshots = {} if args.inventory_profile is not None else None
+    selected = targets(
+        root, args.backend, args.root_id, args.group, snapshots=snapshots
+    )
     paths = {str(path.relative_to(root)): path for path in selected}
     for marker in [
         root / "root_identity.checkpoint",
@@ -293,12 +333,20 @@ def reconcile(args, root, fd):
         _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
         entries[name] = row
+    remaining = pending[args.max_envelopes :]
+    if snapshots is not None:
+        require(not remaining, "unfinished primary rotation")
+        manifest = primary_inventory(args, root, selected, entries, snapshots)
+    current = {} if snapshots is not None else None
     require(
-        targets(root, args.backend, args.root_id, args.group) == selected,
+        targets(root, args.backend, args.root_id, args.group, snapshots=current)
+        == selected,
         "voter layout changed",
     )
     check()
-    remaining = pending[args.max_envelopes :]
+    if snapshots is not None:
+        require(current == snapshots, "rotated directory changed during inventory")
+        return manifest
     return dict(
         version=1,
         plan_sha256=plan_digest,
@@ -318,6 +366,11 @@ def run(argv=None):
     parser.add_argument("--current", type=Path, required=True)
     parser.add_argument("--successor", type=Path, required=True)
     parser.add_argument("--plan", type=Path)
+    parser.add_argument(
+        "--inventory-profile",
+        help="inspect completed rotation and emit a retained-key inventory using this named profile",
+    )
+    RetainedWals.add_arguments(parser)
     parser.add_argument("--expect-plan-sha256")
     parser.add_argument(
         "--max-envelopes",
@@ -331,6 +384,13 @@ def run(argv=None):
         and 0 <= args.max_envelopes <= 128
         and (not args.max_envelopes or args.plan is not None),
         "expected a pinned plan for bounded execution",
+    )
+    require(
+        (args.inventory_profile is None and not args.retained_vector_wal)
+        or (
+            args.inventory_profile and args.plan is not None and not args.max_envelopes
+        ),
+        "inventory requires read-only inspection of a pinned plan",
     )
     root = args.root.absolute()
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -354,6 +414,15 @@ if __name__ == "__main__":
         subprocess.SubprocessError,
     ) as exc:
         reason = str(exc) if isinstance(exc, InvalidRotation) else type(exc).__name__
+        if type(exc) is ValueError:
+            for diagnostic in (
+                "active vector WAL needs writer recovery",
+                "retained WAL needs independent commit evidence",
+                "missing vector checkpoint member",
+            ):
+                if str(exc).startswith(diagnostic + ":"):
+                    reason = diagnostic
+                    break
         if isinstance(exc, OSError):
             reason += f" errno={exc.errno}"
         print(f"Rotation check failed ({reason}).", file=sys.stderr)

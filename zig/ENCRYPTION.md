@@ -11898,6 +11898,31 @@ read error stops the batch. Unlisted table groups,
 staged generations and additional nested envelopes require separate
 reconciliation. Keep both keyrings available through verification.
 
+While the voter is fenced, export the completed plan's primary inventory.
+The export is read-only and requires every envelope to verify under the
+successor. The profile name must resolve to the successor keyring in
+the verifier's profile file. Use a separate output file for each voter.
+
+```bash
+"${resume[@]}" --inventory-profile rotated > "$INVENTORY"
+python3 scripts/verify_retained_backup_keys.py "$INVENTORY" \
+  --antfly "$ANTFLY" --keyring-profiles "$PROFILES" \
+  --directory-envelope-root "$SESSION_DIR" \
+  --directory-envelope-root "$TABLE_DB" \
+  --require-key-descriptors --retiring-key "$NEXT_KEY_ID"
+```
+
+Repeat the table root argument for each table. The nested change journal
+is included. Testing the successor should report a dependency (exit 1).
+An unverified result (exit 2) blocks retirement. For an active vector
+WAL awaiting a checkpoint, recover through the writer and fence the
+voter again before collecting fresh evidence. For a detached WAL, supply
+`--retained-vector-wal WAL WAL_SHA256 CONTROL CONTROL_SHA256` with the
+approved historical checkpoint outside the primary. Never infer a
+committed length from file size. Pin the inventory and audit report
+separately in the fleet plan. Set `require_audit_pins` to `true` and
+provide `report_sha256` for every scope. Repeat collection after new writes.
+
 Restart the voter with the successor primary keyring. Verify membership,
 quorum reads, local rows and affected indexes before stopping another
 voter. Rewrapping preserves the data keys. It leaves the consensus WAL,
@@ -11908,15 +11933,21 @@ retirement. Include all those dependencies in the fleet inventory.
 Local qualification used the stripped Debug CLI `8e0f23c14403` and
 disposable encrypted APFS volumes. The [lost-volume test](e2e/antfly/test_backup_restore.py)
 passed for generated and chunked vector indexes on Raft and QuePaxa.
-After losing one disk and admitting its replacement, each case rewrote
-the source rows, disabled inference, then rotated the replacement first
-and the two surviving voters in sequence. Both online peers served
-read-index requests during each outage. Each voter resumed after a
-discarded one-envelope response and reopened under the successor
-primary keyring. The three voters then recovered together and served
-the revised rankings without new inference. This covers rotation after
-the replacement committed. The drill did not change membership during
-a rewrap or establish that the lost disk's key can be retired.
+The generated-vector cases rotate all three voters after replacement.
+The chunked cases rotate a survivor first, lose an old-key disk, then
+restart a mixed-key quorum with the replacement. Both online peers must
+serve read-index requests at each rotation step. Every voter resumes
+after a discarded one-envelope response. The drill checks revised rows,
+rankings and chunks with inference disabled.
+
+Before taking each exact inventory, the drill reopens writers to
+publish any committed appends beyond the previous checkpoint. It compares
+the nine envelope digests with the rotation receipts and reconciles the
+three session and three table roots, including vector files, against
+the fleet dependency manifest. Adding the inaccessible disk must keep
+both key decisions unverified and suppress the complete manifest.
+The drill changes membership between voter rotations. Each envelope
+rewrite still requires a stopped voter and stable membership.
 
 #### Rewrapping QuePaxa table keys
 
