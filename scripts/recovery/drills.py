@@ -296,17 +296,41 @@ def archive_evidence(protection, suites):
     }
 
 
-def recovery_keyrings(archive, destination):
-    # Observe both configured mounts and targets across symlink rotations.
-    paths = [Path(archive).absolute(), Path(destination).absolute()]
-    observed = [recovery_generation(path) for path in paths]
-    source, target = [path.resolve(strict=True) for path in paths]
+def archive_authority(keyring, profile=None):
+    """Observe the configured mount and resolved keyring before provider I/O."""
+    mount = Path(keyring).absolute()
+    original = recovery_generation(mount)
+    resolved = mount.resolve(strict=True)
+    target = recovery_generation(resolved)
+    if original[1] != target[1]:
+        raise VerificationError("archive keyring changed during resolution")
+    observed = [original, target]
+    if profile is not None:
+        try:
+            _, _, authority = managed_inputs(profile)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise VerificationError("invalid managed recovery authority") from exc
+        observed.extend(authority)
+    return resolved, observed
+
+
+def recovery_keyrings(archive, destination, profile=None):
+    source, observed = archive_authority(archive, profile)
+    target, destination_inputs = archive_authority(destination)
     if source.samefile(target):
         raise VerificationError(
             "archive and destination require separate keyring files"
         )
-    observed.extend((recovery_generation(source), recovery_generation(target)))
+    observed.extend(destination_inputs)
     return source, target, observed
+
+
+def private_download(archive, size):
+    """Only authenticate a complete, independent file in private staging."""
+    info = archive.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+        raise VerificationError("expected a private archive of the pinned size")
+    return archive, file_generation(info)
 
 
 def load_managed_recovery_checks(path, observed):
@@ -457,23 +481,19 @@ class ArchiveRecovery:
             digests.append(args.document_sha256)
         if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests):
             raise VerificationError("expected lowercase SHA-256 digests")
+        profile = None
+        if managed:
+            profile = dict(
+                options=args.managed_options,
+                operator_secret=args.managed_operator_secret,
+            )
         self.archive_keyring, self.destination_keyring, self.observed = (
             recovery_keyrings(
                 args.archive_keyring,
                 args.directory_keyring if managed else args.file_keyring,
+                profile,
             )
         )
-        if managed:
-            try:
-                _, _, authority = managed_inputs(
-                    dict(
-                        options=args.managed_options,
-                        operator_secret=args.managed_operator_secret,
-                    )
-                )
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise VerificationError("invalid managed recovery authority") from exc
-            self.observed.extend(authority)
         self.checks = (
             load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
             if managed
@@ -488,16 +508,7 @@ class ArchiveRecovery:
         ) as directory:
             archive = Path(directory) / "retained.afe"
             report = download(archive)
-            info = archive.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_nlink != 1
-                or info.st_size != self.args.archive_size
-            ):
-                raise VerificationError("expected a private archive of the pinned size")
-            # Preserve the exact download across provider I/O, including the
-            # interval before the CLI first authenticates the archive.
-            self.observed.append((archive, file_generation(info)))
+            self.observed.append(private_download(archive, self.args.archive_size))
 
             def confirm():
                 remaining_seconds(self.args.deadline)

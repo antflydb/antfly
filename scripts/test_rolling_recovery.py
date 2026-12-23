@@ -506,3 +506,52 @@ def test_live_inventory_at_each_membership_boundary(handoff, boundary, fault):
         inputs["a"]["available_keys"].clear()
     with pytest.raises(ValueError):
         check(count)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("fault", ["replacement", "rewrite", "redirect"])
+def test_staging_change_preserves_previous_checkpoint(
+    tmp_path, monkeypatch, managed, fault
+):
+    from recovery import lifecycle, rolling
+
+    root = tmp_path / "operator"
+    root.mkdir(mode=0o700)
+    output = root / "progress"
+    sync = rolling.os.fsync
+    directory = rolling.os.open(root, rolling.os.O_RDONLY | rolling.os.O_DIRECTORY)
+    if managed:
+        output.write_bytes(b"previous")
+    previous = lifecycle._generation(output, directory)
+
+    def change_staging(fd):
+        sync(fd)
+        if rolling.stat.S_ISDIR(rolling.os.fstat(fd).st_mode):
+            return
+        (staged,) = root.glob(".*-*")
+        if fault == "replacement":
+            other = root / "other"
+            other.write_bytes(staged.read_bytes())
+            other.replace(staged)
+        elif fault == "rewrite":
+            staged.write_bytes(b"changed")
+        else:
+            root.rename(tmp_path / "detached")
+            root.mkdir(mode=0o700)
+
+    monkeypatch.setattr(rolling.os, "fsync", change_staging)
+    try:
+        with pytest.raises(ValueError, match="checkpoint"):
+            if managed:
+                lifecycle._save(output, directory, {"cursor": 1}, bytes(32), previous)
+            else:
+                rolling.publish_checkpoint(output, checkpoint(1))
+    finally:
+        rolling.os.close(directory)
+    original = tmp_path / "detached" if fault == "redirect" else root
+    if managed:
+        assert (original / "progress").read_bytes() == b"previous"
+    else:
+        assert not (original / "progress").exists()
+    if fault == "replacement":
+        assert len(list(original.glob(".*-*"))) == 1

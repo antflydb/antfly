@@ -8054,6 +8054,23 @@ def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch
         evidence.verify_mounted_files(*args, inventory=pins)
 
 
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "indexes/body/segments/1.seg",
+        ".repair-shadow-123-0/indexes/dense/leann.store",
+        "indexes/graph/forward/manifest.bin",
+        "indexes/text/segments/2.seg.tmp-1",
+    ],
+)
+def test_mounted_orphan_index_requires_its_generation_envelope(tmp_path, relative):
+    member = tmp_path / "table-db.restore-stage-1-a" / relative
+    member.parent.mkdir(parents=True)
+    member.write_bytes(b"orphan")
+    with pytest.raises(ValueError, match="incomplete mounted enrollment"):
+        evidence.verify_mounted_files({tmp_path: "restored"}, {"restored"}, {})
+
+
 def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     (tmp_path / "member").touch()
     args = ({tmp_path: "restored"}, {"restored"}, {})

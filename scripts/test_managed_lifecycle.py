@@ -20,6 +20,7 @@ import os
 import secrets
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -722,11 +723,24 @@ def test_completed_retirement_requires_exact_bound_plan(tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
-def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "column"])
+def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     import antfly_embedded as af
     import managed_fleet
     import managed_lifecycle
     from recovery import lifecycle
+
+    # Reuse the released writer digests, schema and principal bindings from
+    # embedded qualification. Keep the original fixture outside the rollout.
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import (
+        _column_schemas,
+        _proof,
+        released_column_export,
+        released_field_export,
+    )
 
     def private(name, data):
         path = tmp_path / name
@@ -775,17 +789,30 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
             directory_keyring=tmp_path / "directory",
         ) as db:
             db.create_table("ordinary", {})
-        source = tmp_path / f"source{i}.aflite"
-        with af.create(source, storage=af.Storage.LITE) as writer:
-            writer.batch_json(
-                {"inserts": {str(n): {"notes": "private", "n": n} for n in range(5)}}
-            )
+        if i == 0:
+            source = tmp_path / "source0.aflite"
+            with af.create(source, storage=af.Storage.LITE) as writer:
+                writer.batch_json(
+                    {
+                        "inserts": {
+                            str(n): {"notes": "private", "n": n} for n in range(5)
+                        }
+                    }
+                )
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        elif relational:
+            source, digest = released_column_export(tmp_path)
+            _, roles, schema = _column_schemas()
+        else:
+            fixture, digest = released_field_export()
+            source = private("released.afb", fixture.read_bytes())
+            roles = ["r", "w", "d"]
         plan = dict(
             operation="migrate",
             table="docs",
             schema=schema,
             source=str(source),
-            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+            source_sha256=digest,
         )
         private(f"migrate{i}", json.dumps(plan).encode())
         rows.append(
@@ -830,7 +857,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
 
     migrate, state = campaign("migrate")
     assert migrate("--dry-run")["count"] == 2 and not list(state.iterdir())
-    later = tmp_path / "source1.aflite"
+    later = source
     original = later.read_bytes()
     later.write_bytes(original[:-1])
     for flags in (("--dry-run",), ()):
@@ -847,7 +874,23 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
         migrate()
     assert not (state / "members" / "1.json").exists()
     private(first, saved)
-    assert migrate()["step"]["phase"] == "staged"
+    staged = migrate()["step"]
+    assert staged["phase"] == "staged"
+    assert staged["rows"] == (1025 if relational else 1)
+    later.unlink()
+    # A lost reply after publication must reconcile the staged identity
+    # without the plaintext export or a second import.
+    save = lifecycle._save
+
+    def lose_publication(path, directory, progress, secret, prior):
+        if progress["operation"] == "migrate" and progress["phase"] == "complete":
+            raise OSError("lost publication")
+        return save(path, directory, progress, secret, prior)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lose_publication)
+        with pytest.raises(OSError, match="lost publication"):
+            migrate()
     assert migrate()["phase"] == "verifying"
     assert migrate()["phase"] == "complete"
     for i in range(2):
@@ -856,6 +899,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
             plan = dict(
                 rotation(),
                 operation_id=secrets.token_hex(16),
+                max_rows=128 if i else 2,
                 expected_file_id=published["file_id"],
             )
             private(f"{name}{i}", json.dumps(plan).encode())
@@ -908,7 +952,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="plan changed"):
         rotate()
     (tmp_path / "rotate1").write_bytes(saved)
-    for _ in range(10):
+    for _ in range(16):
         progress = rotate()
         if progress["phase"] == "complete":
             break
@@ -932,7 +976,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     assert rotate()["phase"] == "complete"
     for i, row in enumerate(rows):
         current = json.loads((state / "members" / f"{i}.json").read_bytes())
-        assert current["rows"] == 5
+        assert current["rows"] == (5 if i == 0 else staged["rows"])
         with af.open(
             tmp_path / row["directory"],
             storage=af.Storage.DIRECTORY,
@@ -1036,6 +1080,14 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     assert retire()["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
         recover()
+    # Reopen after removing both retired table keys. The directory key is
+    # independent and remains necessary to read the protected catalog.
+    for keyring in ("file", "field"):
+        path = tmp_path / keyring
+        new = [
+            key for key in json.loads(path.read_bytes())["keys"] if key["id"] == "new"
+        ]
+        path.write_text(json.dumps(dict(active="new", keys=new)))
     for i, row in enumerate(rows):
         managed_lifecycle.run(
             [
@@ -1057,6 +1109,56 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
                 str(state / "members" / f"{i}.json"),
             ]
         )
+
+    row = rows[1]
+    secret = (tmp_path / row["operator_secret"]).read_bytes()
+    with af.open(
+        tmp_path / row["directory"],
+        storage=af.Storage.DIRECTORY,
+        directory_owner=row["directory_owner"],
+        directory_keyring=tmp_path / "directory",
+    ) as db:
+        db.configure_protected_tables(
+            dict(
+                options,
+                file_keyring=str(tmp_path / "file"),
+                field_keyring=str(tmp_path / "field"),
+            ),
+            signing_secret=secret,
+        )
+        table = db.protected_table("docs")
+        policy = table.policy()["policy"]
+
+        def grants():
+            return (
+                _proof(secret, policy, roles[:1], "read", relational=relational),
+                _proof(
+                    secret, policy, [roles[0], roles[2]], "read", relational=relational
+                ),
+            )
+
+        if relational:
+            for index in range(1025):
+                if index % 128 == 0:
+                    read, decrypt = grants()
+                key = f"row-{index:05d}"
+                value = (
+                    b"binary-private-legacy-\x00\xff"
+                    + index.to_bytes(4, "little")
+                    + b"x" * 1024
+                )
+                assert table.get(read, key) == ({"visits": index}, None)
+                assert table.get(decrypt, key, decrypt=True) == (
+                    {"visits": index},
+                    value,
+                )
+        else:
+            read, decrypt = grants()
+            assert table.get(read, "a") == ({"count": 1}, None)
+            assert table.get(decrypt, "a", decrypt=True) == (
+                {"count": 1, "notes": "released-test-value"},
+                None,
+            )
 
 
 def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):

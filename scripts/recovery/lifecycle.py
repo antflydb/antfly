@@ -29,16 +29,14 @@ import hmac
 import json
 import os
 import re
-import secrets
 import stat
-from contextlib import suppress
 from pathlib import Path
 
 from .evidence import (
     canonical_json_sha256,
     file_generation,
     unique_fields,
-    verify_checkpoint_publication,
+    publish_checkpoint_bytes,
 )
 
 _FIELDS = {
@@ -174,24 +172,14 @@ def _save(path, directory, state, secret, prior):
     expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
-    # Keep staging, replacement and sync on the same locked directory.
-    name = ".lifecycle-" + secrets.token_hex(16)
-    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-    with os.fdopen(fd, "w+b") as stream:
-        try:
-            stream.write(expected)
-            stream.flush()
-            os.fsync(fd)
-            _require(
-                _generation(path, directory) == prior,
-                "lifecycle checkpoint changed during staging",
-            )
-            os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-        except BaseException:
-            with suppress(FileNotFoundError):
-                os.unlink(name, dir_fd=directory)
-            raise
-        verify_checkpoint_publication(directory, path, stream, expected)
+
+    def check_prior():
+        _require(
+            _generation(path, directory) == prior,
+            "lifecycle checkpoint changed during staging",
+        )
+
+    publish_checkpoint_bytes(directory, path, expected, replace_if=check_prior)
     return state
 
 

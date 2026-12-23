@@ -61,6 +61,21 @@ def secondary_candidate(name):
     )
 
 
+def secondary_envelopes(path):
+    """A retained payload still needs its physical table even without a WAL."""
+    if not secondary_candidate(path.name) or "indexes" not in path.parts:
+        return ()
+    for parent in path.parents:
+        if parent.name != "indexes":
+            continue
+        table = parent.parent
+        if table.name.startswith(".repair-shadow-"):
+            table = table.parent
+        if table_primary(table):
+            return (table / "directory.key",)
+    return ()
+
+
 def _control_prefix(path, generations):
     # Interpret these bytes only as candidate identities. The native verifier
     # checks the MAC and exact file digest before any dependency can clear.

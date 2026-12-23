@@ -31,6 +31,8 @@ from pathlib import Path
 from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
 from recovery.drills import (
     ArchiveRecovery,
+    archive_authority,
+    private_download,
     VerificationError,
     recovery_cli,
     remaining_seconds,
@@ -1029,17 +1031,23 @@ def verify_s3_retirement(audit, recover, args):
             {"archive_keyring", "options", "operator_secret"},
         )
         observed.append(profile_generation)
-    if any(
-        copy.get("format") == "managed_afe" and copy["recovery_profile"] not in profiles
-        for copy in copies.values()
-    ):
-        raise VerificationError("missing S3 managed archive recovery profile")
-    scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
-    keyring = None
-    if any(copy.get("format", "afe") == "afe" for copy in copies.values()):
-        if args.archive_keyring is None:
+    # Pin each distinct authority before listing any version. A mount can
+    # rotate while an earlier copy is downloading or before the first GET.
+    authorities = {}
+    for copy in copies.values():
+        name = copy.get("recovery_profile")
+        if name in authorities:
+            continue
+        if name is not None and name not in profiles:
+            raise VerificationError("missing S3 managed archive recovery profile")
+        profile = profiles.get(name)
+        keyring = profile["archive_keyring"] if profile else args.archive_keyring
+        if keyring is None:
             raise VerificationError("missing S3 archive keyring for ordinary copies")
-        keyring = Path(args.archive_keyring).resolve(strict=True)
+        resolved, pins = archive_authority(keyring, profile)
+        authorities[name] = resolved, pins
+        observed.extend(pins)
+    scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
     targets = RetirementTargets(args.retiring_key)
 
     def snapshot():
@@ -1087,11 +1095,14 @@ def verify_s3_retirement(audit, recover, args):
                 download=(archive, size),
                 listing_etag=etag,
             )
-            managed = copy.get("format") == "managed_afe"
-            profile = profiles[copy["recovery_profile"]] if managed else None
-            recovery_keyring = profile["archive_keyring"] if managed else keyring
-            observed.append(recovery_generation(recovery_keyring))
-            archive_generation = recovery_generation(archive)
+            name = copy.get("recovery_profile")
+            managed = name is not None
+            recovery_keyring, pins = authorities[name]
+            if not current_generations(pins):
+                raise VerificationError(
+                    "S3 recovery authority changed during acquisition"
+                )
+            archive_generation = private_download(archive, size)
             protection = verify_recovery_archive(
                 antfly, archive, recovery_keyring, size, copy["sha256"]
             )
@@ -1125,7 +1136,11 @@ def verify_s3_retirement(audit, recover, args):
             if managed:
                 try:
                     dependencies, recovery_sources = managed_dependencies(
-                        copy, work, archive, args.deadline, profile
+                        copy,
+                        work,
+                        archive,
+                        args.deadline,
+                        dict(profiles[name], archive_keyring=recovery_keyring),
                     )
                 except (
                     OSError,

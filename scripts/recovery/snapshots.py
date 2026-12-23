@@ -30,6 +30,7 @@ from recovery.index_controls import (
     VectorInventory,
     native_member,
     posting_authority,
+    secondary_envelopes,
 )
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
@@ -664,6 +665,8 @@ def verify_mounted_files(
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)
+        if not directory and aggregate is None:
+            dependencies += secondary_envelopes(path)
         if path in inventory.inherited_journals:
             if path.with_name("directory.key") in envelopes or info.st_size != 64:
                 raise ValueError("conflicting journal enrollment")

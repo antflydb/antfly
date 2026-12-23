@@ -18,12 +18,12 @@
 import json
 import os
 import re
-import secrets
 import stat
 
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.evidence import (
     file_generation,
+    publish_checkpoint_bytes,
     string_set,
     timestamp,
     verify_checkpoint_publication,
@@ -72,29 +72,13 @@ def publish_checkpoint(
             directory, path, expected, resume_from, check_current
         ):
             return
-        # A same-directory hard link gives atomic create-if-absent semantics,
-        # including when a concurrent operator publishes to the same name.
-        name = ".rotation-" + secrets.token_hex(16)
-        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-        with os.fdopen(fd, "w+b") as pending:
-            try:
-                pending.write(expected)
-                pending.flush()
-                os.fsync(fd)
-                if check_current is not None:
-                    check_current()
-                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-            finally:
-                os.unlink(name, dir_fd=directory)
-            verify_checkpoint_publication(
-                directory,
-                path,
-                pending,
-                expected,
-                resume_from,
-                retry=False,
-                check_current=check_current,
-            )
+        publish_checkpoint_bytes(
+            directory,
+            path,
+            expected,
+            resume_from=resume_from,
+            check_current=check_current,
+        )
     finally:
         os.close(directory)
 

@@ -443,3 +443,49 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
         cold_reopen=True,
         data_verified=True,
     )
+
+
+@pytest.mark.parametrize("fault", ["truncated", "grew", "rotated", "stable"])
+def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    source = tmp_path / "source.aflite"
+    source.write_bytes(b"snapshot")
+    ring = tmp_path / "resolved"
+    ring.write_bytes(b"keyring")
+    mount = tmp_path / "mounted"
+    mount.symlink_to(ring)
+    args = SimpleNamespace(
+        file_keyring=mount,
+        archive_size=source.stat().st_size,
+        archive_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        document_key="doc",
+        document_sha256="ab" * 32,
+        deadline=local.time.monotonic() + 30,
+    )
+    if fault == "truncated":
+        source.write_bytes(b"short")
+    elif fault == "grew":
+        source.write_bytes(b"snapshot+")
+
+    def check_time(_):
+        if fault == "rotated":
+            replacement = tmp_path / "other"
+            replacement.write_bytes(ring.read_bytes())
+            replacement.replace(mount)
+
+    def inspect(cli, path, keyring):
+        assert fault == "stable" and keyring == ring
+        return {"sha256": args.archive_sha256}
+
+    monkeypatch.setattr(local, "remaining_seconds", check_time)
+    monkeypatch.setattr(local, "recovery_cli", lambda *_: None)
+    monkeypatch.setattr(local, "check_lite_document", lambda *_: None)
+    monkeypatch.setattr(local, "inspect_destination", inspect)
+    observed = []
+    if fault == "stable":
+        local.restore_snapshot(args, source, tmp_path, observed)
+        assert {path for path, _ in observed} == {mount, ring}
+    else:
+        with pytest.raises(local.VerificationError, match="snapshot"):
+            local.restore_snapshot(args, source, tmp_path, observed)

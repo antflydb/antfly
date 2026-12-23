@@ -441,6 +441,8 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
+        ("orphan_text_segment", 2, "incomplete_directory_envelopes"),
+        ("orphan_repair_graph", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
         ("unmarked_secondary", 2, "incomplete_secondary_inventory"),
@@ -533,6 +535,14 @@ def test_directory_envelope_coverage(
         staged = index_owner / "directory.key"
         staged.write_bytes(first.read_bytes())
         entries.append(dict(entries[0], ref="stage", path=str(staged)))
+    orphan = {
+        "orphan_text_segment": "indexes/text/segments/1.seg",
+        "orphan_repair_graph": ".repair-shadow-123-0/indexes/dense/leann.store",
+    }.get(scenario)
+    if orphan:
+        member = group / "table-db.restore-stage-1-a" / orphan
+        member.parent.mkdir(parents=True)
+        member.write_bytes(b"retained without a WAL")
     if scenario == "missing_repair_stage":
         index_owner = group / "table-db.restore-stage-1-a" / ".repair-shadow-123-0"
     if scenario == "unknown_repair_root":

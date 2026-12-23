@@ -64,3 +64,92 @@ def test_managed_directory_requires_separate_root_audit(tmp_path):
     key.write_bytes(b"second")
     with pytest.raises(ValueError, match="changed managed root"):
         _verified_generation(tmp_path, approved)
+
+
+@pytest.mark.parametrize("fault", ["short", "link", "symlink"])
+def test_provider_download_requires_exact_private_file(tmp_path, fault):
+    archive = tmp_path / "retained.afe"
+    other = tmp_path / "external"
+    other.write_bytes(b"ab")
+    if fault == "short":
+        archive.write_bytes(b"a")
+    elif fault == "link":
+        archive.hardlink_to(other)
+    else:
+        archive.symlink_to(other)
+    with pytest.raises(drills.VerificationError, match="private archive"):
+        drills.private_download(archive, 2)
+
+
+@pytest.mark.parametrize(
+    "changed", ["mount", "archive", "field", "file", "authority", "options"]
+)
+def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, changed):
+    import verify_aws_storage_encryption as aws
+
+    for name in ("archive", "authority", "file", "field"):
+        (tmp_path / name).write_bytes(b"test")
+    mount = tmp_path / "mount"
+    mount.symlink_to("archive")
+    (tmp_path / "options").write_text(
+        json.dumps(dict(file_keyring="file", field_keyring="field"))
+    )
+    profiles = tmp_path / "profiles"
+    profiles.write_text(
+        json.dumps(
+            dict(
+                managed=dict(
+                    archive_keyring="mount",
+                    options="options",
+                    operator_secret="authority",
+                )
+            )
+        )
+    )
+    inventory = tmp_path / "inventory"
+    key = "arn:aws:kms:us-west-2:123456789012:key/current"
+    copy = dict(
+        object_key="vault/copy",
+        version_id="v1",
+        size_bytes=1,
+        sha256="0" * 64,
+        kms_key_arn=key,
+    )
+    if changed != "mount":
+        copy.update(format="managed_afe", tables=["docs"], recovery_profile="managed")
+    scope = dict(bucket="backups", bucket_owner="123456789012", prefix="vault/")
+    inventory.write_text(json.dumps(dict(version=1, copies=[copy], **scope)))
+    args = SimpleNamespace(
+        **scope,
+        timeout_seconds=30,
+        retiring_key=["retired"],
+        retiring_archive_cipher=[],
+        archive_keyring=mount,
+        managed_recovery_profiles=profiles,
+        inventory=inventory,
+        bucket_key_arn=key,
+        antfly="unused",
+        scratch_dir=tmp_path,
+        recovery_role_id="reader",
+    )
+
+    def listing(*args):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes((tmp_path / changed).read_bytes())
+        replacement.replace(tmp_path / changed)
+        return {("vault/copy", "v1"): (True, 1, "etag")}, {}
+
+    def download(*args, download, listing_etag):
+        download[0].write_bytes(b"x")
+        return {}
+
+    def unexpected(*args):
+        pytest.fail("archive authentication started with a changed authority")
+
+    monkeypatch.setattr(aws, "verify_bucket_key", lambda *args: None)
+    monkeypatch.setattr(aws, "list_s3_retirement_versions", listing)
+    monkeypatch.setattr(aws, "recovery_identity", lambda *args: {})
+    monkeypatch.setattr(aws, "read_s3_version", download)
+    monkeypatch.setattr(aws, "verify_recovery_archive", unexpected)
+    with pytest.raises(drills.VerificationError, match="authority changed"):
+        aws.verify_s3_retirement(lambda *args: {"Status": "Enabled"}, None, args)

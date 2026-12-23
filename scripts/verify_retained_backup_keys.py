@@ -63,6 +63,7 @@ from recovery.index_controls import (
     SecondaryInventory,
     directory_scope_members,
     secondary_commitment,
+    secondary_envelopes,
     posting_authority,
     validate_authority_pin,
     require_secondary_roots,
@@ -3401,6 +3402,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     or item.name.endswith(VECTOR_SUFFIXES)
                     or "indexes" in directory.parts
                 ):
+                    required.update(secondary_envelopes(member))
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )

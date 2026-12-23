@@ -19,8 +19,10 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import zlib
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
@@ -214,6 +216,51 @@ def string_set(values):
 def file_generation(info):
     """Identify the file generation through verification, ignoring access time."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def publish_checkpoint_bytes(
+    directory, path, expected, *, replace_if=None, resume_from=None, check_current=None
+):
+    """Sync private progress, then publish once or replace a locked cursor."""
+    prefix = ".rotation-" if replace_if is None else ".lifecycle-"
+    name = prefix + secrets.token_hex(16)
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w+b") as stream:
+        try:
+            stream.write(expected)
+            stream.flush()
+            staged = os.fstat(fd)
+            os.fsync(fd)
+            if check_current is not None:
+                check_current()
+            if replace_if is not None:
+                replace_if()
+            # Do not replace a usable cursor with a different staging file
+            # or publish to a directory detached during sync.
+            named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                not os.path.samestat(os.fstat(directory), path.parent.stat())
+                or file_generation(staged) != file_generation(named)
+                or named.st_nlink != 1
+                or named.st_mode & 0o077
+                or named.st_size != len(expected)
+            ):
+                raise ValueError("checkpoint changed during staging")
+            if replace_if is None:
+                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.unlink(name, dir_fd=directory)
+            else:
+                os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(
+                    os.fstat(fd), os.stat(name, dir_fd=directory, follow_symlinks=False)
+                ):
+                    os.unlink(name, dir_fd=directory)
+            raise
+        verify_checkpoint_publication(
+            directory, path, stream, expected, resume_from, check_current=check_current
+        )
 
 
 def verify_checkpoint_publication(

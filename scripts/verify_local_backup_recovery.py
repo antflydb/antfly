@@ -36,8 +36,10 @@ from recovery.archives import (
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
+    archive_authority,
     check_lite_document,
     inspect_destination,
+    private_download,
     recovery_cli,
     remaining_seconds,
 )
@@ -65,22 +67,30 @@ def read_pinned(path, observed):
 
 def restore_snapshot(args, source, work, observed):
     # Inspect a private copy. A lookup alone need not read all encrypted pages.
-    observed.append(recovery_generation(args.file_keyring))
+    keyring, authority = archive_authority(args.file_keyring)
+    observed.extend(authority)
     target = work / "recovered.aflite"
     digest = hashlib.sha256()
     with source.open("rb") as retained, target.open("xb") as restored:
-        while chunk := retained.read(1024 * 1024):
+        remaining = args.archive_size
+        while remaining:
+            chunk = retained.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise VerificationError("snapshot truncated during recovery")
+            remaining -= len(chunk)
             remaining_seconds(args.deadline)
             digest.update(chunk)
             restored.write(chunk)
+        if retained.read(1):
+            raise VerificationError("snapshot grew during recovery")
     if digest.hexdigest() != args.archive_sha256:
         raise VerificationError("snapshot differs from inventory")
-    generation = recovery_generation(target)
+    generation = private_download(target, args.archive_size)
+    if not current_generations(authority):
+        raise VerificationError("snapshot keyring changed during acquisition")
     cli = recovery_cli(args, work)
-    check_lite_document(
-        cli, target, args.file_keyring, args.document_key, args.document_sha256
-    )
-    proof = inspect_destination(cli, target, args.file_keyring)
+    check_lite_document(cli, target, keyring, args.document_key, args.document_sha256)
+    proof = inspect_destination(cli, target, keyring)
     if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
         raise VerificationError("snapshot changed during recovery")
     return proof
@@ -125,7 +135,7 @@ def recover_copy(options, copy, source, probe, observed):
     )
     source_generation = recovery_generation(source)
     observed.append(source_generation)
-    args.archive_size = source.stat().st_size
+    args.archive_size = source_generation[1][2]
     with tempfile.TemporaryDirectory(
         dir=options.scratch_dir, prefix="antfly-local-"
     ) as tmp:
