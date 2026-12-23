@@ -10099,6 +10099,7 @@ pub const ApiHttpServer = struct {
     pub fn authenticateOAuth(self: *ApiHttpServer, token: []const u8) !OAuthAdmission {
         if (self.tenantProfile() != null) return error.Unauthorized;
         const verifier = self.cfg.oauth_verifier orelse return error.Unauthorized;
+        errdefer _ = verifier.cache.rejected.fetchAdd(1, .monotonic);
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -10155,6 +10156,11 @@ pub const ApiHttpServer = struct {
         if (manager.users.contains(verified.username)) return error.Unauthorized;
         var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, permissions.items, filters.items, verified.metadata, roles.items);
         identity.oauth_policy = .{ .manager = manager, .revision = revision, .expires = verified.expires };
+        if (!identity.oauthCurrent()) {
+            identity.deinit(self.alloc);
+            return error.Unauthorized;
+        }
+        _ = verifier.cache.accepted.fetchAdd(1, .monotonic);
         return .{ .identity = identity, .expires = verified.expires, .revision = revision };
     }
 

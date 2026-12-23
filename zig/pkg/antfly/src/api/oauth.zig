@@ -22,7 +22,12 @@ const Mapping = struct { group: []const u8, role: []const u8 };
 pub const Config = struct {
     issuer: []const u8,
     audience: []const u8,
-    jwks_file: []const u8,
+    jwks_file: ?[]const u8 = null,
+    jwks_uri: ?[]const u8 = null,
+    discovery: bool = false,
+    jwks_ca_file: ?[]const u8 = null,
+    jwks_refresh_seconds: i64 = 60,
+    jwks_max_age_seconds: i64 = 300,
     groups_claim: []const u8 = "groups",
     mappings: []const Mapping,
     attributes: []const []const u8 = &.{},
@@ -32,22 +37,133 @@ pub const Config = struct {
 
     pub fn parse(a: Allocator, json: []const u8) !Config {
         const cfg = try std.json.parseFromSliceLeaky(Config, a, json, .{});
-        if (!std.mem.startsWith(u8, cfg.issuer, "https://") or cfg.audience.len == 0 or !std.fs.path.isAbsolute(cfg.jwks_file) or cfg.mappings.len == 0 or cfg.groups_claim.len == 0 or cfg.max_lifetime_seconds <= 0 or cfg.max_lifetime_seconds > 3600) return error.InvalidConfig;
+        _ = try httpsAuthority(cfg.issuer);
+        if (@as(u8, @intFromBool(cfg.jwks_file != null)) + @as(u8, @intFromBool(cfg.jwks_uri != null)) + @as(u8, @intFromBool(cfg.discovery)) != 1) return error.InvalidConfig;
+        if (cfg.jwks_file) |file| if (!std.fs.path.isAbsolute(file) or cfg.jwks_ca_file != null) return error.InvalidConfig;
+        if (cfg.jwks_uri) |url| {
+            _ = try httpsAuthority(url);
+        }
+        if (cfg.jwks_ca_file) |file| if (!std.fs.path.isAbsolute(file)) return error.InvalidConfig;
+        if (cfg.jwks_refresh_seconds < 5 or cfg.jwks_max_age_seconds < cfg.jwks_refresh_seconds or cfg.jwks_max_age_seconds > 3600) return error.InvalidConfig;
+        if (cfg.audience.len == 0 or cfg.mappings.len == 0 or cfg.groups_claim.len == 0 or cfg.max_lifetime_seconds <= 0 or cfg.max_lifetime_seconds > 3600) return error.InvalidConfig;
         for (cfg.mappings) |m| if (m.group.len == 0 or !std.mem.startsWith(u8, m.role, "role:") or m.role.len <= 5) return error.InvalidConfig;
         for (cfg.table_grants) |grant| if (grant.table.len == 0 or !std.mem.startsWith(u8, grant.role, "role:")) return error.InvalidConfig;
         return cfg;
     }
 };
 
-pub const Verifier = struct {
-    config: Config,
-    io: std.Io,
-    pub fn verify(self: Verifier, a: Allocator, token: []const u8, now: i64) !Identity {
-        const keys = try std.Io.Dir.cwd().readFileAlloc(self.io, self.config.jwks_file, a, .limited(128 * 1024));
-        return verifyToken(a, self.config, keys, token, now);
+const max_keys_bytes = 128 * 1024;
+const Header = struct { alg: []const u8, typ: []const u8, kid: []const u8 };
+const Fetch = *const fn (Allocator, std.Io, []const u8, ?[]const u8) anyerror![]const u8;
+
+fn httpsAuthority(url: []const u8) ![]const u8 {
+    if (url.len > 2048 or !std.mem.startsWith(u8, url, "https://") or std.mem.indexOfAny(u8, url, "\\ \t\r\n?#") != null) return error.InvalidConfig;
+    const uri = std.Uri.parse(url) catch return error.InvalidConfig;
+    const authority = std.mem.sliceTo(url[8..], '/');
+    if (uri.host == null or authority.len == 0 or uri.user != null or uri.password != null or std.mem.indexOfAny(u8, authority, "@%") != null) return error.InvalidConfig;
+    return authority;
+}
+
+fn readHeader(a: Allocator, compact: []const u8) !Header {
+    const header = try std.json.parseFromSliceLeaky(Header, a, try decode(a, compact), .{});
+    if (!eq(u8, header.alg, "RS256") or !std.ascii.eqlIgnoreCase(header.typ, "at+jwt") or header.kid.len == 0 or header.kid.len > 256) return error.Unauthorized;
+    return header;
+}
+
+fn keySet(a: Allocator, bytes: []const u8) ![]const Key {
+    if (bytes.len > max_keys_bytes) return error.InvalidKeySet;
+    const jwks = try std.json.parseFromSliceLeaky(struct { keys: []const Key }, a, bytes, .{ .ignore_unknown_fields = true });
+    if (jwks.keys.len > 256) return error.InvalidKeySet;
+    var ids: std.StringHashMapUnmanaged(void) = .empty;
+    for (jwks.keys) |k| {
+        if (k.kid.len == 0) continue;
+        if (k.kid.len > 256 or (try ids.getOrPut(a, k.kid)).found_existing) return error.InvalidKeySet;
+        if (eq(u8, k.kty, "RSA") and eq(u8, k.use, "sig") and eq(u8, k.alg, "RS256")) {
+            const n = try decode(a, k.n);
+            if ((n.len != 256 and n.len != 384 and n.len != 512) or n[0] < 128) return error.InvalidKeySet;
+            _ = try std.crypto.Certificate.rsa.PublicKey.fromBytes(try decode(a, k.e), n);
+        }
+    }
+    return jwks.keys;
+}
+
+fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const u8 {
+    const uri = c.jwks_uri orelse blk: {
+        const endpoint = try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, c.issuer, "/")});
+        const body = try fetch(a, io, endpoint, c.jwks_ca_file);
+        const meta = try std.json.parseFromSliceLeaky(struct { issuer: []const u8, jwks_uri: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+        if (!eq(u8, meta.issuer, c.issuer) or !std.ascii.eqlIgnoreCase(try httpsAuthority(c.issuer), try httpsAuthority(meta.jwks_uri))) return error.InvalidDiscovery;
+        break :blk meta.jwks_uri;
+    };
+    const bytes = try fetch(a, io, uri, c.jwks_ca_file);
+    _ = try keySet(a, bytes);
+    return bytes;
+}
+
+const Counter = std.atomic.Value(u64);
+pub const KeyCache = struct {
+    mutex: std.Io.Mutex = .init,
+    data: [max_keys_bytes]u8 = undefined,
+    size: usize = 0,
+    updated: i64 = 0,
+    retry_after: i64 = 0,
+    refreshing: bool = false,
+    successes: Counter = .init(0),
+    failures: Counter = .init(0),
+    accepted: Counter = .init(0),
+    rejected: Counter = .init(0),
+
+    // One network request at a time per issuer. Concurrent readers can only
+    // use the previous snapshot while it is within its configured hard limit.
+    fn snapshot(self: *KeyCache, a: Allocator, io: std.Io, c: Config, fetch: Fetch, kid: []const u8, now: i64) ![]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const age = now -| self.updated;
+        const usable = self.size != 0 and age >= 0 and age < c.jwks_max_age_seconds;
+        if (!self.refreshing and now >= self.retry_after) {
+            if (usable and age < c.jwks_refresh_seconds) {
+                for (try keySet(a, self.data[0..self.size])) |k| if (eq(u8, k.kid, kid)) return a.dupe(u8, self.data[0..self.size]);
+            }
+            self.refreshing = true;
+            self.retry_after = now +| 5;
+            const started = std.Io.Timestamp.now(io, .awake);
+            self.mutex.unlock(io);
+            const result = download(a, io, c, fetch);
+            self.mutex.lockUncancelable(io);
+            self.refreshing = false;
+            if (result) |bytes| {
+                @memcpy(self.data[0..bytes.len], bytes);
+                self.size = bytes.len;
+                self.updated = now;
+                _ = self.successes.fetchAdd(1, .monotonic);
+                return bytes;
+            } else |_| {
+                _ = self.failures.fetchAdd(1, .monotonic);
+                std.log.warn("OAuth key refresh failed", .{});
+                const elapsed = started.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds();
+                if (usable and age +| elapsed +| 1 < c.jwks_max_age_seconds) return a.dupe(u8, self.data[0..self.size]);
+                return error.KeyRefreshUnavailable;
+            }
+        }
+        if (!usable) return error.KeyRefreshUnavailable;
+        return a.dupe(u8, self.data[0..self.size]);
     }
 };
 
+pub const Verifier = struct {
+    config: Config,
+    io: std.Io,
+    cache: *KeyCache,
+    fetch: Fetch,
+    pub fn verify(self: Verifier, a: Allocator, token: []const u8, now: i64) !Identity {
+        if (token.len > 16384) return error.Unauthorized;
+        const keys = if (self.config.jwks_file) |path| try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes)) else blk: {
+            const h = try readHeader(a, std.mem.sliceTo(token, '.'));
+            break :blk try self.cache.snapshot(a, self.io, self.config, self.fetch, h.kid, now);
+        };
+        return verifyToken(a, self.config, keys, token, now);
+    }
+};
 pub const Identity = struct {
     username: []const u8,
     credential: []const u8,
@@ -76,11 +192,10 @@ fn verifyToken(a: Allocator, c: Config, keys: []const u8, token: []const u8, now
     const p = parts.next() orelse return error.Unauthorized;
     const s = parts.next() orelse return error.Unauthorized;
     if (parts.next() != null) return error.Unauthorized;
-    const header = try std.json.parseFromSliceLeaky(struct { alg: []const u8, typ: []const u8, kid: []const u8 }, a, try decode(a, h), .{});
-    if (!eq(u8, header.alg, "RS256") or !std.ascii.eqlIgnoreCase(header.typ, "at+jwt") or header.kid.len == 0) return error.Unauthorized;
-    const jwks = try std.json.parseFromSliceLeaky(struct { keys: []const Key }, a, keys, .{ .ignore_unknown_fields = true });
+    const header = try readHeader(a, h);
+    const jwks = try keySet(a, keys);
     var selected: ?Key = null;
-    for (jwks.keys) |key| if (eq(u8, key.kid, header.kid)) {
+    for (jwks) |key| if (eq(u8, key.kid, header.kid)) {
         if (selected != null) return error.Unauthorized;
         selected = key;
     };
@@ -176,4 +291,49 @@ test "OAuth RS256 access token from portable issuer verifies against rotated JWK
     try std.testing.expectEqualStrings("role:reader", user.roles[0]);
     try std.testing.expectError(error.Unauthorized, verifyToken(a, config, "{\"keys\":[]}", token, 1700000001));
     try std.testing.expectError(error.Unauthorized, verifyToken(a, config, keys, token, 1700000300));
+}
+
+test "discovery is issuer bound, refreshes on a new kid and has a hard outage limit" {
+    const Mock = struct {
+        var unavailable = false;
+        var other = false;
+        var empty = false;
+        var calls: usize = 0;
+        fn fetch(_: Allocator, _: std.Io, url: []const u8, _: ?[]const u8) ![]const u8 {
+            calls += 1;
+            if (unavailable) return error.Timeout;
+            if (eq(u8, url, "https://id.example/.well-known/openid-configuration")) {
+                if (other) return "{\"issuer\":\"https://other\",\"jwks_uri\":\"https://id.example/keys\"}";
+                return "{\"issuer\":\"https://id.example\",\"jwks_uri\":\"https://id.example/keys\"}";
+            }
+            if (!eq(u8, url, "https://id.example/keys")) return error.BadRequest;
+            if (empty) return "{\"keys\":[]}";
+            return @embedFile("fixtures/oauth.jwks");
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cache = KeyCache{};
+    const cfg = try Config.parse(a, "{\"issuer\":\"https://id.example\",\"audience\":\"antfly\",\"discovery\":true,\"jwks_refresh_seconds\":10,\"jwks_max_age_seconds\":30,\"mappings\":[{\"group\":\"engineering\",\"role\":\"role:reader\"}]}");
+    const v = Verifier{ .config = cfg, .io = std.testing.io, .cache = &cache, .fetch = Mock.fetch };
+    const now = 1700000001;
+    const token = @embedFile("fixtures/oauth.jwt");
+    Mock.other = true;
+    try std.testing.expectError(error.KeyRefreshUnavailable, v.verify(a, token, now));
+    Mock.other = false;
+    _ = try v.verify(a, token, now + 5);
+    _ = try v.verify(a, token, now + 7);
+    try std.testing.expectEqual(@as(usize, 3), Mock.calls);
+    _ = try cache.snapshot(a, std.testing.io, cfg, Mock.fetch, "new", now + 11);
+    _ = try cache.snapshot(a, std.testing.io, cfg, Mock.fetch, "also-new", now + 12);
+    try std.testing.expectEqual(@as(usize, 5), Mock.calls);
+    Mock.unavailable = true;
+    _ = try v.verify(a, token, now + 25);
+    try std.testing.expectError(error.KeyRefreshUnavailable, v.verify(a, token, now + 41));
+    Mock.unavailable = false;
+    Mock.empty = true;
+    try std.testing.expectError(error.Unauthorized, v.verify(a, token, now + 47));
+    try std.testing.expectError(error.InvalidConfig, httpsAuthority("https://alice@example.org"));
+    try std.testing.expectError(error.InvalidConfig, httpsAuthority("http://example.org"));
 }

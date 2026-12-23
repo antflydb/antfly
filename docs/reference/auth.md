@@ -2671,7 +2671,7 @@ Minimum tests:
 
 ## Direct OAuth access tokens
 
-Standalone can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. Install the public verification keys at the absolute file path before enabling clients.
+Standalone can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. The example uses an absolute path to a public key set.
 
 ```json
 {
@@ -2710,8 +2710,26 @@ psql "host=db.example.com dbname=default user=__antfly_oauth_sasl__ sslmode=veri
 
 The password mode works with older drivers. Supply a fresh token on each new connection. Put the standalone listener behind a PostgreSQL-aware TLS endpoint before sending bearer credentials over a network.
 
-HTTP checks expiry and rereads the JWKS file on each authentication. Replace it atomically. An unreadable key set, missing signing key or expired token prevents new authentication. Existing pgwire sessions recheck token expiry and local authorization revision at credential checkpoints. Key removal alone does not kill an open session. After the issuer stops issuing an old grant, the remaining stale window is at most the configured token lifetime at the next credential checkpoint. In-flight work can finish later. The optional identity service checks SCIM membership on redemption. SSO attributes are captured during login and can remain in a pending device approval for up to ten minutes before the five-minute access token starts. Provider propagation delays are additional. For immediate containment, withdraw the role locally and close affected sessions.
+### Verification keys
 
-The standalone OAuth integration test in `zig/e2e/antfly/test_auth.py` provisions SCIM records, signs a SAML assertion with an ephemeral test IdP, redeems a device code and checks HTTP and MCP access. With stock psql and libpq 18 development headers installed it also exercises SQL reads, prepared statements and held cursors. It uses loopback for the database and a test auth hook to supply the device token to libpq.
+Choose exactly one source in `antfly.oauth.config`.
+
+| Setting | Operation |
+| --- | --- |
+| `"jwks_file": "/etc/antfly/issuer.jwks"` | Install a trusted file and replace it atomically. Each login rereads it. |
+| `"discovery": true` | Fetch `/.well-known/openid-configuration` below the issuer over HTTPS. The returned issuer must match exactly and `jwks_uri` must have the same host and port. |
+| `"jwks_uri": "https://keys.example.com/jwks"` | Fetch a fixed HTTPS endpoint, including when keys use a different host. |
+
+Remote URLs disallow credentials, queries, fragments and redirects. Configure an absolute `jwks_ca_file` for a private CA. The verifier refreshes on demand after `jwks_refresh_seconds` (60 by default) or for an unknown key ID. Attempts are separated by at least five seconds. A failed refresh can reuse the last successful set only until `jwks_max_age_seconds` (300 by default). Configure 5 ≤ refresh ≤ maximum age ≤ 3600. An empty valid set removes all keys immediately on refresh. Cold starts without a usable set reject logins. The limit is 128 KiB and 256 keys per set.
+
+For a planned rotation, publish the new verification key alongside the current key. With the portable service put the next public RS256 signing JWK in a `{"keys":[...]}` document at `AdditionalJWKSFile` and restart. Allow every verifier to fetch both keys and verify a canary. Switch `SigningKeyFile` to the new key, put only the previous public key in the additional set and restart. After the last old token expires, remove the additional set. During an incident, remove the compromised key and restart or refresh every verifier, then close affected sessions. A cached old key can admit new connections until it ages out.
+
+Track `antfly_oauth_admissions_total`, `antfly_oauth_denials_total`, `antfly_oauth_jwks_refresh_total` and `antfly_oauth_jwks_errors_total`. Before migration verify a recovery login and an unmapped test user. Enable one test role first, check denied writes and group removal, then enable other roles. Preserve the file configuration as a fallback if discovery is unavailable.
+
+### Revocation and rollback
+
+Existing pgwire sessions recheck token expiry and local authorization revision at credential checkpoints. Key removal alone does not kill an open session. After the issuer stops issuing an old grant, the remaining stale window is at most the configured token lifetime at the next credential checkpoint. In-flight work can finish later. The optional identity service checks SCIM membership on redemption and each refresh. Deactivation invalidates refresh grants even after reactivation. Refreshes omit login-time SSO groups. SSO attributes are captured during login and can remain in a pending device approval for up to ten minutes before the five-minute access token starts. Provider propagation delays are additional. For immediate containment, withdraw the role locally and close affected sessions.
+
+The standalone OAuth integration test in `zig/e2e/antfly/test_auth.py` provisions SCIM records, signs a SAML assertion with an ephemeral test IdP, redeems a device code and checks HTTP and MCP access. With stock psql and libpq 18 development headers installed it also exercises SQL reads, prepared statements, held cursors and denial of explicit transactions for the table-only test role. It uses loopback for the database and a test auth hook to supply the device token to libpq.
 
 To roll back, remove the OAuth configuration and restart. Local Basic, API keys and trusted gateway configuration remain independent.

@@ -629,7 +629,27 @@ const ResolvedPaths = struct {
     }
 };
 
+fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]const u8) ![]const u8 {
+    var client = httpx.Client.initWithConfig(a, io, .{
+        .timeouts = .{ .connect_ms = 3000, .read_ms = 3000, .write_ms = 3000 },
+        .retry_policy = .{ .max_retries = 0 },
+        .redirect_policy = .{ .follow_redirects = false },
+        .max_response_size = 128 * 1024,
+        .verify_ssl = true,
+        .tls_ca_file = ca,
+        .keep_alive = false,
+    });
+    defer client.deinit();
+    var response = try client.request(.GET, url, .{ .timeout_ms = 3000, .follow_redirects = false });
+    defer response.deinit();
+    if (response.status.code != 200) return error.KeyRefreshUnavailable;
+    const body = response.body orelse return error.KeyRefreshUnavailable;
+    if (body.len > 128 * 1024) return error.KeyRefreshUnavailable;
+    return a.dupe(u8, body);
+}
+
 const StandaloneHealthSource = struct {
+    oauth_cache: ?*const @import("../api/oauth.zig").KeyCache = null,
     data_server: *antfly.data.runtime.DataServer,
     unified_api_ready: *const std.atomic.Value(bool),
     supervisor: *const antfly.common.runtime_lifecycle.RuntimeSupervisor,
@@ -681,6 +701,13 @@ const StandaloneHealthSource = struct {
         const self: *StandaloneHealthSource = @ptrCast(@alignCast(ptr));
         var data_health = antfly.data.runtime.HealthSource{ .data_server = self.data_server };
         try data_health.metricsWriter().writeMetrics(writer);
+        if (self.oauth_cache) |keys| {
+            const report = antfly.common.health_server.appendPromMetric;
+            try report(writer, "antfly_oauth_admissions_total", "counter", "Successful OAuth admissions", keys.accepted.load(.monotonic));
+            try report(writer, "antfly_oauth_denials_total", "counter", "Failed OAuth admissions", keys.rejected.load(.monotonic));
+            try report(writer, "antfly_oauth_jwks_refresh_total", "counter", "Successful OAuth signing key downloads", keys.successes.load(.monotonic));
+            try report(writer, "antfly_oauth_jwks_errors_total", "counter", "Failed OAuth signing key downloads", keys.failures.load(.monotonic));
+        }
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_state", "gauge", "Runtime supervisor phase (0 starting, 1 ready, 2 quiescing, 3 failed, 4 stopped)", @backingInt(self.supervisor.currentState()));
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_cancelled", "gauge", "Whether process-level runtime cancellation has been requested", @intFromBool(self.supervisor.token().isCancelled()));
 
@@ -7459,8 +7486,11 @@ pub fn runFromIterator(
     defer oauth_arena.deinit();
     const oauth_alloc = oauth_arena.allocator();
     const oauth_verifier: ?oauth.Verifier = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.oauth.config")) |raw| blk: {
-        if (!auth_enabled) return error.InvalidConfig;
-        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw) };
+        if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        const cache = try oauth_alloc.create(oauth.KeyCache);
+        cache.* = .{};
+        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = fetchOAuthKeys };
     } else null;
     const trusted_principal_secret = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.secret");
     defer if (trusted_principal_secret) |value| alloc.free(value);
@@ -8562,6 +8592,7 @@ pub fn runFromIterator(
     });
     defer http_runtime.deinit();
     var standalone_health = StandaloneHealthSource{
+        .oauth_cache = if (oauth_verifier) |v| v.cache else null,
         .data_server = &data_server,
         .unified_api_ready = &unified_api_ready,
         .supervisor = &supervisor,

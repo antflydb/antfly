@@ -560,6 +560,7 @@ def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
     rejected = subprocess.run(
         [binary, "backup", *args],
         env={**env, "ANTFLY_TOKEN": "invalid"},
+        check=False,
         capture_output=True,
         timeout=30,
     )
@@ -1998,6 +1999,7 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
             "--url",
             root,
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
@@ -2075,17 +2077,7 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
             "ALTER TABLE secured ENABLE ROW LEVEL SECURITY",
         ):
             api.post("/sql", {"statement": statement})
-        subprocess.run(
-            ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
-            cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
-            env={
-                **os.environ,
-                "ANTFLY_TEST_FIXTURE_DIR": str(tmp_path),
-                "GOWORK": "off",
-            },
-            check=True,
-        )
-        token = (tmp_path / "oauth.jwt").read_text()
+        token = _oauth_fixture(tmp_path, "https://id.example")
         api.s.headers["Authorization"] = "Bearer " + token
         assert api.get("/auth/v1/me")["username"].startswith("oauth:")
         assert (
@@ -2163,9 +2155,27 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
                 "SELECT _id FROM docs",
             ]
             env = {**os.environ, "PGPASSWORD": token, "PGSSLMODE": "disable"}
-            assert (
-                subprocess.check_output(args, env=env, timeout=15).strip() == b"visible"
-            )
+
+            def read_rows(statement):
+                # Only retry a read while newly installed catalog policy propagates.
+                deadline = time.monotonic() + 10
+                while True:
+                    result = subprocess.run(
+                        args[:-1] + [statement],
+                        env=env,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if result.returncode == 0:
+                        return result.stdout.strip()
+                    assert (
+                        b'retryable":true' in result.stderr
+                        and time.monotonic() < deadline
+                    ), result.stderr
+                    time.sleep(0.25)
+
+            assert read_rows("SELECT _id FROM docs") == b"visible"
         if shutil.which("pg_config") and shutil.which("cc"):
 
             def pg_config(flag):
@@ -2214,6 +2224,12 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
                 expiry = json.loads(
                     base64.urlsafe_b64decode(short.split(".")[1] + "==")
                 )["exp"]
+                subprocess.run(
+                    [str(helper), "transaction"],
+                    env={**os.environ, "PGPORT": str(pg_port), "PGPASSWORD": token},
+                    check=True,
+                    timeout=15,
+                )
                 with held_session("cursor", short):
                     time.sleep(max(0, expiry - time.time() + 0.1))
                 assert (
@@ -2251,23 +2267,10 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
                 )
 
         if shutil.which("psql"):
-            deadline = time.monotonic() + 30
-            while True:
-                rows = subprocess.run(
-                    args[:-1] + ["SELECT id FROM secured"],
-                    env=env,
-                    capture_output=True,
-                    timeout=15,
-                )
-                if rows.returncode == 0:
-                    assert rows.stdout.strip() == b"1"
-                    break
-                assert (
-                    b'retryable":true' in rows.stderr and time.monotonic() < deadline
-                ), rows.stderr
-                time.sleep(0.25)
+            assert read_rows("SELECT id FROM secured") == b"1"
             denied = subprocess.run(
                 args[:-1] + ["DELETE FROM secured"],
+                check=False,
                 env=env,
                 timeout=15,
                 capture_output=True,
@@ -2278,6 +2281,134 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
         assert lookup("visible").status_code == 401
         assert api.request_raw("GET", "/auth/v1/me").status_code == 401
         if shutil.which("psql"):
-            assert subprocess.run(args, env=env, timeout=15).returncode != 0
+            assert (
+                subprocess.run(args, env=env, timeout=15, check=False).returncode != 0
+            )
     finally:
         server.stop()
+
+
+def _oauth_fixture(tmp_path, issuer):
+    subprocess.run(
+        ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
+        env={
+            **os.environ,
+            "ANTFLY_TEST_FIXTURE_DIR": str(tmp_path),
+            "ANTFLY_TEST_ISSUER": issuer,
+            "GOWORK": "off",
+        },
+        check=True,
+        timeout=120,
+    )
+    return (tmp_path / "oauth.jwt").read_text()
+
+
+def test_standalone_oauth_discovery(tmp_path):
+    import shutil
+    import ssl
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if (
+        not Path(binary).is_file()
+        or not shutil.which("go")
+        or not shutil.which("openssl")
+    ):
+        pytest.skip("requires standalone Antfly, Go and OpenSSL")
+    cert, key = tmp_path / "ca.pem", tmp_path / "key.pem"
+    config = tmp_path / "openssl.cnf"
+    config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,CA:true\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-config",
+            str(config),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    offline = threading.Event()
+
+    class Directory(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if offline.is_set():
+                self.send_error(503)
+                return
+            if self.path == "/.well-known/openid-configuration":
+                body = json.dumps(
+                    {"issuer": issuer, "jwks_uri": issuer + "/jwks"}
+                ).encode()
+            elif self.path == "/jwks":
+                body = (tmp_path / "oauth.jwks").read_bytes()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ExitStack() as cleanup:
+        directory = cleanup.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", 0), Directory)
+        )
+        issuer = f"https://localhost:{directory.server_port}"
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        directory.socket = tls.wrap_socket(directory.socket, server_side=True)
+        thread = threading.Thread(target=directory.serve_forever, daemon=True)
+        thread.start()
+        cleanup.callback(thread.join)
+        cleanup.callback(directory.shutdown)
+        old = _oauth_fixture(tmp_path, issuer)
+        server = StandaloneAuthServer(
+            binary,
+            "127.0.0.1",
+            find_free_port(),
+            oauth={
+                "issuer": issuer,
+                "audience": "antfly",
+                "discovery": True,
+                "jwks_ca_file": str(cert),
+                "jwks_refresh_seconds": 5,
+                "jwks_max_age_seconds": 12,
+                "table_grants": [
+                    {"role": "role:engineering", "table": "docs", "operation": "read"}
+                ],
+                "mappings": [{"group": "engineering", "role": "role:engineering"}],
+            },
+        )
+        cleanup.callback(server.stop)
+        api = AuthApi(server.api_url, server)
+
+        def status(token):
+            api.s.headers["Authorization"] = "Bearer " + token
+            return api.request_raw("GET", "/auth/v1/me").status_code
+
+        assert status(old) == 200
+        new = _oauth_fixture(tmp_path, issuer)
+        time.sleep(5.1)
+        assert status(new) == 200
+        assert status(old) == 401
+        offline.set()
+        time.sleep(5.1)
+        assert status(new) == 200
+        time.sleep(7.1)
+        assert status(new) == 401

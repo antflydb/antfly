@@ -36,9 +36,10 @@ static int access_token(PGauthData type, PGconn *conn, void *data) {
 int main(int argc, char **argv) {
     PQsetAuthDataHook(access_token);
     int prepared = argc > 1 && !strcmp(argv[1], "prepared");
+    int transaction = argc > 1 && !strcmp(argv[1], "transaction");
     int cursor = argc > 1 && !strcmp(argv[1], "cursor");
     int discovery = argc > 1 && !strcmp(argv[1], "discovery");
-    PGconn *conn = PQconnectdb((prepared || cursor) ?
+    PGconn *conn = PQconnectdb((prepared || cursor || transaction) ?
         "host=127.0.0.1 dbname=default user=__antfly_oauth__ "
         "sslmode=disable gssencmode=disable connect_timeout=5" : discovery ?
         "host=127.0.0.1 dbname=default user=__antfly_oauth_sasl__ "
@@ -48,7 +49,14 @@ int main(int argc, char **argv) {
         "sslmode=disable gssencmode=disable connect_timeout=5 "
         "oauth_issuer=https://id.example/.well-known/openid-configuration oauth_scope=openid oauth_client_id=antfly-cli require_auth=oauth");
     int ok = 0;
-    if (PQstatus(conn) == CONNECTION_OK && cursor) {
+    if (PQstatus(conn) == CONNECTION_OK && transaction) {
+        /* This external role has no local identity for durable SQL ownership. */
+        PGresult *begin = PQexec(conn, "BEGIN READ ONLY");
+        const char *state = PQresultErrorField(begin, PG_DIAG_SQLSTATE);
+        ok = PQresultStatus(begin) == PGRES_FATAL_ERROR && state &&
+             !strcmp(state, "42501") && PQtransactionStatus(conn) == PQTRANS_IDLE;
+        PQclear(begin);
+    } else if (PQstatus(conn) == CONNECTION_OK && cursor) {
         PGresult *declare = PQexec(conn, "DECLARE doc_cursor CURSOR WITH HOLD FOR SELECT _id FROM docs");
         ok = PQresultStatus(declare) == PGRES_COMMAND_OK;
         PQclear(declare);
