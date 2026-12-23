@@ -4844,9 +4844,13 @@ fn selectProjectedOutput(outputs: []Tensor, expected_dim: usize, expected_batch:
 
 test "embedding execution gate owns the supplied mutex" {
     var gate: std.atomic.Mutex = .unlocked;
+    // lockExecution reads the session to pick its lane protocol, so the
+    // session must be a real value: an undefined one is undefined behavior
+    // that optimized builds compile to a fall-through.
+    var fake = FakeProjectionSession{};
     var pipeline = EmbeddingPipeline{
         .allocator = undefined,
-        .session = undefined,
+        .session = fake.session(),
         .tok = undefined,
         .config = .{},
         .execution_lock = &gate,
