@@ -233,10 +233,23 @@ def primitive_proof_operations(source, *, signing=False):
         "MLDSA87": "mldsa87",
         "PqVerifier": "pq_verifier",
     }
-    if not any(name in source for name in aliases):
+    if (
+        not any(name in source for name in aliases)
+        and "root_signing_identity.zig" not in source
+    ):
         return
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
+
+    def namespace(index):
+        if index >= 3 and ts[index].value == ")" and ts[index - 3].value == "@import":
+            if (
+                ts[index - 1].value.strip('"').split("/")[-1]
+                == "root_signing_identity.zig"
+            ):
+                return "storage_db_root_signing_identity"
+        return ts[index].value
+
     skip = -1
     owner = None
     references = []
@@ -262,17 +275,22 @@ def primitive_proof_operations(source, *, signing=False):
                 and ts[i + 2].value == "encoded_length"
             ):
                 continue
-            references.append((owner, ts[i - 2].value, token.value))
-        if token.value == "const" and ts[i + 2].value == "=":
+            references.append((owner, namespace(i - 2), token.value))
+        if token.value == "const":
+            j = i + 2
+            if [t.value for t in ts[j : j + 2]] == [":", "type"]:
+                j += 2
+            if j >= len(ts) or ts[j].value != "=":
+                continue
             # Include simple namespace aliases and qualified imports. Declarations
             # may refer to aliases later in the file.
-            j = i + 3
+            j += 1
             if ts[j].value == "@import":
                 j = pairs[j + 1]
             while j + 1 < len(ts) and ts[j + 1].value == ".":
                 j += 2
             if j + 1 < len(ts) and ts[j + 1].value == ";":
-                assignments.append((ts[i + 1].value, ts[j].value))
+                assignments.append((ts[i + 1].value, namespace(j)))
     while True:
         before = len(aliases)
         for alias, target in assignments:
@@ -536,6 +554,58 @@ class HybridProofPolicy(unittest.TestCase):
                     "manifestVerifier",
                     "pq_verifier",
                 ),
+            ],
+        )
+
+    def test_embedded_primitive_verifier_inventory(self):
+        root = ROOT / "antfly-embedded/src"
+        observed = [
+            (path.relative_to(root).as_posix(), owner, kind)
+            for path in root.rglob("*.zig")
+            for owner, kind in primitive_proof_operations(path.read_text())
+        ]
+        self.assertCountEqual(
+            observed,
+            [
+                ("common/mldsa87.zig", "verify", "mldsa87"),
+                ("common/mldsa87.zig", "verify", "pq_verifier"),
+                ("storage/db/root_signing_identity.zig", "verify", "ed25519"),
+                # Local progress under an exclusive physical-root lease.
+                (
+                    "storage/db/relational/indexes/audit_checkpoint.zig",
+                    "decode",
+                    "root",
+                ),
+                (
+                    "storage/db/relational/schema_change/schema_audit_checkpoint.zig",
+                    "decode",
+                    "root",
+                ),
+                (
+                    "storage/db/relational/schema_change/schema_root_contract.zig",
+                    "verifySignature",
+                    "ed25519",
+                ),
+            ],
+        )
+
+    def test_relative_root_verifiers_and_typed_aliases(self):
+        source = """
+            const root: type = @import("../../root_signing_identity.zig");
+            const Ed: type = std.crypto.sign.Ed25519;
+            fn accept() !void {
+                try root.verify(key, payload, sig);
+                try @import("root_signing_identity.zig").verify(key, payload, sig);
+                try @import("unrelated.zig").verify(payload);
+                try Ed.Signature.fromBytes(sig).verify(payload, key);
+            }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source)),
+            [
+                ("accept", "root"),
+                ("accept", "root"),
+                ("accept", "ed25519"),
             ],
         )
 

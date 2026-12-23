@@ -16377,6 +16377,16 @@ pin all 18 family mappings and the 15 historical policy and group version
 thresholds. Other signature protocols and historical key archives
 still require independent qualification.
 
+CI inventories direct signature verifiers in the server and embedded
+packages, including relative imports of the root signer. Two local
+progress files still use Ed25519, the relational index audit checkpoint
+and the schema row audit checkpoint. These files let a scanner resume
+under the same physical root. They cannot authorize publication.
+The embedded schema root wire verifier also checks Ed25519. A successful
+wire check alone cannot establish enrollment or authorize adoption.
+The inventory detects new direct calls for review. It does not certify
+a proof family's signing or historical recovery policy.
+
 The metadata proof suite checks recovery of an index owner acknowledgment
 against the original root after PQ enrollment. The historical identity can
 omit its PQ ID. A countersigned receipt still requires the verifier from the
