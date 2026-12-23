@@ -47,28 +47,60 @@ pub fn rawAtPath(input: []const u8, path: []const u8, separator: u8) Error!?[]co
     return input[cursor..end];
 }
 
-/// Positions at the value of `name` in the object whose `{` precedes
-/// `cursor`, or null when the object has no such member.
+/// Project members of an already validated object in one pass. As with
+/// rawAtPath, skip composite values without decoding their contents.
+pub fn rawObjectFields(input: []const u8, names: []const []const u8, values: []?[]const u8) Error!void {
+    std.debug.assert(names.len == values.len);
+    @memset(values, null);
+    const start = skipSpace(input, 0);
+    if (start >= input.len or input[start] != '{') return error.InvalidJson;
+    var cursor = skipSpace(input, start + 1);
+    if (cursor < input.len and input[cursor] == '}') return;
+    while (true) {
+        const key = try memberName(input, &cursor);
+        const end = try skipValue(input, cursor);
+        for (names, values) |name, *out| {
+            if (std.mem.eql(u8, name, key)) {
+                if (out.* != null) return error.InvalidJson;
+                out.* = input[cursor..end];
+            }
+        }
+        cursor = end;
+        if (!try nextMember(input, &cursor)) return;
+    }
+}
+
 fn findMember(input: []const u8, start: usize, name: []const u8) Error!?usize {
     var cursor = skipSpace(input, start);
     if (cursor < input.len and input[cursor] == '}') return null;
     while (true) {
-        if (cursor >= input.len or input[cursor] != '"') return error.InvalidJson;
-        const key_end = try stringEnd(input, cursor + 1);
-        const key = input[cursor + 1 .. key_end - 1];
-        cursor = skipSpace(input, key_end);
-        if (cursor >= input.len or input[cursor] != ':') return error.InvalidJson;
-        cursor = skipSpace(input, cursor + 1);
-        if (std.mem.indexOfScalar(u8, key, '\\') != null) return error.EscapedKey;
-        if (std.mem.eql(u8, key, name)) return cursor;
-        cursor = skipSpace(input, try skipValue(input, cursor));
-        if (cursor >= input.len) return error.InvalidJson;
-        switch (input[cursor]) {
-            ',' => cursor = skipSpace(input, cursor + 1),
-            '}' => return null,
-            else => return error.InvalidJson,
-        }
+        if (std.mem.eql(u8, try memberName(input, &cursor), name)) return cursor;
+        cursor = try skipValue(input, cursor);
+        if (!try nextMember(input, &cursor)) return null;
     }
+}
+
+inline fn memberName(input: []const u8, cursor: *usize) Error![]const u8 {
+    const start = cursor.*;
+    if (start >= input.len or input[start] != '"') return error.InvalidJson;
+    const end = try stringEnd(input, start + 1);
+    const name = input[start + 1 .. end - 1];
+    const colon = skipSpace(input, end);
+    if (colon >= input.len or input[colon] != ':') return error.InvalidJson;
+    cursor.* = skipSpace(input, colon + 1);
+    if (std.mem.indexOfScalar(u8, name, '\\') != null) return error.EscapedKey;
+    return name;
+}
+
+inline fn nextMember(input: []const u8, cursor: *usize) Error!bool {
+    const delimiter = skipSpace(input, cursor.*);
+    if (delimiter >= input.len) return error.InvalidJson;
+    switch (input[delimiter]) {
+        ',' => cursor.* = skipSpace(input, delimiter + 1),
+        '}' => return false,
+        else => return error.InvalidJson,
+    }
+    return true;
 }
 
 /// The index just past the value starting at `start`.
@@ -150,6 +182,28 @@ fn skipSpace(input: []const u8, start: usize) usize {
         else => break,
     };
     return index;
+}
+
+test "rawObjectFields borrows values across skipped vectors and escaped strings" {
+    const names = [_][]const u8{ "q", "sql", "result", "q" };
+    var values: [names.len]?[]const u8 = undefined;
+    const input =
+        \\ { "ignored": {"q":1,"body":"[[\"}","items":[0.0123,45.6,0.789,1.2345,0.23456,0.34567,0.45678]},
+        \\    "q" : ["\\", "}\"]", {"sql":null}] , "result":null }
+    ;
+    try rawObjectFields(input, &names, &values);
+    for (names, values) |name, value| {
+        const expected = try rawAtPath(input, name, '.');
+        if (expected) |raw| {
+            try std.testing.expectEqual(raw.ptr, value.?.ptr);
+            try std.testing.expectEqualStrings(raw, value.?);
+        } else try std.testing.expect(value == null);
+    }
+    try rawObjectFields("{}", &names, &values);
+    for (values) |value| try std.testing.expect(value == null);
+    try std.testing.expectError(error.EscapedKey, rawObjectFields("{\"\\u0071\":{}}", &names, &values));
+    try std.testing.expectError(error.InvalidJson, rawObjectFields("{\"q\":{},\"q\":1}", &names, &values));
+    try std.testing.expectError(error.InvalidJson, rawObjectFields("{\"q\":[", &names, &values));
 }
 
 test "rawAtPath reads members on a dotted path and skips everything else" {

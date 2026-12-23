@@ -484,12 +484,12 @@ pub const Host = struct {
                 // A Cypher source's members are the source table's nodes the
                 // statement returns; a SQL source's are the rows its `_id`
                 // column names. Both hydrate like graph results.
-                const cypher = ctx.cypherRequest(a, body.request);
-                if (cypher or ctx.sqlRequest(a, body.request)) {
+                const shape = try ctx.boundRequestShape(alloc, body.request);
+                if (shape.cypher or shape.sql) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
                     const owner = findByName(try p.tables_fn(p.ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
                     const result = try statement_fn(p.ptr, a, owner.table_id, body.request);
-                    const keys = if (cypher) try ctx.cypherResultKeysAlloc(a, result, name, body.k) else try ctx.sqlResultKeysAlloc(a, result, body.k);
+                    const keys = if (shape.cypher) try ctx.cypherResultKeysAlloc(a, result, name, body.k) else try ctx.sqlResultKeysAlloc(a, result, body.k);
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }
@@ -501,7 +501,7 @@ pub const Host = struct {
                 defer alloc.free(response.json);
                 // A graph-only request's members are its graph results' nodes,
                 // hydrated through the routed read fence in exact-ID batches.
-                if (ctx.graphOnlyRequest(a, body.request)) {
+                if (shape.graph_only) {
                     const keys = try graphResultKeysAlloc(a, response.json, body.k);
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);

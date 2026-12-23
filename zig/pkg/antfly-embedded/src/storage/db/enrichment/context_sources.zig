@@ -185,6 +185,15 @@ pub const SearchSpec = struct {
     /// merge, rerankers, filters, order) with `$source` bindings anywhere,
     /// executed by the host's query engine. `limit` is `k`.
     request: []const u8 = "",
+    /// Offsets in the canonical request. Parsed declarations always have
+    /// this plan, including an empty slice for a constant query.
+    bindings: ?[]const RequestBinding = null,
+};
+
+const RequestBinding = struct {
+    start: usize,
+    end: usize,
+    pointer: []const u8,
 };
 
 pub const Source = struct {
@@ -834,6 +843,40 @@ fn traversalTargetAlloc(a: Allocator, query: std.json.ObjectMap) Error!std.json.
 /// nodes its graph operations return, not the request's hits.
 const hit_clauses = [_][]const u8{ "full_text_search", "semantic_search", "embeddings", "retrievers", "text", "vector" };
 
+/// Classify a bound request for host dispatch without materializing its
+/// parameters, vectors or graph body. Match the public value predicates,
+/// including member presence when a value is null.
+pub const RequestShape = struct {
+    cypher: bool,
+    sql: bool,
+    graph_only: bool,
+};
+
+/// Only for requests emitted by bindRequest, which canonicalizes every
+/// literal and substitution. Public raw predicates still validate input.
+pub fn boundRequestShape(alloc: Allocator, raw: []const u8) Error!RequestShape {
+    return requestShape(alloc, raw, true);
+}
+
+fn requestShape(alloc: Allocator, raw: []const u8, comptime validated: bool) Error!RequestShape {
+    const keys = [_][]const u8{ "cypher", "sql", "graph_queries", "graph" } ++ hit_clauses;
+    var values: [keys.len]?[]const u8 = undefined;
+    const json = @import("antfly-json");
+    const project = if (validated) json.objectFieldsFromValidated else json.objectFields;
+    project(alloc, raw, &keys, &values) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidContextSourcesConfig,
+    };
+    const ranked = for (values[4..]) |v| {
+        if (v != null) break true;
+    } else false;
+    return .{
+        .cypher = values[0] != null,
+        .sql = values[1] != null,
+        .graph_only = (values[2] != null or values[3] != null) and !ranked,
+    };
+}
+
 /// A request whose members are its graph results (`graph_queries`, or the
 /// stage-shaped `graph`) and that ranks no hits.
 pub fn graphOnlyRequestValue(request: std.json.ObjectMap) bool {
@@ -865,9 +908,7 @@ pub fn sqlRequestValue(request: std.json.ObjectMap) bool {
 }
 
 pub fn sqlRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and sqlRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).sql;
 }
 
 fn validateSqlRequest(request: std.json.ObjectMap) Error!void {
@@ -927,9 +968,7 @@ pub fn sqlResultKeysAlloc(a: Allocator, result_json: []const u8, limit: u32) ![]
 }
 
 pub fn cypherRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and cypherRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).cypher;
 }
 
 fn validateCypherRequest(request: std.json.ObjectMap) Error!void {
@@ -1009,9 +1048,7 @@ fn collectCypherNodes(a: Allocator, value: std.json.Value, table: []const u8, li
 
 /// Same, over a stored request's JSON (as executed by hosts).
 pub fn graphOnlyRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and graphOnlyRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).graph_only;
 }
 
 /// Public `query` with ranking clauses, as the internal ranked-retrieval
@@ -1371,7 +1408,11 @@ fn parseSearchField(a: Allocator, s: *SearchSpec, key: []const u8, field: std.js
         if (cypherRequestValue(field.object)) try validateCypherRequest(field.object);
         if (sqlRequestValue(field.object)) try validateSqlRequest(field.object);
         if (field.object.get("limit")) |limit| s.k = @intCast(try uintField(limit, 1, max_search_k));
-        s.request = try stringifyAlloc(a, field);
+        var request = std.ArrayListUnmanaged(u8).empty;
+        var bindings = std.ArrayListUnmanaged(RequestBinding).empty;
+        try appendCanonical(a, &request, field, &bindings);
+        s.request = request.items;
+        s.bindings = bindings.items;
     } else return error.InvalidContextSourcesConfig;
 }
 
@@ -2251,7 +2292,22 @@ fn putFieldPath(a: Allocator, root: *std.json.ObjectMap, field: []const u8, valu
     try node.put(a, segment, value);
 }
 
-pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value) !void {
+pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value) Allocator.Error!void {
+    return appendCanonical(alloc, out, value, null);
+}
+
+/// While encoding a template, record just its substitutions. The ordinary
+/// canonical writer has no binding checks. Offsets survive buffer growth
+/// and the decoded pointers must outlive the temporary declaration DOM.
+fn appendCanonical(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value, bindings: anytype) Allocator.Error!void {
+    if (comptime @TypeOf(bindings) != @TypeOf(null)) {
+        if (bindingPointer(value)) |pointer| {
+            const start = out.items.len;
+            try appendCanonicalValue(alloc, out, value);
+            try bindings.append(alloc, .{ .start = start, .end = out.items.len, .pointer = try alloc.dupe(u8, pointer) });
+            return;
+        }
+    }
     switch (value) {
         .null => try out.appendSlice(alloc, "null"),
         .object => |object| {
@@ -2270,7 +2326,7 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
                 if (j != 0) try out.append(alloc, ',');
                 try appendJsonString(alloc, out, key);
                 try out.append(alloc, ':');
-                try appendCanonicalValue(alloc, out, object.get(key).?);
+                try appendCanonical(alloc, out, object.get(key).?, bindings);
             }
             try out.append(alloc, '}');
         },
@@ -2278,7 +2334,7 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
             try out.append(alloc, '[');
             for (array.items, 0..) |item, j| {
                 if (j != 0) try out.append(alloc, ',');
-                try appendCanonicalValue(alloc, out, item);
+                try appendCanonical(alloc, out, item, bindings);
             }
             try out.append(alloc, ']');
         },
@@ -2952,7 +3008,7 @@ pub const BindingPlan = struct {
     sources: []const Source,
     specs: []const Digest,
     config_digest: Digest,
-    /// Null requests the full row for opaque predicates or request templates.
+    /// Null requests the full row for opaque predicates or root bindings.
     input_roots: ?[]const []const u8 = null,
 
     pub fn compile(arena: *std.heap.ArenaAllocator, scratch: Allocator, declaration: []const u8) Error!*const BindingPlan {
@@ -2978,7 +3034,12 @@ pub const BindingPlan = struct {
     fn bindingRoots(a: Allocator, sources: []const Source) !?[]const []const u8 {
         var roots = std.ArrayListUnmanaged([]const u8).empty;
         for (sources) |source| {
-            if (source.tree.len != 0 or source.search.request.len != 0) return null;
+            if (source.tree.len != 0) return null;
+            if (source.search.request.len != 0) {
+                for (source.search.bindings orelse return null) |binding| {
+                    if (binding.pointer.len == 0 or !try addRoot(a, &roots, binding.pointer)) return null;
+                }
+            }
             for ([_][]const u8{ source.key_from, source.graph.start_from, source.search.text.pointer, source.search.vector_from }) |pointer| {
                 if (!try addRoot(a, &roots, pointer)) return null;
             }
@@ -3064,11 +3125,7 @@ fn bindSourcesAlloc(alloc: Allocator, sources: []const Source, specs: []const Di
             .search => {
                 const s = source.search;
                 if (s.request.len != 0) {
-                    const template = std.json.parseFromSliceLeaky(std.json.Value, a, s.request, .{}) catch return error.InvalidContextSourcesConfig;
-                    var missing = false;
-                    const bound_request = try substituteBindings(a, template, source_doc, &missing);
-                    if (missing) bound.unsatisfiable = true;
-                    bound.search_request = try stringifyAlloc(a, bound_request);
+                    bound.search_request = try bindRequest(a, s, source_doc, &bound.unsatisfiable);
                 } else if (s.text.present()) {
                     const text = if (s.text.pointer.len != 0) resolvePointer(source_doc, s.text.pointer) else null;
                     bound.search_text = if (text) |t| (if (t == .string) try a.dupe(u8, t.string) else "") else if (s.text.literal.len != 0)
@@ -3421,17 +3478,51 @@ fn bindTreeNode(a: Allocator, node: std.json.Value, source_doc: std.json.Value) 
     }
 }
 
+fn bindingPointer(value: std.json.Value) ?[]const u8 {
+    switch (value) {
+        .object => |o| if (o.count() == 1) {
+            const pointer = o.get("$source") orelse return null;
+            if (pointer == .string) return pointer.string;
+        },
+        .string => |text| if (std.mem.startsWith(u8, text, row_binding_prefix)) return text[row_binding_prefix.len..],
+        else => {},
+    }
+    return null;
+}
+
+fn bindingValue(source_doc: std.json.Value, pointer: []const u8, missing: *bool) std.json.Value {
+    const resolved: std.json.Value = resolvePointer(source_doc, pointer) orelse .null;
+    if (resolved == .null) missing.* = true;
+    return resolved;
+}
+
+fn bindRequest(a: Allocator, search: SearchSpec, doc: std.json.Value, missing: *bool) Error![]const u8 {
+    const bindings = search.bindings orelse {
+        // Also support callers that construct a SearchSpec directly.
+        const template = std.json.parseFromSliceLeaky(std.json.Value, a, search.request, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidContextSourcesConfig,
+        };
+        return stringifyAlloc(a, try substituteBindings(a, template, doc, missing));
+    };
+    // The bound source already pins the declaration. Constant requests
+    // borrow it directly. For templates only the replacements need encoding.
+    if (bindings.len == 0) return search.request;
+    var out = std.ArrayListUnmanaged(u8).empty;
+    var offset: usize = 0;
+    for (bindings) |binding| {
+        try out.appendSlice(a, search.request[offset..binding.start]);
+        try appendCanonicalValue(a, &out, bindingValue(doc, binding.pointer, missing));
+        offset = binding.end;
+    }
+    try out.appendSlice(a, search.request[offset..]);
+    return out.items;
+}
+
 fn substituteBindings(a: Allocator, value: std.json.Value, source_doc: std.json.Value, missing: *bool) !std.json.Value {
+    if (bindingPointer(value)) |pointer| return bindingValue(source_doc, pointer, missing);
     switch (value) {
         .object => |o| {
-            if (o.count() == 1) if (o.get("$source")) |p| if (p == .string) {
-                const resolved = resolvePointer(source_doc, p.string) orelse {
-                    missing.* = true;
-                    return .null;
-                };
-                if (resolved == .null) missing.* = true;
-                return resolved;
-            };
             var copy: std.json.ObjectMap = .empty;
             var it = o.iterator();
             while (it.next()) |entry| try copy.put(a, entry.key_ptr.*, try substituteBindings(a, entry.value_ptr.*, source_doc, missing));
@@ -3441,15 +3532,6 @@ fn substituteBindings(a: Allocator, value: std.json.Value, source_doc: std.json.
             var copy = std.json.Array.init(a);
             for (array.items) |item| try copy.append(try substituteBindings(a, item, source_doc, missing));
             return .{ .array = copy };
-        },
-        .string => |text| {
-            if (!std.mem.startsWith(u8, text, row_binding_prefix)) return value;
-            const resolved = resolvePointer(source_doc, text[row_binding_prefix.len..]) orelse {
-                missing.* = true;
-                return .null;
-            };
-            if (resolved == .null) missing.* = true;
-            return resolved;
         },
         else => return value,
     }
@@ -4200,6 +4282,38 @@ fn parseValue(arena: Allocator, raw: []const u8) !std.json.Value {
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
 }
 
+test "context request projection matches dispatch from decoded members" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "{}",
+        "{\"\\u0063ypher\":{\"sql\":{}}}",
+        "{\"s\\u0071l\":{\"parameters\":[{\"graph_queries\":true}]}}",
+        "{\"graph_queries\":null}",
+        "{\"graph\":{},\"retrievers\":null}",
+        "{\"graph_queries\":[{}],\"embeddings\":{\"x\":[1,0]}}",
+    }) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const projected = try boundRequestShape(a, raw);
+        try testing.expectEqual(try requestShape(a, raw, false), projected);
+        try testing.expectEqual(cypherRequestValue(parsed.value.object), projected.cypher);
+        try testing.expectEqual(sqlRequestValue(parsed.value.object), projected.sql);
+        try testing.expectEqual(graphOnlyRequestValue(parsed.value.object), projected.graph_only);
+    }
+    try testing.expectError(error.InvalidContextSourcesConfig, boundRequestShape(a, "{\"sql\":{},\"s\\u0071l\":{}}"));
+    try testing.expect(!cypherRequest(a, "{\"cypher\":{},\"q\":[1,]}"));
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    const vector = try boundRequestShape(empty.allocator(), "{\"embeddings\":{\"x\":[1,0]},\"graph\":{}}");
+    try testing.expect(!vector.graph_only);
+    const Case = struct {
+        fn run(alloc: Allocator) !void {
+            const shape = try boundRequestShape(alloc, "{\"gr\\u0061ph\":[{\"nodes\":[]}]}");
+            try testing.expect(shape.graph_only);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Case.run, .{});
+}
+
 test "context sources parse, canonicalize, and round trip through stored form" {
     const alloc = testing.allocator;
     var config = try parseTestConfig(alloc);
@@ -4362,6 +4476,69 @@ test "context receipt bindings match producer values across live and snapshot so
         const other = try plan.bindingDigestAlloc(a, "another", parsed.value);
         try testing.expect(!std.mem.eql(u8, &other, &digest));
     }
+}
+
+test "context request binding preserves canonical bytes, missing inputs and receipt digests" {
+    const a = testing.allocator;
+    var config = try parsePublicJson(a,
+        \\{"s":{"query":{"sql":{"statement":"SELECT _id FROM orgs WHERE k = $1",
+        \\ "parameters":[{"$source":"/a~1b.c/0/~0id"},"$source:/param",{"$source":"/param"},true,1.5,
+        \\ {"$source":"/literal","also":"$source:/param"}]},"limit":4},"fields":["body"]}}
+    , "");
+    defer config.deinit();
+    const stored = try config.canonicalJsonAlloc(a);
+    defer a.free(stored);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, stored);
+    try testing.expectEqual(2, plan.input_roots.?.len);
+    var reference = plan.sources[0];
+    reference.search.bindings = null;
+    for ([_][]const u8{
+        "{\"\\u0061/b.c\":[{\"~id\":\"o:\\\"1\"}],\"param\":{\"z\":2,\"a\":[2.0,\"$source:/leave\"]}}",
+        "{\"a/b.c\":[{\"~id\":\"o:1\"}],\"param\":null}",
+        "{\"param\":42}",
+    }, 0..) |raw, i| {
+        const full = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer full.deinit();
+        var expected = try bindSourcesAlloc(a, &.{reference}, &.{}, "key", full.value, true);
+        defer expected.deinit();
+        const row = try std.mem.concat(a, u8, &.{ &@as([256]u8, @splat(' ')), raw });
+        defer a.free(row);
+        inline for (.{ true, false }) |subscriptions| {
+            var got = try plan.bindRaw(a, "key", row, subscriptions);
+            defer got.deinit();
+            try testing.expectEqual(i != 0, got.items[0].unsatisfiable);
+            try testing.expectEqualStrings(expected.items[0].search_request, got.items[0].search_request);
+            try testing.expectEqual(expected.digest(), got.digest());
+        }
+    }
+    var root = try parsePublicJson(a,
+        \\{"s":{"query":{"sql":{"statement":"SELECT _id FROM orgs","parameters":[{"$source":""}]}},"fields":["body"]}}
+    , "");
+    defer root.deinit();
+    const all = try BindingPlan.compile(&arena, a, try root.canonicalJsonAlloc(arena.allocator()));
+    try testing.expect(all.input_roots == null);
+    var got = try all.bindRaw(a, "key", "{\"x\":1}", true);
+    defer got.deinit();
+    try testing.expect(std.mem.indexOf(u8, got.items[0].search_request, "\"parameters\":[{\"x\":1}]") != null);
+}
+
+test "context constant requests reuse the declaration and skip unrelated document fields" {
+    const a = testing.allocator;
+    const declaration = "{\"s\":{\"query\":{\"full_text_search\":{\"match\":\"" ++ &@as([16384]u8, @splat('a')) ++ "\"},\"limit\":4},\"fields\":[\"body\"]}}";
+    var config = try parsePublicJson(a, declaration, "");
+    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, try config.canonicalJsonAlloc(arena.allocator()));
+    const raw = "{\"unrelated\":\"" ++ &@as([32768]u8, @splat('x')) ++ "\"}";
+    var bytes: [8192]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    var bound = try plan.bindRaw(scratch.allocator(), "key", raw, false);
+    defer bound.deinit();
+    try testing.expect(bound.items[0].search_request.ptr == plan.sources[0].search.request.ptr);
+    try testing.expectEqualStrings(config.sources[0].search.request, bound.items[0].search_request);
 }
 
 test "context projections validate skipped values and preserve exact field semantics" {
@@ -5385,16 +5562,17 @@ const DeclarationGraph = struct {
     frames: std.ArrayListUnmanaged(Frame) = .empty,
     serial: usize = 0,
 
-    /// The candidate, when present, replaces its old declaration. Keep
-    /// separate declarations sharing a name in the rest of the catalog.
-    fn init(a: Allocator, declared: []const DeclaredEnrichment, candidate: ?*const DeclaredEnrichment) !DeclarationGraph {
-        var graph = DeclarationGraph{ .nodes = try a.alloc(Node, declared.len + @as(usize, @intFromBool(candidate != null))) };
+    /// Overlay all replacements at once. Even a new leaf can remove an
+    /// existing dependency. Keep same-name entries elsewhere in the catalog.
+    fn init(a: Allocator, declared: []const DeclaredEnrichment, candidates: []const DeclaredEnrichment) !DeclarationGraph {
+        var graph = DeclarationGraph{ .nodes = try a.alloc(Node, declared.len + candidates.len) };
         for (graph.nodes, 0..) |*node, i| {
-            const d = if (i == declared.len) candidate.? else &declared[i];
+            const existing = i < declared.len;
+            const d = if (existing) &declared[i] else &candidates[i - declared.len];
             node.* = .{ .declaration = d };
-            if (d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
+            if (existing and d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
             const slot = try graph.names.getOrPut(a, .{ .table = d.table_id, .name = d.name });
-            if (slot.found_existing and i != declared.len) node.same_name = slot.value_ptr.*;
+            if (slot.found_existing and existing) node.same_name = slot.value_ptr.*;
             slot.value_ptr.* = i;
         }
         return graph;
@@ -5475,14 +5653,28 @@ const DeclarationGraph = struct {
 /// Check only the candidate and its reachable generated inputs.
 pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichment, owner_table_id: []const u8, candidate_name: []const u8, candidate_json: []const u8, candidate_source_artifact: []const u8) !void {
     if (candidate_json.len == 0 and candidate_source_artifact.len == 0) return;
+    return rejectCrossTableCycles(alloc, declared, &.{.{
+        .table_id = owner_table_id,
+        .name = candidate_name,
+        .context_sources_json = candidate_json,
+        .source_artifact = candidate_source_artifact,
+    }});
+}
+
+/// Validate one catalog change in dependency order, before publishing any
+/// producer. Each reachable declaration is expanded at most once.
+pub fn rejectCrossTableCycles(alloc: Allocator, declared: []const DeclaredEnrichment, candidates: []const DeclaredEnrichment) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    const candidate = DeclaredEnrichment{ .table_id = owner_table_id, .name = candidate_name, .context_sources_json = candidate_json, .source_artifact = candidate_source_artifact };
-    var graph = try DeclarationGraph.init(arena.allocator(), declared, &candidate);
-    try graph.visit(arena.allocator(), &scratch, declared.len);
-    if (graph.nodes[declared.len].cyclic) return error.ContextSourceFeedbackCycle;
+    var graph = try DeclarationGraph.init(arena.allocator(), declared, candidates);
+    for (candidates, declared.len..) |d, i| {
+        if (d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
+        if (candidates.len > 1 and graph.names.get(.{ .table = d.table_id, .name = d.name }).? != i) continue;
+        try graph.visit(arena.allocator(), &scratch, i);
+        if (graph.nodes[i].cyclic) return error.ContextSourceFeedbackCycle;
+    }
 }
 
 /// Two simultaneous admissions can each pass against a catalog missing
@@ -5493,7 +5685,7 @@ pub fn acyclicDeclarationsAlloc(alloc: Allocator, declared: []const DeclaredEnri
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = arena.allocator();
-    var graph = try DeclarationGraph.init(a, declared, null);
+    var graph = try DeclarationGraph.init(a, declared, &.{});
     var count: usize = 0;
     for (declared, 0..) |d, i| {
         if (d.context_sources_json.len != 0 or d.source_artifact.len != 0) try graph.visit(a, &scratch, i);
@@ -5758,6 +5950,18 @@ test "cross-table generated-input cycles are rejected" {
     // through its source artifact.
     const with_input = [_]DeclaredEnrichment{ declared[0], .{ .table_id = "srv:1", .name = "alpha_input", .context_sources_json = a_reads_b } };
     try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, &with_input, "srv:1", "alpha", "", "alpha_input"));
+    // Both changes arrive in one nested index. Neither candidate on its
+    // own closes a loop through the existing declaration.
+    const batch = [_]DeclaredEnrichment{
+        with_input[1],
+        .{ .table_id = "srv:1", .name = "alpha", .source_artifact = "alpha_input" },
+    };
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycles(alloc, &declared, &batch));
+    // Replacing the intermediate with a leaf breaks the old feedback path.
+    try rejectCrossTableCycles(alloc, &with_input, &.{
+        batch[1],
+        .{ .table_id = "srv:1", .name = "alpha_input" },
+    });
     // A loop two concurrent declarations formed is dropped from topology.
     const looped = [_]DeclaredEnrichment{ declared[0], .{ .table_id = "srv:1", .name = "alpha", .context_sources_json = a_reads_b }, .{ .table_id = "srv:1", .name = "plain" } };
     const acyclic = try acyclicDeclarationsAlloc(alloc, &looped);
