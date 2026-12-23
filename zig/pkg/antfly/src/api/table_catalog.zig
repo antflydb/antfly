@@ -1542,6 +1542,8 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     execution: RouteExecution = .raft,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
+    /// Captured through the linearizable routing read.
+    authoritative: bool = false,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.ranges);
@@ -1680,7 +1682,9 @@ pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, tab
         const routing = try catalog.routingSource();
         break :legacy if (authoritative) try routing.linearizableSnapshot(budget.deadline_ns) else try routing.eventualSnapshot(budget.deadline_ns);
     };
-    return tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget);
+    var routing = (try tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget)) orelse return null;
+    routing.authoritative = authoritative;
+    return routing;
 }
 
 /// Owns one catalog snapshot and its sorted table-range projection for the

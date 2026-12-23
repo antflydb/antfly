@@ -23450,7 +23450,13 @@ pub const ProvisionedTableWriteSource = struct {
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
-        const Selection = struct {
+        const Selection = union(enum) {
+            route: table_catalog.CatalogGroupRoute,
+            /// Nothing in the request needs a group.
+            none,
+            /// The operations route to more than one group.
+            multiple,
+
             fn resolveOpGroup(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
                 try budget_.checkpointIndex(index);
                 const route = route_snapshot.resolveRouteForKey(key) orelse return error.NotFound;
@@ -23460,39 +23466,46 @@ pub const ProvisionedTableWriteSource = struct {
                     current.* = route;
                 }
             }
-            /// The single group every operation of this table request routes
-            /// to, or null when nothing needs a group.
-            fn single(route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, request: distributed_txn.TableCommitRequest, budget_: table_catalog.RoutingBudget) !?table_catalog.CatalogGroupRoute {
+            fn resolve(route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, request: distributed_txn.TableCommitRequest, budget_: table_catalog.RoutingBudget) !@This() {
                 var current: ?table_catalog.CatalogGroupRoute = null;
-                for (request.writes, 0..) |write, i| try resolveOpGroup(&current, route_snapshot, write.key, budget_, i);
-                for (request.deletes, 0..) |key, i| try resolveOpGroup(&current, route_snapshot, key, budget_, i);
-                for (request.transforms, 0..) |transform, i| try resolveOpGroup(&current, route_snapshot, transform.key, budget_, i);
-                if (current == null and request.commit_requires == .direct_enrichments)
-                    current = route_snapshot.resolveRouteForKey("") orelse return error.NotFound;
-                return current;
+                collect: {
+                    for (request.writes, 0..) |write, i| resolveOpGroup(&current, route_snapshot, write.key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    for (request.deletes, 0..) |key, i| resolveOpGroup(&current, route_snapshot, key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    for (request.transforms, 0..) |transform, i| resolveOpGroup(&current, route_snapshot, transform.key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    if (current == null and request.commit_requires == .direct_enrichments)
+                        current = route_snapshot.resolveRouteForKey("") orelse return error.NotFound;
+                    return if (current) |route| .{ .route = route } else .none;
+                }
+                return .multiple;
+            }
+            fn matches(selected: @This(), group: u64) bool {
+                return switch (selected) {
+                    .route => |route| route.group_id == group,
+                    .none => true,
+                    .multiple => false,
+                };
             }
         };
-        var route = (Selection.single(&routing, table_req, budget) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
-        }) orelse return .{ .committed = .{ .participant_count = 0 } };
-        var fence = routing.fenceForRoute(route);
+        var selection = try Selection.resolve(&routing, table_req, budget);
         var authoritative: ?table_catalog.AuthoritativeTableRoutingSnapshot = null;
         defer if (authoritative) |*value| value.deinit(alloc);
-        if (identity) |identified| if (identified.group != route.group_id) {
-            // The observed projection can predate a split that moved these
-            // keys to the named group. Only an authoritative mismatch is a
-            // terminal request error.
-            authoritative = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, self.catalog, table_req.table_name, budget.deadline_ns)) orelse return null;
-            route = (Selection.single(&authoritative.?, table_req, budget) catch |err| switch (err) {
-                error.MultipleGroups => return null,
-                else => return err,
-            }) orelse return .{ .committed = .{ .participant_count = 0 } };
-            // The key names the shard that owns the write, and its digest
-            // binds that group, so retrying it unchanged can never apply.
-            if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
-            fence = authoritative.?.fenceForRoute(route);
+        if (identity) |identified| if (!routing.authoritative and !selection.matches(identified.group)) {
+            // The observed projection can predate a split or merge that moved
+            // these keys into the named group. Only an authoritative
+            // disagreement may reject an identified batch.
+            authoritative = (try table_catalog.captureTableRouting(alloc, self.catalog, table_req.table_name, budget, true)) orelse return null;
+            selection = try Selection.resolve(&authoritative.?, table_req, budget);
         };
+        const route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot = if (authoritative) |*value| value else &routing;
+        const route = switch (selection) {
+            .route => |value| value,
+            .none => return .{ .committed = .{ .participant_count = 0 } },
+            .multiple => return null,
+        };
+        // The key names the shard that owns the write, and its digest binds
+        // that group, so retrying it unchanged can never apply.
+        if (identity) |identified| if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
+        const fence = route_snapshot.fenceForRoute(route);
 
         const batcher = self.raft_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
@@ -29419,6 +29432,10 @@ fn sleepStatelessBatchRetry(source: anytype, attempt: u8) !void {
 fn statelessBatchMayRetry(tables: []const distributed_txn.TableCommitRequest) bool {
     for (tables) |table| {
         if (table.range_guards.len != 0 or table.dag_owners.len != 0) return false;
+        // Trigger statements (including zero-row ones, which carry receipts
+        // but no predicates) are re-prepared by the public batch loop. One
+        // retry owner keeps a persistent refusal from multiplying attempts.
+        if (table.trigger_receipts.len != 0) return false;
         if (table.predicates.len != 0 or table.integrity.len != 0 or table.integrity_commands.len != 0 or table.relational_activation != null or table.relational_retirement != null or table.relational_index_maintenance != null) return false;
     }
     return true;
@@ -35654,6 +35671,15 @@ fn consumerTests() type {
                 .predicates = &.{.{ .key = "doc:a", .expected_version = 7 }},
             }};
             try std.testing.expect(!statelessBatchMayRetry(&predicated));
+            // A zero-row trigger statement carries receipts but no predicates;
+            // the public batch loop owns its retries.
+            var receipts: [1]std.meta.Child(@FieldType(distributed_txn.TableCommitRequest, "trigger_receipts")) = undefined;
+            const triggered = [_]distributed_txn.TableCommitRequest{.{
+                .table_name = "docs",
+                .transforms = &.{.{ .key = "doc:missing", .operations = &.{} }},
+                .trigger_receipts = &receipts,
+            }};
+            try std.testing.expect(!statelessBatchMayRetry(&triggered));
             try std.testing.expectEqual(std.time.ns_per_ms, statelessBatchRetryDelayNs(0));
             try std.testing.expectEqual(2 * std.time.ns_per_ms, statelessBatchRetryDelayNs(1));
             try std.testing.expectEqual(@as(u8, 3), stateless_batch_max_attempts);
