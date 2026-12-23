@@ -2777,6 +2777,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(check, before)
         self.assertIn("errdeferresult.deinit();" + check + "returnresult;", after)
 
+    def test_relation_aggregates_publish_once_after_rechecking_grants(self):
+        source = (ROOT / "antfly/src/api/query_post_processing.zig").read_text()
+        body = function_flow(source, "applyRelationAggregations")
+        check = "if(req.derived_release)|release|tryrelease.revalidate();"
+        before, after = body.split("tryreader.read(")
+        self.assertIn(check, before[before.index("for(groups.keys(),") :])
+        # No per-owner assignment may expose a partial result on later denial.
+        copying, publication = after.split("@memcpy(combined[0..")
+        self.assertIn(check, copying)
+        self.assertEqual(body.count("meta.aggregation_results="), 1)
+        self.assertLess(
+            publication.index(check), publication.index("meta.aggregation_results=")
+        )
+
     def test_graph_workers_revalidate_before_consuming_results(self):
         source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
         for method, dispatch in (

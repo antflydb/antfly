@@ -63,6 +63,7 @@ from test_backup_restore import (
     BACKUP_CONNECTION,
     PgwireBackupCluster,
     ThreeByThreeBackupCluster,
+    _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _file_location,
     _lookup_doc_from_url,
@@ -7376,6 +7377,86 @@ def _recovery_snapshot(cluster, voter):
     return response.json()
 
 
+def _replacement_grant_probe(endpoint, cursor=None):
+    revoked = cursor is not None
+    key = f"t/{_encode(b't0')}/YQ"
+    headers = _headers("t0", "tenant_docs")
+    route = "/tables/tenant_docs/query"
+    # A successful empty page would hide an obsolete grant. Replay the
+    # actual cursor obtained before withdrawal and require an explicit denial.
+    page = {"fields": ["label"]}
+    if revoked:
+        page["search_after"] = cursor
+    for path, payload in (
+        ("/sql", {"statement": "SELECT account, label FROM tenant_docs"}),
+        (route, {"vector": [1, 0], "fields": ["label"]}),
+        (route, page),
+    ):
+        response = requests.post(
+            endpoint + path,
+            headers=_headers("t0", "tenant_docs"),
+            json=payload,
+            allow_redirects=False,
+            timeout=15,
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == (403 if revoked else 200), (
+            path,
+            response.status_code,
+            response.text[:180],
+        )
+        result = response.json()
+        if revoked:
+            assert "rows" not in result and "responses" not in result
+            assert key not in response.text
+        elif path == "/sql":
+            assert result["rows"] == [["t0", "t0"]]
+        else:
+            hits = result["responses"][0]["hits"]["hits"]
+            assert len(hits) == 1 and hits[0]["_source"] == {"label": "t0"}
+            if payload is page:
+                cursor = hits[0]["_sort"]
+                assert cursor == [key]
+    image = requests.get(
+        endpoint + "/tables/tenant_docs/documents/" + key.replace("/", "%2F"),
+        headers=headers,
+        allow_redirects=False,
+        timeout=15,
+    )
+    if image.status_code == 503:
+        return None
+    assert image.status_code == (403 if revoked else 200)
+    if revoked:
+        assert "label" not in image.json() and key not in image.text
+    else:
+        assert image.json()["account"] == "t0"
+    return cursor
+
+
+def _withdraw_replacement_grant(c, endpoints, *, metadata):
+    cursor = wait_until(lambda: _replacement_grant_probe(endpoints[2]), timeout_s=30)
+    assert cursor
+    # The retired disk must never see the withdrawal. Only the surviving
+    # quorum can supply the replacement with the current authorization cut.
+    _stop(c, metadata, 2)
+    grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _batch_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            inserts={grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
+            offline_metadata=2 if metadata else None,
+            offline_data=() if metadata else (2,),
+        )
+    assert wait_until(
+        lambda: _replacement_grant_probe(endpoints[0], cursor), timeout_s=30
+    )
+    return cursor
+
+
 @pytest.mark.parametrize(
     "tenant_cluster",
     [_quepaxa_case("quepaxa"), _quepaxa_case("quepaxa-protected")],
@@ -7394,7 +7475,7 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         assert node == 6
         return old(7, api, peer)
 
-    _stop(c, False, 2)
+    cursor = _withdraw_replacement_grant(c, endpoints, metadata=False)
     monkeypatch.setattr(c, "_data_node_command", successor)
     c.restart_crashed_node(metadata=False, index=2)
 
@@ -7465,6 +7546,10 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
 
     assert wait_until(active, timeout_s=150, interval_s=0.5), latest
     assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
+    for base in endpoints:
+        assert wait_until(
+            lambda url=base: _replacement_grant_probe(url, cursor), timeout_s=30
+        )
     for tenant, status in (("t1", 200), ("ungranted", 403)):
         response = requests.post(
             endpoints[2] + "/sql",
@@ -7490,9 +7575,10 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
 
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 2, documents=True)
+    cursor = _withdraw_replacement_grant(c, endpoints, metadata=True)
     for i in range(3):
         _stop(c, False, i)
-    for i in (2, 0, 1):
+    for i in (0, 1):
         _stop(c, True, i)
     dst = c.root / "metadata-3-replicas"
     parked = c.root / "retired"
@@ -7595,6 +7681,9 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
     for slot, endpoint in enumerate(endpoints):
         assert wait_until(
             lambda url=endpoint, i=slot: _ranked_access(url, i), timeout_s=45
+        )
+        assert wait_until(
+            lambda url=endpoint: _replacement_grant_probe(url, cursor), timeout_s=30
         )
     _stop(c, True, 0)
     try:

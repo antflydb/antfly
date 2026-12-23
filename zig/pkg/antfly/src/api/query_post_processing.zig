@@ -260,6 +260,9 @@ fn applyGraphMetricStage(
         out.* = hit;
         initialized += 1;
     }
+    // Scoring and ordering can outlive the grant observed at owner return.
+    // Until this point the old page still owns every original detail.
+    if (req.derived_release) |release| try release.revalidate();
     for (result.hits) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
     // Every hit is selected (the window is the whole result), so the moved
     // hits own all the memory the old slice held.
@@ -308,20 +311,37 @@ pub fn applyRelationAggregations(
         if (!group.found_existing) group.value_ptr.* = .empty;
         try group.value_ptr.put(arena, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
     }
+    // Each relation is a separate owner read. A later denial invalidates
+    // the entire derived result, including previously read graph groups.
+    const Aggregate = db_mod.aggregations.SearchAggregationResult;
+    const batches = try arena.alloc([]Aggregate, groups.count());
+    var ready: usize = 0;
+    var total = meta.aggregation_results.len;
+    errdefer for (batches[0..ready]) |batch| db_mod.aggregations.deinitResults(alloc, batch);
     for (groups.keys(), groups.values()) |from, aggregations| {
         const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
         const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
         if (req.derived_release) |release| try release.revalidate();
         const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
-        errdefer db_mod.aggregations.deinitResults(alloc, read);
+        batches[ready] = read;
+        ready += 1;
         if (req.derived_release) |release| try release.revalidate();
-        const combined = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, meta.aggregation_results.len + read.len);
-        @memcpy(combined[0..meta.aggregation_results.len], meta.aggregation_results);
-        @memcpy(combined[meta.aggregation_results.len..], read);
-        if (meta.aggregation_results.len > 0) alloc.free(meta.aggregation_results);
-        if (read.len > 0) alloc.free(read);
-        meta.aggregation_results = combined;
+        total = try std.math.add(usize, total, read.len);
     }
+    if (total == meta.aggregation_results.len) return;
+
+    const combined = try alloc.alloc(Aggregate, total);
+    errdefer alloc.free(combined);
+    var offset = meta.aggregation_results.len;
+    @memcpy(combined[0..offset], meta.aggregation_results);
+    for (batches) |batch| {
+        @memcpy(combined[offset..][0..batch.len], batch);
+        offset += batch.len;
+    }
+    if (req.derived_release) |release| try release.revalidate();
+    for (batches) |batch| if (batch.len > 0) alloc.free(batch);
+    if (meta.aggregation_results.len > 0) alloc.free(meta.aggregation_results);
+    meta.aggregation_results = combined;
 }
 
 fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) ![]const []const u8 {
@@ -823,10 +843,13 @@ test "artifact graph expansion rechecks score and relation owners before accepti
     const Probe = struct {
         allowed: bool = true,
         reads: usize = 0,
+        defer_denial: bool = false,
 
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (!self.allowed) return error.Forbidden;
+            if (self.allowed) return;
+            if (!self.defer_denial) return error.Forbidden;
+            self.defer_denial = false;
         }
 
         fn revoke(ptr: *anyopaque, ids: []const []const u8) !void {
@@ -872,6 +895,72 @@ test "artifact graph expansion rechecks score and relation owners before accepti
     try std.testing.expectError(error.Forbidden, applyRelationAggregations(alloc, req, &result, &meta, runtime));
     try std.testing.expectError(error.Forbidden, applyGraphMetricStage(alloc, req, &result, runtime));
     try std.testing.expectEqual(@as(usize, 2), probe.reads);
+
+    // Let the owner response pass, then revoke after score details are built.
+    probe = .{ .defer_denial = true };
+    result.hits[0].score = 0.25;
+    try std.testing.expectError(error.Forbidden, applyGraphMetricStage(alloc, req, &result, runtime));
+    try std.testing.expect(result.hits.ptr == hits[0..].ptr);
+    try std.testing.expect(result.hits[0].score.? == 0.25);
+    try std.testing.expect(result.hits[0].score_details == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+}
+
+test "artifact graph expansion withholds all relation aggregations on late revocation" {
+    const Aggregate = db_mod.aggregations.SearchAggregationResult;
+    const Probe = struct {
+        checks: usize = 0,
+        reads: usize = 0,
+        deny_at: usize,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks == self.deny_at) return error.Forbidden;
+        }
+
+        fn aggregate(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]Aggregate {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            const batch = try alloc.alloc(Aggregate, 1);
+            errdefer alloc.free(batch);
+            batch[0] = .{
+                .name = if (ids.len == 0) "graph" else "page",
+                .field = "owner",
+                .type = "count",
+                .value_json = try alloc.dupe(u8, if (ids.len == 0) "0" else "1"),
+            };
+            return batch;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc:1") }};
+    var graph = [_]db_mod.types.GraphSearchResult{.{ .name = @constCast("neighbors"), .hits = &.{}, .total_hits = 0 }};
+    var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1, .graph_results = &graph };
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(alloc);
+    meta.aggregation_results = try alloc.dupe(Aggregate, &.{.{ .name = "prior", .field = "status", .type = "count" }});
+    var probe = Probe{ .deny_at = 4 };
+    const req: db_mod.types.SearchRequest = .{
+        .relation_aggregations_json =
+        \\{"graph":{"from":"$graph_results.neighbors","aggregation":{}},"page":{"from":"$query_results","aggregation":{}}}
+        ,
+        .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+    };
+    const runtime: ManagedReadRuntimeConfig = .{ .relation_aggregations = .{ .ctx = &probe, .read = Probe.aggregate } };
+    // Deny after the second owner read and again at the publication boundary.
+    for ([_]usize{ 4, 5 }) |deny_at| {
+        probe = .{ .deny_at = deny_at };
+        try std.testing.expectError(error.Forbidden, applyRelationAggregations(alloc, req, &result, &meta, runtime));
+        try std.testing.expectEqual(@as(usize, 2), probe.reads);
+        try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
+        try std.testing.expectEqualStrings("prior", meta.aggregation_results[0].name);
+    }
+    probe = .{ .deny_at = 0 };
+    try applyRelationAggregations(alloc, req, &result, &meta, runtime);
+    try std.testing.expectEqual(@as(usize, 3), meta.aggregation_results.len);
+    try std.testing.expectEqualStrings("graph", meta.aggregation_results[1].name);
+    try std.testing.expectEqualStrings("page", meta.aggregation_results[2].name);
 }
 
 test "artifact graph expansion checks every remote helper in a single reranker document" {

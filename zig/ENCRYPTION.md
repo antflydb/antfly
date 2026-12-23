@@ -93,6 +93,15 @@ These settings direct temporary files for tools that honor them.
 They cannot verify volume encryption or confine a program that writes
 to a hard-coded path. Verify the mount separately.
 
+Keep the recovery CLI installed at the same path throughout each audit.
+Local, GCS and S3 archive drills check the executable path and its resolved
+target before and after CLI calls. Retained-copy and artifact-root audits
+resolve a bare executable name on PATH once, use the resolved file and
+recheck both paths before accepting the report. If an upgrade or a mount
+change invalidates a run, repeat it with a stable installation. These file
+identity checks detect drift during a run. Verify package provenance
+separately.
+
 For a rolling recovery, use the [operator checkpoint procedure](../docs/reference/s3-storage.md#resuming-rolling-recovery-checks)
 after every planned voter store has been rewrapped and audited. The
 [shared rolling verifier](../scripts/recovery/rolling.py) checks restart
@@ -16205,6 +16214,20 @@ before changing membership, then checked authorized and denied reads at
 the replacement. The [offline catalog procedure](../docs/design/tenant-placement-controller.md)
 copied a pinned projection in bounded transactions and recovered interrupted
 publication without exporting a plaintext snapshot.
+
+In both [tenant replacement drills](e2e/antfly/test_tenant_failover.py),
+the retiring voter went offline after an authorized read. The survivors
+committed a grant withdrawal before admitting the replacement. All three
+endpoints denied SQL, vector search, document lookup and continuation with
+the original cursor. Ranked reads for another tenant still succeeded.
+The Raft withdrawal drill used an encrypted APFS volume and took a metadata
+voter and the grant shard leader offline together during withdrawal.
+
+Graph and page aggregation results are staged together until the final
+grant check. The [aggregation tests](pkg/antfly/src/api/query_post_processing.zig)
+exercise denial after the second owner read and before publication.
+Both failures preserve the earlier response metadata and discard every
+new aggregate. This logic was verified separately from the packaged drills.
 
 Native primary restore drills must use fresh directory envelopes. The
 retirement verifier compares each destination with the authenticated
