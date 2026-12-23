@@ -158,12 +158,7 @@ pub fn pathAlloc(allocator: Allocator, root: []const u8, id: u64, kind: Kind) ![
 /// Only atomic-writer siblings of owned manifest names are inventory garbage.
 /// Callers must hold the native writer lease with no publication in flight.
 pub fn isTemporaryFile(name: []const u8) bool {
-    const marker = std.mem.lastIndexOf(u8, name, ".tmp-") orelse return false;
-    const nonce = name[marker + 5 ..];
-    if (nonce.len == 0) return false;
-    for (nonce) |byte| if (!std.ascii.isDigit(byte)) return false;
-    _ = std.fmt.parseUnsigned(u64, nonce, 10) catch return false;
-    const target = name[0..marker];
+    const target = storage_io.atomicSiblingTarget(name) orelse return false;
     return std.mem.eql(u8, target, "manifest.bin") or identify(target) != null;
 }
 

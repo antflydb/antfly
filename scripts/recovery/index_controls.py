@@ -15,6 +15,7 @@
 
 """Native index member and checkpoint identities shared by recovery and retirement."""
 
+import hashlib
 import os
 import re
 import stat
@@ -40,6 +41,20 @@ INDEX_DIRECTORIES = {
 }
 
 
+# Protected LSM control framing. Replay segment lists contain fixed-size
+# entries. The storage owner still authenticates its journal when reopening.
+WAL_CONTROLS = {
+    "index": 68,
+    "checkpoint.index": 68,
+    "replay.index": 84,
+    "replay-main.segments": None,
+    "replay.segments": None,
+}
+
+
+SECONDARY_INDEX_VERSION = 2
+ROOT_POINTER = ".antfly-active-index-root"
+GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
 SECONDARY_SUFFIXES = (".seg", ".log", ".tbl")
 LSM_SUBDIRECTORIES = {
@@ -53,6 +68,7 @@ LSM_SUBDIRECTORIES = {
 def secondary_candidate(name):
     return (
         name in LEANN_FILES
+        or name in (ROOT_POINTER, GENERATION)
         or name == "manifest.bin"
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
@@ -63,7 +79,7 @@ def secondary_candidate(name):
 
 def secondary_envelopes(path):
     """A retained payload still needs its physical table even without a WAL."""
-    if not secondary_candidate(path.name) or "indexes" not in path.parts:
+    if "indexes" not in path.parts:
         return ()
     for parent in path.parents:
         if parent.name != "indexes":
@@ -203,12 +219,40 @@ def _manifest_members(store, members, generations):
         raise ValueError("missing linked secondary index journal")
 
 
+def _secondary_control(path, parts, generations):
+    """Recognize metadata owned by the LSM or separate vector verifier."""
+    if native_member(path) is not None or posting_authority(path):
+        return True
+    if len(parts) < 2:
+        return False
+    # Limit implicit metadata to its native location. In particular a file
+    # called "index" under runs/ is not an authenticated WAL control.
+    if path.name in {"writer.lock", "wal.lock", "wal.protection"}:
+        store = path.parent
+        prefix = parts[:-1]
+    elif path.parent.name == "wal" and path.name in WAL_CONTROLS:
+        store = path.parent.parent
+        prefix = parts[:-2]
+    else:
+        return False
+    _lsm_identity(store, prefix, generations)
+    size = generations[path][2]
+    if path.name in {"writer.lock", "wal.lock"}:
+        return size == 0
+    if path.name == "wal.protection":
+        return size == 64
+    if store / "wal.protection" not in generations:
+        return False
+    fixed = WAL_CONTROLS[path.name]
+    return size == fixed if fixed is not None else size % 36 == 0
+
+
 def secondary_members(generations, primaries):
     """Identify mounted secondary files, including retained repair generations."""
     manifests = {}
     payloads = []
     for path in generations:
-        if not secondary_candidate(path.name):
+        if "indexes" not in path.parts:
             continue
         primary = next((p for p in path.parents if p in primaries), None)
         if primary is None:
@@ -217,10 +261,54 @@ def secondary_members(generations, primaries):
         if "indexes" not in relative:
             continue
         parts = relative[relative.index("indexes") + 1 :]
+        if (
+            path.name == ".antfly-generation-directory"
+            and len(relative) in (3, 4)
+            and relative[0].startswith(".repair-shadow-")
+            and relative[1] == "indexes"
+            and generations[path][2] == 0
+        ):
+            continue
+        if not secondary_candidate(path.name):
+            if path.is_dir() or _secondary_control(path, parts, generations):
+                continue
+            raise ValueError(f"unrecognized secondary index file: {path}")
         if len(parts) == 1 and path.is_dir():
             continue  # A user-supplied index name can contain a file suffix.
         if ".tmp-" in path.name or path.name.endswith(".tmp"):
             raise ValueError("unfinished secondary index publication")
+        if path.name == GENERATION:
+            if (
+                len(relative) != 4
+                or not relative[0].startswith(".repair-shadow-")
+                or len(parts) != 2
+            ):
+                raise ValueError("unexpected index generation location")
+            yield (
+                primary,
+                path,
+                dict(
+                    format="directory_index_artifact",
+                    kind="index_generation",
+                    index_name=parts[0],
+                    artifact_id=0,
+                ),
+            )
+            continue
+        if path.name == ROOT_POINTER:
+            if len(parts) != 2 or len(relative) != 3:
+                raise ValueError("unexpected active index root location")
+            yield (
+                primary,
+                path,
+                dict(
+                    format="directory_index_artifact",
+                    kind="active_index_root",
+                    index_name=parts[0],
+                    artifact_id=0,
+                ),
+            )
+            continue
         if path.name in LEANN_FILES:
             if len(parts) != 2:
                 raise ValueError("unexpected LEANN graph location")
@@ -357,6 +445,75 @@ def directory_scope_members(roots, base, copies, *, tree_formats=()):
     return scopes
 
 
+class PublishedRoots:
+    """Match each encrypted locator to audited data under its own primary."""
+
+    def __init__(self):
+        self.targets = set()
+        self.manifests = {}
+        self.native = set()
+        self.pointers = []
+
+    def record(self, primary, path, item, result):
+        parts = path.relative_to(primary).parts
+        name = item.get("index_name")
+        kind = item.get("kind")
+        if kind in ("active_index_root", "index_generation"):
+            digest = result.get("target_sha256")
+            native = result.get("native_v2")
+            if (
+                not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+                or type(native) is not bool
+                or result.get("status") == "unverified"
+            ):
+                raise ValueError("invalid active index receipt")
+            if kind == "active_index_root":
+                if parts != ("indexes", name, ROOT_POINTER):
+                    raise ValueError("invalid active index pointer location")
+                self.pointers.append((primary, name, digest, native))
+                return
+            if (
+                len(parts) != 4
+                or not parts[0].startswith(".repair-shadow-")
+                or parts[1:] != ("indexes", name, GENERATION)
+                or hashlib.sha256("/".join(parts[:3]).encode()).hexdigest() != digest
+            ):
+                raise ValueError("invalid active index generation receipt")
+            self.manifests[primary, name, digest] = (parts[0], native)
+            return
+        if (
+            len(parts) > 3
+            and parts[0].startswith(".repair-shadow-")
+            and parts[1] == "indexes"
+            and name == parts[2]
+            and result.get("status") != "unverified"
+        ):
+            key = (primary, name, parts[0])
+            self.targets.add(key)
+            if (
+                kind == "hbc_posting"
+                and parts[3:] == ("posting-segments", "CURRENT")
+                and item.get("authority_sha256")
+                and item["authority_sha256"] == result.get("authority_sha256")
+            ):
+                self.native.add(key)
+
+    def verify(self):
+        for root, name, digest, native in self.pointers:
+            manifest = self.manifests.get((root, name, digest))
+            if manifest is None:
+                raise ValueError("missing authenticated active index manifest")
+            shadow, is_native = manifest
+            key = (root, name, shadow)
+            if (
+                key not in self.targets
+                or native
+                and (not is_native or key not in self.native)
+            ):
+                raise ValueError("missing authenticated active index target")
+
+
 def secondary_commitment(root, base, copies, results):
     """Replay the physical audit's membership without reopening a voter volume."""
     primaries = {}
@@ -372,6 +529,7 @@ def secondary_commitment(root, base, copies, results):
     # auditor's working directory must not affect the commitment.
     entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
     members = {}
+    published = PublishedRoots()
     for item in copies:
         if "disposition" in item or "envelope" not in item:
             continue
@@ -412,9 +570,21 @@ def secondary_commitment(root, base, copies, results):
         name = str(path.relative_to(root))
         if name in members:
             raise ValueError("duplicate physical index member")
-        members[name] = (item, results[item["ref"]].get("manifest_cipher_counts"))
+        result = results[item["ref"]]
+        published.record(primary, path, item, result)
+        receipt = (
+            (result.get("target_sha256"), result.get("native_v2"))
+            if item.get("kind") in ("active_index_root", "index_generation")
+            else result.get("manifest_cipher_counts")
+        )
+        members[name] = (item, receipt)
+    published.verify()
     return canonical_json_sha256(
-        ["antfly/secondary-index-coverage/v1", entries, members]
+        [
+            f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
+            entries,
+            members,
+        ]
     )
 
 
@@ -494,6 +664,7 @@ class SecondaryInventory:
     def __init__(self):
         self.primaries = {}
         self.declared = {}
+        self.postings = []
 
     def register(self, base, item, result):
         source = base / item["path"]
@@ -512,6 +683,11 @@ class SecondaryInventory:
                 raise ValueError("duplicate index owner")
             self.primaries[owner_root] = dict(item, path=source)
         elif (
+            item["format"] == "directory_index_control"
+            and item.get("kind") == "hbc_posting"
+        ):
+            self.postings.append((path, item, result))
+        elif (
             secondary_candidate(path.name)
             or item["format"] == "directory_index_checkpoint"
         ):
@@ -528,6 +704,13 @@ class SecondaryInventory:
                 "secondary_index_version" in parent or root / "indexes" in generations
             ):
                 check_detached_indexes(root, generations)
+        # Only registered physical artifacts can satisfy a pointer. An empty
+        # shadow or the same generation name on another table cannot do so.
+        published = PublishedRoots()
+        for path, item, result in self.postings:
+            primary = next((p for p in path.parents if p in primaries), None)
+            if primary is not None and path in generations and path.name == "CURRENT":
+                published.record(primary, path, item, result)
         for primary, path, identity in secondary_members(generations, primaries):
             parent = primaries[primary]
             if "secondary_index_version" not in parent:
@@ -570,6 +753,8 @@ class SecondaryInventory:
                 != Path(os.path.abspath(parent["path"]))
             ):
                 raise ValueError("secondary index member differs from primary")
+            published.record(primary, path, item, result)
+        published.verify()
 
 
 def posting_authority(path):

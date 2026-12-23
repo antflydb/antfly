@@ -8132,6 +8132,7 @@ def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch
         ".repair-shadow-123-0/indexes/dense/leann.store",
         "indexes/graph/forward/manifest.bin",
         "indexes/text/segments/2.seg.tmp-1",
+        "indexes/next-engine/future-format",
     ],
 )
 def test_mounted_orphan_index_requires_its_generation_envelope(tmp_path, relative):
@@ -12363,7 +12364,7 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
     inventory_path = tmp_path / scope["inventory"]
     doc = json.loads(inventory_path.read_bytes())
     (primary,) = doc["copies"]
-    primary.update(path="replica/table-db/directory.key", secondary_index_version=1)
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=2)
     raw = json.dumps(doc).encode()
     inventory_path.write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(

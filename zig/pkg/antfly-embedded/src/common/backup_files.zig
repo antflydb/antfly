@@ -598,6 +598,8 @@ pub const DirectoryIndexArtifact = struct {
     pub const Kind = enum {
         text_segment,
         leann_graph,
+        active_index_root,
+        index_generation,
         exact_vector_block,
         source_vector_block,
         hbc_posting_segment,
@@ -650,7 +652,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
-        .exact_vector_block, .source_vector_block, .lsm_run => unreachable,
+        .exact_vector_block, .source_vector_block, .lsm_run, .active_index_root, .index_generation => unreachable,
     };
 }
 
@@ -658,6 +660,62 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
     const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
+    if (request.kind == .active_index_root or request.kind == .index_generation) {
+        const generation = @import("../storage/db/derived/index_generation_manifest.zig");
+        const pointer = @import("../storage/lsm_backend/index_root_pointer.zig");
+        const name = request.index_name orelse return error.InvalidArgument;
+        if (request.artifact_id != 0 or name.len == 0 or request.shard != null or request.lsm_scope != null) return error.InvalidArgument;
+        if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+        const limit: usize = if (request.kind == .active_index_root) pointer.max_bytes + pointer.frame.overhead else generation.max_manifest_bytes;
+        if (artifact.file_stat.size > limit) return error.BackupInputLimitExceeded;
+        const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+        defer alloc.free(wire);
+        if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+        var digest: [32]u8 = undefined;
+        var target: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+        const native_v2 = if (request.kind == .active_index_root) block: {
+            var scope = artifact.protection.deriveIndex(name, pointer.domain);
+            defer scope.deinit();
+            const raw = try pointer.frame.open(alloc, &scope, wire);
+            defer alloc.free(raw);
+            defer std.crypto.secureZero(u8, raw);
+            const selected = try pointer.parse(alloc, name, raw);
+            defer alloc.free(selected.relative);
+            defer std.crypto.secureZero(u8, selected.relative);
+            std.crypto.hash.sha2.Sha256.hash(selected.relative, &target, .{});
+            break :block selected.native_v2;
+        } else block: {
+            const index = std.fs.path.dirname(request.path) orelse return error.InvalidArgument;
+            const indexes = std.fs.path.dirname(index) orelse return error.InvalidArgument;
+            const shadow = std.fs.path.dirname(indexes) orelse return error.InvalidArgument;
+            const relative = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ std.fs.path.basename(shadow), name });
+            defer alloc.free(relative);
+            if (!std.mem.eql(u8, std.fs.path.basename(request.path), generation.file_name) or
+                !std.mem.eql(u8, std.fs.path.basename(index), name) or
+                !pointer.validRelativeRepairIndexRoot(name, relative)) return error.InvalidArgument;
+            var manifest = try generation.decodeWithContext(.{ .parent = &artifact.protection }, alloc, index, wire);
+            defer manifest.deinit(alloc);
+            if (!std.mem.eql(u8, manifest.index_name, name)) return error.InvalidIndexGenerationManifest;
+            std.crypto.hash.sha2.Sha256.hash(relative, &target, .{});
+            break :block manifest.physical_format == .dense_native_v2;
+        };
+        try artifact.recheck(io, request);
+        return artifact.dependency.reportJson(alloc, .directory, .{
+            .format = "directory_index_artifact",
+            .kind = @tagName(request.kind),
+            .artifact_id = request.artifact_id,
+            .index_name = name,
+            .size_bytes = wire.len,
+            .logical_bytes = wire.len - pointer.frame.overhead,
+            .native_v2 = native_v2,
+            .sha256 = std.fmt.bytesToHex(digest, .lower),
+            .target_sha256 = std.fmt.bytesToHex(target, .lower),
+            .envelope_sha256 = artifact.envelope_sha256,
+            .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+            .index_cipher = "aes256-gcm",
+        }, .{ .emit_null_optional_fields = false });
+    }
     var protection = try indexProtection(request, &artifact.protection);
     defer protection.deinit();
     var buffer: [64 * 1024]u8 = undefined;

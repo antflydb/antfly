@@ -5113,6 +5113,35 @@ fn pathContains(prefix: []const u8, path: []const u8) bool {
     return path[normalized.len] == '/';
 }
 
+/// Accept only the canonical sibling spelling emitted by tempSiblingPath.
+/// Directory owners must separately recognize the destination before unlink.
+pub fn atomicSiblingTarget(name: []const u8) ?[]const u8 {
+    const marker = std.mem.lastIndexOf(u8, name, ".tmp-") orelse return null;
+    const nonce = name[marker + 5 ..];
+    if (marker == 0 or nonce.len == 0 or nonce.len > 20 or (nonce.len > 1 and nonce[0] == '0')) return null;
+    for (nonce) |byte| if (!std.ascii.isDigit(byte)) return null;
+    _ = std.fmt.parseUnsigned(u64, nonce, 10) catch return null;
+    return name[0..marker];
+}
+
+/// Only for a native writer holding the exclusive lease after recovery.
+/// No data from an unpublished sibling is ever trusted as recovery input.
+pub fn discardAtomicSiblings(io: std.Io, dir: std.Io.Dir, controls: []const []const u8) !void {
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const target = atomicSiblingTarget(entry.name) orelse continue;
+        for (controls) |control| {
+            if (!std.mem.eql(u8, target, control)) continue;
+            dir.deleteFile(io, entry.name) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            break;
+        }
+    }
+}
+
 fn tempSiblingPath(allocator: Allocator, path: []const u8) ![]u8 {
     const nonce = atomic_write_nonce.fetchAdd(1, .monotonic);
     return try std.fmt.allocPrint(allocator, "{s}.tmp-{d}", .{ path, nonce });

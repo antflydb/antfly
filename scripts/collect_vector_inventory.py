@@ -32,6 +32,7 @@ from recovery.encrypted_indexes import (
     native_vector_files,
 )
 from recovery.index_controls import (
+    SECONDARY_INDEX_VERSION,
     check_detached_indexes,
     checkpoint_members,
     native_member,
@@ -220,7 +221,7 @@ class ReplicaIndexes:
         # payloads and checks the complete mounted set against this export.
         for primary, row in primaries.items():
             if primary in generations:
-                row["secondary_index_version"] = 1
+                row["secondary_index_version"] = SECONDARY_INDEX_VERSION
         for primary, path, identity in sorted(
             secondary_members(generations, primaries)
         ):

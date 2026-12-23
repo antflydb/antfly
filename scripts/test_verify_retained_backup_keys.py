@@ -403,7 +403,6 @@ PROTECTED_STORES = (
     "data-apply-groups/group-1",
     "group-1/node-4/wal",
     "group-1/other/indexes/full_text_index_v0/wal",
-    "group-1/table-db/indexes/full_text_index_v0/nested/wal",
     "wal.restore-stage-f-1",
     "group-1/table-db.restore-stage-1-f",
     "group-1/table-db.restore-stage-2-a/change_journal",
@@ -481,7 +480,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         owner="table",
         sha256="ab" * 32,
         format="directory_key",
-        secondary_index_version=1,
+        secondary_index_version=2,
     )
     path = tmp_path / "inventory.json"
     path.write_text(json.dumps(dict(version=1, copies=[entry])))
@@ -490,7 +489,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
             retention.main([str(path), "--retiring-key", "old", *roots])
         assert error.value.code == 2
         assert "requires a covering directory root" in capsys.readouterr().err
-    for version in (True, None, 2, "1"):
+    for version in (True, None, 1, 3, "2"):
         entry["secondary_index_version"] = version
         with pytest.raises(ValueError, match="secondary index inventory version"):
             retention.inventory(json.dumps(dict(version=1, copies=[entry])))
@@ -509,6 +508,8 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("orphan_repair_graph", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
+        ("nested_wal", 2, "incomplete_secondary_inventory"),
+        ("unknown_artifact", 2, "incomplete_secondary_inventory"),
         ("unmarked_secondary", 2, "incomplete_secondary_inventory"),
         ("omitted_vector", 2, "incomplete_vector_inventory"),
         ("orphan_control", 2, "incomplete_vector_inventory"),
@@ -615,15 +616,21 @@ def test_directory_envelope_coverage(
         for generation in ("123-0", "fresh-1efe8d1c4698-1", "ab" * 16):
             wal = primary / f".repair-shadow-{generation}" / "indexes" / "body" / "wal"
             wal.mkdir(parents=True)
-            (wal / "wal.protection").touch()
+            (wal / "wal.protection").write_bytes(bytes(64))
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
-    (index_wal / "wal.protection").touch()
+    (index_wal / "wal.protection").write_bytes(bytes(64))
     if scenario in ("omitted_secondary", "unmarked_secondary"):
         if scenario == "omitted_secondary":
-            entries[0]["secondary_index_version"] = 1
+            entries[0]["secondary_index_version"] = 2
         (index_wal / "wal").mkdir()
         (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
+    if scenario == "nested_wal":
+        nested = index_wal.parent / "nested/wal"
+        nested.mkdir(parents=True)
+        (nested / "wal.protection").write_bytes(bytes(64))
+    if scenario == "unknown_artifact":
+        (index_wal.parent / "future-format").write_bytes(b"unverified")
     if scenario in PROTECTED_STORES:
         store = root / scenario
         store.mkdir(parents=True)
@@ -1849,6 +1856,8 @@ def test_directory_manifest_audit_covers_controls_and_payloads(
     [
         ("text_segment", "aes256-gcm", True, 1),
         ("leann_graph", "aes256-gcm", True, 1),
+        ("active_index_root", "aes256-gcm", True, 1),
+        ("active_index_root", "aes256-gcm", False, 2),
         ("exact_vector_block", "aes256-gcm", True, 1),
         ("source_vector_block", "aes256-gcm", True, 1),
         ("hbc_posting_segment", "aes256-gcm", True, 1),
@@ -1867,7 +1876,7 @@ def test_directory_index_audit_requires_the_format_specific_scope(
         path.write_bytes(b"retained")
     inventory = tmp_path / "inventory.json"
     vector = kind in ("exact_vector_block", "source_vector_block")
-    identity = 0 if kind == "leann_graph" else 4
+    identity = 0 if kind in ("leann_graph", "active_index_root") else 4
     selector = "shard" if vector else "index_name"
     expected_selector = 7 if vector else "profiles"
     selector_report = (
@@ -1912,6 +1921,8 @@ def test_directory_index_audit_requires_the_format_specific_scope(
             index_cipher=cipher,
             **{selector: selector_report},
         )
+        if kind == "active_index_root":
+            report.update(target_sha256="cd" * 32, native_v2=False)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
@@ -1932,6 +1943,8 @@ def test_directory_index_audit_requires_the_format_specific_scope(
         assert result["reason"] == "invalid_identity"
         assert "index_cipher" not in result
     else:
+        if kind == "active_index_root":
+            assert result["target_sha256"] == "cd" * 32
         assert result["index_cipher"] == cipher
         assert retained_model.local_dependencies(result, True)[1] == {
             cipher,

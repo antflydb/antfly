@@ -2735,6 +2735,7 @@ class StorageKeyPolicy(unittest.TestCase):
                 ):
                     name = stmt.targets[0]
                     if isinstance(name, ast.Name) and name.id in {
+                        "WAL_CONTROLS",
                         "MANIFEST_KINDS",
                         "INDEX_ARTIFACT_KINDS",
                         "INDEX_LSM_SCOPES",
@@ -2743,6 +2744,14 @@ class StorageKeyPolicy(unittest.TestCase):
                         registry[name.id] = ast.literal_eval(stmt.value)
 
         src = ROOT / "antfly-embedded/src"
+        wal = (src / "storage/lsm_backend/wal.zig").read_text()
+        controls = wal.split("pub const control_files =", 1)[1].split("};", 1)[0]
+        names = []
+        for token in tokens(controls.split("{", 1)[1]):
+            if token.value != ",":
+                literal = wal.split(f"const {token.value} = ", 1)[1].split(";", 1)[0]
+                names.append(ast.literal_eval(literal))
+        self.assertCountEqual(names, registry["WAL_CONTROLS"])
         backup = (src / "common/backup_files.zig").read_text()
         bindings = (src / "storage/lsm_backend/wal_cipher.zig").read_text()
         for owner, key in (

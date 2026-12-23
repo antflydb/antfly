@@ -454,7 +454,7 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         ):
             store = indexes / location
             store.mkdir(parents=True)
-            (store / "wal.protection").touch()
+            (store / "wal.protection").write_bytes(bytes(64))
             (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(32))
             expected[str(store / "manifest.bin")] = scope
             if scope == "hbc_compatibility":
@@ -552,7 +552,7 @@ def test_replica_manifest_inventory(voter, fault):
     primary = voter.paths[1]
     store = primary / ".repair-shadow-12-0/indexes/links/forward"
     store.mkdir(parents=True)
-    (store / "wal.protection").touch()
+    (store / "wal.protection").write_bytes(bytes(64))
     files = {
         "manifest.bin": struct.pack("<8sQQQ32x", b"AFDMSET1", 5, 6, 30),
         "manifest-5.checkpoint": b"current",

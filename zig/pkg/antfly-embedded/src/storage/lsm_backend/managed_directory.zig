@@ -24,10 +24,8 @@ const Storage = @import("storage_io.zig").Storage;
 const Allocator = std.mem.Allocator;
 
 fn isPrivateTemp(name: []const u8) bool {
-    const prefix = envelope.basename ++ ".tmp-";
-    if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len) return false;
-    for (name[prefix.len..]) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
+    const target = @import("storage_io.zig").atomicSiblingTarget(name) orelse return false;
+    return std.mem.eql(u8, target, envelope.basename);
 }
 
 fn requireFreshRoot(storage: Storage, a: Allocator, root: []const u8) !void {

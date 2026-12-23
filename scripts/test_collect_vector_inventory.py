@@ -623,7 +623,7 @@ def test_native_dense_retained_manifest_pair(tmp_path, fault):
         (store / "posting-segments").mkdir()
     if fault == "live":
         (store / "wal").mkdir()
-    (store / "wal.protection").touch()
+    (store / "wal.protection").write_bytes(bytes(64))
     (store / "manifest-3.checkpoint").touch()
     if fault != "missing":
         header = struct.pack(
@@ -712,3 +712,195 @@ def test_detached_posting_requires_both_control_files(tmp_path):
     for missing in (current, marker):
         with pytest.raises(ValueError, match="sealed"):
             check_detached_indexes(root, {current, marker} - {missing})
+
+
+@pytest.mark.parametrize("shadow", ["", ".repair-shadow-fresh-11-1"])
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        "future.payload",
+        ".antfly-generation-directory",
+        "segments/partial",
+        "forward/runs/index",
+        "forward/wal/unknown",
+        "forward/wal.protection",
+        "forward/wal/index",
+        "forward/wal/checkpoint.index",
+        "forward/wal/replay.index",
+        "forward/wal/replay-main.segments",
+        "forward/wal/replay.segments",
+        "forward/writer.lock",
+        "forward/wal.lock",
+    ],
+)
+def test_live_index_disallows_unregistered_files(tmp_path, shadow, unknown):
+    from recovery.index_controls import secondary_members
+
+    root = tmp_path.resolve()
+    index = root / shadow / "indexes/graph"
+    store = index / "forward"
+    (store / "wal").mkdir(parents=True)
+    (store / "wal.protection").write_bytes(bytes(64))
+    (store / "writer.lock").touch()
+    (store / "wal/index").write_bytes(bytes(68))
+    (store / "wal/checkpoint.index").write_bytes(bytes(68))
+    (store / "wal/replay.index").write_bytes(bytes(84))
+    (store / "wal/replay-main.segments").write_bytes(bytes(72))
+    (store / "wal/replay.segments").write_bytes(bytes(36))
+    generations = retention.directory_envelope_members(root)[2]
+    assert list(secondary_members(generations, {root})) == []
+    extra = index / unknown
+    extra.parent.mkdir(exist_ok=True)
+    extra.write_bytes(b"unregistered")
+    generations = retention.directory_envelope_members(root)[2]
+    with pytest.raises(ValueError, match="unrecognized secondary index file"):
+        list(secondary_members(generations, {root}))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "moved",
+        "wrong_index",
+        "wrong_table",
+        "empty",
+        "invalid",
+        "missing_manifest",
+        "native",
+        "wrong_digest",
+    ],
+)
+def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
+    from recovery.index_controls import SecondaryInventory, secondary_commitment
+
+    root = tmp_path.resolve()
+    primary = root / "group-1/table-db"
+    peer = root / "group-2/table-db"
+    pointer = primary / "indexes/graph/.antfly-active-index-root"
+    relative = ".repair-shadow-12-0/indexes/graph"
+    generation = (peer if fault == "wrong_table" else primary) / relative
+    if fault == "moved":
+        generation = primary / ".repair-shadow-13-0/indexes/graph"
+    elif fault == "wrong_index":
+        generation = generation.with_name("other")
+    target = generation / "leann.store"
+    generation.mkdir(parents=True)
+    (generation / ".antfly-generation-directory").touch()
+    (generation.parent / ".antfly-generation-directory").touch()
+    pointer.parent.mkdir(parents=True)
+    pointer.write_bytes(b"authenticated pointer fixture")
+    digest = hashlib.sha256(relative.encode()).hexdigest()
+    copies = []
+    results = {}
+    inventory = SecondaryInventory()
+
+    def add(path, result=None, **fields):
+        ref = str(path)
+        item = dict(path=ref, ref=ref, sha256="aa" * 32, owner="table", **fields)
+        copies.append(item)
+        results[ref] = dict(status="requires_key", **(result or {}))
+        inventory.register(root, item, results[ref])
+
+    for table in (primary, peer):
+        table.mkdir(parents=True, exist_ok=True)
+        key = table / "directory.key"
+        key.touch()
+        add(key, format="directory_key", secondary_index_version=2)
+    add(
+        pointer,
+        {}
+        if fault == "missing"
+        else dict(
+            target_sha256="bad" if fault == "invalid" else digest,
+            native_v2=fault == "native",
+        ),
+        format="directory_index_artifact",
+        kind="active_index_root",
+        artifact_id=0,
+        index_name="graph",
+        envelope=str(primary / "directory.key"),
+        envelope_sha256="aa" * 32,
+    )
+    if fault != "missing_manifest":
+        ready = generation / ".antfly-index-generation"
+        ready.touch()
+        table = peer if fault == "wrong_table" else primary
+        actual = hashlib.sha256(str(generation.relative_to(table)).encode()).hexdigest()
+        add(
+            ready,
+            dict(
+                target_sha256="aa" * 32 if fault == "wrong_digest" else actual,
+                native_v2=False,
+            ),
+            format="directory_index_artifact",
+            kind="index_generation",
+            artifact_id=0,
+            index_name=generation.name,
+            envelope=str(table / "directory.key"),
+            envelope_sha256="aa" * 32,
+        )
+    if fault != "empty":
+        target.touch()
+        add(
+            target,
+            format="directory_index_artifact",
+            kind="leann_graph",
+            artifact_id=0,
+            index_name=generation.name,
+            envelope=str(
+                (peer if fault == "wrong_table" else primary) / "directory.key"
+            ),
+            envelope_sha256="aa" * 32,
+        )
+    generations = retention.directory_envelope_members(root)[2]
+    if fault:
+        with pytest.raises(ValueError, match="active index"):
+            inventory.verify(generations)
+        with pytest.raises(ValueError, match="active index"):
+            secondary_commitment(root, root, copies, results)
+    else:
+        inventory.verify(generations)
+        assert secondary_commitment(root, root, copies, results)
+
+
+@pytest.mark.parametrize("fault", [None, "no_pin", "different", "other_generation"])
+def test_native_index_pointer_requires_same_generation_posting_authority(
+    tmp_path, fault
+):
+    from recovery.index_controls import PublishedRoots
+
+    shadow = ".repair-shadow-fresh-1-2/indexes/dense"
+    target = hashlib.sha256(shadow.encode()).hexdigest()
+    published = PublishedRoots()
+    for kind, path in (
+        ("active_index_root", "indexes/dense/.antfly-active-index-root"),
+        ("index_generation", shadow + "/.antfly-index-generation"),
+    ):
+        published.record(
+            tmp_path,
+            tmp_path / path,
+            dict(kind=kind, index_name="dense"),
+            dict(status="requires_key", target_sha256=target, native_v2=True),
+        )
+    current = tmp_path / shadow / "posting-segments/CURRENT"
+    if fault == "other_generation":
+        current = tmp_path / ".repair-shadow-3/indexes/dense/posting-segments/CURRENT"
+    item = dict(kind="hbc_posting", index_name="dense")
+    if fault != "no_pin":
+        item["authority_sha256"] = "bc" * 32
+    published.record(
+        tmp_path,
+        current,
+        item,
+        dict(
+            status="requires_key",
+            authority_sha256="ab" * 32 if fault == "different" else "bc" * 32,
+        ),
+    )
+    if fault:
+        with pytest.raises(ValueError, match="missing authenticated active index"):
+            published.verify()
+    else:
+        published.verify()

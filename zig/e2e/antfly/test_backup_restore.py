@@ -4340,7 +4340,9 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
-def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False):
+def _audit_index_inventory(
+    cluster, group, unbound, *, graph=False, sparse=False, interrupted=False
+):
     """Collect from a stopped cohort, then authenticate every listed member."""
     scripts = REPO_ROOT.parent / "scripts"
     profiles = cluster.root / "vector-profiles.json"
@@ -4424,6 +4426,12 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
     candidate = subprocess.run(
         [sys.executable, "-B", *command, *common], capture_output=True, timeout=90
     )
+    if interrupted:
+        assert candidate.returncode == 2 and not candidate.stdout, candidate.stderr
+        assert b"unfinished secondary index publication" in candidate.stderr, (
+            candidate.stderr
+        )
+        return
     if unbound:
         # A crash can leave complete appends after a zero-length checkpoint.
         # Their frame scans passed, but only writer replay can commit them.
@@ -4451,7 +4459,7 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
         assert len(paths) == (3 if raft else 6)
         assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
-        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 1
+        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 2
     } == primaries
     assert {
         Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
@@ -4481,6 +4489,14 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
             assert (
                 "sealed" in kinds or {"descriptor", "checkpoint", "journal"} <= kinds
             ), (scope, kinds)
+    pointers = {
+        path
+        for envelope in primaries
+        for path in envelope.parent.glob("indexes/*/.antfly-active-index-root")
+    }
+    assert pointers == {
+        Path(item["path"]) for item in copies if item.get("kind") == "active_index_root"
+    }
     manifests = {
         path
         for envelope in primaries
@@ -4544,6 +4560,48 @@ def _audit_index_inventory(cluster, group, unbound, *, graph=False, sparse=False
             receipt = receipts[item["ref"]]
             assert receipt["status"] == "requires_key", receipt
             assert receipt["wrapping_key_id"] == active_key, receipt
+    return {
+        Path(item["path"]): receipts[item["ref"]]["target_sha256"]
+        for item in copies
+        if item.get("kind") == "active_index_root"
+    }
+
+
+def _interrupt_graph_controls(cluster, group, pointers):
+    """Model loss before rename using actual protected control bytes."""
+    staged = {}
+    for node in cluster.data_node_ids:
+        primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+        # A backfill publishes a shadow. Only the selected generation is
+        # reopened for writing. Retained generations must remain untouched.
+        graph = primary / "indexes/links"
+        pointer = graph / ".antfly-active-index-root"
+        if pointer.exists():
+            digest = pointers[pointer]
+            (graph,) = (
+                candidate
+                for candidate in primary.glob(".repair-shadow-*/indexes/links")
+                if hashlib.sha256(
+                    str(candidate.relative_to(primary)).encode()
+                ).hexdigest()
+                == digest
+            )
+        controls = (
+            graph / "forward/wal/index",
+            graph / "reverse/manifest.bin",
+            graph / "reverse/wal.protection",
+        )
+        for control in controls:
+            raw = control.read_bytes()
+            assert len(raw) > 1
+            for nonce, data in enumerate((raw[: len(raw) // 2], raw), start=87123):
+                path = control.with_name(f"{control.name}.tmp-{nonce}")
+                with path.open("xb") as output:
+                    output.write(data)
+                staged[path] = data
+    _audit_index_inventory(cluster, group, set(), graph=True, interrupted=True)
+    assert all(path.read_bytes() == data for path, data in staged.items())
+    return staged
 
 
 def _restart_index_voters(
@@ -4585,11 +4643,19 @@ def _restart_index_voters(
         _audit_index_inventory(
             cluster, group, unbound, sparse=verify is _verify_vector_files
         )
-    elif verify is verify_graph_files:
-        _audit_index_inventory(cluster, group, unbound, graph=True)
+    staged = {}
+    if verify is verify_graph_files:
+        pointers = _audit_index_inventory(cluster, group, unbound, graph=True)
+        if previous is None:
+            staged = _interrupt_graph_controls(cluster, group, pointers)
     cluster.restart_crashed_nodes(
         metadata=False, indices=range(len(cluster.data_procs))
     )
+    if staged:
+        assert wait_until(
+            lambda: all(not path.exists() for path in staged),
+            timeout_s=15,
+        ), [str(path) for path in staged if path.exists()]
     return observed, key_ids
 
 

@@ -232,6 +232,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             defer finishOpenPhase(BackendType, backend, .replaying_wal, phase_start);
             try backend.replayWalIntoMutable();
             recordOpenReplayComplete(BackendType, backend);
+            if (@hasDecl(BackendType, "cleanupInterruptedWalControls")) {
+                backend.cleanupInterruptedWalControls() catch |err| {
+                    std.log.warn("lsm backend open skipped WAL control cleanup root={?s} err={}", .{ backend.root_dir, err });
+                };
+            }
             if (platform.env.getenvBool("ANTFLY_DB_OPEN_PROFILE")) {
                 std.log.info("lsm_open_stage root={s} phase=wal_replay_complete at_ns={d}", .{ backend.root_dir.?, platform.time.monotonicNs() });
             }

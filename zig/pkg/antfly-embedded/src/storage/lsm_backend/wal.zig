@@ -31,7 +31,7 @@ pub const Lane = cipher.Lane;
 const State = state_mod.State;
 
 const legacy_wal_file_name = "wal.log";
-const wal_dir_name = "wal";
+pub const wal_dir_name = "wal";
 const wal_index_file_name = "index";
 const wal_checkpoint_file_name = "checkpoint.index";
 const replay_index_file_name = "replay.index";
@@ -212,6 +212,14 @@ const ThreadReplayScratch = struct {
 threadlocal var thread_replay_scratch = ThreadReplayScratch{};
 var replay_index_epoch: AtomicU64 = .init(1);
 
+pub const control_files = [_][]const u8{
+    wal_index_file_name,
+    wal_checkpoint_file_name,
+    replay_index_file_name,
+    main_replay_segments_file_name,
+    replay_segments_file_name,
+};
+
 fn emptyForEnrollment(storage: storage_io.Storage, allocator: Allocator, dir: []const u8, resuming: bool) !bool {
     const files = storage.listFileNamesAlloc(allocator, dir) catch |err| switch (err) {
         error.FileNotFound => return true,
@@ -221,9 +229,8 @@ fn emptyForEnrollment(storage: storage_io.Storage, allocator: Allocator, dir: []
     for (files) |name| {
         // A power loss before the first index rename may leave its private
         // atomic-write sibling. Only the matching enrollment can resume.
-        const prefix = "index.tmp-";
-        if (!resuming or !std.mem.startsWith(u8, name, prefix) or name.len == prefix.len) return false;
-        for (name[prefix.len..]) |byte| if (!std.ascii.isDigit(byte)) return false;
+        const target = storage_io.atomicSiblingTarget(name) orelse return false;
+        if (!resuming or !std.mem.eql(u8, target, wal_index_file_name)) return false;
     }
     const directories = try storage.listDirectoryNamesAlloc(allocator, dir);
     defer storage_io.Storage.freeFileNames(allocator, directories);

@@ -26,12 +26,12 @@ const Allocator = std.mem.Allocator;
 const Storage = @import("../../lsm_backend.zig").Storage;
 const Protection = @import("../../lsm_backend/wal_cipher.zig").Protection;
 const frame = @import("../../lsm_backend/wal_checkpoint.zig");
-const file_name = ".antfly-index-generation";
+pub const file_name = ".antfly-index-generation";
 const magic = "AFIDXGN1";
 const legacy_version: u32 = 1;
 const version: u32 = 2;
 const max_index_name_bytes: usize = 4 * 1024;
-const max_manifest_bytes: usize = 8 * 1024;
+pub const max_manifest_bytes: usize = 8 * 1024;
 
 /// Bind the receipt to its published shadow root and logical index without
 /// coupling it to the absolute location of the database. Restore writes the
@@ -194,6 +194,12 @@ pub fn loadWithStorage(context: Context, alloc: Allocator, index_path: []const u
     else
         try readLocalManifestAlloc(alloc, path);
     defer alloc.free(raw);
+    return decodeWithContext(context, alloc, index_path, raw);
+}
+
+/// Verify an already pinned read without reopening the path during an audit.
+pub fn decodeWithContext(context: Context, alloc: Allocator, index_path: []const u8, raw: []const u8) !Manifest {
+    if (raw.len > max_manifest_bytes) return error.InvalidIndexGenerationManifest;
     var scope = try context.derive(index_path);
     if (scope) |*key| {
         defer key.deinit();

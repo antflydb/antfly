@@ -387,6 +387,8 @@ def local_copy_bindings(copy):
             "wal_cipher_counts",
             "manifest_cipher_counts",
             "index_cipher",
+            "target_sha256",
+            "native_v2",
             "control_cipher",
             "source_cipher",
             "admission_checksum",

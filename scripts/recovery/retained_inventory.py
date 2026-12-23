@@ -29,6 +29,7 @@ from recovery.evidence import (
     unique_fields,
 )
 from recovery.index_controls import (
+    SECONDARY_INDEX_VERSION,
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
@@ -55,6 +56,8 @@ MANIFEST_KINDS = ("journal", "checkpoint", "descriptor", "next", "sealed")
 INDEX_ARTIFACT_KINDS = (
     "text_segment",
     "leann_graph",
+    "active_index_root",
+    "index_generation",
     "exact_vector_block",
     "source_vector_block",
     "hbc_posting_segment",
@@ -233,7 +236,7 @@ def inventory(raw):
         validate_authority_pin(copy)
         if "secondary_index_version" in copy and (
             type(copy["secondary_index_version"]) is not int
-            or copy["secondary_index_version"] != 1
+            or copy["secondary_index_version"] != SECONDARY_INDEX_VERSION
             or fmt != "directory_key"
             or "disposition" in copy
             or Path(copy["path"]).name != "directory.key"
@@ -463,6 +466,10 @@ def inventory(raw):
                 copy.get("kind") not in INDEX_ARTIFACT_KINDS
                 or type(copy.get("artifact_id")) is not int
                 or not 0 <= copy["artifact_id"] < 2**64
+                or (
+                    copy["kind"] in ("active_index_root", "index_generation")
+                    and copy["artifact_id"] != 0
+                )
                 or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
             ):
                 raise ValueError(

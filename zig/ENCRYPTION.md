@@ -5248,11 +5248,20 @@ archives the verifier starts that worker with the remaining recovery time
 budget. It reopens the restored database read-only, checks the table list
 and reports key dependencies and any requested probe results.
 
-Each collected primary carries `secondary_index_version: 1`. Supply a
+Each collected primary carries `secondary_index_version: 2`. Supply a
 `--directory-envelope-root` covering each marked primary to
 `verify_retained_backup_keys.py`. Use the profile map that resolves every
 primary and its retained generations. The verifier enumerates physical
 members again and authenticates their contents with the native CLI.
+
+Regenerate earlier PR inventories and audit pins. The new coverage digest
+includes encrypted active-root pointers and generation manifests. The
+native verifier authenticates each pointer under the logical index and
+each manifest under its repair directory and index name. The receipt
+identifies the selected relative path by its SHA-256 digest. Retirement
+requires that manifest and data under the same physical primary. A
+native v2 pointer also requires the matching dense format and a verified
+posting authority. A different retained generation cannot satisfy the pin.
 
 The inventory includes text segments and the WAL segments and immutable
 runs of the text catalog, text WAL, graph adjacency stores, sparse
@@ -15821,16 +15830,35 @@ verification gate the next voter.
 
 ### Local recovery and authorization checks
 
-The stripped Debug CLI `1da8503923e6` passed four graph cold restarts on
-Raft and QuePaxa, with and without backfill. Before stopping the voters,
-the test checked each local row set and waited for two stable index
-observations. This exercises restart after publication. An interruption
-during publication requires separate coverage. The stopped-voter audit
-checked the root identity, table, journal and consensus owners against
-each replica's inventory before reopening the cohort. The earlier package
-`1eb958162b33` passed both resident vector restarts with this audit.
-Separate inventory tests cover removed voters and multiple
-retained images of a live voter.
+The stripped Debug CLI `2b3fdfd8a599` passed encrypted APFS graph
+cold restarts with and without backfill and resident vector restarts on
+Raft and QuePaxa. The stopped-voter audit checked each replica's root,
+table, journal and consensus owners. The graph fixture waited for stable
+publication before stopping the writers, then staged full and truncated
+copies of real WAL indexes, protection markers and manifest descriptors
+under atomic writer names. After backfill it located the selected generation
+using the authenticated pointer receipt. The stopped collector refused
+the unfinished files, the writer removed them on reopen, and the next
+stopped inventory passed. This models the on-disk state before rename.
+It does not simulate power loss during the filesystem call.
+
+**Interrupted secondary index publication**
+
+A stopped secondary index inventory rejects unfinished atomic writes and
+unrecognized files under a table's live and repair-shadow index directories.
+Register new artifact formats in the collector and the independent verifier
+before enabling a new writer. The inventory checks the location and size
+of WAL controls. The engine authenticates the protected WAL during replay.
+
+For a crash before rename, reopen the store with its authorized native
+writer and then collect a fresh stopped inventory. After successful WAL
+replay, the writer holding the exclusive root lock can discard regular
+files with the exact atomic writer suffix `.tmp-<unsigned decimal nonce>`
+for its WAL controls. It can also discard unpublished protection markers,
+manifest descriptors for protected runs and key envelopes for a managed
+directory. A read-only open leaves these files alone. Cleanup never
+promotes a temporary file to the live control. Unfinished secondary index files continue to block
+clearance until they have been reconciled.
 
 Managed migration checks the checkpoint and operator authority again after
 inspecting reservations, before staging or publishing. Rotation and

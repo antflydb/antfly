@@ -151,13 +151,14 @@ fn replacementNeedsProducerReader(job: GraphReplacementBuild) bool {
 }
 
 const text_field_analyzers_prefix = "\x00\x00__metadata__:text_field_analyzers:";
-const active_index_root_pointer_file = ".antfly-active-index-root";
-const active_index_root_pointer_magic_v1 = "antfly-active-index-root-v1\n";
+const root_pointer = @import("../../lsm_backend/index_root_pointer.zig");
+const active_index_root_pointer_file = root_pointer.filename;
+const active_index_root_pointer_magic_v1 = root_pointer.magic_v1;
 /// V2 is deliberately unreadable by pre-native binaries. It is selected only
 /// for a physical generation that already contains the crash-sticky native
 /// authority marker, making downgrade fail closed instead of opening stale or
 /// newly-created compatibility LSM state.
-const active_index_root_pointer_magic_v2 = "antfly-active-index-root-v2\n";
+const active_index_root_pointer_magic_v2 = root_pointer.magic_v2;
 const exact_dense_cancellation_stride: usize = 64;
 const exact_dense_metadata_batch_size: usize = 1024;
 const exact_dense_score_batch_size: usize = 1024;
@@ -186,7 +187,7 @@ inline fn checkDenseSearchCancelled(req: hbc_mod.SearchRequest) !void {
         if (cancellation.isCancelled()) return error.Cancelled;
     }
 }
-const repair_shadow_root_prefix = ".repair-shadow-";
+const repair_shadow_root_prefix = root_pointer.repair_shadow_root_prefix;
 const canonical_algebraic_generation = "canonical";
 const repair_shadow_in_progress_file = ".antfly-repair-shadow-in-progress";
 const repair_shadow_in_progress_magic = "antfly-repair-shadow-in-progress-v1\n";
@@ -25147,10 +25148,10 @@ pub const IndexManager = struct {
         try fs_paths.syncDirPortable(io, shadow_root_path);
     }
 
-    const pointer_frame = @import("../../lsm_backend/wal_checkpoint.zig");
-    const max_pointer_bytes = 4096;
-    const pointer_domain = "antfly/directory/active-index-root/v1";
-    const IndexRootPointer = struct { relative: []u8, native_v2: bool };
+    const pointer_frame = root_pointer.frame;
+    const max_pointer_bytes = root_pointer.max_bytes;
+    const pointer_domain = root_pointer.domain;
+    const IndexRootPointer = root_pointer.Pointer;
 
     fn encodeIndexRootPointer(self: *const IndexManager, name: []const u8, magic: []const u8, relative: []const u8) ![]u8 {
         if (!validRelativeRepairIndexRoot(name, relative) or relative.len > max_pointer_bytes - magic.len - 1)
@@ -25189,16 +25190,7 @@ pub const IndexManager = struct {
             std.crypto.secureZero(u8, raw);
             self.alloc.free(raw);
         };
-        const is_v2 = std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2);
-        const magic = if (is_v2)
-            active_index_root_pointer_magic_v2
-        else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-            active_index_root_pointer_magic_v1
-        else
-            return error.InvalidIndexRootPointer;
-        const trimmed = std.mem.trim(u8, raw[magic.len..], "\r\n");
-        if (!validRelativeRepairIndexRoot(name, trimmed)) return error.InvalidIndexRootPointer;
-        return .{ .relative = try self.alloc.dupe(u8, trimmed), .native_v2 = is_v2 };
+        return try root_pointer.parse(self.alloc, name, raw);
     }
 
     fn readActiveIndexRootPointer(self: *const IndexManager, canonical_path: []const u8, name: []const u8) !?[]u8 {
@@ -42547,23 +42539,7 @@ fn writeFileAtomicallyDurable(alloc: Allocator, io: std.Io, path: []const u8, co
     if (std.fs.path.dirname(path)) |parent| try fs_paths.syncDirPortable(io, parent);
 }
 
-fn validRelativeRepairIndexRoot(index_name: []const u8, relative_path: []const u8) bool {
-    if (relative_path.len == 0) return false;
-    if (std.fs.path.isAbsolute(relative_path)) return false;
-
-    var iter = std.mem.splitScalar(u8, relative_path, '/');
-    const root = iter.next() orelse return false;
-    if (root.len == 0 or !std.mem.startsWith(u8, root, repair_shadow_root_prefix)) return false;
-    if (std.mem.eql(u8, root, repair_shadow_root_prefix)) return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, "indexes")) return false;
-    } else return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, index_name)) return false;
-        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-    } else return false;
-    return iter.next() == null;
-}
+const validRelativeRepairIndexRoot = root_pointer.validRelativeRepairIndexRoot;
 
 test "active repair shadow root validation rejects escapes" {
     try std.testing.expect(validRelativeRepairIndexRoot("ft_v1", ".repair-shadow-1/indexes/ft_v1"));

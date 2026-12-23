@@ -9241,6 +9241,26 @@ pub const Backend = struct {
         return self.obsolete_paths.contains(path);
     }
 
+    pub fn cleanupInterruptedWalControls(self: *Backend) !void {
+        if (builtin.os.tag == .freestanding or self.root_writer_lock == null or self.options.backend.read_only or !self.options.wal_enabled) return;
+        const scope = self.options.wal_protection orelse return;
+        const io = scope.io;
+        const root = try std.Io.Dir.cwd().openDir(io, self.root_dir.?, .{ .iterate = true, .follow_symlinks = false });
+        defer root.close(io);
+        // A direct WAL key does not authorize removing an envelope, and a
+        // WAL-only mount has not authenticated a protected manifest.
+        const controls: []const []const u8 = if (self.owned_directory_protection != null)
+            &.{ "wal.protection", "manifest.bin", directory_key.basename }
+        else if (scope.runs != null)
+            &.{ "wal.protection", "manifest.bin" }
+        else
+            &.{"wal.protection"};
+        try storage_io.discardAtomicSiblings(io, root, controls);
+        const wal = try root.openDir(io, wal_mod.wal_dir_name, .{ .iterate = true, .follow_symlinks = false });
+        defer wal.close(io);
+        try storage_io.discardAtomicSiblings(io, wal, &wal_mod.control_files);
+    }
+
     pub fn cleanupRecoveredRunFilesForManifest(self: *Backend) !RecoveredRunFileCleanupStats {
         const root_dir = self.root_dir orelse return .{};
         if (self.storage == null or self.options.backend.read_only) return .{};
@@ -12188,6 +12208,10 @@ fn implementationTests() type {
                 try txn.put(.{}, "protected-doc", marker);
                 try txn.commit();
             }
+            const interrupted = [_][]const u8{ "wal.protection.tmp-77", "wal/index.tmp-0", "wal/checkpoint.index.tmp-12", "wal/replay.index.tmp-24", "wal/replay-main.segments.tmp-27", "wal/replay.segments.tmp-18446744073709551615" };
+            const unrelated = [_][]const u8{ "directory.key.tmp-42", "manifest.bin.tmp-42", "wal/index.tmp-01", "wal/index.tmp-18446744073709551616", "wal/index.tmp-x", "wal/other.tmp-12", "wal/index.tmp-1.tmp-2" };
+            for (interrupted ++ unrelated) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "partial" });
+            try tmp.dir.createDir(io, "wal/index.tmp-7", .default_dir);
             const segment = "wal/00000000000000000001.log";
             const bytes = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
             defer a.free(bytes);
@@ -12198,12 +12222,22 @@ fn implementationTests() type {
             protection.key[0] ^= 1;
             try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, options));
             protection.key[0] ^= 1;
+            {
+                var reader_options = options;
+                reader_options.backend.read_only = true;
+                var reader = try Backend.open(a, root, reader_options);
+                defer reader.close();
+                for (interrupted ++ unrelated) |name| try tmp.dir.access(io, name, .{});
+            }
             const preserved = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
             defer a.free(preserved);
             try std.testing.expectEqualSlices(u8, bytes, preserved);
             {
                 var backend = try Backend.open(a, root, options);
                 defer backend.close();
+                for (interrupted) |name| try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, name, .{}));
+                for (unrelated) |name| try tmp.dir.access(io, name, .{});
+                try tmp.dir.access(io, "wal/index.tmp-7", .{});
                 var read = try backend.beginRead();
                 defer read.abort();
                 try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
@@ -12241,9 +12275,12 @@ fn implementationTests() type {
                 try txn.put(.{}, "key", "value");
                 try txn.commit();
             }
+            const abandoned = [_][]const u8{ "pinned/directory.key.tmp-18", "pinned/manifest.bin.tmp-93", "pinned/wal/index.tmp-9" };
+            for (abandoned) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "partial" });
             {
                 var db = try Backend.open(a, pinned, .{ .directory_key = managed });
                 defer db.close();
+                for (abandoned) |name| try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, name, .{}));
                 try std.testing.expectEqual(.aes256_gcm, db.options.wal_protection.?.write_suite);
                 try std.testing.expectEqual(.aes_256_gcm, db.options.wal_protection.?.runs.?.write_suite);
                 try db.rewrapDirectoryKey(ring.provider());
@@ -12297,6 +12334,8 @@ fn implementationTests() type {
                 name: []const u8,
                 id: u64,
             }{
+                .{ .kind = .active_index_root, .name = ".antfly-active-index-root", .id = 0 },
+                .{ .kind = .index_generation, .name = ".repair-shadow-a/indexes/profiles/.antfly-index-generation", .id = 0 },
                 .{ .kind = .text_segment, .name = "text.segment", .id = 17 },
                 .{ .kind = .leann_graph, .name = "leann.store", .id = 0 },
                 .{ .kind = .exact_vector_block, .name = "vector.afvb", .id = 20 },
@@ -12310,6 +12349,21 @@ fn implementationTests() type {
                 var admission_checksum: ?u32 = null;
                 var segment_checksum: ?u32 = null;
                 switch (case.kind) {
+                    .index_generation => {
+                        const generation = @import("db/derived/index_generation_manifest.zig");
+                        const index = std.fs.path.dirname(path).?;
+                        try generation.writeReadyForPhysicalFormatWithStorage(.{ .parent = &owner, .files = storage }, a, index, 10, "profiles", 1, 2, .dense_native_v2);
+                    },
+                    .active_index_root => {
+                        const pointer = @import("lsm_backend/index_root_pointer.zig");
+                        var scope = owner.deriveIndex("profiles", pointer.domain);
+                        defer scope.deinit();
+                        const raw = pointer.magic_v2 ++ ".repair-shadow-a/indexes/profiles\n";
+                        const encoded = try pointer.frame.seal(a, &scope, raw);
+                        defer a.free(encoded);
+                        logical_bytes = raw.len;
+                        try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = encoded });
+                    },
                     .text_segment => {
                         var main = text.directoryMainScope(&owner, "profiles");
                         defer main.deinit();
@@ -12378,13 +12432,19 @@ fn implementationTests() type {
                 if (logical_bytes) |length| try std.testing.expectEqual(@as(i64, @intCast(length)), parsed.value.object.get("logical_bytes").?.integer);
                 if (admission_checksum) |checksum| try std.testing.expectEqual(@as(i64, checksum), parsed.value.object.get("admission_checksum").?.integer);
                 if (segment_checksum) |checksum| try std.testing.expectEqual(@as(i64, checksum), parsed.value.object.get("segment_checksum").?.integer);
+                if (case.kind == .active_index_root or case.kind == .index_generation) {
+                    var target: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(".repair-shadow-a/indexes/profiles", &target, .{});
+                    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(target, .lower), parsed.value.object.get("target_sha256").?.string);
+                    try std.testing.expect(parsed.value.object.get("native_v2").?.bool);
+                }
                 if (case.kind == .source_vector_block) {
                     var wrong = request;
                     wrong.kind = .exact_vector_block;
                     try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, wrong, 64 * 1024));
                 }
                 if (request.shard != null) request.shard = (vector_shard + 1) % 8 else request.index_name = "another-index";
-                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
+                try std.testing.expectError(if (case.kind == .index_generation) error.InvalidArgument else error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
             }
         }
 

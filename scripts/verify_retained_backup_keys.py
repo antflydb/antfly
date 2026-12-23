@@ -466,6 +466,15 @@ def verify_directory_artifact(
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
             counts = {suite: 1}
             details = {"index_cipher": suite}
+            if copy["kind"] in ("active_index_root", "index_generation"):
+                target = report.get("target_sha256")
+                if not isinstance(target, str) or not re.fullmatch(
+                    "[0-9a-f]{64}", target
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                if type(report.get("native_v2")) is not bool:
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details.update(target_sha256=target, native_v2=report["native_v2"])
             if "logical_bytes" in report:
                 length = report["logical_bytes"]
                 if type(length) is not int or not 0 <= length < 2**64:
