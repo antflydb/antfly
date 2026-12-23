@@ -53,7 +53,7 @@ function pageEvidence(match) {
   const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
   return {
     status: known ? q.status : "unknown",
-    partial: field("extraction_status") === "failed_ocr",
+    partial: field("extraction_status") === "failed_ocr" || field("tasks")?.ocr === "partial",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     method: field("method"), warning: field("extraction_warning"),

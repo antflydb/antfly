@@ -184,6 +184,44 @@ above. Keep the failure and native transcript, and store suggestions
 separately. Apply the detail limits after planning, including when a page
 retry narrows to a photograph.
 
+### Preserving grounded evidence
+
+In auto mode a pinned content-aware reader using the grounding prompt can
+produce a good description with only a footer, garbled text or a table
+fragment. Mark literal OCR partial even when captioning succeeded. With a
+configured alternate reader and a nonzero region budget, allow one plain
+full-page transcription on the same raster. Preserve the primary text,
+geometry and descriptions. Keep a distinct, bounded suggestion for review
+only if the reference agrees. Reject figure markup, incompatible reader or
+raster identity and responses over 8192 bytes. A page with no readable text
+and no positive evidence of an omission can still abstain. Localized
+omissions continue to use crops.
+
+An explicit review retry reuses the published primary only after verifying
+the source bytes, position and geometry. Match the saved route, pinned
+alternate and logical invocation count. Retry a transient failed crop at its
+own position. If the detail budget expired between calls, start at the next
+position. Carry forward earlier candidates. Truncation, disagreement,
+cancellation and invalid receipts do not authorize a crop replay. Hosted
+readers request bounded startup waits during activation. A retryable
+`INFERENCE_STARTING` response carries a capacity delay, separate from time
+spent executing a read.
+
+For an explicit full content-aware auto OCR refresh of the same PDF, compare
+each candidate to the corresponding stored unit before publication. Require
+the prior page binding, literal tokens in order and unchanged table evidence.
+A new failure, unverifiable binding or lost evidence stops the refresh with
+`OcrEvidenceRegression` and leaves the preceding generation in place.
+Use an isolated producer to investigate intentional changes. A different
+source digest represents a new document version. Comparing separate
+producers and authorizing a search alias change remain caller decisions.
+
+The optional `ANTFLY_TEST_GROUNDED_REVIEW` fixture is a JSON array of
+`primary` and `alternate` model references, a native `unit` and an
+`expected` decision (`plain`, `retry_crop` or `retain`). Replay exercises route
+selection and receipt validation without contacting inference. Keep source
+material outside version control.
+
 ### Restoring legacy PDF page digests
 
 Use `selection: "page_digests"` on the artifact reprocess endpoint for a

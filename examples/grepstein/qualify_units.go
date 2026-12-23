@@ -69,8 +69,12 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 	return checkPublishedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, nil)
 }
 func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int) (int, error) {
+	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, failedPages, "", nil)
+}
+
+func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baselinePDF string, visit func(int, string) error) (int, error) {
 	var expectedPDF string
-	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits {
+	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
 		uri, err := url.Parse(source)
 		if err != nil {
 			return 0, err
@@ -92,12 +96,12 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence && unitsArtifact == corpusUnits {
+		if profile.Evidence == pdfPageEvidence && unitsArtifact == corpusUnits && visit == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
-		if profile.Evidence == pdfPageEvidence && !visual && unitsArtifact != corpusUnits {
+		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
@@ -182,13 +186,16 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
-			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF {
+			// A pre-digest v1 page is usable solely as a reference. Its raw
+			// manifest must bind the same PDF as the pinned source URL.
+			legacy := unitsArtifact == corpusUnits && visit != nil && baselinePDF == expectedPDF && unit.Provenance.Digest == ""
+			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF && !legacy {
 				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
 			}
 			text := ""
 			if unit.Text != nil {
 				text = *unit.Text
-			} else if visual {
+			} else if visual || visit != nil {
 				return 0, fmt.Errorf("%s: missing unit text projection", id)
 			}
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
@@ -243,6 +250,11 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 				}
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
+				}
+				if visit != nil {
+					if err := visit(units+1, text); err != nil {
+						return 0, err
+					}
 				}
 				units++
 				continue
@@ -349,7 +361,7 @@ func hasQueryErrors(v json.RawMessage) bool {
 var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
 var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
 var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
-var figureMarkup = regexp.MustCompile(`(?i)</?figure\b|!\[image(:| (description:|of |[0-9]))`)
+var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (description:|of |[0-9]))|!\[[^\]]*\]\(`)
 
 func candidateEvidence(id string, page int, text string) error {
 	if figureMarkup.MatchString(text) {
