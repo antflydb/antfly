@@ -756,6 +756,42 @@ share copy-on-write extents, so these figures cannot predict free space
 after deletion. Use the sampled disk counters below for live traffic.
 Time spent in fsync needs a separate measurement.
 
+The voter resource sampler records `initial` and `final` RSS, thread counts
+and live voter counts for each role and the whole cluster. These samples
+bracket the measured workload before cold verification. They include
+setup state at the start and can include outstanding background work at
+the end. Check voter counts before interpreting any drop during failover.
+
+#### Concurrent catalog preflight, December 23
+
+All [16 four-client trials](results/hosted-catalog-journal-2026-12-23-macos-arm64.jsonl)
+passed on macOS arm64. Each block used `--profile catalog_concurrent
+--rounds 2 --cooldown-seconds 20` with 64 sequence creates, 16 data
+clients, indexed writes, strong reads and cold recovery. Within each block
+the engine order was Raft, QuePaxa, QuePaxa, Raft. Blocks 1 and 4 used
+the stripped ReleaseFast executable at `9af92eaa68` below. Blocks 2 and
+3 used the same build settings at `17018bfe7e` (SHA-256
+`885114f03dd2891779b599353a53e8d82ccf6688fb6e64ec65dd4d6e274b7de1`).
+Each row reports medians over four trials. The three RSS and thread
+figures cover the metadata voters at start, sampled peak and finish.
+
+| Build | Engine | Creates/s | Create p99 ms | Data ops/s | Metadata CPU s | RSS MiB | Threads | Host busy |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| Baseline | Raft | 154 | 56 | 477 | 3.98 | 526 / 578 / 569 | 151 / 166 / 166 | 95% |
+| Baseline | QuePaxa | 83 | 125 | 461 | 3.84 | 717 / 1144 / 896 | 228 / 400 / 400 | 94% |
+| Candidate | Raft | 177 | 47 | 499 | 3.90 | 329 / 368 / 323 | 150 / 163 / 163 | 92% |
+| Candidate | QuePaxa | 132 | 79 | 576 | 2.85 | 474 / 675 / 608 | 218 / 346 / 346 | 83% |
+
+QuePaxa now checks whether another local commit overtook a journaled
+catalog command during preflight. When it can check the voter immediately,
+a known stale attempt returns to preflight before dispatch. The nonce for
+this attempt has yet to be generated. Identified proposals still consult
+their original receipt, and the voter still checks the prefix at submission.
+The shared host ran at lower utilization during the candidate blocks and
+Raft throughput also increased. These measurements cannot isolate a causal
+speedup. Concurrent catalog throughput and metadata thread counts still
+favor Raft.
+
 #### Statement capture follow-up on macOS arm64, December 23
 
 The [20 short trials after the capture change](results/hosted-paired-capture-2026-12-23-macos-arm64.jsonl)
