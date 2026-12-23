@@ -172,37 +172,174 @@ test "transitive impact indexes own and foreign readers once and retains only ma
 /// follows the live output only once. Copy the names on the first visit
 /// so readers can release the page that contained them immediately.
 pub const ImpactVisits = struct {
-    const Output = struct { table: usize, key: []const u8, artifact: []const u8 };
     const Context = struct {
-        pub fn hash(_: @This(), output: Output) u64 {
-            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(output.table, output.key), output.artifact);
+        pub fn hash(_: @This(), node: *ImpactWalk.Node) u64 {
+            return node.hash;
         }
-        pub fn eql(_: @This(), l: Output, r: Output) bool {
-            return l.table == r.table and std.mem.eql(u8, l.key, r.key) and std.mem.eql(u8, l.artifact, r.artifact);
+        pub fn eql(_: @This(), l: *ImpactWalk.Node, r: *ImpactWalk.Node) bool {
+            return l.table == r.table and std.mem.eql(u8, l.key, r.key) and std.mem.eql(u8, l.artifact.?, r.artifact.?);
         }
     };
-    const Version = struct { id: u32, version: u64 };
-    const Visit = struct { key: []const u8, artifact: []const u8, expand: bool };
-    outputs: std.HashMapUnmanaged(Output, Version, Context, 80) = .empty,
+    const Version = struct { output: *ImpactWalk.Node, version: u64 };
+    const Visit = struct { key: []const u8, artifact: []const u8, emit: bool, expand: bool };
+    outputs: std.HashMapUnmanaged(*ImpactWalk.Node, void, Context, 80) = .empty,
     additional: std.AutoHashMapUnmanaged(Version, void) = .empty,
 
     /// Table indices belong to one snapshot. Version zero is a live
     /// candidate, suppressed when a retained output has already been seen.
     pub fn record(self: *ImpactVisits, arena: std.mem.Allocator, table: usize, key: []const u8, artifact: []const u8, version: u64) !?Visit {
-        const slot = try self.outputs.getOrPut(arena, .{ .table = table, .key = key, .artifact = artifact });
+        const visit, _ = try self.observe(arena, table, key, artifact, version);
+        return if (visit.emit) visit else null;
+    }
+
+    // Keep one stable copy of each output. Hash table growth moves only
+    // pointers and never invalidates queue links, parents or page keys.
+    fn observe(self: *ImpactVisits, arena: std.mem.Allocator, table: usize, key: []const u8, artifact: []const u8, version: u64) !struct { Visit, *ImpactWalk.Node } {
+        var probe = ImpactWalk.Node{
+            .table = table,
+            .key = key,
+            .artifact = artifact,
+            .first_version = version,
+            .hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(table, key), artifact),
+        };
+        const slot = try self.outputs.getOrPut(arena, &probe);
         if (!slot.found_existing) {
+            errdefer self.outputs.removeByPtr(slot.key_ptr);
+            const node = try arena.create(ImpactWalk.Node);
             const names = try std.mem.concat(arena, u8, &.{ key, artifact });
-            slot.key_ptr.key = names[0..key.len];
-            slot.key_ptr.artifact = names[key.len..];
-            slot.value_ptr.* = .{ .id = self.outputs.count(), .version = version };
-        } else {
-            if (version == 0 or version == slot.value_ptr.version) return null;
-            const extra = try self.additional.getOrPut(arena, .{ .id = slot.value_ptr.id, .version = version });
-            if (extra.found_existing) return null;
+            node.* = probe;
+            node.key = names[0..key.len];
+            node.artifact = names[key.len..];
+            slot.key_ptr.* = node;
         }
-        return .{ .key = slot.key_ptr.key, .artifact = slot.key_ptr.artifact, .expand = !slot.found_existing };
+        const node = slot.key_ptr.*;
+        var emit = !slot.found_existing;
+        if (!emit and version != 0 and version != node.first_version) {
+            const extra = try self.additional.getOrPut(arena, .{ .output = node, .version = version });
+            emit = !extra.found_existing;
+        }
+        return .{ .{ .key = node.key, .artifact = node.artifact.?, .emit = emit, .expand = !slot.found_existing }, node };
     }
 };
+
+/// A group can return a whole same-document chain in one page. Its last
+/// output may also be reached later by a shorter path. Expand in hop order
+/// so a long path cannot spend a shorter one's remaining depth budget.
+/// Each live output has one movable queue entry, regardless of versions.
+pub const ImpactWalk = struct {
+    pub const depth_limit = 64;
+    pub const Node = struct {
+        parent: ?*const Node = null,
+        table: ?usize = null,
+        key: []const u8,
+        artifact: ?[]const u8 = null,
+        first_version: u64 = 0,
+        hash: u64 = 0,
+        depth: u32 = 0,
+        link: std.DoublyLinkedList.Node = .{},
+
+        /// Reconstruct only the current cross-table path. Each group
+        /// supplies the local artifact path on its own rows.
+        pub fn via(self: *const Node, names: []const []const u8, buffer: *[depth_limit]ImpactRow.Hop) []const ImpactRow.Hop {
+            var cursor = self;
+            var start = buffer.len;
+            while (cursor.parent) |parent| {
+                start -= 1;
+                buffer[start] = .{ .table = names[cursor.table.?], .key = cursor.key, .artifact = cursor.artifact.? };
+                cursor = parent;
+            }
+            return buffer[start..];
+        }
+    };
+
+    root: Node,
+    max_depth: u32,
+    depth: u32 = 0,
+    levels: [depth_limit]std.DoublyLinkedList = @splat(.{}),
+    visited: ImpactVisits = .{},
+
+    /// A zero depth selects direct results without a traversal queue.
+    pub fn init(key: []const u8, max_depth: u32) ImpactWalk {
+        std.debug.assert(max_depth <= depth_limit);
+        return .{ .root = .{ .key = key }, .max_depth = max_depth };
+    }
+
+    pub fn next(self: *ImpactWalk) ?*const Node {
+        if (self.depth == 0) {
+            self.depth = 1;
+            return &self.root;
+        }
+        while (self.depth <= self.max_depth) : (self.depth += 1) {
+            const link = self.levels[self.depth - 1].popFirst() orelse continue;
+            return @fieldParentPtr("link", link);
+        }
+        return null;
+    }
+
+    pub fn record(self: *ImpactWalk, arena: std.mem.Allocator, parent: *const Node, table: usize, key: []const u8, artifact: []const u8, version: u64, hops: usize) !?ImpactVisits.Visit {
+        const observed, const node = try self.visited.observe(arena, table, key, artifact, version);
+        var visit = observed;
+        visit.expand = false;
+        if (self.max_depth != 0) {
+            std.debug.assert(hops > 0 and hops <= self.max_depth - parent.depth);
+            const depth = parent.depth + @as(u32, @intCast(hops));
+            if (node.depth != 0) {
+                if (node.depth <= depth) return if (visit.emit) visit else null;
+                // All edges cost at least one hop. A shorter route can
+                // therefore only replace a node that is still pending.
+                self.levels[node.depth - 1].remove(&node.link);
+            }
+            node.depth = depth;
+            node.parent = parent;
+            self.levels[depth - 1].append(&node.link);
+            visit.expand = depth < self.max_depth;
+        }
+        return if (visit.emit or visit.expand) visit else null;
+    }
+};
+
+test "transitive impact follows the shortest route through converging local and remote paths" {
+    const Fixture = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var walk = ImpactWalk.init("input", 3);
+            const root = walk.next().?;
+            // The first group reports A and its local consumer B together,
+            // before a direct edge X. B and X both feed the same output D.
+            _ = try walk.record(a, root, 0, "row", "A", 1, 1);
+            _ = try walk.record(a, root, 0, "row", "B", 0, 2);
+            _ = try walk.record(a, root, 0, "row", "X", 1, 1);
+            const first = walk.next().?;
+            try std.testing.expectEqualStrings("A", first.artifact.?);
+            // Another three-hop path to D arrives before the shorter route.
+            const long = (try walk.record(a, first, 1, "doc", "D", 7, 2)).?;
+            try std.testing.expect(long.emit and !long.expand);
+            const x = walk.next().?;
+            try std.testing.expectEqualStrings("X", x.artifact.?);
+            const shorter = (try walk.record(a, x, 1, "doc", "D", 7, 1)).?;
+            try std.testing.expect(!shorter.emit and shorter.expand);
+            const b = walk.next().?;
+            try std.testing.expectEqualStrings("B", b.artifact.?);
+            try std.testing.expect(try walk.record(a, b, 1, "doc", "D", 7, 1) == null);
+            const older = (try walk.record(a, b, 1, "doc", "D", 6, 1)).?;
+            try std.testing.expect(older.emit and !older.expand);
+            const d = walk.next().?;
+            try std.testing.expectEqualStrings("D", d.artifact.?);
+            try std.testing.expectEqual(2, d.depth);
+            var hops: [ImpactWalk.depth_limit]ImpactRow.Hop = undefined;
+            const via = d.via(&.{ "people", "teams" }, &hops);
+            try std.testing.expectEqual(2, via.len);
+            try std.testing.expectEqualStrings("X", via[0].artifact);
+            try std.testing.expectEqualStrings("teams", via[1].table);
+            try std.testing.expect((try walk.record(a, d, 2, "end", "E", 1, 1)).?.emit);
+            try std.testing.expectEqualStrings("E", walk.next().?.artifact.?);
+            try std.testing.expect(walk.next() == null);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
 
 test "transitive impact reports each version once and follows each output once" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

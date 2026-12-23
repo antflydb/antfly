@@ -580,7 +580,7 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
     var parsed = try std.json.parseFromSlice(ImpactRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const req = parsed.value;
-    if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > 64) return error.InvalidArgument;
+    if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > context_api.ImpactWalk.depth_limit) return error.InvalidArgument;
     const transitive = std.mem.eql(u8, req.traversal, "transitive");
     if (!transitive and !std.mem.eql(u8, req.traversal, "direct")) return error.InvalidArgument;
     const input_identity = (try resolveName(root, alloc, req.table)) orelse return error.UndefinedTable;
@@ -610,15 +610,15 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
     const direct = try a.alloc(context_api.ImpactIndex.Dependent, open.len);
     for (direct, 0..) |*entry, i| entry.* = .{ .table = i };
     var inputs: ?context_api.ImpactIndex = null;
-    var visited = context_api.ImpactVisits{};
-    const Node = struct { identity: []const u8, key: []const u8, artifact: ?[]const u8, depth: u32 };
-    var queue = std.ArrayListUnmanaged(Node).empty;
-    try queue.append(a, .{ .identity = input_identity, .key = req.key, .artifact = null, .depth = 0 });
+    var traversal = context_api.ImpactWalk.init(req.key, if (transitive) req.max_depth else 0);
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var head: usize = 0;
-    walk: while (head < queue.items.len) : (head += 1) {
-        const node = queue.items[head];
+    walk: while (traversal.next()) |node| {
+        if (node.depth == req.max_depth) {
+            complete = false;
+            continue;
+        }
+        const source_id = if (node.table) |i| open[i].own_table_id else input_identity;
         if (node.depth != 0 and inputs == null) {
             var index = context_api.ImpactIndex{};
             for (open, 0..) |table, i| {
@@ -632,13 +632,13 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
             }
             inputs = index;
         }
-        const readers = if (inputs) |*index| index.readers(node.identity) else direct;
+        const readers = if (inputs) |*index| index.readers(source_id) else direct;
         for (readers) |*reader| {
             if (node.artifact) |upstream| if (!reader.consumers.contains(upstream)) continue;
             const table = open[reader.table];
             const db = table.own;
             const identity = table.own_table_id;
-            var page = try db.contextImpact(alloc, node.identity, node.key, if (node.depth == 0) revision else null, "", req.limit);
+            var page = try db.contextImpact(alloc, source_id, node.key, if (node.depth == 0) revision else null, "", req.limit);
             defer page.deinit(alloc);
             if (page.resume_after != null) complete = false;
             for (page.rows.items) |row| {
@@ -647,16 +647,11 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
                     break :walk;
                 }
                 if (node.artifact) |upstream| if (!reader.reads(upstream, row.artifact)) continue;
-                const visit = (try visited.record(a, reader.table, row.doc_key, row.artifact, row.version)) orelse continue;
-                try appendImpactRow(alloc, &out, &emitted, identity, row.doc_key, row.artifact, row.version, row.current_version, @tagName(row.freshness), &.{row.artifact});
-                if (!transitive or !visit.expand) continue;
-                if (node.depth + 1 >= req.max_depth) {
-                    complete = false;
-                    continue;
-                }
-                try queue.append(a, .{ .identity = identity, .key = visit.key, .artifact = visit.artifact, .depth = node.depth + 1 });
+                const visit = (try traversal.record(a, node, reader.table, row.doc_key, row.artifact, row.version, 1)) orelse continue;
+                if (visit.emit) try appendImpactRow(alloc, &out, &emitted, identity, row.doc_key, row.artifact, row.version, row.current_version, @tagName(row.freshness), &.{row.artifact});
+                if (!visit.expand) continue;
                 // Same-document links consume the same hop budget as
-                // cross-table links. Only queue names owned by visited.
+                // cross-table links. The worklist owns all queued names.
                 _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
                 const manager = db.core.index_manager;
                 manager.catalog_mutex.lockShared();
@@ -665,14 +660,8 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
                 if (!downstream.complete) complete = false;
                 for (downstream.paths) |path| {
                     const leaf = path[path.len - 1];
-                    const child = (try visited.record(a, reader.table, visit.key, leaf, 0)) orelse continue;
-                    try appendImpactRow(alloc, &out, &emitted, identity, visit.key, leaf, 0, true, "candidate", path);
-                    const depth = node.depth + @as(u32, @intCast(path.len));
-                    if (depth >= req.max_depth) {
-                        complete = false;
-                        continue;
-                    }
-                    try queue.append(a, .{ .identity = identity, .key = child.key, .artifact = child.artifact, .depth = depth });
+                    const child = (try traversal.record(a, node, reader.table, visit.key, leaf, 0, path.len)) orelse continue;
+                    if (child.emit) try appendImpactRow(alloc, &out, &emitted, identity, visit.key, leaf, 0, true, "candidate", path);
                 }
             }
         }

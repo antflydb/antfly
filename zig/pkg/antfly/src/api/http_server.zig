@@ -22287,11 +22287,12 @@ pub const ApiHttpServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         try self.authorizeTableReads(a, request, &.{table});
+        const context_api = @import("antfly_local_sources").storage_db_context_api;
         const Request = struct { key: []const u8, revision: []const u8 = "", traversal: []const u8 = "direct", max_depth: u32 = 8, limit: u32 = 100 };
         const req = std.json.parseFromSliceLeaky(Request, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return badRequest(alloc, "invalid impact request");
         const transitive = std.mem.eql(u8, req.traversal, "transitive");
         if (!transitive and !std.mem.eql(u8, req.traversal, "direct")) return badRequest(alloc, "traversal must be direct or transitive");
-        if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > 64) return badRequest(alloc, "limit must be 1..10000 and max_depth 1..64");
+        if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > context_api.ImpactWalk.depth_limit) return badRequest(alloc, "limit must be 1..10000 and max_depth 1..64");
         if (req.revision.len != 0 and @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.parseRevision(req.revision) == null) return badRequest(alloc, "revision must be a hex digest");
         // Lineage names documents: the caller must be able to see the input
         // row, and dependent rows hidden by its row policies are omitted.
@@ -22299,7 +22300,6 @@ pub const ApiHttpServer = struct {
         const caller: ?AuthenticatedIdentity = if (admitted) |ptr| ptr.* else null;
         if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller)) return error.NotFound;
         const context_host = @import("context_host.zig");
-        const context_api = @import("antfly_local_sources").storage_db_context_api;
         const tables = try self.contextTablesAlloc(a);
         const source = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const input_identity = try context_host.identityAlloc(a, source.table_id);
@@ -22317,14 +22317,10 @@ pub const ApiHttpServer = struct {
         // then (transitively) each dependent output, followed into the
         // tables whose declarations read that output as `_artifacts.<name>`.
         // Same-document chains are expanded by each group.
-        const Hop = context_api.ImpactRow.Hop;
-        const Node = struct { identity: []const u8, key: []const u8, artifact: ?[]const u8, depth: u32, via: []const Hop };
         const inputs = try context_host.impactIndexAlloc(a, alloc, tables, .{ .collect_fn = collectContextEnrichments }, transitive);
         const identities = try a.alloc([]const u8, tables.len);
         for (tables, identities) |t, *id| id.* = try context_host.identityAlloc(a, t.table_id);
-        var queue = std.ArrayListUnmanaged(Node).empty;
-        try queue.append(a, .{ .identity = input_identity, .key = req.key, .artifact = null, .depth = 0, .via = &.{} });
-        var visited = context_api.ImpactVisits{};
+        var traversal = context_api.ImpactWalk.init(req.key, if (transitive) req.max_depth else 0);
         var out = std.ArrayListUnmanaged(u8).empty;
         errdefer out.deinit(alloc);
         try out.print(alloc, "{{\"input\":{f},\"dependents\":[", .{std.json.fmt(.{ .table_id = input_identity, .key = req.key }, .{})});
@@ -22332,10 +22328,22 @@ pub const ApiHttpServer = struct {
         var complete = true;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        var head: usize = 0;
-        walk: while (head < queue.items.len) : (head += 1) {
-            const node = queue.items[head];
-            for (inputs.readers(node.identity)) |*reader| {
+        var hops: [context_api.ImpactWalk.depth_limit]context_api.ImpactRow.Hop = undefined;
+        walk: while (traversal.next()) |node| {
+            const source_id = if (node.table) |i| identities[i] else input_identity;
+            if (node.depth == req.max_depth) {
+                for (inputs.readers(source_id)) |*reader| {
+                    if (reader.consumers.contains(node.artifact.?)) {
+                        complete = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A terminal, repeated or filtered page needs no path.
+            // Materialize it once for the first visible child.
+            var via: ?[]const context_api.ImpactRow.Hop = null;
+            for (inputs.readers(source_id)) |*reader| {
                 if (node.artifact) |upstream| if (!reader.consumers.contains(upstream)) continue;
                 const dependent = tables[reader.table];
                 const public_name = public_names[reader.table];
@@ -22364,7 +22372,7 @@ pub const ApiHttpServer = struct {
                     // encoded response and the bounded traversal state.
                     _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
                     const tmp = scratch.allocator();
-                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node.identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - @as(u32, @intCast(emitted)) }) catch |err| switch (err) {
+                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = source_id, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - @as(u32, @intCast(emitted)) }) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {
                             complete = false;
@@ -22389,23 +22397,18 @@ pub const ApiHttpServer = struct {
                                 continue;
                             }
                         }
-                        const visit = (try visited.record(a, reader.table, row.key, row.artifact, row.version orelse 0)) orelse continue;
-                        row.table = public_name;
-                        row.via = if (node.via.len == 0) null else node.via;
-                        try row.appendJson(alloc, &out, &emitted);
-                        if (!transitive or !visit.expand) continue;
-                        const depth = node.depth + @as(u32, @intCast(@max(1, row.path.len)));
-                        if (depth >= req.max_depth) {
-                            for (inputs.readers(own_identity)) |*next| {
-                                if (next.consumers.contains(visit.artifact)) {
-                                    complete = false;
-                                    break;
-                                }
-                            }
+                        const cost = @max(1, row.path.len);
+                        if (transitive and cost > req.max_depth - node.depth) {
+                            complete = false;
                             continue;
                         }
-                        const via = try std.mem.concat(a, Hop, &.{ node.via, &.{.{ .table = public_name, .key = visit.key, .artifact = visit.artifact }} });
-                        try queue.append(a, .{ .identity = own_identity, .key = visit.key, .artifact = visit.artifact, .depth = depth, .via = via });
+                        const visit = (try traversal.record(a, node, reader.table, row.key, row.artifact, row.version orelse 0, cost)) orelse continue;
+                        if (visit.emit) {
+                            row.table = public_name;
+                            if (node.table != null and via == null) via = node.via(public_names, &hops);
+                            row.via = via;
+                            try row.appendJson(alloc, &out, &emitted);
+                        }
                     }
                 }
             }
