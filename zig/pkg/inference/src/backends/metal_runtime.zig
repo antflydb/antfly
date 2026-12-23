@@ -20789,6 +20789,14 @@ pub fn hasSubmittedFrame(runtime: ?*RawMetalDecodeRuntime) bool {
     return antfly_metal_decode_runtime_has_submitted_frame(rt) != 0;
 }
 
+/// A submitted frame whose owner left its wait to the runtime
+/// (`MetalCompute.deferSubmittedFrameWait`). `hasSubmittedFrame` does not
+/// report it; `waitFrame` waits for it.
+pub fn hasDeferredFrameWait(runtime: ?*RawMetalDecodeRuntime) bool {
+    const rt = runtime orelse return false;
+    return antfly_metal_decode_runtime_has_deferred_frame_wait(rt) != 0;
+}
+
 pub fn activeFrameHasWork(runtime: ?*RawMetalDecodeRuntime) bool {
     return antfly_metal_decode_runtime_active_frame_has_work(runtime) != 0;
 }
@@ -22017,6 +22025,7 @@ pub extern fn antfly_metal_decode_runtime_begin_frame_scratch_retention(runtime:
 pub extern fn antfly_metal_decode_runtime_end_frame_scratch_retention(runtime: ?*RawMetalDecodeRuntime, previous_bytes: usize) void;
 pub extern fn antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_defer_submitted_frame_wait(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_has_deferred_frame_wait(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_set_whisper_pipelined_frames(
     runtime: ?*RawMetalDecodeRuntime,
     enabled: c_int,

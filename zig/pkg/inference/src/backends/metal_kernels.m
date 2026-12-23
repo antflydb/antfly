@@ -62256,6 +62256,14 @@ int antfly_metal_decode_runtime_defer_submitted_frame_wait(antfly_metal_decode_r
     return 1;
 }
 
+// A submitted frame whose owner left its wait to the runtime. It is hidden
+// from has_submitted_frame, so whoever ends the owner's use of the runtime
+// (operation quiesce, backend teardown) asks here and waits for it.
+int antfly_metal_decode_runtime_has_deferred_frame_wait(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL) return 0;
+    return runtime->submitted_frame_cb != nil && runtime->submitted_frame_wait_deferred ? 1 : 0;
+}
+
 int antfly_metal_decode_runtime_set_whisper_pipelined_frames(
     antfly_metal_decode_runtime *runtime,
     int enabled

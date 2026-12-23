@@ -904,7 +904,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (metal_runtime.hasActiveFrame(runtime)) {
             if (cancel or !metal_runtime.activeFrameHasWork(runtime)) try metal_runtime.cancelFrame(runtime) else try metal_runtime.flushActiveFrame(runtime);
         }
-        if (metal_runtime.hasSubmittedFrame(runtime)) try metal_runtime.waitFrame(runtime);
+        // A frame whose wait was deferred to the next frame has no next
+        // frame once its operation ends: it is awaited here.
+        if (metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime)) try metal_runtime.waitFrame(runtime);
     }
     pub fn drainManagedFrame(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, operation: operation_mod.Borrowed) !void {
         if (!operationAccepts(cb.vtable)) return error.BackendOperationChanged;
@@ -924,7 +926,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             // Async frozen profiles remain unregistered until they can transfer
             // actual command-buffer ownership independently of this host ticket.
             const runtime = provider.raw_decode_runtime;
-            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime)) return error.BackendOperationUnfinishedFrame;
+            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime)) return error.BackendOperationUnfinishedFrame;
         }
         // Unknown legacy frames retain their original caller-owned lifecycle;
         // only synchronous SDK mutations were serialized. No region profile or
@@ -6751,7 +6753,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // releasing request tensors or handing the shared encoder to a peer.
         const runtime = self.provider_impl.raw_decode_runtime;
         if (owns_provider and metal_runtime.hasActiveFrame(runtime)) metal_runtime.cancelFrame(runtime) catch {};
-        if (owns_provider and metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
+        // A deferred wait is still a submitted frame here: the provider's
+        // caches below refuse to be released under one.
+        if (owns_provider and (metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime))) metal_runtime.waitFrame(runtime) catch {};
         while (self.audio_storage_depth != 0) {
             if (!(audioStorageOp(self, false) catch false)) platform.inference_process_supervisor.restartWorker();
         }
@@ -60298,6 +60302,51 @@ test "Metal escaped backing survives submitted plus active frame cancellation un
         safety_open = false;
         _ = retirement.pollRawController(&controller);
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backendTotalBytes());
+    }
+}
+
+test "Metal frame with a deferred wait is awaited by operation quiesce and by backend teardown" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const values = [_]f32{ 1, 2, 3, 4 };
+    for ([_]bool{ false, true }) |teardown| {
+        var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+        var context_open = true;
+        defer if (context_open) context.deinit(a);
+        var cb = context.computeBackend();
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const rt = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedMetalRuntime;
+        const source = try auditDeviceTensor(compute, &cb, &values, &.{4});
+        var tensors_open = true;
+        defer if (tensors_open) cb.free(source);
+        const destination = try auditDeviceTensor(compute, &cb, &.{ 0, 0, 0, 0 }, &.{4});
+        defer if (tensors_open) cb.free(destination);
+        try metal_runtime_mod.beginPreparedFrame(rt);
+        errdefer if (metal_runtime_mod.hasActiveFrame(rt)) metal_runtime_mod.cancelFrame(rt) catch {};
+        try std.testing.expect(try MetalCompute.copyTensorInto(&cb, source, destination));
+        try metal_runtime_mod.submitFrame(rt);
+        try std.testing.expect(metal_runtime_mod.hasSubmittedFrame(rt));
+        try std.testing.expect(MetalCompute.deferSubmittedFrameWait(&cb));
+        // The owner no longer sees a frame to wait for, but one is there.
+        try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(rt));
+        try std.testing.expect(metal_runtime_mod.hasDeferredFrameWait(rt));
+        if (teardown) {
+            // Teardown releases provider caches that refuse a submitted
+            // frame; it must wait for the deferred one first.
+            cb.free(source);
+            cb.free(destination);
+            tensors_open = false;
+            context.deinit(a);
+            context_open = false;
+            continue;
+        }
+        try MetalCompute.operationQuiesce(compute.provider_impl, true);
+        try std.testing.expect(!metal_runtime_mod.hasDeferredFrameWait(rt));
+        try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(rt));
+        const result = try cb.toFloat32(destination, a);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, &values, result);
     }
 }
 
