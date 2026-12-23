@@ -47,26 +47,31 @@ pub const CompileMemoryProfile = struct {
 };
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
-    // Linux cross-compilation with symbols is much larger than the stripped
-    // SDK 26.1 build. RC.2 API and CLI peaks were 34.06 GB and 4.36 GB.
-    if (profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and
-        profile.target.os.tag == .macos and profile.target.cpu.arch == .aarch64 and
-        profile.optimize == .fast and !profile.strip)
-    {
-        if (unit == .api_kernel) return 35 * 1024 * 1024 * 1024;
-        if (unit == .cli) return 5 * 1024 * 1024 * 1024;
+    // The release server retains symbols for diagnostics. Size its fast
+    // compilers separately from stripped products and native Darwin builds.
+    if (profile.host.os.tag == .linux and profile.optimize == .fast and !profile.strip) {
+        const gib = 1024 * 1024 * 1024;
+        const native_gnu = profile.target.os.tag == .linux and profile.target.abi == .gnu and
+            profile.host.cpu.arch == profile.target.cpu.arch;
+        if (native_gnu and profile.target.cpu.arch == .aarch64) {
+            // Run 51164809789, attempt 2. Leave at least 10% above each
+            // peak and keep distributed + serverless + CLI within 36 GiB.
+            switch (unit) {
+                .api_kernel => return 36 * gib,
+                .distributed => return 19 * gib,
+                .serverless => return 12 * gib,
+                .cli => return 5 * gib,
+                else => {},
+            }
+        }
+        if (profile.host.cpu.arch == .x86_64) {
+            if (native_gnu and unit == .api_kernel) return 20 * gib;
+            if (profile.target.os.tag == .macos and profile.target.cpu.arch == .aarch64) {
+                if (unit == .api_kernel) return 35 * gib;
+                if (unit == .cli) return 5 * gib;
+            }
+        }
     }
-    // RC.2's server link includes symbols. The native Linux x86_64 API
-    // compiler reached 19,511,058,432 bytes. Reserve 10% above that peak.
-    if (unit == .api_kernel and profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and
-        profile.target.os.tag == .linux and profile.target.cpu.arch == .x86_64 and profile.target.abi == .gnu and
-        profile.optimize == .fast and !profile.strip) return 20 * 1024 * 1024 * 1024;
-    // Release symbols are taken from an unstripped server link. Its CLI
-    // compiler reached 4,461,297,664 bytes in run 51164809789. Five GiB
-    // leaves 20% headroom and still fits beside the 20 GiB storage kernel.
-    if (unit == .cli and profile.host.os.tag == .linux and profile.host.cpu.arch == .aarch64 and
-        profile.target.os.tag == .linux and profile.target.cpu.arch == .aarch64 and profile.target.abi == .gnu and
-        profile.optimize == .fast and !profile.strip) return 5 * 1024 * 1024 * 1024;
     // Stripped ARM64 musl builds on Apple Silicon peaked at 14.39 GB
     // for distributed and 19.48 GB for API. Reserve 25% headroom.
     if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
@@ -470,7 +475,7 @@ test "native ARM64 GNU symbol builds cover the CLI peak without losing storage o
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
     var profile: CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = false, .cpu_inference = false };
     const gib = 1024 * 1024 * 1024;
-    const peak = 4_461_297_664;
+    const peak = 4_645_871_616;
     const claim = runtimeCompileMaxRss(.cli, profile);
     try std.testing.expect(claim >= peak + peak / 10);
     try std.testing.expect(claim + runtimeCompileMaxRss(.storage_kernel, profile) <= 25 * gib);
@@ -1001,6 +1006,7 @@ test "native Linux ARM64 CPU Debug API claim covers its measured peak" {
         // reservation; this CPU qualification must not lower that floor.
         const expected_gib: usize = switch (i) {
             0, 1, 2, 6 => 18,
+            3 => 36, // Native GNU fast with symbols.
             else => 12,
         };
         try std.testing.expectEqual(expected_gib * gib, runtimeCompileMaxRss(.api_kernel, fallback));
@@ -1035,5 +1041,5 @@ test "native Linux ARM64 stripped API compilation covers the Spark peak" {
     const observed = 15_568_068_608;
     try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= observed + observed / 4);
     profile.strip = false;
-    try std.testing.expectEqual(12 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
+    try std.testing.expectEqual(36 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
 }
