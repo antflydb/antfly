@@ -20,7 +20,7 @@ import os
 import shutil
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event
@@ -30,6 +30,8 @@ import requests
 from conftest import finish_create_table
 from test_hourly_statement import (
     activated_read,
+    admission_wait_counts,
+    admission_wait_samples,
     confirm_batch,
     enroll_local_owner,
     histogram_errors,
@@ -66,6 +68,65 @@ def require_disk_headroom(root):
     return free
 
 
+def failure_category(response):
+    """Only return known public error codes, including for non-JSON routes."""
+    if response is None:
+        return None
+    body = response.content
+    if not body or len(body) > 16384:
+        return "unknown"
+    plain = {
+        b"write unavailable": "write_unavailable",
+        b"storage read temporarily unavailable": "storage_read_unavailable",
+        b"request deadline exceeded": "deadline_exceeded",
+        b"statement participant unavailable": "participant_unavailable",
+    }
+    if body.strip() in plain:
+        return plain[body.strip()]
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return "unknown"
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if code in (
+        "query_timeout",
+        "transaction_precommit_aborted",
+        "transaction_precommit_read_unavailable",
+        "transaction_outcome_unknown",
+        "write_outcome_unknown",
+        "index_rebuilding",
+    ):
+        return code
+    return "unknown"
+
+
+def admission_evidence(path):
+    with path.open(errors="replace") as stream:
+        counts = admission_wait_counts(stream)
+        stream.seek(0)
+        return dict(counts=counts, samples=admission_wait_samples(stream))
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            b'{"code":"transaction_precommit_aborted","message":"private"}',
+            "transaction_precommit_aborted",
+        ),
+        (b"request deadline exceeded", "deadline_exceeded"),
+        (b'{"code":["private"]}', "unknown"),
+        (b'{"code":"private"}', "unknown"),
+        (b"write unavailable private", "unknown"),
+        (b"\xff", "unknown"),
+    ],
+)
+def test_comparison_preserves_only_known_categories(body, expected):
+    response = requests.Response()
+    response._content = body
+    assert failure_category(response) == expected
+
+
 def measured_write(write, ids, shift, receipts):
     """Submit once, preserving the first response even if confirmation fails."""
     before = time.monotonic_ns()
@@ -85,6 +146,7 @@ def measured_write(write, ids, shift, receipts):
             phase="confirmation" if "ack_ns" in receipt else "submission",
             acknowledged=receipt.get("status"),
             error=type(exc).__name__,
+            category=failure_category(response),
             method=getattr(getattr(exc, "request", None), "method", None),
             status=getattr(response, "status_code", None),
             elapsed_ms=(time.monotonic_ns() - before) // 1000000,
@@ -132,6 +194,8 @@ def test_comparison_rejects_disk_pressure(monkeypatch):
 
 def check_read(response, expected, active, exact, routes=None, *, proof=None, shards=0):
     if response.status_code != 200:
+        if routes is not None:
+            routes["failure_" + failure_category(response)] += 1
         return f"http_{response.status_code}"
     payload = response.json()
     result = payload.get("responses", [payload])[0]
@@ -179,6 +243,26 @@ def check_read(response, expected, active, exact, routes=None, *, proof=None, sh
     if routes is not None:
         routes[route or "unreported"] += 1
     return "ok"
+
+
+def sentinel_counts(expected, hours, rounds):
+    # All profiles finish with an even round replacing the first 120 rows.
+    # Moving just row zero one hour makes stale seed/final histograms detectable.
+    assert rounds > 0 and rounds % 2 == 0
+    counts = expected.copy()
+    counts[hours[rounds % 24]] -= 1
+    counts[hours[(rounds + 1) % 24]] += 1
+    return counts
+
+
+@pytest.mark.parametrize("rounds", [20, 100, 1200])
+def test_comparison_sentinel_changes_final_histogram(rounds):
+    hours, prefixes = hourly_fields()
+    rows = hourly_documents(hours, prefixes, range(120), rounds)
+    before = Counter(row["at"] for row in rows.values())
+    rows.update(hourly_documents(hours, prefixes, [0], rounds + 1))
+    after = Counter(row["at"] for row in rows.values())
+    assert before != after == sentinel_counts(before, hours, rounds)
 
 
 def advanced(initial, final, exact):
@@ -310,6 +394,7 @@ def test_hourly_comparison(stateful_api):
                         shards=shards,
                         seed_receipts=seed_receipts,
                         stopped=dict(failure, seed_offset=start),
+                        admission=admission_evidence(api._server.data_log_path),
                         batches=0,
                         requested=rounds,
                     ),
@@ -318,6 +403,9 @@ def test_hourly_comparison(stateful_api):
             )
             pytest.fail(f"seed failed {failure}")
 
+    workload = os.getenv("ANTFLY_COMPARISON_WORKLOAD", "concurrent")
+    assert workload in ("isolated", "concurrent")
+    isolated = workload == "isolated"
     period = int(os.getenv("ANTFLY_READER_PERIOD_MS", "0")) * 1000000
     clock = []
     ready = Barrier(5, timeout=60, action=lambda: clock.append(time.monotonic_ns()))
@@ -342,14 +430,14 @@ def test_hourly_comparison(stateful_api):
 
     def reader(index):
         exact = index == 3
-        times, outcomes, routes = Counter(), Counter(), Counter()
+        times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         with requests.Session() as client:
             client.auth = api.s.auth
             client.headers.update(api.s.headers)
             client.cookies.update(api.s.cookies)
             ready.wait()
             slot = 0
-            while not stop.is_set():
+            while not stop.is_set() and (not isolated or outcomes.total() < rounds):
                 if period:
                     delay = clock[0] + slot * period - time.monotonic_ns()
                     if stop.wait(max(delay, 0) / 1e9):
@@ -357,19 +445,25 @@ def test_hourly_comparison(stateful_api):
                     # Skip overdue slots. A stalled reader must never create
                     # a burst of catch-up traffic against a recovering owner.
                     slot = (time.monotonic_ns() - clock[0]) // period + 1
+                route = Counter()
                 started = time.monotonic_ns()
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
-                    status = check_read(response, expected, active, exact, routes)
+                    status = check_read(response, expected, active, exact, route)
                 except requests.RequestException as exc:
                     status = type(exc).__name__
-                times[(time.monotonic_ns() - started + 999999) // 1000000] += 1
+                ms = (time.monotonic_ns() - started + 999999) // 1000000
+                routes.update(route)
+                key = next(iter(route)) if status == "ok" else "failed"
+                times[key][ms] += 1
                 outcomes[status] += 1
         return times, outcomes, routes
 
     compiler_overlap = {}
+    sampler_ns = []
 
     def sample(batch):
+        begin = time.monotonic_ns()
         if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
             count = competing_zig_processes()
             if count:
@@ -379,6 +473,7 @@ def test_hourly_comparison(stateful_api):
         loads.append(os.getloadavg()[0])
         rss.append(usage["metadata_rss"] + usage["data_rss"])
         disk.append(usage["metadata_disk"] + usage["data_disk"])
+        sampler_ns.append(time.monotonic_ns() - begin)
 
     loads, rss, disk, available = [], [], [], []
     sample(0)
@@ -390,33 +485,73 @@ def test_hourly_comparison(stateful_api):
         futures = [pool.submit(reader, i) for i in range(4)]
         try:
             ready.wait()
-            start = time.monotonic()
+            if isolated:
+                for future in futures:
+                    future.result()
+            writer_start = time.monotonic_ns()
             for i in range(rounds):
                 count = 120 if i % 2 else 24
                 stopped = measured_write(write, range(count), i + 1, receipts)
                 if stopped:
                     break
                 batches[(receipts[-1]["confirmed_ns"] + 999999) // 1000000] += 1
-                if (i + 1) % 10 == 0:
+                if (i + 1) % 10 == 0 and i + 1 < rounds:
                     sample(i + 1)
         finally:
             stop.set()
             clock.append(time.monotonic_ns())
-    seconds = time.monotonic() - start
+    end = time.monotonic_ns()
+    seconds = ((writer_start if isolated else end) - clock[0]) / 1e9
+    sample(batches.total())
+    latency = defaultdict(Counter)
     normal, scan, outcomes = Counter(), Counter(), Counter()
     route_counts = []
     for i, future in enumerate(futures):
         times, counts, routes = future.result()
         route_counts.append(routes)
-        (scan if i == 3 else normal).update(times)
+        for route, bins in times.items():
+            kind = "forced" if i == 3 else "normal"
+            latency[kind + "/" + route].update(bins)
+            if route != "failed":
+                (scan if i == 3 else normal).update(bins)
         outcomes.update(counts)
     final = [] if stopped else [quiet(1), quiet(2, True)]
+    sentinel = []
+    sentinel_receipts = []
+    if not stopped and final == ["ok", "ok"]:
+        failure = measured_write(write, [0], rounds + 1, sentinel_receipts)
+        if failure:
+            sentinel.append(failure)
+        else:
+            changed = sentinel_counts(expected, hours, rounds)
+            for exact, query in enumerate(queries):
+                sentinel.append(
+                    check_read(
+                        api.s.post(url, json=query, timeout=180),
+                        changed,
+                        active,
+                        bool(exact),
+                    )
+                )
     scheduled = 4 * ((clock[1] - clock[0] + period - 1) // period) if period else None
     report = dict(
         scheduled=scheduled,
         completed=outcomes.total(),
         missed=scheduled - outcomes.total() if period else None,
-        writer_seconds=(clock[1] - clock[0]) / 1e9,
+        workload=workload,
+        writer_seconds=(clock[1] - writer_start) / 1e9,
+        writer_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
+        sentinel=sentinel,
+        sentinel_receipts=sentinel_receipts,
+        latency_by_route={
+            key: dict(count=bins.total(), p99_ms=percentile_99_ms(bins))
+            for key, bins in latency.items()
+        },
+        ack_p99_ms=percentile_99_ms(
+            Counter((r["ack_ns"] + 999999) // 1000000 for r in receipts)
+        )
+        if receipts
+        else None,
         arm=arm,
         rows=rows,
         shards=shards,
@@ -428,6 +563,7 @@ def test_hourly_comparison(stateful_api):
         visibility_ms=ready_ms,
         catalog_misses=missing,
         stopped=stopped,
+        admission=admission_evidence(api._server.data_log_path),
         outcomes=outcomes,
         routes=route_counts,
         initial=initial,
@@ -466,6 +602,8 @@ def test_hourly_comparison(stateful_api):
         r["materialized_temporal"] for r in route_counts[:3]
     ), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
+    assert sentinel == ["ok", "ok"], report
+    assert not isolated or outcomes.total() == 4 * rounds, report
     assert not active or advanced(*cuts), report
     assert not compiler_overlap, (
         f"Zig overlap invalidates timing comparison {compiler_overlap}"

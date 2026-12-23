@@ -72,7 +72,14 @@ def main():
         default=0,
         help="diagnostic per-reader cadence, zero for saturation",
     )
+    parser.add_argument(
+        "--isolated",
+        action="store_true",
+        help="diagnostic only: time fixed read-only traffic, then write-only traffic",
+    )
     args = parser.parse_args()
+    if args.isolated and (args.size == "release" or args.reader_period_ms):
+        parser.error("Isolated controls are unpaced diagnostics only")
     if args.reader_period_ms < 0 or (args.size == "release" and args.reader_period_ms):
         parser.error("Only diagnostic runs support a positive reader period")
     baseline, output = args.baseline.resolve(), args.output.resolve()
@@ -97,6 +104,7 @@ def main():
         upstream=base,
         candidate=candidate,
         size=args.size,
+        workload="isolated" if args.isolated else "concurrent",
         host=platform.platform(),
         cpu=os.cpu_count(),
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
@@ -223,6 +231,7 @@ def main():
                     ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
                     ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
                     ANTFLY_COMPARISON_ARM=arm,
+                    ANTFLY_COMPARISON_WORKLOAD=manifest["workload"],
                     ANTFLY_READER_PERIOD_MS=str(args.reader_period_ms),
                     ANTFLY_COMPARISON_SIZE=args.size,
                     ANTFLY_COMPARISON_REPORT=str(report),

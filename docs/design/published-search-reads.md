@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1396 at `ca618fb7dd` returned 7,736 exact reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1396 passed public checks. Run 1397 failed internal timeout gates. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1396 retired 1,224 decisions. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Full runs 1417 and 1419 passed 6,156 reads across 2,400 replacements. | Repeat after integration and verify revocation. |
+| No avoidable search failures | Both passed without public failures or internal timeouts after 1409's fence error. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | Both retired all 1,224 decisions per run and stayed below 3 GiB RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Controlled performance comparison before default activation.**
   Require unmodified upstream, the same candidate with its timeline off,
@@ -39,6 +39,11 @@ Keep the existing statement transaction as the single owner of readers.
   blocked incarnation or publish a snapshot over the unfinished entry.
   Require bounded group and host queues, ordered recovery and shutdown
   without abandoning borrowed owners. Verify both library and data host.
+- [ ] **Production configuration parity.** Verify ordered WAL apply
+  without a test environment switch in the candidate rollout. Require
+  independent mounted split and handoff qualification before enabling
+  automatic QuePaxa migration. Recovery must remain available for
+  prepared tables when new nominations are disabled.
 - [ ] **Independent QuePaxa progress and timeline parity on main.**
   Park a real checkpoint apply for ten seconds. Require a sibling write
   and quorum read to complete before release, with no premature cursor
@@ -166,6 +171,15 @@ ladder remain independently required.
   require complete caught-up shard sets at rest, an advancing statement
   time, at least one advancing revision and no regressions. Balanced
   rotations alone cannot distinguish stale answers from current ones.
+  After timing, move one row to the next hour and require both query
+  shapes to return the changed bins. This sentinel detects a stale cut
+  even when the final rotation returns every row to its seed hour.
+- [ ] Run a separate `--isolated --size medium` diagnostic with the
+  same cluster setup and seed. Finish 100 queries per reader before
+  issuing 100 replacements. Keep the measured read and write windows
+  separate. Review route-specific p99, failed requests, first response
+  versus confirmation and sampling cost. An isolated run cannot satisfy
+  concurrent qualification. Reject incomplete or incorrect runs.
 - [ ] Use `--reader-period-ms 3000 --size medium` for a separate
   fixed-cadence diagnostic. Compare scheduled, completed and missed
   slots alongside writer duration. Missed slots mean actual demand
@@ -441,6 +455,18 @@ never replay an unconfirmed mutation to collect more samples.
   resume. Peak disk was 680,504 KiB. Eight WAL drops. Materialized, scan
   and write p99 were 1,668, 6,437 and 1,365 ms. This workload passes
   independently of the unqualified three-way comparison.
+
+- [ ] Comparison 1420 built unmodified `5c36dad8d1`, off and migrate
+  at `88b83e032a`. Upstream rejected the first small replacement with
+  503. Both candidate arms completed 20. Medium 1421 in both orders
+  found a mixed upstream histogram and upstream failures after 19 and
+  13 replacements. Off completed 200 with three 504s. Migrate passed
+  448 reads and 200 replacements. Write p99 was 534/718 ms off versus
+  693/774 ms migrate. At a three-second reader cadence (1422), upstream
+  failed seed or the third write. Off had one 504. Migrate passed 112
+  reads and 200 replacements. Write p99 was 630/511 ms off versus
+  617/587 ms migrate. Host load exceeded release limits. No successful
+  upstream timing baseline or production performance claim.
 
 #### Native reader boundary
 
