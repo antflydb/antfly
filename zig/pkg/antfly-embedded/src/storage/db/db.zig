@@ -9340,7 +9340,9 @@ pub const DB = struct {
         }
         var output = execution_resources.PreparationCapture{ .alloc = alloc, .request_digest = digest };
         errdefer if (output.json) |json| alloc.free(json);
-        try self.batchInternal(prepared_req, null, .{ .seed_preparation = &output });
+        // Capture has no committed write to finish. In particular it must
+        // not run a page of standalone graph cleanup as a side effect.
+        try self.batchInternal(prepared_req, null, .{ .seed_preparation = &output, .wait_for_sync_level = false });
         return output.json orelse error.InvalidBatchRequest;
     }
 
@@ -114625,6 +114627,26 @@ fn seededDenseArtifactBytesForTest(alloc: Allocator, db: *DB, doc_key: []const u
     defer docstore_mod.DocStore.freeResults(alloc, artifacts);
     try std.testing.expectEqual(@as(usize, 1), artifacts.len);
     return try alloc.dupe(u8, artifacts[0].value);
+}
+
+test "db artifact seed preparation leaves graph maintenance to committed writes" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("seed-preparation-graph-cleanup");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    const job = try internal_keys.graphEndpointCleanupKeyAlloc(alloc, "hub");
+    defer alloc.free(job);
+    try db.core.store.put(job, "hub");
+
+    var request: types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .sync_level = .write };
+    const packet = try db.prepareSeedEnrichments(alloc, request);
+    defer alloc.free(packet);
+    try std.testing.expect(try db.core.store.hasGraphEndpointCleanup());
+    request.prepared_enrichments_json = packet;
+    try db.batch(request);
+    try std.testing.expect(!try db.core.store.hasGraphEndpointCleanup());
 }
 
 test "db artifact seed preparation rejects standalone controls without applying them" {
