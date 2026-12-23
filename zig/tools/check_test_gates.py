@@ -95,9 +95,10 @@ def build_targets(script: str):
 
 
 def narrows_runtime_selection(runtime_args: list[str]) -> bool:
-    """Whether test-runner arguments select or skip a subset of tests."""
+    """Whether test-runner arguments select, skip or merely list tests."""
     for arg in runtime_args:
-        if "filter" in arg or not arg.startswith("-"):
+        # --list-tests prints the selection and exits without running it.
+        if "filter" in arg or arg.startswith("--list") or not arg.startswith("-"):
             return True
     return False
 

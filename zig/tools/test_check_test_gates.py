@@ -46,6 +46,7 @@ jobs:
           zig build other-unit-test -- forwarded-test
           zig build skipped-unit-test -- --skip-test-filter sql
           zig build strict-unit-test -- --require-no-skips
+          zig build listed-unit-test -- --list-tests
           bash "$GITHUB_WORKSPACE/scripts/ci/zig_vopr_qualify.sh" audit
       - run: >-
           python3 tools/run_bounded_zig_build.py --zig zig -- build
