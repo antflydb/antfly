@@ -41518,6 +41518,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         _ = metal_runtime.antfly_metal_decode_runtime_stream_active_frame(runtime);
     }
 
+    /// Host inputs of up to 4 MiB reach the device without a wait of their
+    /// own; a failed copy fails the wait of the frame that reads it. For a
+    /// model whose inputs are read by frames.
+    pub fn setUnwaitedUploads(self: *MetalCompute, enabled: bool) void {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        metal_runtime.antfly_metal_decode_runtime_set_unwaited_uploads(runtime, @intFromBool(enabled));
+    }
+
     pub fn decoderRuntimeWakeOp(ctx: *anyopaque) void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return;

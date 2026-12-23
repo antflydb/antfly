@@ -2599,6 +2599,14 @@ typedef struct antfly_metal_decode_runtime {
     // frames): single rows reduce across a SIMD group instead of one lane.
     bool parallel_row_kernels;
     bool parallel_row_kernels_forced;
+    // Small uploads outside a frame are committed without a wait
+    // (`antfly_metal_decode_runtime_set_unwaited_uploads`). Their command
+    // buffers stay here until a later wait on this runtime has seen their
+    // final status; a failed one fails that wait.
+    bool unwaited_uploads;
+    bool unwaited_upload_fault;
+    bool unwaited_upload_test_fault;
+    NSMutableArray<id<MTLCommandBuffer>> *unwaited_upload_cbs;
     // The model on this runtime has every routed expert resident.
     bool resident_experts;
     // The model declared parallel few-row RMS norms (MetalPolicy).
@@ -30479,9 +30487,54 @@ static uint64_t antfly_metal_command_buffer_gpu_elapsed_nanos(id<MTLCommandBuffe
     return (uint64_t)((end - start) * 1000000000.0);
 }
 
+// Whether an unwaited upload of this runtime failed since the last call.
+// Uploads whose command buffer has a final status leave the list; with
+// `wait` every listed one is waited for first, so none stays. The queue is
+// serial, so after a later command buffer of the runtime has completed the
+// wait returns at once.
+static bool antfly_metal_reap_unwaited_uploads(antfly_metal_decode_runtime *runtime, bool wait) {
+    bool failed = runtime->unwaited_upload_fault;
+    runtime->unwaited_upload_fault = false;
+    NSMutableArray<id<MTLCommandBuffer>> *pending = runtime->unwaited_upload_cbs;
+    NSUInteger kept = 0;
+    for (NSUInteger i = 0; i < pending.count; ++i) {
+        id<MTLCommandBuffer> cb = pending[i];
+        if (wait) [cb waitUntilCompleted];
+        const MTLCommandBufferStatus status = cb.status;
+        if (status == MTLCommandBufferStatusCompleted) continue;
+        if (status == MTLCommandBufferStatusError) {
+            antfly_metal_log_command_buffer_failure(cb, __func__);
+            failed = true;
+            continue;
+        }
+        pending[kept++] = cb;
+    }
+    if (kept < pending.count) [pending removeObjectsInRange:NSMakeRange(kept, pending.count - kept)];
+    return failed;
+}
+
+// Opt-in for a runtime whose uploads are read by frames: the frame's wait
+// (`antfly_metal_decode_runtime_wait_frame`), the next host read
+// (`antfly_metal_buffer_download`) and the next command buffer taken outside
+// a frame report a failed upload, so the request that uses the buffer fails.
+void antfly_metal_decode_runtime_set_unwaited_uploads(antfly_metal_decode_runtime *runtime, int enabled) {
+    if (runtime == NULL) return;
+    runtime->unwaited_uploads = enabled != 0;
+}
+
+// Test hook: the next unwaited upload is recorded as failed.
+void antfly_metal_decode_runtime_test_fail_next_unwaited_upload(antfly_metal_decode_runtime *runtime) {
+    if (runtime != NULL) runtime->unwaited_upload_test_fault = true;
+}
+
+size_t antfly_metal_decode_runtime_unwaited_upload_count(antfly_metal_decode_runtime *runtime) {
+    return runtime == NULL ? 0 : (size_t)runtime->unwaited_upload_cbs.count;
+}
+
 static id<MTLCommandBuffer> antfly_metal_decode_runtime_command_buffer(antfly_metal_decode_runtime *runtime, const char *label_cstr, bool *frame_owned) {
     if (runtime == NULL || frame_owned == NULL) return nil;
     *frame_owned = (runtime->active_frame_cb == nil);
+    if (*frame_owned && antfly_metal_reap_unwaited_uploads(runtime, false)) return nil;
     return *frame_owned ? antfly_metal_new_command_buffer(runtime->queue, label_cstr) : runtime->active_frame_cb;
 }
 
@@ -43194,6 +43247,8 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     for (size_t index = 0; index < 2; ++index) runtime->row_rms_bf16_pipelines[index] = nil;
     for (size_t index = 0; index < 2; ++index) runtime->indexed_row_rms_bf16_pipelines[index] = nil;
     for (size_t index = 0; index < 4; ++index) runtime->gated_residual_bf16_pipelines[index] = nil;
+    (void)antfly_metal_reap_unwaited_uploads(runtime, true);
+    runtime->unwaited_upload_cbs = nil;
     free(runtime);
     }
 }
@@ -82877,6 +82932,8 @@ int antfly_metal_decode_runtime_wait_frame(antfly_metal_decode_runtime *runtime)
     bool streamed_failed = false;
     (void)antfly_metal_finish_streamed_frame_parts(runtime, &runtime->submitted_frame_streamed_cbs, &streamed_gpu_nanos, &streamed_failed);
     if (streamed_failed) status_code = -3;
+    // An upload this frame read was committed before it and has finished.
+    if (antfly_metal_reap_unwaited_uploads(runtime, true)) status_code = -3;
     antfly_metal_encoder_timing_resolve(cb);
     runtime->last_frame_gpu_nanos = status_code == 0
         ? antfly_metal_u64_saturating_add(streamed_gpu_nanos, antfly_metal_command_buffer_gpu_elapsed_nanos(cb))
@@ -84269,21 +84326,33 @@ int antfly_metal_buffer_upload(
         }
         [blit copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:offset size:length];
         [blit endEncoding];
-        // A small copy outside a frame is committed without a wait. Nothing
-        // on the host reads a private buffer, every later command buffer of
-        // the queue runs after this one, and the command buffer keeps the
-        // fresh staging buffer and the destination alive. A wait here idles
-        // the host for the device's wake-up (about half a millisecond after
-        // a few milliseconds of idle) before the frame that reads the copy
-        // can be encoded. Bounded in size so that copies in flight hold little
-        // host memory, and off for workspace-budgeted paths, whose staging
-        // buffer retires on return.
+        // On a runtime that opted in, a small copy outside a frame is
+        // committed without a wait. Nothing on the host reads a private
+        // buffer, every later command buffer of the queue runs after this
+        // one, and the command buffer keeps the fresh staging buffer and the
+        // destination alive. A wait here idles the host for the device's
+        // wake-up (about half a millisecond after a few milliseconds of
+        // idle) before the frame that reads the copy can be encoded. The
+        // command buffer is kept until a later wait on the runtime has seen
+        // its status, and a failure fails that wait
+        // (`antfly_metal_reap_unwaited_uploads`). Bounded in size so that
+        // copies in flight hold little host memory, and off for
+        // workspace-budgeted paths, whose staging buffer retires on return.
         // ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD=1 restores the wait.
-        if (frame_owned && !runtime->embedding_workspace_owned && length <= ANTFLY_METAL_UNWAITED_UPLOAD_MAX_BYTES &&
+        if (frame_owned && runtime->unwaited_uploads && !runtime->embedding_workspace_owned &&
+            length <= ANTFLY_METAL_UNWAITED_UPLOAD_MAX_BYTES &&
             !antfly_metal_env_bool_default("ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD", NO)) {
-            antfly_metal_commit(command_buffer);
-            antfly_metal_telemetry_copy(ANTFLY_METAL_UPLOAD_BYTES, ANTFLY_METAL_UPLOAD_CALLS, length);
-            return 0;
+            if (runtime->unwaited_upload_cbs == nil) runtime->unwaited_upload_cbs = [NSMutableArray new];
+            if (runtime->unwaited_upload_cbs != nil) {
+                antfly_metal_commit(command_buffer);
+                [runtime->unwaited_upload_cbs addObject:command_buffer];
+                if (runtime->unwaited_upload_test_fault) {
+                    runtime->unwaited_upload_test_fault = false;
+                    runtime->unwaited_upload_fault = true;
+                }
+                antfly_metal_telemetry_copy(ANTFLY_METAL_UPLOAD_BYTES, ANTFLY_METAL_UPLOAD_CALLS, length);
+                return 0;
+            }
         }
         const int status = antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -7);
         if (status == 0) antfly_metal_telemetry_copy(ANTFLY_METAL_UPLOAD_BYTES, ANTFLY_METAL_UPLOAD_CALLS, length);
@@ -84302,6 +84371,9 @@ int antfly_metal_buffer_download(
     @autoreleasepool {
         id<MTLBuffer> src = (__bridge id<MTLBuffer>)handle;
         if (offset > src.length || length > src.length - offset) return -2;
+        // What is read may derive from an unwaited upload.
+        if (runtime != NULL && (runtime->unwaited_upload_fault || runtime->unwaited_upload_cbs.count != 0) &&
+            antfly_metal_reap_unwaited_uploads(runtime, true)) return -9;
         if (src.storageMode == MTLStorageModeShared) {
             if (antfly_metal_trace_frame_lifecycle_enabled()) {
                 fprintf(stderr, "metal_frame_lifecycle: buffer_download storage=shared length=%zu offset=%zu\n", length, offset);

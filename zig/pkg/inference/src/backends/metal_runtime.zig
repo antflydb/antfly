@@ -20147,6 +20147,9 @@ pub extern fn antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?
 pub extern fn antfly_metal_decode_runtime_set_parallel_row_kernels(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_stream_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_wake(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_set_unwaited_uploads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_test_fail_next_unwaited_upload(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_unwaited_upload_count(runtime: ?*RawMetalDecodeRuntime) usize;
 pub extern fn antfly_metal_decode_runtime_lightonocr3_batch_projection_available(runtime: ?*RawMetalDecodeRuntime, rows: usize, in_dim: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_require_lighton_vision_mpp(runtime: ?*RawMetalDecodeRuntime, required: c_int) c_int;
@@ -51891,6 +51894,69 @@ test "metal F32 product tile matches the vendor product" {
             try std.testing.expectApproxEqAbs(sum, @as(f64, actual[row * case.n + column]), 1e-3);
         };
     }
+}
+
+test "metal unwaited upload reports a failed copy at the next wait, read or command buffer" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.UnexpectedNull;
+    var values: [4096]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @floatFromInt(i);
+    const bytes = values.len * @sizeOf(f32);
+    var read: [4096]f32 = undefined;
+
+    // Without the opt-in an upload outside a frame is waited for.
+    var waited = try testDeviceTensorFromSlice(runtime, &values, &.{4096});
+    defer waited.deinit();
+    try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_unwaited_upload_count(runtime));
+
+    antfly_metal_decode_runtime_set_unwaited_uploads(runtime, 1);
+    defer antfly_metal_decode_runtime_set_unwaited_uploads(runtime, 0);
+
+    // The copy is in flight when the upload returns, and a read sees it.
+    var first = try testDeviceTensorFromSlice(runtime, &values, &.{4096});
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), antfly_metal_decode_runtime_unwaited_upload_count(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, first.deviceHandle(), first.deviceByteOffset(), @ptrCast(&read), bytes));
+    try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_unwaited_upload_count(runtime));
+    try std.testing.expectEqualSlices(f32, &values, &read);
+
+    // A failed copy fails the next host read, once.
+    antfly_metal_decode_runtime_test_fail_next_unwaited_upload(runtime);
+    var second = try testDeviceTensorFromSlice(runtime, &values, &.{4096});
+    defer second.deinit();
+    try std.testing.expect(antfly_metal_buffer_download(runtime, second.deviceHandle(), second.deviceByteOffset(), @ptrCast(&read), bytes) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, second.deviceHandle(), second.deviceByteOffset(), @ptrCast(&read), bytes));
+
+    // It fails the wait of the frame committed after it. The frame's own
+    // copy joins the frame, so it is not an unwaited upload.
+    antfly_metal_decode_runtime_test_fail_next_unwaited_upload(runtime);
+    var third = try testDeviceTensorFromSlice(runtime, &values, &.{4096});
+    defer third.deinit();
+    var framed = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{4096});
+    defer framed.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(runtime, framed.deviceHandle(), framed.deviceByteOffset(), @ptrCast(&values), bytes));
+    try std.testing.expectEqual(@as(usize, 1), antfly_metal_decode_runtime_unwaited_upload_count(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
+    try std.testing.expect(antfly_metal_decode_runtime_wait_frame(runtime) != 0);
+    try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_unwaited_upload_count(runtime));
+    // The next frame is clean.
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(runtime, framed.deviceHandle(), framed.deviceByteOffset(), @ptrCast(&values), bytes));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_wait_frame(runtime));
+
+    // It fails the next command buffer taken outside a frame: here the
+    // following upload.
+    antfly_metal_decode_runtime_test_fail_next_unwaited_upload(runtime);
+    var fourth = try testDeviceTensorFromSlice(runtime, &values, &.{4096});
+    defer fourth.deinit();
+    try std.testing.expect(antfly_metal_buffer_upload(runtime, framed.deviceHandle(), framed.deviceByteOffset(), @ptrCast(&values), bytes) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(runtime, framed.deviceHandle(), framed.deviceByteOffset(), @ptrCast(&values), bytes));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, framed.deviceHandle(), framed.deviceByteOffset(), @ptrCast(&read), bytes));
+    try std.testing.expectEqualSlices(f32, &values, &read);
 }
 
 test "metal paged suffix seed stays on frame across page growth" {

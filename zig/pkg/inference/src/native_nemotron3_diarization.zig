@@ -262,6 +262,7 @@ pub const Model = struct {
         const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true, .f32_tensor_attention = true, .dense_conv1d = true });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
+        compute.setUnwaitedUploads(true);
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
