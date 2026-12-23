@@ -27,6 +27,7 @@ from verify_retained_backup_keys import (
     archive_ciphers,
     current_generations,
     managed_dependencies,
+    managed_inputs,
     recovery_generation,
 )
 
@@ -463,6 +464,17 @@ class ArchiveRecovery:
                 args.directory_keyring if managed else args.file_keyring,
             )
         )
+        if managed:
+            try:
+                _, _, authority = managed_inputs(
+                    dict(
+                        options=args.managed_options,
+                        operator_secret=args.managed_operator_secret,
+                    )
+                )
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise VerificationError("invalid managed recovery authority") from exc
+            self.observed.extend(authority)
         self.checks = (
             load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
             if managed
@@ -470,6 +482,10 @@ class ArchiveRecovery:
         )
 
     def restore(self, archive, confirm_provider, *, work=None):
+        if not current_generations(self.observed):
+            raise VerificationError(
+                "recovery inputs changed during archive acquisition"
+            )
         inputs = (
             self.args,
             work if work is not None else archive.parent,

@@ -1,0 +1,363 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Advance one managed table operation on a configured embedded Database.
+
+Pass the same JSON plan, private checkpoint path and operator secret on each
+call. Use one path per operation. A migration copies a single closed source
+with the native resumable cursor, then publishes on a separate call. Rotation
+advances one native page. Recovery authenticates one predecessor. Retirement
+requires a verified checkpoint followed by explicit reclaim=True. Reclaim
+only removes that local file. Fleet and archive key retirement are separate.
+"""
+
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import tempfile
+from pathlib import Path
+
+from .evidence import canonical_json_sha256, unique_fields
+
+_FIELDS = {
+    "migrate": {"schema", "source", "source_sha256"},
+    "rotate": {
+        "operation_id",
+        "expected_file_id",
+        "file_key_id",
+        "field_key_id",
+        "max_rows",
+    },
+    "recover": {"expected_file_id", "version", "envelope_sha256"},
+    "retire": {"expected_file_id", "version", "envelope_sha256"},
+}
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _hex(value, size):
+    _require(
+        isinstance(value, str) and re.fullmatch("[0-9a-f]{%d}" % size, value),
+        "invalid identifier or digest",
+    )
+    return value
+
+
+def _validate(plan):
+    _require(
+        isinstance(plan, dict) and isinstance(plan.get("operation"), str),
+        "invalid lifecycle plan",
+    )
+    kind = plan["operation"]
+    _require(
+        kind in _FIELDS and set(plan) == _FIELDS[kind] | {"operation", "table"},
+        "invalid lifecycle plan",
+    )
+    for field in ("table", "source", "file_key_id", "field_key_id"):
+        if field in plan:
+            _require(
+                isinstance(plan[field], str) and plan[field].strip(),
+                "missing lifecycle target",
+            )
+    for field in (
+        "expected_file_id",
+        "operation_id",
+        "version",
+        "source_sha256",
+        "envelope_sha256",
+    ):
+        if field in plan and not (field == "version" and plan[field] is None):
+            _hex(plan[field], 64 if field.endswith("_sha256") else 32)
+    if kind == "rotate":
+        _require(
+            type(plan["max_rows"]) is int and 1 <= plan["max_rows"] <= 128,
+            "invalid batch size",
+        )
+    if kind == "migrate":
+        _require(
+            isinstance(plan["schema"], dict) and plan["schema"],
+            "missing migration schema",
+        )
+    return kind
+
+
+def _tag(state, secret):
+    message = b"antfly/managed-lifecycle/v1/" + canonical_json_sha256(state).encode()
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def _load(path, secret, initial):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return initial
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        _require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_mode & 0o077 == 0
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+            and info.st_size <= 4096,
+            "invalid lifecycle checkpoint",
+        )
+        state = json.loads(stream.read(4097), object_pairs_hook=unique_fields)
+    tag = state.pop("tag", "")
+    _require(
+        hmac.compare_digest(tag, _tag(state, secret)),
+        "unauthenticated lifecycle checkpoint",
+    )
+    _require(state["plan_sha256"] == initial["plan_sha256"], "lifecycle plan changed")
+    _require(state.get("store") == initial.get("store"), "lifecycle store changed")
+    return state
+
+
+def _save(path, directory, state, secret):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        try:
+            stream.write(json.dumps(dict(state, tag=_tag(state, secret))).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(stream.name, path)
+            os.fsync(directory)
+        finally:
+            Path(stream.name).unlink(missing_ok=True)
+    return state
+
+
+def _active(table, expected, secret):
+    keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+    _require(keys["file_id"] == expected, "active file changed")
+    files = table.file_inventory(operator_secret=secret)["file_generations"]
+    active = [item for item in files if item["role"] == "active"]
+    _require(
+        len(active) == 1 and active[0]["presence"] == "file", "missing active file"
+    )
+    _require(
+        all(
+            item["role"] in {"active", "retired", "cancelled"}
+            and item["presence"] in {"missing", "file"}
+            for item in files
+        ),
+        "unresolved generation",
+    )
+    return keys, files
+
+
+def _migrate(db, plan, state, secret):
+    name = plan["table"]
+    table = db.protected_table(name)
+    stage = state["phase"] == "planned"
+    if stage or name not in db.list_tables():
+        if not stage:
+            jobs = [
+                job
+                for job in db.pending_plaintext_migrations(operator_secret=secret)
+                if job["table"] == name
+            ]
+            _require(
+                len(jobs) == 1
+                and jobs[0]["file_id"] == state["file_id"]
+                and jobs[0]["source_sha256"] == plan["source_sha256"]
+                and jobs[0]["rows"] == state["rows"],
+                "migration reservation changed",
+            )
+        receipt = db.migrate_plaintext_table(
+            name,
+            plan["schema"],
+            source=plan["source"],
+            source_sha256=plan["source_sha256"],
+            stage_only=stage,
+            operator_secret=secret,
+        )
+        _require(
+            receipt["source_sha256"] == plan["source_sha256"]
+            and type(receipt["rows"]) is int
+            and receipt["rows"] >= 0,
+            "invalid migration receipt",
+        )
+        file_id = _hex(receipt["file_id"], 32)
+        if stage:
+            return dict(state, phase="staged", file_id=file_id, rows=receipt["rows"])
+        _require(
+            state["file_id"] == file_id and state["rows"] == receipt["rows"],
+            "migration receipt changed",
+        )
+    # Publication may have committed before its caller received the reply.
+    _active(table, state["file_id"], secret)
+    return dict(state, phase="complete")
+
+
+def _rotate(table, plan, state, secret, cancel):
+    result = table.rekey_field(
+        **{k: plan[k] for k in _FIELDS["rotate"]}, operator_secret=secret, cancel=cancel
+    )
+    _require(result["cancelled"] is cancel, "unexpected rotation cancellation")
+    if cancel:
+        _require(result.get("cleanup") != "deferred", "rotation cleanup deferred")
+        return dict(state, phase="cancelled")
+    rows = result["rows_copied"]
+    file_id = _hex(result["file_id"], 32)
+    _require(
+        type(rows) is int
+        and rows >= state.get("rows", 0)
+        and type(result["complete"]) is bool,
+        "invalid rotation progress",
+    )
+    if not result["complete"]:
+        _require(
+            file_id == plan["expected_file_id"] and rows > state.get("rows", 0),
+            "rotation stalled",
+        )
+        return dict(state, phase="copying", rows=rows)
+    _require(file_id != plan["expected_file_id"], "rotation did not publish")
+    keys, _ = _active(table, file_id, secret)
+    for scope in ("file", "field"):
+        _require(
+            keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
+            "unexpected successor key",
+        )
+    return dict(state, phase="complete", file_id=file_id, rows=rows)
+
+
+def _historical(table, plan, state, secret, reclaim, save):
+    version = plan["version"]
+    _, files = _active(table, plan["expected_file_id"], secret)
+    matches = [item for item in files if item["version"] == version]
+    _require(
+        len(matches) == 1 and matches[0]["role"] == "retired", "unknown predecessor"
+    )
+    digest = bytes.fromhex(plan["envelope_sha256"])
+    history = table.policy()["retired_generations"]["files"]
+
+    def raw(value):
+        return value.encode() if isinstance(value, str) else bytes(value)
+
+    entries = [
+        item
+        for item in history
+        if (None if item["version"] is None else raw(item["version"]).hex()) == version
+    ]
+    _require(
+        len(entries) == 1 and raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
+        "predecessor digest changed",
+    )
+    if matches[0]["presence"] == "file":
+        table.verify_retired_file(version, operator_secret=secret)
+    else:
+        _require(reclaim and state["phase"] == "reclaiming", "missing predecessor")
+    if reclaim:
+        if state["phase"] == "verified":
+            save(dict(state, phase="reclaiming"))
+        # The SDK checks the exact envelope digest, even for retry.
+        table.reclaim_retired_file(
+            version, envelope_sha256=digest, operator_secret=secret
+        )
+        _, files = _active(table, plan["expected_file_id"], secret)
+        _require(
+            [
+                item["presence"]
+                for item in files
+                if item["version"] == version and item["role"] == "retired"
+            ]
+            == ["missing"],
+            "reclaim not confirmed",
+        )
+        return dict(state, phase="complete")
+    return dict(
+        state, phase="verified" if plan["operation"] == "retire" else "complete"
+    )
+
+
+def advance(
+    db,
+    plan,
+    checkpoint,
+    *,
+    operator_secret,
+    dry_run=False,
+    cancel=False,
+    reclaim=False,
+    store=None,
+):
+    """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
+    kind = _validate(plan)
+    _require(
+        type(cancel) is bool and (not cancel or kind == "rotate"),
+        "invalid cancellation",
+    )
+    _require(
+        type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
+    )
+    initial = dict(
+        version=1,
+        operation=kind,
+        phase="planned",
+        plan_sha256=canonical_json_sha256(plan),
+    )
+    if store is not None:
+        initial["store"] = canonical_json_sha256(store)
+    if dry_run:
+        return initial
+    _require(
+        isinstance(operator_secret, bytes) and len(operator_secret) == 32,
+        "invalid operator secret",
+    )
+    path = Path(checkpoint)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = _load(path, operator_secret, initial)
+
+        def save(progress):
+            return _save(path, directory, progress, operator_secret)
+
+        if state["phase"] in {"cancelled", "complete"} and kind != "recover":
+            return state
+        if reclaim:
+            _require(
+                state["phase"] in {"verified", "reclaiming"}, "verify before reclaim"
+            )
+        if state["phase"] == "reclaiming":
+            _require(reclaim, "explicit reclaim required to resume")
+        if state["phase"] == "cancelling":
+            _require(cancel, "explicit cancellation required to resume")
+        if state is initial or cancel:
+            state = save(dict(state, phase="cancelling" if cancel else "planned"))
+        if kind == "migrate":
+            result = _migrate(db, plan, state, operator_secret)
+        elif kind == "rotate":
+            result = _rotate(
+                db.protected_table(plan["table"]), plan, state, operator_secret, cancel
+            )
+        else:
+            result = _historical(
+                db.protected_table(plan["table"]),
+                plan,
+                state,
+                operator_secret,
+                reclaim,
+                save,
+            )
+        return save(result)
+    finally:
+        os.close(directory)

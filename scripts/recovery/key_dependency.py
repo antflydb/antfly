@@ -616,6 +616,8 @@ class KeyDependency:
         # the envelope null and derive only the work required by the format.
         if self.scope == TENANT_SNAPSHOT:
             return "restore_and_read"
+        if self.scope == "managed_directory":
+            return "cold_reopen_and_read"
         if self.scope not in RETAINED_FORMATS:
             # Provider-only inventory cannot identify an engine recovery path.
             return None

@@ -12806,6 +12806,62 @@ before the writer change. Throughput ranged from 147.15 to 169.71 MB/s
 and peak resident memory ranged from 27.7 to 34.3 MiB. The allocation
 reduction does not establish a throughput gain or a hard memory bound.
 
+### Offline managed lifecycle and fleet evidence
+
+Use [managed_lifecycle.py](../scripts/managed_lifecycle.py) for an existing
+embedded directory with managed named tables. Stop writers and keep the
+directory offline from inspection through the retirement decision. Use the
+Python embedded SDK and its matching native library. Keep the operator's
+32 raw bytes in a private file and the checkpoint in a private directory
+outside the database. Paths to field and file keyrings in the protected table
+options resolve relative to that JSON file.
+
+```sh
+python scripts/managed_lifecycle.py --directory data --options keys/options.json \
+  --operator-secret-file keys/operator advance --plan rotate.json \
+  --checkpoint state/reports-rotation.json --dry-run
+```
+
+Remove `--dry-run` to execute one step. Repeat with the same plan and checkpoint
+until the returned phase is complete. A dry run validates the plan shape only.
+The CLI binds authenticated progress to the plan and local directory identity.
+Use one checkpoint per operation. Every plan includes `table` and `operation`.
+
+| Operation | Additional plan fields | Progress |
+|---|---|---|
+| `migrate` | `source`, `source_sha256`, `schema` | Stage a released plaintext Lite source, then publish the verified copy on the next call. |
+| `rotate` | `operation_id`, `expected_file_id`, `field_key_id`, `file_key_id`, `max_rows` | Copy 1–128 rows per step. Use `--cancel` before publication to abandon the candidate. |
+| `recover` | `expected_file_id`, `version`, `envelope_sha256` | Recheck a retained generation against the active file and signed envelope. |
+| `retire` | Same as recover | Verify first. Pass `--reclaim` on a separate call to remove only this local predecessor. |
+
+Use 32 lowercase hex digits for operation IDs, file IDs and generation
+versions, JSON null for the original generation and 64 hex digits for SHA-256.
+Keep external approval and retention records for each reclaimed envelope.
+Local reclaim never deletes provider keys.
+
+```sh
+python scripts/managed_lifecycle.py --directory data --options keys/options.json \
+  --operator-secret-file keys/operator inspect >state/reports.json
+```
+
+For each approved missing predecessor supply `--reclaimed-envelope` with its
+signed envelope digest. Inspection requires a complete set of managed named
+tables, verifies present predecessors and rejects pending migrations, unknown
+files and unresolved generations. In a v3 or later local fleet scope with
+`fleet_retiring_keys`, add a `managed_directories` array. Each entry contains
+`directory`, `receipt`, its independently approved `sha256`, and `tables`
+mapping each managed table name to its expected policy ID. Keep the receipt
+outside the store. The verifier checks the local filesystem generation at
+both ends of reconciliation. The generation is a local change detector.
+The trusted maintenance process authenticates the files and the approved
+plan pins its evidence. Inventory each retained cloud copy separately and
+run the read probes required by its recovery plan before retiring keys.
+
+Local, GCS and S3 managed recovery now pin the options, operator file and
+field and file keyrings before acquisition. A replacement during download
+blocks restore. A change during restore or the final provider check withholds
+the evidence.
+
 ### Managed directory primaries
 
 An embedded directory database can enroll a fresh primary under a wrapping

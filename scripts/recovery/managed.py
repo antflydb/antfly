@@ -1,0 +1,253 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline managed-directory inspection and read-only fleet reconciliation."""
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from recovery.key_dependency import KeyDependency, managed_descriptors, MANAGED_CIPHERS
+from recovery.tenant_backups import identifier
+
+FORMAT = "managed_directory"
+HEX = re.compile("[0-9a-f]{64}")
+ID = re.compile("[0-9a-f]{32}")
+
+
+def validate_pins(pins, base, seen):
+    if not isinstance(pins, list) or not pins:
+        raise ValueError("missing managed directory pins")
+    for pin in pins:
+        if (
+            not isinstance(pin, dict)
+            or pin.keys() != {"directory", "receipt", "sha256", "tables"}
+            or not all(identifier(pin[k]) for k in ("directory", "receipt", "sha256"))
+            or not HEX.fullmatch(pin["sha256"])
+            or not isinstance(pin["tables"], dict)
+            or not pin["tables"]
+        ):
+            raise ValueError("invalid managed directory pin")
+        for key in ("directory", "receipt"):
+            path = pin[key] = (base / pin[key]).resolve()
+            if path in seen:
+                raise ValueError("duplicate managed directory or receipt")
+            seen.add(path)
+        for name, policy in pin["tables"].items():
+            if (
+                not identifier(name)
+                or not isinstance(policy, str)
+                or not ID.fullmatch(policy)
+            ):
+                raise ValueError("invalid managed policy pin")
+
+
+def _generation(directory):
+    from verify_retained_backup_keys import root_generation
+
+    return root_generation(directory, (1 << 63) - 1, independent=True)
+
+
+def _filename(table_id, version):
+    if (
+        type(table_id) is not int
+        or table_id <= 0
+        or (
+            version is not None
+            and (not isinstance(version, str) or not ID.fullmatch(version))
+        )
+    ):
+        raise ValueError("invalid managed generation")
+    return str(table_id) + ("-" + version if version else "") + ".aflite"
+
+
+def _binary(value):
+    # Zig serializes byte arrays as strings when they are valid UTF-8.
+    return value.encode() if isinstance(value, str) else bytes(value)
+
+
+def _collect(table, secret, reclaimed):
+    auth = dict(operator_secret=secret)
+    active = table.key_dependencies(**auth, include_descriptors=True)
+    policy = table.policy()
+    inventory = table.file_inventory(**auth)
+    if policy["policy"]["table_id"] != inventory["table_id"]:
+        raise ValueError("managed table identity mismatch")
+    previous = {}
+    for row in (policy.get("retired_generations") or {}).get("files", []):
+        version = None if row["version"] is None else _binary(row["version"]).hex()
+        if version in previous:
+            raise ValueError("duplicate signed generation")
+        previous[version] = row["keys"]
+    retired = []
+    current = []
+    for entry in inventory["file_generations"]:
+        v = entry["version"]
+        if entry["role"] == "active" and entry["presence"] == "file":
+            current.append(v)
+            continue
+        if entry["role"] != "retired" or v not in previous:
+            raise ValueError("unexpected managed generation")
+        keys = previous.pop(v)
+        digest = _binary(keys["file_envelope_sha256"]).hex()
+        if entry["presence"] == "file":
+            table.verify_retired_file(v, **auth)
+        elif entry["presence"] == "missing" and digest in reclaimed:
+            reclaimed.remove(digest)
+        else:
+            raise ValueError("unverified missing or invalid predecessor")
+        if keys["file_cipher"] != "aes256_gcm":
+            raise ValueError("invalid predecessor cipher")
+        retired.append(
+            dict(
+                version=v,
+                envelope_sha256=digest,
+                presence=entry["presence"],
+                file_id=_binary(keys["file_id"]).hex(),
+                file_wrapping_key_id=keys["file_wrapping_key_id"],
+                field_wrapping_key_id=keys["field_wrapping_key_id"],
+            )
+        )
+    if previous or len(current) != 1:
+        raise ValueError("incomplete managed inventory")
+    return dict(
+        table_id=inventory["table_id"],
+        version=current[0],
+        active=active,
+        retired=retired,
+    )
+
+
+def inspect(directory, options, secret, *, reclaimed=()):
+    """Run under an external maintenance fence held through fleet verification."""
+    import antfly_embedded as af
+
+    directory = Path(directory).resolve(strict=True)
+    if not (directory / "embedded/tables").is_dir():
+        raise ValueError("missing managed directory")
+    _generation(directory)
+    approved = set(reclaimed)
+    with af.open(directory, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        if db.pending_plaintext_migrations(operator_secret=secret):
+            raise ValueError("pending plaintext migration")
+        tables = {
+            name: _collect(db.protected_table(name), secret, approved)
+            for name in sorted(db.list_tables())
+            if name != "default"
+        }
+    if not tables or approved:
+        raise ValueError("missing managed table or unmatched reclaim approval")
+    receipt = dict(
+        version=1,
+        directory=str(directory),
+        generation=_generation(directory).digest.hex(),
+        tables=tables,
+    )
+    list(_components(directory, receipt))
+    return receipt
+
+
+def _components(directory, receipt):
+    tables = receipt["tables"]
+    descriptors = managed_descriptors(
+        [dict(row["active"], table=name) for name, row in tables.items()], required=True
+    )
+    files = set()
+    for name, row in tables.items():
+        active = row["active"]
+        if any(active[k] != "aes256-gcm" for k in MANAGED_CIPHERS):
+            raise ValueError("invalid managed cipher suite")
+        for item in [active, *row["retired"]]:
+            live = item is active
+            version = row["version"] if live else item["version"]
+            file = _filename(row["table_id"], version)
+            if not live:
+                if not HEX.fullmatch(item["envelope_sha256"]) or not ID.fullmatch(
+                    item["file_id"]
+                ):
+                    raise ValueError("invalid retired identity")
+                if item["presence"] == "missing":
+                    continue
+                if item["presence"] != "file":
+                    raise ValueError("invalid retired file")
+            if file in files:
+                raise ValueError("duplicate managed file")
+            files.add(file)
+            components = tuple(
+                KeyDependency(
+                    FORMAT,
+                    role,
+                    item[role + "_wrapping_key_id"],
+                    member=file,
+                    ciphers=frozenset(["aes256-gcm"]),
+                    envelope=descriptors[name][role] if live else None,
+                )
+                for role in ("file", "field")
+            )
+            yield (
+                components,
+                dict(
+                    format=FORMAT,
+                    table=name,
+                    file_id=item["file_id"],
+                    generation=version,
+                    policy_id=active["policy_id"],
+                    state="active" if live else "retired",
+                    member=file,
+                ),
+            )
+    if files != {p.name for p in (directory / "embedded/tables").glob("*.aflite")}:
+        raise ValueError("managed file coverage mismatch")
+
+
+def reconcile(pins, sources, fleet):
+    from verify_retained_backup_keys import (
+        recovery_generation,
+        unique_fields,
+        RetainedDependencies,
+    )
+
+    count = 0
+    for pin in pins:
+        directory = pin["directory"]
+        path = pin["receipt"]
+        sources.append(recovery_generation(path))
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
+            raise ValueError("changed managed receipt")
+        doc = json.loads(raw, object_pairs_hook=unique_fields)
+        generation = _generation(directory)
+        sources.append((directory, generation))
+        if (
+            type(doc["version"]) is not int
+            or doc["version"] != 1
+            or doc["directory"] != str(directory)
+            or doc["generation"] != generation.digest.hex()
+            or not isinstance(doc["tables"], dict)
+            or {n: r["active"]["policy_id"] for n, r in doc["tables"].items()}
+            != pin["tables"]
+        ):
+            raise ValueError("stale managed directory or policy")
+        for components, resource in _components(directory, doc):
+            fleet.components(
+                RetainedDependencies(components, True),
+                digest=None,
+                receipt_sha256=pin["sha256"],
+                **resource,
+            )
+            count += 1
+    return count

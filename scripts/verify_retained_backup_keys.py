@@ -1612,7 +1612,8 @@ def load_recovery_profiles(path, field_names):
     return profiles, observed
 
 
-def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
+def managed_inputs(profile):
+    """Resolve the same authority files for preflight and native restore."""
     config = Path(profile["options"]).absolute()
     operator = Path(profile["operator_secret"]).absolute()
     observed = [recovery_generation(config), recovery_generation(operator)]
@@ -1623,6 +1624,11 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         path = config.parent / options[field]
         observed.append(recovery_generation(path))
         options[field] = str(path)
+    return options, operator, observed
+
+
+def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
+    options, operator, observed = managed_inputs(profile)
     tables, ordinary_tables = managed_table_inventory(copy)
     request = [options, tables, ordinary_tables]
     if checks is not None:

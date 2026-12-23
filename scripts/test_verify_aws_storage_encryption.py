@@ -127,7 +127,13 @@ class AwsEncryptionTest(unittest.TestCase):
             archive.touch()
             destination = root / "destination"
             destination.touch()
+            for key in ("file", "field", "operator"):
+                (root / key).touch()
+            options = root / "options"
+            options.write_text('{"file_keyring":"file","field_keyring":"field"}')
             args = SimpleNamespace(
+                managed_options=options,
+                managed_operator_secret=root / "operator",
                 version_id="v2",
                 object_key="retained.afe",
                 archive_size=1,

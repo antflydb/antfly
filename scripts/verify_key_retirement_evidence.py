@@ -59,7 +59,7 @@ from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 
-from recovery import gcs_native, tenant_backups
+from recovery import gcs_native, managed, tenant_backups
 from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
@@ -292,6 +292,7 @@ def read_plan(raw, base):
         raise ValueError("invalid retirement evidence window")
     ids, paths, scopes = set(), set(), set()
     tenant_roots = set()
+    managed_paths = set()
     required = {
         "id",
         "audit",
@@ -372,6 +373,16 @@ def read_plan(raw, base):
             ):
                 raise ValueError("standalone backup recovery requires pinned audits")
             expected = expected | {"report_sha256"}
+        if "managed_directories" in entry:
+            if (
+                plan["version"] < 3
+                or entry.get("audit") != LOCAL
+                or not plan.get("fleet_retiring_keys")
+                or ("backup_recovery" in plan and "voter_recovery" not in plan)
+            ):
+                raise ValueError("managed directories require a local fleet scope")
+            expected = expected | {"managed_directories"}
+            managed.validate_pins(entry["managed_directories"], base, managed_paths)
         if "tenant_backups" in entry or "tenant_backup_roots" in entry:
             if plan["version"] < 3 or entry.get("audit") != LOCAL:
                 raise ValueError("tenant backups require a pinned local fleet scope")
@@ -2600,6 +2611,10 @@ def reconcile(
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
                     match_destruction_records(entry, report, sources, result)
+                    if "managed_directories" in entry:
+                        result["managed_generations"] = managed.reconcile(
+                            entry["managed_directories"], sources, fleet
+                        )
                     if "tenant_backups" in entry:
                         roots = entry["tenant_backup_roots"]
                         result["tenant_backup_files"] = match_tenant_backups(

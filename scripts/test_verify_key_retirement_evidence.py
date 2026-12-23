@@ -11212,3 +11212,130 @@ def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
     checkpoint.write_text(json.dumps(cut))
     with pytest.raises(ValueError, match="checkpoint"):
         reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+def test_managed_live_and_retained_fleet(inventories, tmp_path):
+    import secrets
+    import managed_lifecycle
+
+    af = pytest.importorskip("antfly_embedded")
+
+    def create(path):
+        options = dict(
+            database="main", issuer="hospital", auth_revision=7, catalog_epoch=4
+        )
+        secret = secrets.token_bytes(32)
+        for role in ("field", "file"):
+            keyring = path.parent / (role + ".json")
+            with os.fdopen(
+                os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+            ) as out:
+                json.dump(
+                    dict(
+                        active="old",
+                        keys=[
+                            dict(id=i, key=secrets.token_hex(32))
+                            for i in ["old", "next"]
+                        ],
+                    ),
+                    out,
+                )
+            options[role + "_keyring"] = str(keyring)
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            db.create_table(
+                "reports",
+                dict(
+                    storage_mode="protected_document",
+                    managed_encryption=dict(
+                        field="notes", read_role="r", write_role="w", decrypt_role="d"
+                    ),
+                ),
+            )
+            t = db.protected_table("reports")
+            t.rewrap_key("file", "next", operator_secret=secret)
+            return (
+                options,
+                secret,
+                t.key_dependencies(operator_secret=secret, include_descriptors=True)[
+                    "policy_id"
+                ],
+            )
+
+    plan, reports, write, now = inventories
+    path = tmp_path / "live"
+    options, secret, policy = create(path)
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    receipt = tmp_path / "live.json"
+
+    options_path = tmp_path / "options.json"
+    options_path.write_text(json.dumps(options))
+    private = tmp_path / "operator"
+    with os.fdopen(
+        os.open(private, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
+    ) as out:
+        out.write(secret)
+
+    def publish(reclaimed=()):
+        doc = managed_lifecycle.run(
+            [
+                "--directory",
+                str(path),
+                "--options",
+                str(options_path),
+                "--operator-secret-file",
+                str(private),
+                "inspect",
+                *[
+                    arg
+                    for digest in reclaimed
+                    for arg in ("--reclaimed-envelope", digest)
+                ],
+            ]
+        )
+        raw = json.dumps(doc).encode()
+        receipt.write_bytes(raw)
+        local["managed_directories"] = [
+            dict(
+                directory="live",
+                receipt="live.json",
+                sha256=hashlib.sha256(raw).hexdigest(),
+                tables=dict(reports=policy),
+            )
+        ]
+        return doc
+
+    doc = publish()
+
+    def check():
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    result = check()
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    old = next(k for k in result["fleet"]["keys"] if k["key"] == "old")
+    assert {
+        d["state"]
+        for d in old["dependencies"]
+        if d.get("format") == "managed_directory"
+    } == {"active", "retired"}
+    digest = doc["tables"]["reports"]["retired"][0]["envelope_sha256"]
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        table.rewrap_key("field", "next", operator_secret=secret)
+        table.reclaim_retired_file(
+            None, envelope_sha256=bytes.fromhex(digest), operator_secret=secret
+        )
+    assert check()["status"] == evidence.UNVERIFIED
+    with pytest.raises(ValueError, match="predecessor"):
+        publish()
+    publish(reclaimed=[digest])
+    result = check()
+    assert result["status"] == evidence.CLEAR, result["scopes"]
+    (path / "embedded/tables/900.aflite").write_bytes(b"untracked")
+    assert check()["status"] == evidence.UNVERIFIED
+    with pytest.raises(ValueError, match="coverage"):
+        publish(reclaimed=[digest])
