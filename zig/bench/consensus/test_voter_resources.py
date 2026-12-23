@@ -27,22 +27,26 @@ class VoterResourceTests(unittest.TestCase):
         samples = VoterSamples()
         samples.record(
             {
-                "data": {1: (8, 50, (1, 3)), 2: (1, 40, (2, 4))},
-                "metadata": {3: (0, 10, (3, 5))},
+                "data": {1: (8, 50, (1, 3), 2), 2: (1, 40, (2, 4), 3)},
+                "metadata": {3: (0, 10, (3, 5), 4)},
             }
         )
         samples.record(
             {
-                "data": {1: (9, 10, (3, 7)), 2: (3, 20, (3, 8))},
-                "metadata": {3: (1, 20, (4, 8))},
+                "data": {1: (9, 10, (3, 7), 3), 2: (3, 20, (3, 8), 5)},
+                "metadata": {3: (1, 20, (4, 8), 3)},
             }
         )
         samples.record(
-            {"data": {2: (4, 30, (5, 9))}, "metadata": {3: (3, 60, (8, 10))}}
+            {"data": {2: (4, 30, (5, 9), 2)}, "metadata": {3: (3, 60, (8, 10), 6)}}
         )
         result = samples.summary(1000)
         self.assertEqual(result["samples"], 3)
         self.assertEqual(result["cluster"]["sampled_peak_rss_bytes"], 100)
+        self.assertEqual(result["cluster"]["threads_at_peak_rss"], 9)
+        self.assertEqual(result["cluster"]["sampled_peak_threads"], 11)
+        self.assertEqual(result["data"]["sampled_peak_threads"], 8)
+        self.assertEqual(result["metadata"]["threads_at_peak_rss"], 6)
         self.assertEqual(result["cluster"]["sampled_cpu_s"], 7)
         self.assertEqual(result["data"]["sampled_cpu_s"], 4)
         self.assertEqual(result["metadata"]["sampled_cpu_s"], 3)
@@ -55,10 +59,10 @@ class VoterResourceTests(unittest.TestCase):
         for missing in (None, (1, 10)):
             samples = VoterSamples()
             samples.record(
-                {"data": {1: (0, 2, (2, 9))}, "metadata": {2: (0, 1, (0, 0))}}
+                {"data": {1: (0, 2, (2, 9), 1)}, "metadata": {2: (0, 1, (0, 0), 1)}}
             )
             samples.record(
-                {"data": {1: (1, 2, missing)}, "metadata": {2: (1, 1, (0, 1))}}
+                {"data": {1: (1, 2, missing, 1)}, "metadata": {2: (1, 1, (0, 1), 1)}}
             )
             result = samples.summary(1000)
             self.assertNotIn("sampled_disk_write_bytes", result["cluster"])
@@ -99,6 +103,7 @@ class VoterResourceTests(unittest.TestCase):
                 result = metrics["voter_resources"]
                 self.assertGreaterEqual(result["samples"], 2)
                 self.assertGreater(result["elapsed_ns"], 0)
+                self.assertGreater(result["cluster"]["sampled_peak_threads"], 0)
             finally:
                 child.kill()
 

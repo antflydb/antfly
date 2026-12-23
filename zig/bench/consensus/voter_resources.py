@@ -53,16 +53,26 @@ class VoterSamples:
         self.initial = {}
         self.latest = {}
         self.peak = {}
+        self.peak_threads = {}
+        self.threads_at_peak_rss = {}
         self.samples = 0
         self.first_io = {}
         self.last_io = {}
         self.missing_io = set()
 
+    def record_peak(self, role, rss, threads):
+        if role not in self.peak or rss > self.peak[role]:
+            self.peak[role] = rss
+            self.threads_at_peak_rss[role] = threads
+        self.peak_threads[role] = max(self.peak_threads.get(role, 0), threads)
+
     def record(self, readings):
         total_rss = 0
+        total_threads = 0
         for role, voters in readings.items():
             rss = 0
-            for pid, (cpu, resident, disk) in voters.items():
+            threads = 0
+            for pid, (cpu, resident, disk, count) in voters.items():
                 key = (role, pid)
                 self.initial.setdefault(key, cpu)
                 self.latest[key] = cpu
@@ -74,9 +84,11 @@ class VoterSamples:
                     self.first_io.setdefault(key, disk)
                     self.last_io[key] = disk
                 rss += resident
-            self.peak[role] = max(self.peak.get(role, 0), rss)
+                threads += count
+            self.record_peak(role, rss, threads)
             total_rss += rss
-        self.peak["cluster"] = max(self.peak.get("cluster", 0), total_rss)
+            total_threads += threads
+        self.record_peak("cluster", total_rss, total_threads)
         self.samples += 1
 
     def summary(self, elapsed):
@@ -90,6 +102,8 @@ class VoterSamples:
             result[role] = {
                 "sampled_cpu_s": round(cpu, 6),
                 "sampled_peak_rss_bytes": peak,
+                "sampled_peak_threads": self.peak_threads[role],
+                "threads_at_peak_rss": self.threads_at_peak_rss[role],
             }
             keys = [key for key in self.initial if role == "cluster" or role == key[0]]
             if keys and self.missing_io.isdisjoint(keys):
@@ -127,8 +141,14 @@ def sample_voters(groups):
                     cpu = proc.cpu_times()
                     rss = proc.memory_info().rss
                     disk = read_disk(proc)
+                    threads = proc.num_threads()
                     if proc.is_running():
-                        readings[role][proc.pid] = (cpu.user + cpu.system, rss, disk)
+                        readings[role][proc.pid] = (
+                            cpu.user + cpu.system,
+                            rss,
+                            disk,
+                            threads,
+                        )
                 except psutil.NoSuchProcess:
                     pass
         samples.record(readings)

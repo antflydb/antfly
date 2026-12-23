@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
@@ -178,7 +179,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--profile", choices=PROFILES, help="Run one matched profile")
     parser.add_argument("--pairs-per-client", type=int, default=25)
+    parser.add_argument(
+        "--cooldown-seconds",
+        type=int,
+        default=0,
+        help="Wait before each cluster starts to let local client ports recycle",
+    )
     options = parser.parse_args()
+    if options.cooldown_seconds < 0:
+        parser.error("Expected a nonnegative cooldown")
     if options.pairs_per_client < 1:
         parser.error("Expected at least one write/read pair per client")
     profiles = (options.profile,) if options.profile else PROFILES
@@ -195,6 +204,8 @@ def main():
             for engine in engines:
                 label = f"{repeat + 1}-{profile}-{engine}"
                 print(label, flush=True)
+                if options.cooldown_seconds:
+                    time.sleep(options.cooldown_seconds)
                 if digest(binary) != expected:
                     raise ValueError("Server executable changed between trials")
                 log = output / f"{label}.log"
@@ -221,6 +232,7 @@ def main():
                 trials.append(
                     {
                         "label": label,
+                        "cooldown_seconds": options.cooldown_seconds,
                         "command": command,
                         "observations": rows,
                         "retained_storage": storage,

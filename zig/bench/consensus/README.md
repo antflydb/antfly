@@ -801,6 +801,39 @@ was 51.88 / 30.05 seconds, sampled peak RSS was 1741 / 3087 MiB, sampled
 writes were 656 / 240 MiB and retained files totaled 27.18 / 10.64 MiB.
 Host utilization ranged from 69.0% to 89.6%.
 
+#### Local read probe experiment on macOS arm64, December 23
+
+The [16 release trials](results/hosted-paired-local-probe-2026-12-23-macos-arm64.jsonl)
+compare the preceding baseline with `a07892f5ff`, which read the local
+voter bound directly under its mutex. Both builds retained authenticated
+remote probes. Run the comparison driver with `--profile contended
+--pairs-per-client 150 --rounds 2 --cooldown-seconds 20` on the baseline,
+candidate, candidate and baseline in order. The cooldown precedes each
+cluster startup. An earlier attempt stopped when the client could not
+allocate a local address during connect. All four blocks were rerun with
+the cooldown. Every history and cold recovery check passed.
+
+| Build | Engine | Mixed ops/s | Write p99 ms | Read p99 ms | Voter CPU s | Peak RSS MiB | Threads at peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Raft | 541 | 84 | 74 | 50.9 | 1750 | 451.5 |
+| Baseline | QuePaxa | 739 | 54 | 54 | 32.1 | 2991 | 836.5 |
+| Direct probe | Raft | 502 | 88 | 82 | 52.8 | 1642 | 444 |
+| Direct probe | QuePaxa | 559 | 84 | 84 | 33.4 | 3155 | 859.5 |
+
+Each value is the median of four trials. The sampler records the total
+thread count at the first highest RSS sample separately from the highest
+thread count. Cluster peaks use the same sampling interval for all voters.
+Both executables had about 2.52 MiB of zero-initialized thread-local
+storage per thread. A separate macOS heap sample found 176 allocations of
+2592 KiB on a QuePaxa metadata voter. Thread count is a useful lead for
+the memory difference. Actual residency varies with paging and usage.
+
+Host load varied, and Raft also slowed during the candidate blocks.
+The direct probe showed no reliable benefit and was reverted. A separate
+9,600-increment diagnostic on the baseline stopped on a Raft unknown
+write outcome during metadata timeouts. QuePaxa completed its standalone
+diagnostic. Neither diagnostic contributes to the paired measurements.
+
 #### Ordered counter batching on macOS arm64, December 21
 
 The [four QuePaxa trials](results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
