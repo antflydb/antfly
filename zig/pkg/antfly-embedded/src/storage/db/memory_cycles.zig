@@ -26,7 +26,60 @@ const Catalog = @import("../vector_block_store.zig").Opened.CatalogProbe;
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 const Atomic = std.atomic.Value(usize);
+// Optional diagnostic only. Keep the address ledger outside the measured
+// allocator so the ordinary cases retain their original allocation shapes.
+// Resizing and moving an allocation preserve its original requesting site.
+const Census = struct {
+    const Block = struct { site: usize, len: usize };
+    const Totals = struct { bytes: usize = 0, count: usize = 0 };
+    const allocator = std.heap.page_allocator;
+    mutex: std.atomic.Mutex = .unlocked,
+    items: std.AutoHashMapUnmanaged(usize, Block) = .empty,
+
+    fn lock(self: *Census) void {
+        while (!self.mutex.tryLock()) platform.time.yieldNow();
+    }
+
+    fn record(self: *Census, ptr: [*]u8, len: usize, site: usize) void {
+        self.items.putNoClobber(allocator, @intFromPtr(ptr), .{ .site = site, .len = len }) catch
+            @panic("out of memory recording benchmark allocations");
+    }
+
+    fn remove(self: *Census, address: usize, len: usize) usize {
+        const entry = self.items.fetchRemove(address) orelse @panic("untracked benchmark allocation");
+        if (entry.value.len != len) @panic("incorrect benchmark allocation size");
+        return entry.value.site;
+    }
+
+    fn report(self: *Census, cycle: usize, counter: *Counter) !void {
+        var sites: std.AutoHashMapUnmanaged(usize, Totals) = .empty;
+        defer sites.deinit(allocator);
+        {
+            self.lock();
+            defer self.mutex.unlock();
+            var blocks = self.items.valueIterator();
+            var total: usize = 0;
+            while (blocks.next()) |block| {
+                const slot = try sites.getOrPut(allocator, block.site);
+                if (!slot.found_existing) slot.value_ptr.* = .{};
+                slot.value_ptr.bytes += block.len;
+                slot.value_ptr.count += 1;
+                total += block.len;
+            }
+            try std.testing.expectEqual(counter.live.load(.monotonic), total);
+            try std.testing.expectEqual(counter.blocks.load(.monotonic), self.items.count());
+        }
+        var it = sites.iterator();
+        while (it.next()) |site| {
+            std.debug.print("memory_site {{\"cycle\":{d},\"return_address\":{d},\"bytes\":{d},\"count\":{d}}}\n", .{
+                cycle, site.key_ptr.*, site.value_ptr.bytes, site.value_ptr.count,
+            });
+        }
+    }
+};
+
 const Counter = struct {
+    census: ?*Census = null,
     backing: Allocator,
     pages: ?*Counter = null,
     live: Atomic = .init(0),
@@ -48,6 +101,9 @@ const Counter = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const result = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+        if (self.census) |ledger| ledger.lock();
+        defer if (self.census) |ledger| ledger.mutex.unlock();
+        if (self.census) |ledger| ledger.record(result, len, ra);
         _ = self.blocks.fetchAdd(1, .monotonic);
         self.change(0, len);
         return result;
@@ -55,20 +111,30 @@ const Counter = struct {
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const old = memory.len;
+        if (self.census) |ledger| ledger.lock();
+        defer if (self.census) |ledger| ledger.mutex.unlock();
         if (!self.backing.rawResize(memory, alignment, len, ra)) return false;
+        if (self.census) |ledger| ledger.items.getPtr(@intFromPtr(memory.ptr)).?.len = len;
         self.change(old, len);
         return true;
     }
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const old = memory.len;
+        if (self.census) |ledger| ledger.lock();
+        defer if (self.census) |ledger| ledger.mutex.unlock();
+        const address = @intFromPtr(memory.ptr);
         const result = self.backing.rawRemap(memory, alignment, len, ra) orelse return null;
+        if (self.census) |ledger| ledger.record(result, len, ledger.remove(address, old));
         self.change(old, len);
         return result;
     }
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const old = memory.len;
+        if (self.census) |ledger| ledger.lock();
+        defer if (self.census) |ledger| ledger.mutex.unlock();
+        if (self.census) |ledger| _ = ledger.remove(@intFromPtr(memory.ptr), old);
         self.backing.rawFree(memory, alignment, ra);
         self.change(old, 0);
         _ = self.blocks.fetchSub(1, .monotonic);
@@ -107,6 +173,13 @@ const Glibc = if (have_mallinfo) struct {
     extern "c" fn mallinfo2() Info;
 } else struct {};
 
+const WalNode = @import("../vector_wal_view.zig").Node;
+
+fn countNodes(root: ?*const WalNode) usize {
+    const node = root orelse return 0;
+    return 1 + countNodes(node.left) + countNodes(node.right);
+}
+
 const Sample = struct {
     phase: []const u8,
     cycle: usize,
@@ -127,6 +200,10 @@ const Sample = struct {
     charged: u64 = 0,
     cache: u64 = 0,
     hbc: u64 = 0,
+    ann_wal_nodes: ?usize = null,
+    ann_wal_node_bytes: ?usize = null,
+    ann_wal_bytes: ?u64 = null,
+    ann_checkpoint_through: ?u64 = null,
     source_heap: ?u64 = null,
     source_wal: ?u64 = null,
     payloads: ?u64 = null,
@@ -205,6 +282,21 @@ const Fixture = struct {
             .search_us = if (search) |s| s.us else null,
             .self_rank = if (search) |s| s.rank else null,
         };
+        // Measure the serving generation separately from source payloads.
+        // Never walk the tree on a timed search or while holding admission.
+        if (self.dense and std.mem.eql(u8, phase, "idle")) {
+            if (db.core.index_manager.testVectorBlockSnapshot()) |generation| {
+                defer generation.release();
+                const opened = &generation.opened;
+                point.ann_wal_bytes = opened.store.wal_committed_bytes;
+                point.ann_checkpoint_through = opened.store.checkpointedThrough();
+                if (opened.wal_tree_initialized) {
+                    const nodes = countNodes(opened.wal_tree);
+                    point.ann_wal_nodes = nodes;
+                    point.ann_wal_node_bytes = nodes * @sizeOf(WalNode);
+                }
+            }
+        }
         try point.emit(self.counter);
     }
 
@@ -300,7 +392,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     defer if (heap_live) {
         _ = heap.deinit();
     };
+    var census: Census = .{};
+    defer census.items.deinit(Census.allocator);
     var counter: Counter = .{
+        .census = if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SITES")) &census else null,
         .backing = if (buckets) heap.allocator() else platform.allocator.processAllocator(std.heap.page_allocator),
         .pages = if (buckets) &pages else null,
     };
@@ -323,6 +418,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             .ttl_cleanup = .{ .enabled = false },
             .table_storage = .{ .dense_embeddings = .vector_store },
         });
+        db.core.index_manager.test_ann_checkpoint_bytes = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ANN_CUT") orelse 0;
         var open = true;
         defer if (open) db.close();
         try db.setSchemaJson(a,
@@ -365,6 +461,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 platform.time.sleepNs(@min(duration - elapsed, 100 * std.time.ns_per_ms));
             }
             try f.sample(&db, cycle, "idle", null);
+            if (counter.census) |ledger| {
+                if (cycle == 0 or cycle + 1 == cycles / 2 or cycle + 1 == cycles)
+                    try ledger.report(cycle, &counter);
+            }
             // Explicit experiment only. Keep the ordinary idle sample separate.
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PURGE")) {
                 _ = platform.allocator.reclaimUnusedProcessMemory();
@@ -390,6 +490,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try final.emit(&counter);
     try std.testing.expectEqual(0, final.live);
     try std.testing.expectEqual(0, final.blocks);
+    try std.testing.expectEqual(0, census.items.count());
     try std.testing.expectEqual(initial.catalogs, final.catalogs);
     try std.testing.expectEqual(initial.catalog_refs, final.catalog_refs);
     try std.testing.expectEqual(initial.views, final.views);

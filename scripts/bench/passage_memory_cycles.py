@@ -32,6 +32,7 @@ CASES = {
     "both": {},
     "sync": {"SYNC": "1"},
     "collect": {"SYNC": "1", "COLLECT": "1"},
+    "ann_cut": {"SYNC": "1", "COLLECT": "1", "ANN_CUT": str(2 * 1024**2)},
     "buckets": {"BUCKETS": "1"},
     "buckets_collect": {"BUCKETS": "1", "SYNC": "1", "COLLECT": "1"},
     "purge": {"PURGE": "1"},
@@ -76,6 +77,15 @@ def summarize(samples, cycles, purge):
         "resumed_self_rank": [s["self_rank"] for s in resumed],
         "closed": closed,
     }
+    # These are sampled advances. More than one checkpoint can occur
+    # between samples. Do not count the initial base as a checkpoint.
+    cuts = [s.get("ann_checkpoint_through") for s in idle]
+    if any(cut is not None for cut in cuts):
+        if any(cut is None for cut in cuts) or cuts != sorted(cuts):
+            raise ValueError("incomplete or regressing serving checkpoint")
+        report["serving_checkpoint_advances"] = sum(
+            a < b for a, b in zip(cuts, cuts[1:])
+        )
     if purge:
         after = [s for s in samples if s["phase"] == "purged"]
         if any(s["anon"] is None or s["malloc_used"] is None for s in after):
@@ -88,12 +98,35 @@ def summarize(samples, cycles, purge):
     return report
 
 
+def site_totals(lines, cycles):
+    expected = {0, cycles // 2 - 1, cycles - 1}
+    totals = {}
+    for line in lines:
+        if "memory_site {" not in line:
+            continue
+        site = json.loads(line.split("memory_site ", 1)[1])
+        cycle = site["cycle"]
+        address = hex(site["return_address"])
+        group = totals.setdefault(cycle, {})
+        if address in group or min(site["bytes"], site["count"]) <= 0:
+            raise ValueError("inconsistent live allocation site")
+        group[address] = dict(bytes=site["bytes"], count=site["count"])
+    if set(totals) != expected:
+        raise ValueError("missing allocation census")
+    return totals
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--rows", type=int, default=1024)
     parser.add_argument("--cycles", type=int, default=8)
     parser.add_argument("--idle-ms", type=int, default=3000)
+    parser.add_argument(
+        "--sites",
+        action="store_true",
+        help="record live allocation return addresses at the first, middle and final idle samples",
+    )
     parser.add_argument(
         "--cases",
         nargs="+",
@@ -109,6 +142,8 @@ def main():
             CYCLES=str(args.cycles),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.sites:
+            config["SITES"] = "1"
         env = {**base, **{PREFIX + k: v for k, v in config.items()}}
         print(f"measuring {name}", file=sys.stderr, flush=True)
         result = subprocess.run(
@@ -127,6 +162,12 @@ def main():
             if "memory_cycle {" in line
         ]
         summary = summarize(samples, args.cycles, name == "purge")
+        if name == "ann_cut" and not summary.get("serving_checkpoint_advances"):
+            raise ValueError(
+                "no observed serving checkpoint, increase --cycles or --rows"
+            )
+        if args.sites:
+            summary["sites"] = site_totals(result.stdout.splitlines(), args.cycles)
         print(
             json.dumps(
                 dict(case=name, config=config, summary=summary, samples=samples)
