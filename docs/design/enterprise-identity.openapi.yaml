@@ -3,13 +3,64 @@ info:
   title: Antfly protected identity catalog
   version: 1.0.0
   description: >-
-    Design contract for a future native metadata service. No routes are installed
-    by this specification. Require verified TLS and an independently scoped
+    Protected native metadata API. Enable with antfly.identity.config and
+    native authentication. Require verified TLS and an independently scoped
     service credential. The server binds the directory, immutable issuer,
     writer identity, allowed assignment sources and permitted target IDs.
 security:
   - serviceCredential: []
 paths:
+  /identity/v1/directories/{directory}/credentials:
+    parameters:
+      - $ref: '#/components/parameters/Directory'
+    get:
+      operationId: readIdentityCredentials
+      description: >-
+        Requires identity.credentials. Returns a linearizable snapshot of the
+        encrypted device, replay and refresh state. Empty only at revision zero.
+      responses:
+        '200':
+          description: Sealed state with cache control set to no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [revision, sealed]
+                properties:
+                  revision: { $ref: '#/components/schemas/Revision' }
+                  sealed: { type: string, pattern: '^[a-zA-Z0-9_-]*$' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: compareAndSetIdentityCredentials
+      description: >-
+        Requires identity.credentials. Authenticate the next revision, directory
+        and federation scope as associated data. Reload and reapply the
+        transition only after a definitive 409. Deny on any uncertain outcome.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, sealed]
+              properties:
+                expected_revision: { $ref: '#/components/schemas/Revision' }
+                sealed: { type: string, minLength: 40, pattern: '^[a-zA-Z0-9_-]+$' }
+      responses:
+        '200':
+          description: Committed credential revision, independent of directory policy
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [revision]
+                properties:
+                  revision: { $ref: '#/components/schemas/Revision' }
+        '409': { description: Reload changed credential state before retrying }
+        default: { $ref: '#/components/responses/Error' }
   /identity/v1/directories/{directory}/resolve:
     parameters:
       - $ref: '#/components/parameters/Directory'
@@ -80,7 +131,8 @@ paths:
         Commit one command, revisions, credential invalidations, deduplication
         result and audit entry together. The caller supplies the observed
         directory revision and a unique operation ID. Exact retries by the
-        same writer return the original result even after revision advances.
+        same writer return the original result within the last 1024 mutations.
+        Older retries fail the revision check.
         A conflicting reuse or stale revision returns 409. Require identity.provision
         for users and groups, identity.assign for roles and identity.revoke for
         credential revocation. Source authority comes from the verified writer.
@@ -140,7 +192,7 @@ components:
             additionalProperties: false
             required: [code]
             properties:
-              code: { type: string, enum: [invalid, unauthorized, forbidden, not_found, unavailable] }
+              code: { type: string, enum: [invalid, unauthorized, forbidden, not_found, conflict, capacity, unavailable] }
   schemas:
     Id:
       type: string
@@ -184,10 +236,14 @@ components:
     Resolved:
       type: object
       additionalProperties: false
-      required: [user, groups, roles, authorization_revision, credential_generation]
+      required: [user, groups, group_external_ids, roles, authorization_revision, credential_generation]
       properties:
         user: { $ref: '#/components/schemas/User' }
         groups: { $ref: '#/components/schemas/IdSet' }
+        group_external_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
         roles: { $ref: '#/components/schemas/IdSet' }
         authorization_revision: { $ref: '#/components/schemas/Revision' }
         credential_generation: { $ref: '#/components/schemas/Revision' }

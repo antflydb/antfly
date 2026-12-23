@@ -1700,7 +1700,27 @@ test "cold serving session maintenance activation follows current range leadersh
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
 }
 
+pub fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]const u8) ![]const u8 {
+    var client = httpx.Client.initWithConfig(a, io, .{
+        .timeouts = .{ .connect_ms = 3000, .read_ms = 3000, .write_ms = 3000 },
+        .retry_policy = .{ .max_retries = 0 },
+        .redirect_policy = .{ .follow_redirects = false },
+        .max_response_size = 128 * 1024,
+        .verify_ssl = true,
+        .tls_ca_file = ca,
+        .keep_alive = false,
+    });
+    defer client.deinit();
+    var response = try client.request(.GET, url, .{ .timeout_ms = 3000, .follow_redirects = false });
+    defer response.deinit();
+    if (response.status.code != 200) return error.KeyRefreshUnavailable;
+    const body = response.body orelse return error.KeyRefreshUnavailable;
+    if (body.len > 128 * 1024) return error.KeyRefreshUnavailable;
+    return a.dupe(u8, body);
+}
+
 pub const ApiHttpServerConfig = struct {
+    identity_config: ?@import("identity_store.zig").Config = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
     sql_deployment: ?@import("../serverless/sql/deployment.zig").Config = null,
@@ -2248,7 +2268,7 @@ pub const TableVisibility = enum {
 pub const AuthenticatedIdentity = struct {
     pub fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
         const o = self.oauth_policy orelse return true;
-        return @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s < o.expires and o.manager.authorization_revision.load(.acquire) == o.revision;
+        return @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s < o.expires and o.manager.authorization_revision.load(.acquire) == o.revision and (if (o.binding) |binding| binding.current() else true);
     }
     const Destination = struct {
         provider: stored_destination_authorization.External,
@@ -2286,6 +2306,7 @@ pub const AuthenticatedIdentity = struct {
     // Mapped locally after verifying an OAuth token. Never populated from
     // trusted gateway claims, or treated as a native password login.
     oauth_policy: ?struct {
+        binding: ?@import("identity_store.zig").Binding = null,
         manager: *usermgr.UserManager,
         revision: u64,
         expires: i64,
@@ -10104,7 +10125,9 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const verified = verifier.verify(a, token, @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s)) catch return error.Unauthorized;
+        const now: i64 = @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s);
+        var verified = verifier.verify(a, token, now) catch return error.Unauthorized;
+        const binding = @import("identity_store.zig").bind(self, a, verifier.config, &verified, now) catch return error.Unauthorized;
         var lease = try manager.acquireSnapshotLease();
         defer lease.release();
         const revision = manager.authorization_revision.load(.acquire);
@@ -10155,7 +10178,7 @@ pub const ApiHttpServer = struct {
         if (permissions.items.len == 0) return error.Unauthorized;
         if (manager.users.contains(verified.username)) return error.Unauthorized;
         var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, permissions.items, filters.items, verified.metadata, roles.items);
-        identity.oauth_policy = .{ .manager = manager, .revision = revision, .expires = verified.expires };
+        identity.oauth_policy = .{ .binding = binding, .manager = manager, .revision = revision, .expires = verified.expires };
         if (!identity.oauthCurrent()) {
             identity.deinit(self.alloc);
             return error.Unauthorized;

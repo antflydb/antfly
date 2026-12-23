@@ -629,25 +629,6 @@ const ResolvedPaths = struct {
     }
 };
 
-fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]const u8) ![]const u8 {
-    var client = httpx.Client.initWithConfig(a, io, .{
-        .timeouts = .{ .connect_ms = 3000, .read_ms = 3000, .write_ms = 3000 },
-        .retry_policy = .{ .max_retries = 0 },
-        .redirect_policy = .{ .follow_redirects = false },
-        .max_response_size = 128 * 1024,
-        .verify_ssl = true,
-        .tls_ca_file = ca,
-        .keep_alive = false,
-    });
-    defer client.deinit();
-    var response = try client.request(.GET, url, .{ .timeout_ms = 3000, .follow_redirects = false });
-    defer response.deinit();
-    if (response.status.code != 200) return error.KeyRefreshUnavailable;
-    const body = response.body orelse return error.KeyRefreshUnavailable;
-    if (body.len > 128 * 1024) return error.KeyRefreshUnavailable;
-    return a.dupe(u8, body);
-}
-
 const StandaloneHealthSource = struct {
     oauth_cache: ?*const @import("../api/oauth.zig").KeyCache = null,
     data_server: *antfly.data.runtime.DataServer,
@@ -7490,8 +7471,17 @@ pub fn runFromIterator(
         if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
         const cache = try oauth_alloc.create(oauth.KeyCache);
         cache.* = .{};
-        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = fetchOAuthKeys };
+        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = antfly.public_api.http_server.fetchOAuthKeys };
     } else null;
+    const identity_config = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| if (verifier.config.managed_directory) |directory| {
+        const cfg = identity_config orelse return error.InvalidConfig;
+        if (!std.mem.eql(u8, cfg.directory, directory) or (verifier.config.managed_subject == .external and !std.mem.eql(u8, cfg.issuer, verifier.config.issuer))) return error.InvalidConfig;
+    };
     const trusted_principal_secret = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.secret");
     defer if (trusted_principal_secret) |value| alloc.free(value);
     const trusted_principal_issuer = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.issuer");
@@ -8272,6 +8262,7 @@ pub fn runFromIterator(
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
             .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
             .oauth_verifier = oauth_verifier,
+            .identity_config = identity_config,
             .trusted_principal_secret = trusted_principal_secret,
             .trusted_principal_issuer = trusted_principal_issuer,
             .chatgpt = if (chatgpt) |*manager| manager else null,

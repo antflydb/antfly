@@ -3569,7 +3569,7 @@ const Credential = struct {
     pub fn validate(self: *const Credential) !void {
         if (self.oauth_revision) |revision| {
             const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s;
-            if (now >= self.trusted_expires or revision != self.grantRevision()) return error.Unauthorized;
+            if (now >= self.trusted_expires or revision != self.grantRevision() or self.trusted_identity == null or !self.trusted_identity.?.oauthCurrent()) return error.Unauthorized;
             return;
         }
         if (self.trusted_server) |server| {

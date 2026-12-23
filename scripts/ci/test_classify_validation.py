@@ -38,6 +38,8 @@ class ClassifyValidationTests(unittest.TestCase):
             "go/pkg/identity/storage.go",
             "zig/pkg/antfly/src/api/oauth.zig",
             "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
+            "zig/pkg/antfly/src/usermgr/identity_state.zig",
+            "zig/pkg/antfly/src/api/identity_store.zig",
             "docs/design/enterprise-identity.openapi.yaml",
             "rs/crates/sdk/src/lib.rs",
             "openapi.yaml",

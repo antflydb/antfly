@@ -1316,7 +1316,29 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
+    const oauth = @import("../api/oauth.zig");
+    var oauth_arena = std.heap.ArenaAllocator.init(alloc);
+    defer oauth_arena.deinit();
+    const oauth_alloc = oauth_arena.allocator();
+    const oauth_verifier: ?oauth.Verifier = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.oauth.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        const cache = try oauth_alloc.create(oauth.KeyCache);
+        cache.* = .{};
+        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = antfly.public_api.http_server.fetchOAuthKeys };
+    } else null;
+    const identity_config = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| if (verifier.config.managed_directory) |directory| {
+        const cfg = identity_config orelse return error.InvalidConfig;
+        if (!std.mem.eql(u8, cfg.directory, directory) or (verifier.config.managed_subject == .external and !std.mem.eql(u8, cfg.issuer, verifier.config.issuer))) return error.InvalidConfig;
+    };
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .oauth_verifier = oauth_verifier,
+        .identity_config = identity_config,
         .sql_deployment = sql_config,
         .auth_enabled = effective_auth_enabled,
         .experimental = cli.experimental,

@@ -28,6 +28,8 @@ pub const Config = struct {
     jwks_ca_file: ?[]const u8 = null,
     jwks_refresh_seconds: i64 = 60,
     jwks_max_age_seconds: i64 = 300,
+    managed_directory: ?[]const u8 = null,
+    managed_subject: enum { principal, external } = .principal,
     groups_claim: []const u8 = "groups",
     mappings: []const Mapping,
     attributes: []const []const u8 = &.{},
@@ -165,6 +167,11 @@ pub const Verifier = struct {
     }
 };
 pub const Identity = struct {
+    subject: []const u8,
+    groups: []const []const u8,
+    directory: []const u8,
+    generation: []const u8,
+    revision: []const u8,
     username: []const u8,
     credential: []const u8,
     roles: []const []const u8,
@@ -180,7 +187,7 @@ fn decode(a: Allocator, value: []const u8) ![]u8 {
 }
 
 const Key = struct { kid: []const u8 = "", kty: []const u8, alg: []const u8 = "RS256", use: []const u8 = "sig", n: []const u8 = "", e: []const u8 = "", key_ops: ?[]const []const u8 = null };
-fn contains(list: []const []const u8, s: []const u8) bool {
+pub fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |v| if (eq(u8, v, s)) return true;
     return false;
 }
@@ -237,11 +244,13 @@ fn mapClaims(a: Allocator, c: Config, obj: std.json.Value, now: i64) !Identity {
     const groups = obj.object.get(c.groups_claim) orelse return error.Unauthorized;
     if (groups != .array or groups.array.items.len > 256) return error.Unauthorized;
     var roles: std.ArrayList([]const u8) = .empty;
-    for (groups.array.items) |g| {
+    const names = try a.alloc([]const u8, groups.array.items.len);
+    for (groups.array.items, 0..) |g, i| {
         if (g != .string) return error.Unauthorized;
+        names[i] = g.string;
         for (c.mappings) |m| if (eq(u8, m.group, g.string) and !contains(roles.items, m.role)) try roles.append(a, m.role);
     }
-    if (roles.items.len == 0) return error.Unauthorized;
+    if (roles.items.len == 0 and c.managed_directory == null) return error.Unauthorized;
     var metadata = std.json.Value{ .object = .empty };
     for (c.attributes) |attr| if (obj.object.get(attr)) |v| {
         if (v != .string) return error.Unauthorized;
@@ -259,7 +268,8 @@ fn mapClaims(a: Allocator, c: Config, obj: std.json.Value, now: i64) !Identity {
     // Bind continuations to this token's permissions and lifetime.
     const encoded = try std.json.Stringify.valueAlloc(a, obj, .{});
     hash.hash(encoded, &id, .{});
-    return .{ .username = name, .credential = try std.fmt.allocPrint(a, "oauth-token:{x}", .{&id}), .roles = roles.items, .metadata = try std.json.Stringify.valueAlloc(a, metadata, .{}), .expires = expires };
+    if (c.managed_directory == null and (obj.object.contains("antfly_directory") or obj.object.contains("antfly_generation") or obj.object.contains("antfly_revision"))) return error.Unauthorized;
+    return .{ .groups = names, .subject = sub, .directory = if (c.managed_directory != null) try string(obj, "antfly_directory") else "", .generation = if (c.managed_directory != null) try string(obj, "antfly_generation") else "", .revision = if (c.managed_directory != null) try string(obj, "antfly_revision") else "", .username = name, .credential = try std.fmt.allocPrint(a, "oauth-token:{x}", .{&id}), .roles = roles.items, .metadata = try std.json.Stringify.valueAlloc(a, metadata, .{}), .expires = expires };
 }
 
 test "OAuth group allowlist and audience" {

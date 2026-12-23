@@ -1977,6 +1977,11 @@ pub const AntflyApiHandler = struct {
         if (comptime @hasDecl(@TypeOf(root_server.*), "postWithBodyLimit")) {
             try root_server.postWithBodyLimit(routes.privacy_scan_control_pattern, @import("antfly_public_limits").max_request_body_bytes, httpx.Handler.bind(self, internalPrivacyMutation));
         } else try root_server.post(routes.privacy_scan_control_pattern, httpx.Handler.bind(self, internalPrivacyMutation));
+        try root_server.post("/identity/v1/directories/:directory/resolve", httpx.Handler.bind(self, identity_resolve));
+        try root_server.post("/identity/v1/directories/:directory/provision", httpx.Handler.bind(self, identity_provision));
+        try root_server.get("/identity/v1/directories/:directory/resources/:kind", httpx.Handler.bind(self, identity_resources));
+        try root_server.get("/identity/v1/directories/:directory/credentials", httpx.Handler.bind(self, identity_credentials));
+        try root_server.put("/identity/v1/directories/:directory/credentials", httpx.Handler.bind(self, identity_update_credentials));
         try root_server.get("/ai/v1/models", httpx.Handler.bind(self, gatewayModels));
         try root_server.postResponseStreaming("/ai/v1/chat/completions", httpx.Handler.bind(self, gatewayChat));
         try root_server.postResponseStreaming("/ai/v1/embeddings", httpx.Handler.bind(self, gatewayEmbeddings));
@@ -2636,6 +2641,41 @@ pub const AntflyApiHandler = struct {
             return try respondOwnedContextualResponse(ctx, owned, self.api_server.alloc);
         }
         return null;
+    }
+
+    fn identity_resolve(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .resolve);
+    }
+    fn identity_provision(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .provision);
+    }
+    fn identity_resources(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .resources);
+    }
+    fn identity_credentials(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .credentials);
+    }
+    fn identity_update_credentials(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .update_credentials);
+    }
+
+    fn identityRoute(self: *AntflyApiHandler, ctx: *httpx.Context, action: @import("identity_store.zig").Action) !httpx.Response {
+        try ctx.setHeader("Cache-Control", "no-store");
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const body = @import("identity_store.zig").handle(self.api_server, arena.allocator(), ctx, action, @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s)) catch |err| return switch (err) {
+            error.Invalid => jsonResponse(ctx, 400, "{\"code\":\"invalid\"}"),
+            error.Unauthorized => jsonResponse(ctx, 401, "{\"code\":\"unauthorized\"}"),
+            error.Forbidden => jsonResponse(ctx, 403, "{\"code\":\"forbidden\"}"),
+            error.Missing => jsonResponse(ctx, 404, "{\"code\":\"not_found\"}"),
+            error.Conflict => jsonResponse(ctx, 409, "{\"code\":\"conflict\"}"),
+            error.TooLarge => jsonResponse(ctx, 413, "{\"code\":\"capacity\"}"),
+            else => jsonResponse(ctx, 503, "{\"code\":\"unavailable\"}"),
+        };
+        _ = ctx.status(200);
+        try ctx.setHeader("content-type", "application/json");
+        _ = ctx.response.bodyOwned(ctx.allocator, try ctx.allocator.dupe(u8, body));
+        return ctx.response.build();
     }
 
     fn hotStandbyRoute(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
