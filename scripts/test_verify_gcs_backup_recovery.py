@@ -294,6 +294,8 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
     [
         ("payload_format", "managed_embedded"),
         ("payload_format", "unknown_embedded"),
+        ("size_bytes", 0),
+        ("size_bytes", 2**64),
         ("payload_format", None),
         ("stream_id", "FF" * 16),
         ("stream_id", "01" * 15),

@@ -301,6 +301,11 @@ pub fn admitUnlogged(storage: storage_io.Storage, allocator: Allocator, root_dir
     try replaceFileAtomically(storage, allocator, marker_path, &marker);
 }
 
+pub fn verifyRunMarker(key: *const Protection, tag: [64]u8) !void {
+    if (key.runs == null) return error.LsmProtectionModeMismatch;
+    if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) return error.AuthenticationFailed;
+}
+
 pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection, mode: OpenMode) !enum { journal, standalone } {
     const marker_path = try std.fs.path.join(allocator, &.{ root_dir, "wal.protection" });
     defer allocator.free(marker_path);
@@ -314,9 +319,7 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
             if (size != 64) return error.LsmProtectionModeMismatch;
             var tag: [64]u8 = undefined;
             try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
-            if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) {
-                return error.AuthenticationFailed;
-            }
+            try verifyRunMarker(key, tag);
         } else {
             if (size == 64) return error.LsmProtectionModeMismatch;
             if (size != 32) return error.CorruptLsmWalIndex;

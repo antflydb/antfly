@@ -122,6 +122,7 @@ def lite_report():
         ("lite_restore", "file_protection", {}),
         ("lite_restore", "document_sha256", "2" * 64),
         ("archive", "size_bytes", True),
+        ("original_archive", "size_bytes", 2**64),
         ("archive", "wrapping_key_id", "original"),
         ("archive", "key_dependency", {}),
         ("file_protection", "documents", True),

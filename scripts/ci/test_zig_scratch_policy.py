@@ -2575,10 +2575,13 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(".foreign=&foreign,", execution)
         root = guard.index("tryrelease.check(self.alloc,root.table,request,.bound);")
         producer = guard.index("tryfresh_source.revalidateAt(&release);", root)
-        foreign = guard.index("tryself.revalidateForeign();", producer)
+        foreign = guard.index("tryself.revalidateForeign(&release);", producer)
         self.assertIn("tryrelease.confirm(request);", guard[foreign:])
         self.assertIn("fresh.resolver=&resolver;", guard)
-        self.assertIn(".revision=admitted.resolver.revision", guard)
+        self.assertIn(
+            ".revision=admitted.resolver.revision,.read_release=shared", guard
+        )
+        self.assertIn(".ctx=current,.authorize_table=ReadRelease.authorizeGraph", guard)
         self.assertIn(
             "self.foreign.revalidateWith(self.alloc,fresh.authorizer())", guard
         )
@@ -2805,6 +2808,12 @@ class StorageKeyPolicy(unittest.TestCase):
                 names.append(ast.literal_eval(literal))
         self.assertCountEqual(names, registry["WAL_CONTROLS"])
         backup = (src / "common/backup_files.zig").read_text()
+        # An audit must authenticate the same store marker as normal open.
+        self.assertIn("tryverifyRunMarker(", function_flow(wal, "admitForOpen"))
+        self.assertIn(
+            "trydirectory_wal.verifyRunMarker(",
+            function_flow(backup, "verifyDirectoryManifestArtifact"),
+        )
         bindings = (src / "storage/lsm_backend/wal_cipher.zig").read_text()
         for owner, key in (
             ("DirectoryManifestArtifact", "MANIFEST_KINDS"),

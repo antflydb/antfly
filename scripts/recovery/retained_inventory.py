@@ -52,7 +52,14 @@ from recovery.key_dependency import (
 )
 
 
-MANIFEST_KINDS = ("journal", "checkpoint", "descriptor", "next", "sealed")
+MANIFEST_KINDS = (
+    "journal",
+    "checkpoint",
+    "descriptor",
+    "next",
+    "sealed",
+    "wal_protection",
+)
 INDEX_ARTIFACT_KINDS = (
     "text_segment",
     "leann_graph",
@@ -451,8 +458,16 @@ def inventory(raw):
             copy.get("kind") not in MANIFEST_KINDS
             or type(copy.get("manifest_id")) is not int
             or not 0 <= copy["manifest_id"] < 2**64
-            or (copy["manifest_id"] == 0) != (copy["kind"] == "sealed")
-            or (copy["kind"] == "sealed" and copy.get("sequence") != 0)
+            or (copy["manifest_id"] == 0)
+            != (copy["kind"] in ("sealed", "wal_protection"))
+            or (copy["manifest_id"] == 0 and copy.get("sequence") != 0)
+            or (
+                copy["kind"] == "wal_protection"
+                and (
+                    "lsm_scope" not in copy
+                    or Path(copy["path"]).name != "wal.protection"
+                )
+            )
             or type(copy.get("sequence")) is not int
             or not 0 <= copy["sequence"] < 2**64
             or (copy["kind"] == "next" and copy["sequence"] <= copy["manifest_id"])

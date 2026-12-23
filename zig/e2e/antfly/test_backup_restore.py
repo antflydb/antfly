@@ -4459,7 +4459,7 @@ def _audit_index_inventory(
         assert len(paths) == (3 if raft else 6)
         assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
-        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 2
+        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 3
     } == primaries
     assert {
         Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
@@ -4505,7 +4505,16 @@ def _audit_index_inventory(
         and path.is_file()
         and (path.name == "manifest.bin" or path.name.startswith("manifest-"))
     }
-    assert manifests == {
+    markers = {
+        path
+        for envelope in primaries
+        for path in envelope.parent.rglob("wal.protection")
+        if "indexes" in path.relative_to(envelope.parent).parts
+    }
+    assert markers == {
+        Path(item["path"]) for item in copies if item.get("kind") == "wal_protection"
+    }
+    assert manifests | markers == {
         Path(item["path"])
         for item in copies
         if item["format"] == "directory_manifest_artifact"

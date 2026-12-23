@@ -308,12 +308,29 @@ def run(argv=None):
         if cursor < len(members) and (phase in {"planned", "running"} or args.reclaim):
             active = lifecycle.CheckpointPin(members[cursor].checkpoint)
 
+        # A lost reply can leave only the current member ahead of the fleet
+        # cursor. Keep prior receipts present and future receipts absent, even
+        # on resumed pages that skip reopening the previous member's store.
+        peers = []
+        if phase in {"planned", "running"} and not args.cancel:
+            for index, member in enumerate(members):
+                if index == cursor:
+                    continue
+                peer = lifecycle.CheckpointPin(member.checkpoint)
+                if index < cursor and peer.generation is None:
+                    raise ValueError("missing published fleet member checkpoint")
+                if index > cursor and peer.generation is not None:
+                    raise ValueError("unexpected future fleet member checkpoint")
+                peers.append(peer)
+
         def check_inputs():
             if not os.path.samestat(info, child.lstat()):
                 raise ValueError("fleet member directory changed")
             check()
             if active is not None:
                 active.check()
+            for peer in peers:
+                peer.check()
 
         def check_roster():
             checkpoint.check()

@@ -37,6 +37,7 @@ from .key_dependency import (
     managed_descriptors,
     managed_suites,
     require_descriptors,
+    valid_cipher_count,
     valid_source_pin,
 )
 
@@ -52,7 +53,7 @@ def valid_lite_recovery(proof):
             return False
     return (
         isinstance(proof, dict)
-        and type(proof.get("documents")) is int
+        and valid_cipher_count(proof.get("documents"))
         and proof["documents"] > 0
         and valid_source_pin(proof.get("sha256"))
         and isinstance(proof.get("file_id"), str)
@@ -81,12 +82,17 @@ def managed_table_inventory(copy):
     return sorted(tables), sorted(ordinary_tables)
 
 
+def valid_archive_size(size):
+    """Archive sizes must be nonzero and fit the native reader's u64 limit."""
+    return valid_cipher_count(size) and size > 0
+
+
 def validate_archive_metadata(fmt, row):
     """Earlier audit reports did not retain the inspector's payload type."""
     if (
-        fmt in ("afe", "managed_afe", "aflite")
+        fmt in ("afe", "managed_afe", "aflite", NATIVE_PRIMARY_AFE_FORMAT)
         and "size_bytes" in row
-        and (type(row["size_bytes"]) is not int or row["size_bytes"] <= 0)
+        and not valid_archive_size(row["size_bytes"])
     ):
         raise ValueError("invalid archive size")
     # Older retained Lite audits omitted the authenticated full-scan count.
@@ -94,7 +100,7 @@ def validate_archive_metadata(fmt, row):
     if (
         fmt == "aflite"
         and "documents" in row
-        and (type(row["documents"]) is not int or row["documents"] < 0)
+        and not valid_cipher_count(row["documents"])
     ):
         raise ValueError("invalid retained Lite document count")
     if "payload_format" not in row:
@@ -204,8 +210,9 @@ def match_archive_payload(pin, report, copy):
     archive = report["archive"]
     managed = "managed_checks_sha256" in pin
     if (
-        type(archive["size_bytes"]) is not int
-        or type(copy["size_bytes"]) is not int
+        not valid_archive_size(archive["size_bytes"])
+        or not valid_archive_size(copy["size_bytes"])
+        or not valid_archive_size(pin["archive_size"])
         or not archive["size_bytes"] == copy["size_bytes"] == pin["archive_size"]
         or archive["sha256"] != pin["archive_sha256"]
         or copy.get("payload_format", archive["payload_format"])

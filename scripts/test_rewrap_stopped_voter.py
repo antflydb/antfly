@@ -527,6 +527,7 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
             store.mkdir(parents=True)
             (store / "wal.protection").write_bytes(bytes(64))
             (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(32))
+            expected[str(store / "wal.protection")] = scope
             expected[str(store / "manifest.bin")] = scope
             if scope == "hbc_compatibility":
                 (store / "posting-segments").mkdir()
@@ -675,7 +676,8 @@ def test_replica_manifest_inventory(voter, fault):
         for item in copies
         if item["format"] == "directory_manifest_artifact"
     }
-    assert set(rows) == {str(store / name) for name in files}
+    assert set(rows) == {str(store / name) for name in [*files, "wal.protection"]}
+    assert rows[str(store / "wal.protection")]["kind"] == "wal_protection"
     assert all(item["lsm_scope"] == "graph_forward" for item in rows.values())
     assert rows[str(store / "manifest-5.checkpoint")]["sequence"] == 30
     assert rows[str(store / "manifest-2.checkpoint")]["sequence"] == 18

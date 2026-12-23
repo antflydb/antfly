@@ -518,7 +518,7 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
 }
 
 pub const DirectoryManifestArtifact = struct {
-    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed };
+    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed, wal_protection };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -539,6 +539,16 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     var input = artifact.file.reader(io, &buffer);
     const size = artifact.file_stat.size;
     const evidence: manifest_set.CipherVerification = switch (request.kind) {
+        .wal_protection => block: {
+            if (request.lsm_scope == null or request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
+            var marker: [64]u8 = undefined;
+            if (size != marker.len) return error.LsmProtectionModeMismatch;
+            if (try artifact.file.readPositionalAll(io, &marker, 0) != marker.len) return error.SourceFileChanged;
+            try directory_wal.verifyRunMarker(&artifact.protection, marker);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(&marker, &digest, .{});
+            break :block .{ .sha256 = digest };
+        },
         .sealed => block: {
             if (request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
             if (size > manifest_set.max_sealed_manifest_bytes) return error.BackupInputLimitExceeded;

@@ -136,6 +136,9 @@ pub const Identity = struct {
         const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
+        // Agreement between two copies of a malformed identity cannot
+        // establish a physical signer, even for a pre-promotion receipt.
+        confirmed.value.validate() catch return error.StoreRootEnrollmentChanged;
         if (!confirmed.value.matchesClaim(self)) return error.StoreRootEnrollmentChanged;
         return confirmed.value;
     }

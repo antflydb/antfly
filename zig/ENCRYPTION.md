@@ -5248,7 +5248,12 @@ archives the verifier starts that worker with the remaining recovery time
 budget. It reopens the restored database read-only, checks the table list
 and reports key dependencies and any requested probe results.
 
-Each collected primary carries `secondary_index_version: 2`. Supply a
+Each collected primary carries `secondary_index_version: 3`. Live secondary
+LSM stores include a `wal_protection` receipt for `wal.protection`. The
+native verifier checks the marker with the same key and scope as store
+open. Fleet replay requires the corresponding marker for each live
+manifest, run and WAL in its own generation. Sealed checkpoint directories
+use their checkpoint verification instead. Supply a
 `--directory-envelope-root` covering each marked primary to
 `verify_retained_backup_keys.py`. Use the profile map that resolves every
 primary and its retained generations. The verifier enumerates physical
@@ -5268,6 +5273,15 @@ establish a store root. Native v2 publication also requires the matching
 dense format and a verified posting authority bound to that primary's
 envelope, owner and recovery profile. A different retained generation
 cannot satisfy the pin.
+
+The stripped macOS arm64 CLI `dada74fe7340` passed the local encrypted
+graph backfill and resident vector cold restarts on both Raft and QuePaxa.
+The drills compare the set of physical secondary markers with the audit.
+The [native inventory test](../scripts/test_collect_vector_inventory.py)
+also replaced a forward graph marker with the reverse marker and updated
+the file digest. The audit rejected it and succeeded after restoration.
+These tests cover stopped local copies. Hosted recovery and retained
+cloud copies require independent qualification.
 
 The inventory includes text segments and the WAL segments and immutable
 runs of the text catalog, text WAL, graph adjacency stores, sparse
@@ -6756,7 +6770,11 @@ predicate or producer audience discards the assembled results. For local
 database users and API keys with a bound user instance, target and
 producer checks compare the request predicate to the current credential's
 resolved row policy, including metadata references. A change requires a
-fresh query. Each attempt checks its grants at the graph result boundary.
+fresh query. At the graph result boundary, the root, foreign tables and
+generated projections share a credential snapshot when one is available.
+The coordinator resolves the catalog targets again and confirms the
+credential revision after the last lookup. A concurrent revocation rejects
+the assembled response.
 
 The public query coordinator retains the recorded artifact producers
 through native and lake execution. At handoff it resolves their logical
@@ -13450,7 +13468,11 @@ checkpoint generation they loaded. A changed cursor during native work
 or staging stops publication, including a replacement with identical bytes.
 The coordinator tracks the current member’s receipt from before the store
 opens through fleet publication. Only a successful member checkpoint write
-can change that receipt. The runner compares the reopened cursor with
+can change that receipt. At each resumed migration or rotation step, the
+coordinator requires a receipt for every earlier member and none for later
+members. It pins those file identities until publication. Only the current
+member can advance ahead of the fleet cursor after a lost reply.
+The runner compares the reopened cursor with
 the file identity captured on the synced descriptor before continuing.
 Preserve the state directory on an interrupted run. A retry
 reconciles the last durable cursor with the native operation. If the

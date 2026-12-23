@@ -20764,18 +20764,25 @@ pub const ApiHttpServer = struct {
                 fresh_source.alloc = scratch.allocator();
                 try fresh_source.revalidateAt(&release);
             }
-            if (!self.foreign.empty()) try self.revalidateForeign();
+            if (!self.foreign.empty()) try self.revalidateForeign(&release);
             try release.confirm(request);
         }
 
-        fn revalidateForeign(self: *const DerivedRead) !void {
-            const admitted = self.catalog orelse return self.foreign.revalidate(self.alloc);
+        fn revalidateForeign(self: *const DerivedRead, release: *const ReadRelease) !void {
+            // Check all owners and their generated projections against the same
+            // credential snapshot as the root. The enclosing confirm fences
+            // changes during the catalog and publication lookups.
+            const shared = if (release.snapshot != null) release else null;
+            const admitted = self.catalog orelse {
+                const current = shared orelse return self.foreign.revalidate(self.alloc);
+                return self.foreign.revalidateWith(self.alloc, .{ .ctx = current, .authorize_table = ReadRelease.authorizeGraph });
+            };
             try admitted.context.ensureActive();
             // The query resolver caches both forward and reverse lookups.
             // Reuse the admitted revision but neither cache nor response names.
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
-            var resolver = CatalogQueryResolver{ .arena = arena.allocator(), .revision = admitted.resolver.revision };
+            var resolver = CatalogQueryResolver{ .arena = arena.allocator(), .revision = admitted.resolver.revision, .read_release = shared };
             var fresh = admitted.*;
             fresh.resolver = &resolver;
             try self.foreign.revalidateWith(self.alloc, fresh.authorizer());
@@ -76424,8 +76431,18 @@ test "artifact graph expansion rejects changed live row policy for users and res
     defer direct_grant.deinit(a);
     try std.testing.expect(direct_grant.allowed);
     try auth.manager.deleteApiKey("reader", key.key.key_id);
-    try direct.revalidateWith(a, .{ .ctx = &release, .authorize_table = ApiHttpServer.ReadRelease.authorizeGraph });
+    const derived = ApiHttpServer.DerivedRead{
+        .alloc = a,
+        .root = restricted_root,
+        .source = null,
+        .foreign = &direct,
+        .catalog = null,
+    };
+    // A revocation during handoff invalidates the whole snapshot, even
+    // though individual reads within it remain consistent.
+    try derived.revalidateForeign(&release);
     try std.testing.expectError(error.Forbidden, release.confirm(.{}));
+    try std.testing.expectError(error.Forbidden, derived.revalidate());
     try std.testing.expectError(error.Forbidden, ApiHttpServer.ReadRelease.init(identity));
 
     // Expiry alone does not advance the revision. Even a matching revision

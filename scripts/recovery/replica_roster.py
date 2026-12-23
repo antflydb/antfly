@@ -39,6 +39,20 @@ def planned_node(member):
     return int(label) if numeric else None
 
 
+def _require_data_wal_owner(directory, owner):
+    """Native data WAL locations must retain their backend during voter changes."""
+    if directory.parts[-2:] == ("raft-log", "state-wal"):
+        if not owner.startswith("antfly/data-raft/wal/"):
+            raise ValueError("expected Raft data WAL owner")
+    elif (
+        directory.name == "wal"
+        and directory.parent.name.startswith("node-")
+        and directory.parent.parent.name.startswith("group-")
+    ):
+        if not owner.startswith("quepaxa-wal/") or int(owner.split("/")[-3]) >= 2**63:
+            raise ValueError("expected QuePaxa data WAL owner")
+
+
 class LiveReplicaOwners:
     """Join the approved rollout to the pinned directory owners across scopes."""
 
@@ -79,6 +93,7 @@ class LiveReplicaOwners:
             owner = owners[ref]
             directory = (inventory_dir / paths[ref]).parent
             verified = self.record(member, owner)
+            _require_data_wal_owner(directory, owner)
             if verified is not None:
                 bound[ref] = verified
             journal = directory.name == "change_journal"

@@ -482,6 +482,21 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
             timestamp=1,
         )
         db.run_until_idle()
+        db.add_index(dict(name="links", kind="graph", config_json="{}"))
+        db.batch_json(
+            {
+                "inserts": {"two": {}},
+                "graph_writes": [
+                    dict(
+                        index_name="links",
+                        source="one",
+                        target="two",
+                        edge_type="cites",
+                    )
+                ],
+                "sync_level": "full_index",
+            }
+        )
     (graph,) = primary.rglob("leann.store")
     envelope = primary / "directory.key"
     journal = primary / "change_journal/wal.protection"
@@ -578,6 +593,27 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
     assert retention.main(sealed_args) == 1
     receipt = json.loads(capsys.readouterr().out)
     fleet.match_local_inventory(source.read_bytes(), receipt, inventory_dir=root)
+    # A fresh file hash cannot authorize a marker from the other graph lane.
+    forward = next(
+        row
+        for row in copies
+        if row.get("kind") == "wal_protection" and row["lsm_scope"] == "graph_forward"
+    )
+    path = Path(forward["path"])
+    original = path.read_bytes()
+    reverse = (path.parent.parent / "reverse" / "wal.protection").read_bytes()
+    assert original != reverse
+    path.write_bytes(reverse)
+    forward["sha256"] = collector.file_sha256(path).hex()
+    status, failed = audit()
+    assert status == 2
+    assert (
+        next(r for r in failed["copies"] if r["ref"] == forward["ref"])["status"]
+        == "unverified"
+    )
+    path.write_bytes(original)
+    forward["sha256"] = collector.file_sha256(path).hex()
+    assert audit()[0] == 1
     member["artifact_id"] = 1
     assert audit()[0] == 2
     copies.remove(member)
@@ -644,6 +680,7 @@ def test_native_dense_retained_manifest_pair(tmp_path, fault):
     assert [
         (row["kind"], row["sequence"], row["lsm_scope"]) for _, _, row in members
     ] == [
+        ("wal_protection", 0, "hbc_compatibility"),
         ("checkpoint", 30, "hbc_compatibility"),
         ("journal", 31, "hbc_compatibility"),
     ]
@@ -748,12 +785,16 @@ def test_live_index_disallows_unregistered_files(tmp_path, shadow, unknown):
     (store / "wal/replay-main.segments").write_bytes(bytes(72))
     (store / "wal/replay.segments").write_bytes(bytes(36))
     generations = retention.directory_envelope_members(root)[2]
-    assert list(secondary_members(generations, {root})) == []
+    (entry,) = secondary_members(generations, {root})
+    assert entry[2]["kind"] == "wal_protection"
     extra = index / unknown
     extra.parent.mkdir(exist_ok=True)
     extra.write_bytes(b"unregistered")
     generations = retention.directory_envelope_members(root)[2]
-    with pytest.raises(ValueError, match="unrecognized secondary index file"):
+    with pytest.raises(
+        ValueError,
+        match="unrecognized secondary index file|invalid secondary index protection marker",
+    ):
         list(secondary_members(generations, {root}))
 
 
@@ -807,7 +848,7 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         table.mkdir(parents=True, exist_ok=True)
         key = table / "directory.key"
         key.touch()
-        add(key, format="directory_key", secondary_index_version=2)
+        add(key, format="directory_key", secondary_index_version=3)
     add(
         pointer,
         {}
@@ -968,7 +1009,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         copies.append(item)
         mounted.register(root, item, receipt)
 
-    register(key, "directory_key", secondary_index_version=2)
+    register(key, "directory_key", secondary_index_version=3)
     for path, kind in (
         (parent / ".antfly-active-index-root", "active_index_root"),
         (shadow / ".antfly-index-generation", "index_generation"),
@@ -993,8 +1034,18 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         if fault == "retained" and i == 1:
             target = primary / ".repair-shadow-11-0/indexes/search" / lane
         target.mkdir(parents=True)
+        if mode == "live" or (fault == "bare_wal" and i == 1):
+            marker = target / "wal.protection"
+            marker.write_bytes(bytes(64))
+            register(
+                marker,
+                "directory_manifest_artifact",
+                kind="wal_protection",
+                manifest_id=0,
+                sequence=0,
+                lsm_scope=scope,
+            )
         if fault == "bare_wal" and i == 1:
-            (target / "wal.protection").write_bytes(bytes(64))
             segment = target / "wal/00000000000000000001.log"
             segment.parent.mkdir()
             segment.touch()
@@ -1009,7 +1060,6 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         descriptor = target / "manifest.bin"
         descriptor.write_bytes(b"AFDMCK04" + bytes(80))
         if mode == "live":
-            (target / "wal.protection").write_bytes(bytes(64))
             register(
                 descriptor,
                 "directory_manifest_artifact",
@@ -1029,6 +1079,10 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
     else:
         mounted.verify(generations)
         assert secondary_commitment(root, root, copies, results)
+        if mode == "live":
+            missing = [item for item in copies if item["path"] != str(marker)]
+            with pytest.raises(ValueError, match="protection marker"):
+                secondary_commitment(root, root, missing, results)
 
 
 @pytest.mark.parametrize(
@@ -1058,7 +1112,7 @@ def test_posting_current_bound_to_physical_primary(tmp_path, fault):
         path="table-db/directory.key",
         owner="table",
         sha256="aa" * 32,
-        secondary_index_version=2,
+        secondary_index_version=3,
         recovery_profile="local",
     )
     item = dict(

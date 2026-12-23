@@ -936,7 +936,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     first = state / "members" / "0.json"
     saved = first.read_bytes()
     first.unlink()
-    with pytest.raises(ValueError, match="unexpected fleet member"):
+    with pytest.raises(ValueError, match="missing published fleet member"):
         migrate()
     assert not (state / "members" / "1.json").exists()
     private(first, saved)
@@ -1285,7 +1285,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             )
 
 
-def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
+def mock_fleet(tmp_path):
     import managed_fleet
 
     secret = tmp_path / "secret"
@@ -1320,6 +1320,62 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
             ]
         )
 
+    return call, rows, state
+
+
+def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch):
+    import managed_fleet
+    from recovery.lifecycle import CheckpointPin
+
+    call, _, state = mock_fleet(tmp_path)
+    first = state / "members/0.json"
+    later = state / "members/1.json"
+    control = state / "fleet.json"
+
+    def unexpected_successor(**kwargs):
+        later.write_bytes(b"out of order")
+        return {"phase": "complete"}
+
+    step = Mock(side_effect=unexpected_successor)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+        call()
+    planned = control.read_bytes()
+    assert json.loads(planned)["phase"] == "planned"
+    with pytest.raises(ValueError, match="unexpected future fleet member"):
+        call()
+    later.unlink()
+    later.symlink_to("missing")
+    with pytest.raises(ValueError, match="invalid fleet member checkpoint"):
+        call()
+    later.unlink()
+    assert control.read_bytes() == planned
+    step.assert_called_once()
+
+    # Reconcile a lost response for the active member, then resume the next
+    # member in the middle of a copy without reopening the previous store.
+    first.write_bytes(b"published")
+    step.side_effect = None
+    step.return_value = {"phase": "complete"}
+    assert call()["cursor"] == 1
+    verify = Mock(return_value=(first, CheckpointPin(first).generation))
+    monkeypatch.setattr(managed_fleet.Member, "verify", verify)
+    later.write_bytes(b"copy in progress")
+    step.return_value = {"phase": "copying", "rows": 2}
+    assert call()["pending"]
+    pending = control.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="missing published fleet member"):
+        call()
+    assert control.read_bytes() == pending
+    assert step.call_count == 3
+    verify.assert_called_once()
+
+
+def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, rows, state = mock_fleet(tmp_path)
     step = Mock(return_value=dict(phase="copying", rows=2))
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     rows[1]["directory"] = "left"

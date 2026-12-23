@@ -505,7 +505,10 @@ def verify_directory_artifact(
                 and (
                     not valid_manifest_frames(copy, counts)
                     or not initial.st_size
-                    or (copy["kind"] == "descriptor" and initial.st_size != 64)
+                    or (
+                        copy["kind"] in ("descriptor", "wal_protection")
+                        and initial.st_size != 64
+                    )
                     or (copy["kind"] == "next" and initial.st_size != 56)
                 )
             )

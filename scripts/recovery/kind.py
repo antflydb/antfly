@@ -25,7 +25,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from recovery.archives import PLAIN_AFE_PAYLOADS, valid_lite_recovery
+from recovery.archives import (
+    PLAIN_AFE_PAYLOADS,
+    valid_archive_size,
+    valid_lite_recovery,
+)
 from recovery.authority import PinnedInventory
 from recovery.generations import current_generations
 from recovery.evidence import audit_timestamp, string_set, timestamp, unique_fields
@@ -262,8 +266,7 @@ def _verify_lite(report):
         if (
             stream["payload_format"] not in PLAIN_AFE_PAYLOADS
             or archive_ciphers(stream) is None
-            or type(stream["size_bytes"]) is not int
-            or stream["size_bytes"] <= 0
+            or not valid_archive_size(stream["size_bytes"])
             or stream["wrapping_key_id"] != key
         ):
             raise ValueError("invalid kind archive rotation input")

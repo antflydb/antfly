@@ -43,6 +43,7 @@ from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
     managed_dependencies,
+    valid_archive_size,
     valid_lite_recovery,
 )
 from recovery.key_dependency import (
@@ -93,6 +94,7 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
     protection = json.loads(verified.stdout, object_pairs_hook=unique_fields)
     if (
         protection["format"] != "afe"
+        or not valid_archive_size(protection["size_bytes"])
         or protection["size_bytes"] != size
         or protection["sha256"] != digest
     ):
@@ -292,7 +294,7 @@ def lite_archive_evidence(protection):
         or not protection["wrapping_key_id"].strip()
         or not isinstance(protection.get("stream_id"), str)
         or not re.fullmatch("[0-9a-f]{32}", protection["stream_id"])
-        or type(protection["size_bytes"]) is not int
+        or not valid_archive_size(protection["size_bytes"])
     ):
         raise VerificationError("expected an authenticated plain AFE archive")
     return archive_evidence(protection, suites)
@@ -490,7 +492,7 @@ class ArchiveRecovery:
         # deadline without mutating a caller's reusable recovery profile.
         self.args = copy(args)
         self.args.deadline = recovery_deadline(args)
-        if args.archive_size <= 0 or args.timeout_seconds <= 0:
+        if not valid_archive_size(args.archive_size) or args.timeout_seconds <= 0:
             raise VerificationError("archive size and timeout must be positive")
         digests = [args.archive_sha256]
         if not managed:

@@ -531,4 +531,17 @@ test "relational index publication hybrid proof recovery uses only the retained 
     }
     reader.record = null;
     try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim, false));
+
+    // A snapshot can repeat the same invalid identity in both the claim
+    // and its enrollment. Reject it before consulting the PQ key row.
+    const reads = reader.verifier_reads;
+    var invalid = identity;
+    invalid.node_id = 0;
+    const malformed = try std.json.Stringify.valueAlloc(a, invalid, .{});
+    defer a.free(malformed);
+    reader.record = malformed;
+    for ([_]bool{ false, true }) |hybrid| {
+        try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, invalid.legacy(), hybrid));
+    }
+    try std.testing.expectEqual(reads, reader.verifier_reads);
 }

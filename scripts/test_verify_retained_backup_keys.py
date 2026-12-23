@@ -480,7 +480,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         owner="table",
         sha256="ab" * 32,
         format="directory_key",
-        secondary_index_version=2,
+        secondary_index_version=3,
     )
     path = tmp_path / "inventory.json"
     path.write_text(json.dumps(dict(version=1, copies=[entry])))
@@ -489,7 +489,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
             retention.main([str(path), "--retiring-key", "old", *roots])
         assert error.value.code == 2
         assert "requires a covering directory root" in capsys.readouterr().err
-    for version in (True, None, 1, 3, "2"):
+    for version in (True, None, 1, 2, 4, "3"):
         entry["secondary_index_version"] = version
         with pytest.raises(ValueError, match="secondary index inventory version"):
             retention.inventory(json.dumps(dict(version=1, copies=[entry])))
@@ -619,10 +619,11 @@ def test_directory_envelope_coverage(
             (wal / "wal.protection").write_bytes(bytes(64))
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
-    (index_wal / "wal.protection").write_bytes(bytes(64))
+    if scenario not in ("partial_stage", "late_rotation"):
+        (index_wal / "wal.protection").write_bytes(bytes(64))
     if scenario in ("omitted_secondary", "unmarked_secondary"):
         if scenario == "omitted_secondary":
-            entries[0]["secondary_index_version"] = 2
+            entries[0]["secondary_index_version"] = 3
         (index_wal / "wal").mkdir()
         (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
     if scenario == "nested_wal":
@@ -679,9 +680,47 @@ def test_directory_envelope_coverage(
         alternate.mkdir(parents=True)
         (alternate / "directory.key").write_bytes(second.read_bytes())
 
+    if scenario not in ("empty", "unmarked_secondary", "symlink"):
+        entries[0]["secondary_index_version"] = 3
+        for marker in primary.glob("**/indexes/*/wal/wal.protection"):
+            name = marker.parent.parent.name
+            marker.write_bytes(hashlib.sha512(name.encode()).digest())
+            entries.append(
+                dict(
+                    ref=str(marker),
+                    format="directory_manifest_artifact",
+                    path=str(marker),
+                    kind="wal_protection",
+                    manifest_id=0,
+                    sequence=0,
+                    lsm_scope="text_wal",
+                    index_name=name,
+                    owner="primary",
+                    envelope=str(first),
+                    envelope_sha256=entries[0]["sha256"],
+                    sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
+                )
+            )
+
     def verify_envelope(command, **_):
         requested = Path(command[3])
         digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+        if command[2] == "verify-directory-manifest":
+            report = dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                manifest_id=0,
+                sequence=0,
+                sha256=digest,
+                envelope_sha256=entries[0]["sha256"],
+                index_name=requested.parent.parent.name,
+                lsm_scope="text_wal",
+                size_bytes=64,
+                aes256_gcm_frames=0,
+                store_id=entries[0]["sha256"][:32],
+                wrapping_key_id="successor",
+            )
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
         if requested == first and scenario == "appended_vector_wal":
             vector_path.write_bytes(b"new frame")
         if requested == first and scenario == "changed":

@@ -2688,7 +2688,16 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
 
 @pytest.mark.parametrize(
     "change",
-    ["group", "digest", "envelope", "manifest", "projection", "wal", "unclassified"],
+    [
+        "group",
+        "digest",
+        "envelope",
+        "manifest",
+        "projection",
+        "wal",
+        "unclassified",
+        "size",
+    ],
 )
 def test_same_scope_native_archive_requires_consistent_group_keys(
     inventories, tmp_path, change
@@ -2758,6 +2767,8 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
         mirror[0]["projection_ciphers"]["wal_ciphers"]["aes256_gcm_records"] += 1
     elif change == "unclassified":
         reports["local"]["copies"][-1]["native_unclassified_artifacts"] = 1
+    elif change == "size":
+        reports["local"]["copies"][-1]["size_bytes"] = 0
     else:
         mirror[0]["envelope_sha256"] = "44" * 32
     result = evidence.reconcile(write(), lambda: now)
@@ -3881,6 +3892,7 @@ def test_lite_recovery_report_version_must_pin_integer_two(backup_plan, pin):
         "zero_digest",
         "reused_file",
         "bool_count",
+        "overflow_count",
         "downgrade",
     ],
 )
@@ -3911,6 +3923,9 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
         scan["sha256"] = first["lite_scan"]["sha256"]
     elif fault == "bool_count":
         scan["documents"] = True
+    elif fault == "overflow_count":
+        # Consistency across restores cannot legitimize an impossible count.
+        first["lite_scan"]["documents"] = scan["documents"] = 2**64
     elif fault == "downgrade":
         report["version"] = 1
         del first["lite_scan"], second["lite_scan"]
@@ -8508,8 +8523,8 @@ def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_ve
     assert verify()["status"] == evidence.UNVERIFIED
 
 
-@pytest.mark.parametrize("count", [True, -1, 1.5, "1", None])
-def test_retained_lite_counts_require_nonnegative_integers(count):
+@pytest.mark.parametrize("count", [True, -1, 1.5, "1", None, 2**64])
+def test_retained_lite_counts_require_unsigned_64_bit_integers(count):
     with pytest.raises(ValueError, match="document count"):
         retained_model.local_components(dict(format="aflite", documents=count), False)
 
@@ -12578,7 +12593,7 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
     inventory_path = tmp_path / scope["inventory"]
     doc = json.loads(inventory_path.read_bytes())
     (primary,) = doc["copies"]
-    primary.update(path="replica/table-db/directory.key", secondary_index_version=2)
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=3)
     raw = json.dumps(doc).encode()
     inventory_path.write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -12772,6 +12787,8 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "missing_journal",
         "root_pin",
         "wal_path",
+        "wal_backend_path",
+        "wal_opaque_owner",
     ],
 )
 def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
@@ -12825,6 +12842,13 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
             name = name.replace("table-db", "table-db.restore-stage-a-b")
         if change == "wal_path":
             name = name.replace("node-1", "node-2")
+        if name.startswith("group-17/node-1/"):
+            if change == "wal_backend_path":
+                name = "group-17/node-1/" + (
+                    "wal" if backend == "raft" else "raft-log/state-wal"
+                )
+            if change == "wal_opaque_owner":
+                owner = "opaque"
         folder = 2 if change == "swap_disk" and name == journal else 1
         ref, digest, store = f"disk-{i}", f"{i:02x}" * 32, f"{i:02x}" * 16
         documents["copies"].append(

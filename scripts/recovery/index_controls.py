@@ -52,7 +52,7 @@ WAL_CONTROLS = {
 }
 
 
-SECONDARY_INDEX_VERSION = 2
+SECONDARY_INDEX_VERSION = 3
 ROOT_POINTER = ".antfly-active-index-root"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
@@ -69,7 +69,7 @@ def secondary_candidate(name):
     return (
         name in LEANN_FILES
         or name in (ROOT_POINTER, GENERATION)
-        or name == "manifest.bin"
+        or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
         or ".tmp-" in name
@@ -227,7 +227,7 @@ def _secondary_control(path, parts, generations):
         return False
     # Limit implicit metadata to its native location. In particular a file
     # called "index" under runs/ is not an authenticated WAL control.
-    if path.name in {"writer.lock", "wal.lock", "wal.protection"}:
+    if path.name in {"writer.lock", "wal.lock"}:
         store = path.parent
         prefix = parts[:-1]
     elif path.parent.name == "wal" and path.name in WAL_CONTROLS:
@@ -239,8 +239,6 @@ def _secondary_control(path, parts, generations):
     size = generations[path][2]
     if path.name in {"writer.lock", "wal.lock"}:
         return size == 0
-    if path.name == "wal.protection":
-        return size == 64
     if store / "wal.protection" not in generations:
         return False
     fixed = WAL_CONTROLS[path.name]
@@ -320,6 +318,21 @@ def secondary_members(generations, primaries):
                     kind="leann_graph",
                     index_name=parts[0],
                     artifact_id=LEANN_FILES[path.name],
+                ),
+            )
+            continue
+        if path.name == "wal.protection":
+            if generations[path][2] != 64:
+                raise ValueError("invalid secondary index protection marker")
+            yield (
+                primary,
+                path,
+                dict(
+                    format="directory_manifest_artifact",
+                    kind="wal_protection",
+                    manifest_id=0,
+                    sequence=0,
+                    **_lsm_identity(path.parent, parts[:-1], generations),
                 ),
             )
             continue
@@ -606,6 +619,8 @@ def secondary_commitment(root, base, copies, results):
     # auditor's working directory must not affect the commitment.
     entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
     members = {}
+    required_markers = set()
+    markers = set()
     published = PublishedRoots()
     for item in copies:
         if "disposition" in item:
@@ -637,6 +652,20 @@ def secondary_commitment(root, base, copies, results):
                     and "authority_sha256" not in item
                 ):
                     raise ValueError("missing sealed posting authority")
+        if "indexes" in relative and "lsm_scope" in item:
+            scope = (item["lsm_scope"], item["index_name"])
+            if item["format"] == "directory_manifest_artifact":
+                if item["kind"] == "wal_protection":
+                    if path.name != "wal.protection":
+                        raise ValueError("misplaced secondary index protection marker")
+                    markers.add((path.parent, scope))
+                else:
+                    required_markers.add((path.parent, scope))
+            elif (
+                item["format"] == "directory_wal_segment"
+                or item.get("kind") == "lsm_run"
+            ):
+                required_markers.add((path.parent.parent, scope))
         name = str(path.relative_to(root))
         if name in members:
             raise ValueError("duplicate physical index member")
@@ -649,6 +678,8 @@ def secondary_commitment(root, base, copies, results):
         )
         members[name] = (item, receipt)
     published.verify()
+    if required_markers - markers:
+        raise ValueError("missing secondary index protection marker")
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
