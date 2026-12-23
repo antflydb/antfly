@@ -15722,15 +15722,8 @@ fn cudaTempCacheConfiguredBytes(self: *const CudaCompute) usize {
     return self.runtime_policy.cacheBytes(self.resident_training_cache);
 }
 
-const gemma4_temp_cache_bytes: usize = 3072 << 20;
-
 pub fn cudaTempCacheBudgetBytes(self: *const CudaCompute) usize {
     var configured = cudaTempCacheConfiguredBytes(self);
-    // A long Gemma 4 prefill cycles about 1.5 GiB of activations. Under the
-    // general 1 GiB ceiling every request freed and reallocated them, which
-    // measured 110 ms of driver calls on a 3,481-token E4B prompt.
-    if (self.capability_profile == .gemma4 and self.runtime_policy.temp_cache_mb == null and !self.resident_training_cache)
-        configured = @max(configured, gemma4_temp_cache_bytes);
     if (self.glide.gb10_long_temp_cache and (self.resident_training_cache or self.glide.request_shape == null or self.glide.request_shape.?[2] <= 4096))
         configured = (@import("runtime_policy.zig").Policy{}).cacheBytes(self.resident_training_cache);
     if (self.capability_profile == .gemma4 and self.gemma4.projector_cache_enabled and
