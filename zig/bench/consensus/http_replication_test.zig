@@ -44,6 +44,53 @@ test "QuePaxa HTTP peer startup unwinds each allocation failure" {
     try std.testing.checkAllAllocationFailures(a, Check.run, .{});
 }
 
+test "QuePaxa HTTP timed peer call reclaims its worker budget after timeout and cancellation" {
+    const Slow = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.set(std.testing.io);
+            try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+            return .{ .status = 204 };
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var executor: transport.StdHttpExecutor = undefined;
+    try antfly.quepaxa.initPeerExecutor(&executor, a, 1 << 20);
+    defer executor.deinit();
+    // One controller, one HTTPX request and its watchdog. A stranded
+    // task would prevent the next probe from using the same budget.
+    executor.io_impl.concurrent_limit = .limited(3);
+    const peer = &cluster.peers[0];
+    peer.transport = executor.executor();
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+
+    var slow: Slow = .{};
+    var listener = transport.StdHttpListener.init(a, .{ .serve_in_connection_threads = true }, .{ .ptr = &slow, .vtable = &.{ .execute = Slow.execute } });
+    defer listener.deinit();
+    defer slow.release.set(std.testing.io);
+    try listener.start();
+    const uri = try listener.baseUri(a);
+    defer a.free(uri);
+    peer.config.endpoints[2] = uri;
+    peer.config.request_timeout_ms = 500;
+    try std.testing.expectError(error.Timeout, peer.probeVoter(members[2]));
+    try std.testing.expect(slow.entered.isSet());
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+
+    slow.entered.reset();
+    peer.config.request_timeout_ms = 5000;
+    var pending = try std.testing.io.concurrent(Group.probeVoter, .{ peer, members[2] });
+    defer _ = pending.cancel(std.testing.io) catch {};
+    try slow.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, pending.cancel(std.testing.io));
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+}
+
 test "QuePaxa HTTP decoder activation requires every protected voter" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);

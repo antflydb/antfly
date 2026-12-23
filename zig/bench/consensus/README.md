@@ -834,6 +834,33 @@ The direct probe showed no reliable benefit and was reverted. A separate
 write outcome during metadata timeouts. QuePaxa completed its standalone
 diagnostic. Neither diagnostic contributes to the paired measurements.
 
+#### Peer request deadline experiment on macOS arm64, December 23
+
+The [16 trials](results/hosted-paired-peer-deadline-2026-12-23-macos-arm64.jsonl)
+used the same shared-key workload, block order and cooldown as the local
+probe experiment. The baseline executable was unchanged. The experimental
+build at `81a8f23195` with local changes let HTTPX supervise timed,
+nonpersistent peer calls directly. It retained an absolute completion
+deadline and used the original controller for requests with cancellation
+tokens. A stalled peer test verified timeout, cancellation and immediate
+reuse of two executor workers. The normal path needs three workers for
+this case.
+
+| Build | Engine | Mixed ops/s | Write p99 ms | Read p99 ms | Voter CPU s | Peak RSS MiB | Peak threads |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Raft | 600 | 71 | 75 | 50.4 | 1732 | 448.5 |
+| Baseline | QuePaxa | 925 | 55 | 67 | 27.3 | 3072 | 847 |
+| Direct deadline | Raft | 593 | 79 | 76 | 50.6 | 1744 | 453.5 |
+| Direct deadline | QuePaxa | 837 | 69 | 76 | 30.2 | 3110 | 846.5 |
+
+All histories and cold checks passed. The median peak data voter thread
+count fell from 460 to 436.5, while metadata rose from 401.5 to 410.
+Role peaks can occur at different times. There was no meaningful reduction
+in simultaneous cluster threads or memory. Host utilization varied and
+the throughput ranges overlapped. The production executor retains its
+existing deadline controller. The [peer regression](http_replication_test.zig)
+exercises its three-worker budget against a stalled endpoint.
+
 #### Ordered counter batching on macOS arm64, December 21
 
 The [four QuePaxa trials](results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
