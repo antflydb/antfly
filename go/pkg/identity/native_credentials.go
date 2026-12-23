@@ -138,19 +138,42 @@ func (s *nativeStore) initialize(ctx context.Context) error {
 // recovers space, so a failed or conflicting sweep can wait for the next tick.
 func (s *nativeStore) collect(ctx context.Context) {
 	defer close(s.done)
-	timer := time.NewTimer(time.Minute)
-	defer timer.Stop()
+	expiry := time.NewTimer(time.Minute)
+	defer expiry.Stop()
+	rosters := time.NewTimer(time.Minute)
+	defer rosters.Stop()
+	wake := s.cleanup
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-wake:
+			// Rate-limit a burst to one batch per tick. Hints during a
+			// drain coalesce into a single final check.
+			wake = nil
+			rosters.Reset(0)
+		case <-rosters.C:
+			var result struct{ More bool }
+			delay := time.Minute
+			err := s.call(ctx, "POST", "maintenance", struct{}{}, &result)
+			switch {
+			case err == ErrConflict:
+				delay = time.Second
+			case err != nil:
+				// Leave the timer armed even if the service restarts.
+			case result.More:
+				delay = 100 * time.Millisecond
+			default:
+				wake = s.cleanup
+			}
+			rosters.Reset(delay)
+		case <-expiry.C:
 			var result struct{ Removed int }
 			delay := time.Minute
 			if s.call(ctx, "PUT", "credentials", map[string]bool{"collect": true}, &result) == nil && result.Removed == 128 {
 				delay = 100 * time.Millisecond
 			}
-			timer.Reset(delay)
+			expiry.Reset(delay)
 		}
 	}
 }

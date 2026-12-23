@@ -29,6 +29,7 @@ type nativeStore struct {
 	aead                                   cipher.AEAD
 	stop                                   context.CancelFunc
 	done                                   chan struct{}
+	cleanup                                chan struct{}
 }
 
 func nativeID(s string) bool {
@@ -67,6 +68,7 @@ func (cfg NativeConfig) open(ctx context.Context, scope StorageScope, transport 
 	}
 	gcCtx, cancel := context.WithCancel(context.Background())
 	s.stop, s.done = cancel, make(chan struct{})
+	s.cleanup = make(chan struct{}, 1)
 	go s.collect(gcCtx)
 	return s, nil
 }
@@ -309,5 +311,12 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		return Resource{}, ErrUnavailable
 	}
 	r.ID = result.ID
+	if c.Kind == Users && r.Active != nil && !*r.Active {
+		// Coalesce hints. The durable queue also survives an issuer restart.
+		select {
+		case s.cleanup <- struct{}{}:
+		default:
+		}
+	}
 	return r, nil
 }

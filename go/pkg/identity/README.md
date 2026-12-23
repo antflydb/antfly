@@ -77,7 +77,11 @@ Directory updates are conditional. Reload a conflicting SCIM resource before rea
 
 The service encrypts each device, browser proof, assertion, refresh reference and family head separately with AES-GCM. The directory, scope, record key, version and expiration are authenticated. Related changes commit atomically. Only a definite version conflict permits a retry. A lost response fails closed. Expired records are unusable immediately and reclaimed in bounded batches. Call `Close` to stop the handle's collection worker. Protect the persistent scope binding and back up the encryption key separately. A mismatched key stops startup. For file or previous snapshot deployments, provision a fresh native directory and require new logins at cutover.
 
-Managed access tokens carry the effective user and group authorization revision and the credential generation. Native deactivation and credential revocation invalidate old authority at the next database checkpoint, including commit. Unrelated provisioning leaves sessions valid. Revoking a refresh family stops future refreshes. For database-wide invalidation of one user's credentials, submit `revoke_credentials` through a separate authorized administrator.
+Managed access tokens carry the directory ID, effective authorization revision and credential generation. Antfly resolves native groups, native roles and region from the catalog. Only issuer-owned `manual:` and `sso:` contributions travel in `groups`, which is empty for catalog-only users. The file backend continues to issue self-contained grants.
+
+Deactivation immediately invalidates memberships. The service wakes its cleanup worker after offboarding and checks for pending work every minute when idle. Each maintenance request processes at most eight links. During a backlog the worker waits 100 ms between successful batches. If an issuer stops, another replica can continue from the catalog.
+
+Native deactivation and credential revocation invalidate old authority at the next database checkpoint, including commit. Unrelated provisioning leaves sessions valid. Revoking a refresh family stops future refreshes. For database-wide invalidation of one user's credentials, submit `revoke_credentials` through a separate authorized administrator.
 
 ## Saved logins and clients
 

@@ -86,14 +86,23 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 	if !ok || user.Subject == "" || (d.UserID != "" && (d.UserID != user.Subject || d.Version != version)) {
 		return Identity{}, 0, false
 	}
-	groups := slices.Clone(user.Groups)
-	for _, v := range groups {
-		if reservedGroup(v) {
-			return Identity{}, 0, false
+	// Only the issuer's own assignments travel in a managed access token.
+	// The database resolves native groups, roles and attributes at admission.
+	groups := []string{}
+	hasCatalogGrant := user.Directory != "" && (len(user.Groups) > 0 || len(user.Roles) > 0)
+	if user.Directory == "" {
+		groups = slices.Clone(user.Groups)
+		for _, v := range groups {
+			if reservedGroup(v) {
+				return Identity{}, 0, false
+			}
 		}
-	}
-	for _, role := range user.Roles {
-		groups = append(groups, "role-id:"+role)
+		for _, role := range user.Roles {
+			groups = append(groups, "role-id:"+role)
+		}
+	} else {
+		user.Roles = nil
+		user.Attributes = nil
 	}
 	for _, v := range s.assignments.Manual[user.Subject] {
 		if v != "" {
@@ -107,7 +116,7 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 	}
 	slices.Sort(groups)
 	user.Groups = slices.Compact(groups)
-	return user, version, len(user.Groups) > 0 && len(user.Groups) <= 256
+	return user, version, (hasCatalogGrant || len(user.Groups) > 0) && len(user.Groups) <= 256
 }
 
 func reservedGroup(s string) bool {

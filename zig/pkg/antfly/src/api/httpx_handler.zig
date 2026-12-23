@@ -1978,6 +1978,7 @@ pub const AntflyApiHandler = struct {
             try root_server.postWithBodyLimit(routes.privacy_scan_control_pattern, @import("antfly_public_limits").max_request_body_bytes, httpx.Handler.bind(self, internalPrivacyMutation));
         } else try root_server.post(routes.privacy_scan_control_pattern, httpx.Handler.bind(self, internalPrivacyMutation));
         try root_server.post("/identity/v1/directories/:directory/resolve", httpx.Handler.bind(self, identity_resolve));
+        try root_server.post("/identity/v1/directories/:directory/maintenance", httpx.Handler.bind(self, identity_maintenance));
         try root_server.post("/identity/v1/directories/:directory/provision", httpx.Handler.bind(self, identity_provision));
         try root_server.get("/identity/v1/directories/:directory/resources/:kind", httpx.Handler.bind(self, identity_resources));
         try root_server.get("/identity/v1/directories/:directory/credentials", httpx.Handler.bind(self, identity_credentials));
@@ -2646,6 +2647,9 @@ pub const AntflyApiHandler = struct {
     fn identity_resolve(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.identityRoute(ctx, .resolve);
     }
+    fn identity_maintenance(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.identityRoute(ctx, .maintenance);
+    }
     fn identity_provision(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.identityRoute(ctx, .provision);
     }
@@ -2669,7 +2673,7 @@ pub const AntflyApiHandler = struct {
             error.Forbidden => jsonResponse(ctx, 403, "{\"code\":\"forbidden\"}"),
             error.Missing => jsonResponse(ctx, 404, "{\"code\":\"not_found\"}"),
             error.Conflict => jsonResponse(ctx, 409, "{\"code\":\"conflict\"}"),
-            error.TooLarge => jsonResponse(ctx, 413, "{\"code\":\"capacity\"}"),
+            error.TooLarge, error.TransactionTooLarge => jsonResponse(ctx, 413, "{\"code\":\"capacity\"}"),
             else => jsonResponse(ctx, 503, "{\"code\":\"unavailable\"}"),
         };
         _ = ctx.status(200);

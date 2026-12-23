@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -176,6 +177,52 @@ func TestIssueInteropFixture(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(path, name), b, 0600); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+type managedLookup struct{ user Identity }
+
+func (m managedLookup) Lookup(context.Context, string) (Identity, uint64, bool) {
+	return m.user, 1, true
+}
+
+func TestManagedTokenDoesNotCarryCatalogMembership(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := Issuer{URL: "https://issuer.example", Audience: "db", Key: key}
+	user := Identity{Directory: strings.Repeat("b", 32), Subject: strings.Repeat("a", 32), AuthorizationRevision: "41", CredentialGeneration: "1"}
+	for range 1000 {
+		user.Groups = append(user.Groups, RandomID())
+		user.Roles = append(user.Roles, RandomID()[:32])
+	}
+	s := Service{dir: managedLookup{user}}
+	for _, contributions := range []bool{false, true} {
+		want := []string{}
+		if contributions {
+			s.assignments = Assignments{Manual: map[string][]string{user.Subject: {"direct"}}, SSO: map[string]string{"staff": "engineer"}}
+			want = []string{"manual:direct", "sso:engineer"}
+		}
+		resolved, _, ok := s.resolve(t.Context(), Device{Subject: "upstream", SSO: []string{"staff"}})
+		if !ok || !slices.Equal(resolved.Groups, want) {
+			t.Fatal("unexpected managed contribution set")
+		}
+		raw, err := issuer.Issue(resolved, client, time.Now())
+		if err != nil || len(raw) > 1400 {
+			t.Fatalf("oversize managed token %d: %v", len(raw), err)
+		}
+		token, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claims struct {
+			Groups   []string `json:"groups"`
+			Revision string   `json:"antfly_revision"`
+		}
+		if err := token.Claims(&key.PublicKey, &claims); err != nil || claims.Groups == nil || !slices.Equal(claims.Groups, want) || claims.Revision != "41" {
+			t.Fatal("invalid claims", err)
 		}
 	}
 }

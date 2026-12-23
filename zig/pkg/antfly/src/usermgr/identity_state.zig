@@ -132,8 +132,9 @@ pub fn namespace(a: A, dir: S) !S {
     return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
 }
 
-const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0 };
+const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
 const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
+const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bool };
 const Link = struct { group: S, writer: S };
 const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
 const Record = struct { user: User, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
@@ -247,8 +248,50 @@ pub fn Catalog(comptime Tx: type) type {
         fn displayKey(self: Self, name: S, uid: S) !S {
             return std.mem.concat(self.a, u8, &.{ try digest(self.a, name), ":", uid });
         }
+        fn retirementKey(self: Self, rev: u64, uid: S) !S {
+            return std.fmt.allocPrint(self.a, "{d:0>20}:{s}", .{ rev, uid });
+        }
+        fn rawRoster(self: Self, suffix: S) ![]S {
+            return try self.get([]S, "roster", suffix) orelse &.{};
+        }
+        // The reverse links are authoritative. A replacement writes the complete
+        // effective roster and stamps it. A retirement can only hide older edges.
+        // Scan outstanding retirement keys once per page, without fetching
+        // one user record per member or decoding cleanup job payloads.
+        const Retired = std.StringHashMapUnmanaged(u64);
         fn roster(self: Self, gid: S, writer: S) ![]S {
-            return try self.get([]S, "roster", try std.mem.concat(self.a, u8, &.{ gid, writer })) orelse &.{};
+            var cache: ?Retired = null;
+            return self.visibleRoster(gid, writer, &cache);
+        }
+        fn visibleRoster(self: Self, gid: S, writer: S, cache: *?Retired) ![]S {
+            const suffix = try std.mem.concat(self.a, u8, &.{ gid, writer });
+            const members = try self.rawRoster(suffix);
+            if (members.len == 0 or self.meta.retired_head == self.meta.retired_tail) return members;
+            const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
+            if (cache.* == null) {
+                const prefix = try self.key("retired", "");
+                var retired: Retired = .empty;
+                var cursor = try self.tx.openCursor();
+                defer cursor.close();
+                cursor.setKeysOnly();
+                var item = try cursor.seekAtOrAfter(prefix);
+                while (item) |row| : (item = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                    if (row.key.len != prefix.len + 21 + 32) return error.Corrupt;
+                    const uid = row.key[prefix.len + 21 ..];
+                    const revision = try std.fmt.parseInt(u64, row.key[prefix.len..][0..20], 10);
+                    // Fixed width decimal keys sort in revision order.
+                    try retired.put(self.a, try self.a.dupe(u8, uid), revision);
+                }
+                cache.* = retired;
+            }
+            var count: usize = 0;
+            for (members) |uid| {
+                if ((cache.*.?.get(uid) orelse 0) > stamp) continue;
+                members[count] = uid;
+                count += 1;
+            }
+            return members[0..count];
         }
         fn loadUser(self: Self, uid: S) !Record {
             if (!id(uid)) return error.Invalid;
@@ -328,13 +371,14 @@ pub fn Catalog(comptime Tx: type) type {
                     if (by_display) total = pos;
                 }
             }
+            var cache: ?Retired = null;
             const items = try a.alloc(T, ids.items.len);
             for (ids.items, 0..) |uid, i| {
                 if (users) {
                     items[i] = (try self.loadUser(uid)).user;
                 } else {
                     const g = try self.loadGroup(uid);
-                    items[i] = .{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = try self.roster(uid, writer.authority) };
+                    items[i] = .{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = try self.visibleRoster(uid, writer.authority, &cache) };
                 }
             }
             return encode(a, .{ .revision = try decimal(a, self.meta.revision), .total = total, .items = items });
@@ -381,42 +425,88 @@ pub fn Catalog(comptime Tx: type) type {
                 rec.revision = self.meta.revision;
                 try self.put("user", uid, rec);
             }
+            const suffix = try std.mem.concat(self.a, u8, &.{ g.id, writer });
             if (members.len > 0) {
-                if (old.len == 0) try append(self.a, &g.writers, writer);
-                try self.put("roster", try std.mem.concat(self.a, u8, &.{ g.id, writer }), members);
-            } else if (old.len > 0) {
-                for (g.writers, 0..) |other, i| if (eq(other, writer)) {
+                if (!has(g.writers, writer)) try append(self.a, &g.writers, writer);
+                try self.put("roster", suffix, members);
+                try self.put("roster-rev", suffix, self.meta.revision);
+            } else if (has(g.writers, writer)) try self.dropRoster(g, writer, suffix);
+        }
+        fn dropRoster(self: Self, g: *Group, writer: S, suffix: S) !void {
+            for (g.writers, 0..) |other, i| {
+                if (eq(writer, other)) {
                     remove(&g.writers, i);
                     break;
-                };
-                try self.del("roster", try std.mem.concat(self.a, u8, &.{ g.id, writer }));
+                }
             }
+            try self.del("roster", suffix);
+            try self.del("roster-rev", suffix);
         }
-        fn lifecycle(self: Self, rec: *Record, event: model.Account.Change) !void {
+
+        // Drain a bounded FIFO batch independently of provisioning. All reads,
+        // including roster versions, are commit preconditions. Do not advance
+        // policy revisions or overwrite a later explicit re-enrollment.
+        pub fn collect(self: *Self) !Result {
+            const limit = 8;
+            var processed: usize = 0;
+            while (processed < limit and self.meta.retired_head != self.meta.retired_tail) {
+                const slot = try decimal(self.a, self.meta.retired_head);
+                var job = try self.get(Retirement, "cleanup", slot) orelse return error.Corrupt;
+                if (job.links.len == 0) return error.Corrupt;
+                const count = @min(job.links.len, limit - processed);
+                for (job.links[0..count]) |link| {
+                    const suffix = try std.mem.concat(self.a, u8, &.{ link.group, link.writer });
+                    if ((try self.get(u64, "roster-rev", suffix) orelse 0) > job.revision) continue;
+                    var members = try self.rawRoster(suffix);
+                    if (members.len == 0) continue;
+                    for (members, 0..) |uid, i| {
+                        if (eq(uid, job.uid)) {
+                            remove(&members, i);
+                            break;
+                        }
+                    } else continue;
+                    if (members.len > 0) {
+                        try self.put("roster", suffix, members);
+                    } else if (try self.get(Group, "group", link.group)) |existing| {
+                        var group = existing;
+                        try self.dropRoster(&group, link.writer, suffix);
+                        try self.storeGroup(group);
+                    } else {
+                        try self.del("roster", suffix);
+                        try self.del("roster-rev", suffix);
+                    }
+                }
+                processed += count;
+                job.links = job.links[count..];
+                if (job.links.len == 0) {
+                    try self.del("cleanup", slot);
+                    if (job.last) try self.del("retired", try self.retirementKey(job.revision, job.uid));
+                    self.meta.retired_head += 1;
+                } else try self.put("cleanup", slot, job);
+            }
+            if (processed != 0) try self.put("meta", "", self.meta);
+            return .{ .changed = processed != 0, .body = try encode(self.a, .{ .processed = processed, .more = self.meta.retired_head != self.meta.retired_tail }) };
+        }
+
+        fn lifecycle(self: *Self, rec: *Record, event: model.Account.Change) !void {
             var account = model.Account{ .active = rec.user.active, .id = undefined, .credential_generation = rec.generation, .authorization_revision = rec.revision };
             _ = try std.fmt.hexToBytes(&account.id, rec.user.id);
             const updated = try account.changed(rec.revision, event);
             rec.user.active = updated.active;
             rec.generation = updated.credential_generation;
             rec.revision = self.meta.revision;
-            if (!updated.active) {
-                for (rec.links) |link| {
-                    var members = try self.roster(link.group, link.writer);
-                    for (members, 0..) |uid, i| if (eq(uid, rec.user.id)) {
-                        remove(&members, i);
-                        break;
-                    };
-                    const suffix = try std.mem.concat(self.a, u8, &.{ link.group, link.writer });
-                    if (members.len == 0) {
-                        var g = try self.loadGroup(link.group);
-                        for (g.writers, 0..) |writer, i| if (eq(link.writer, writer)) {
-                            remove(&g.writers, i);
-                            break;
-                        };
-                        try self.storeGroup(g);
-                        try self.del("roster", suffix);
-                    } else try self.put("roster", suffix, members);
+            if (!updated.active and rec.links.len != 0) {
+                // Persist only references. Small chunks also bound the bytes
+                // a maintenance transaction must copy for a high fan-out user.
+                var links = rec.links;
+                while (links.len != 0) {
+                    const slot = try decimal(self.a, self.meta.retired_tail);
+                    self.meta.retired_tail = try std.math.add(u64, self.meta.retired_tail, 1);
+                    const count = @min(links.len, 128);
+                    try self.put("cleanup", slot, Retirement{ .uid = rec.user.id, .revision = self.meta.revision, .links = links[0..count], .last = count == links.len });
+                    links = links[count..];
                 }
+                try self.put("retired", try self.retirementKey(self.meta.revision, rec.user.id), true);
                 rec.links = &.{};
             }
         }
@@ -536,7 +626,9 @@ pub fn Catalog(comptime Tx: type) type {
                     if (op == .remove_group) {
                         var g = try self.loadGroup(cmd.id);
                         if (!eq(g.owner, w.authority)) return error.Forbidden;
-                        for (g.writers) |other| if (!eq(other, w.authority)) return error.Conflict;
+                        for (g.writers) |other| {
+                            if (!eq(other, w.authority) and (try self.roster(g.id, other)).len != 0) return error.Conflict;
+                        }
                         try self.replaceRoster(&g, w.authority, &.{});
                         try self.del("external", try digest(a, g.external_id));
                         try self.del("group-display", try self.displayKey(g.display_name, g.id));

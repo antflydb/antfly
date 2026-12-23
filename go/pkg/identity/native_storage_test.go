@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -177,5 +178,43 @@ func TestNativeStorageConfiguration(t *testing.T) {
 		if _, err := invalid.Open(t.Context(), scope); !errors.Is(err, ErrInvalid) {
 			t.Errorf("accepted invalid origin %s", origin)
 		}
+	}
+}
+
+func TestNativeRosterCollectionAfterDeactivation(t *testing.T) {
+	const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	drained := make(chan struct{})
+	var calls int
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer collector" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/provision":
+			send(w, 200, map[string]string{"id": id, "revision": "2"})
+		case "/maintenance":
+			calls++
+			send(w, 200, map[string]any{"more": calls == 1, "processed": 8})
+			if calls == 2 {
+				close(drained)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &nativeStore{base: api.URL + "/", token: "collector", client: api.Client(), stop: cancel, done: make(chan struct{}), cleanup: make(chan struct{}, 1)}
+	go s.collect(ctx)
+	defer s.Close()
+	_, err := s.Apply(ctx, DirectoryChange{Kind: Users, ID: id, Revision: 1, Resource: Resource{Active: new(false)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not drain the deactivation queue")
 	}
 }

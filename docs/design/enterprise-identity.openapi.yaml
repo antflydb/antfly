@@ -148,6 +148,29 @@ paths:
                         - $ref: '#/components/schemas/User'
                         - $ref: '#/components/schemas/Group'
         default: { $ref: '#/components/responses/Error' }
+  /identity/v1/directories/{directory}/maintenance:
+    parameters:
+      - $ref: '#/components/parameters/Directory'
+    post:
+      operationId: collectRetiredMemberships
+      description: >-
+        Requires identity.provision. Reclaim at most eight retired roster links
+        from this directory. Logical removal takes effect at deactivation.
+        This operation never changes the provisioning or authorization revision.
+        Retry a concurrent update (409) with backoff.
+      responses:
+        '200':
+          description: Number of queued links examined and whether more remain
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [processed, more]
+                properties:
+                  processed: { type: integer, minimum: 0, maximum: 8 }
+                  more: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
   /identity/v1/directories/{directory}/provision:
     parameters:
       - $ref: '#/components/parameters/Directory'

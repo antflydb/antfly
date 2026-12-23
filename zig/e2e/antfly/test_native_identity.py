@@ -15,6 +15,7 @@
 
 """Exercise the private metadata routes with the actual issuer and pgwire."""
 
+import base64
 import hashlib
 import json
 import os
@@ -111,6 +112,9 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
             ANTFLY_TEST_SERVICE=service,
             ANTFLY_TEST_DIRECTORY=directory,
         )
+        payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
+        assert payload["groups"] == []
+        assert payload["antfly_directory"] == directory
         server.restart()
         credentials = requests.get(api + BINDING, headers=headers, timeout=5)
         assert (
@@ -329,11 +333,47 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             endpoint(leader) + BINDING, headers=headers, timeout=15
         ).json()
         assert ledger["version"]
+        # A pending roster cleanup must survive the metadata leader, including
+        # its visibility marker and the revision of the last logical change.
+        api = endpoint(leader)
+        revision = requests.get(
+            api + "/resources/users?limit=0", headers=headers, timeout=15
+        ).json()["revision"]
+
+        def mutate(**command):
+            nonlocal revision
+            result = _provision(api, headers, revision, command)
+            revision = result["revision"]
+            return result
+
+        retired = mutate(op="create_users", users=[_profile(i) for i in range(9)])[
+            "ids"
+        ]
+        group = mutate(
+            op="put_group",
+            external_id="cleanup",
+            display_name="Cleanup",
+            members=retired,
+        )["id"]
+        for uid in retired:
+            mutate(op="deactivate_user", id=uid)
         cluster.metadata_procs[leader - 1].kill()
         cluster.metadata_procs[leader - 1].wait(timeout=15)
         current = cluster.metadata_leader_id(timeout_s=45)
         assert current and current != leader
         new = endpoint(current)
+        for expected in [8, 1, 0]:
+            page = requests.get(
+                new + "/resources/groups",
+                params={"id": group},
+                headers=headers,
+                timeout=15,
+            ).json()
+            assert page["revision"] == revision
+            assert page["items"][0]["members"] == []
+            assert requests.post(
+                new + "/maintenance", headers=headers, json={}, timeout=15
+            ).json() == {"processed": expected, "more": expected == 8}
         assert (
             requests.post(
                 new + "/provision", headers=headers, json=change, timeout=15
@@ -620,6 +660,15 @@ def test_directory_contributions_and_generation(tmp_path):
             == int(state["credential_generation"]) + 1
         )
         assert after["roles"] == after["groups"] == []
+        for expected in [1, 0]:
+            page = requests.get(
+                api + "/resources/groups", headers=headers(manual), timeout=10
+            ).json()
+            assert page["items"][0]["members"] == [other]
+            assert requests.post(
+                api + "/maintenance", headers=headers(scim), json={}, timeout=10
+            ).json() == {"processed": expected, "more": False}
+            assert resolve() == after
         apply(
             scim,
             "put_user",

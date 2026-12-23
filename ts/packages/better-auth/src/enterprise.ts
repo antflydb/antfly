@@ -14,14 +14,14 @@
 // limitations under the License.
 
 import { randomUUID } from "node:crypto";
-import type { BetterAuthPlugin, DBTransactionAdapter } from "better-auth";
+import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 
-type Source = "scim" | "sso";
+type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
 type Database = Pick<
   DBTransactionAdapter,
-  "findOne" | "findMany" | "create" | "update" | "deleteMany"
+  "findOne" | "findMany" | "create" | "updateMany" | "deleteMany"
 >;
 type Transaction = { database: Database };
 type Mapping = { token: string; groups: Roles };
@@ -54,7 +54,7 @@ type Resolution = {
   user: User;
   credential_generation: string;
   authorization_revision: string;
-  group_external_ids: string[];
+  directory_revision: string;
 };
 type Projection = {
   key: string;
@@ -64,6 +64,9 @@ type Projection = {
   version: string;
   pending: boolean;
   mustDisable: boolean;
+  expectedGeneration: string;
+  attempts: number;
+  nextAttempt: string;
   active: boolean;
   roleIds: string;
   expiresAt: string;
@@ -76,6 +79,8 @@ type VerifiedSSO = {
   | { protocol: "saml"; providerAttributes: Record<string, unknown> }
 );
 const model = "antflyIdentityProjection";
+const ready = new Date(0).toISOString();
+const order = { revoke: 0, scim: 1, sso: 2 };
 const id = /^[0-9a-f]{32}$/;
 const revision = /^[1-9][0-9]{0,19}$/;
 const nonce = () => randomUUID().replaceAll("-", "");
@@ -171,8 +176,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     return result;
   }
 
-  let db: Database | undefined;
-  function database(): Database {
+  let db: DBAdapter | undefined;
+  function database(): DBAdapter {
     if (!db) throw new Error("Install the Antfly enterprise plugin first");
     return db;
   }
@@ -188,8 +193,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     const key = keyOf(userId, source);
     const where = [field("key", key)];
     const prior = await tx.findOne<Projection>({ model, where });
+    // A repeated logout while delivery is pending must keep its observed
+    // generation. A new grant always drains pending work before issuance.
+    if (source === "revoke" && prior?.pending) return;
     const roleIds = JSON.stringify([...new Set(active ? roles : [])].sort());
     if (
+      source !== "revoke" &&
       prior &&
       prior.active === active &&
       prior.roleIds === roleIds &&
@@ -203,6 +212,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       directory: o.directory,
       version: nonce(),
       pending: true,
+      expectedGeneration: "",
+      attempts: 0,
+      nextAttempt: new Date().toISOString(),
       // Coalescing a later activation during an outage must never lose the
       // intervening credential invalidation.
       mustDisable: !active || !!(prior?.pending && prior.mustDisable),
@@ -211,7 +223,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       expiresAt,
     };
     if (prior) {
-      const result = await tx.update<Projection>({
+      const result = await tx.updateMany({
         model,
         where: [...where, field("version", prior.version)],
         update: data,
@@ -219,14 +231,60 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       if (!result) throw conflict;
     } else await tx.create({ model, data });
   }
+  function pendingVersion(row: Projection) {
+    return [field("key", row.key), field("version", row.version), field("pending", true)];
+  }
+
+  async function acknowledge(row: Projection) {
+    // Keep delivered rows outside the indexed due-time range.
+    await database().updateMany({
+      model,
+      where: pendingVersion(row),
+      update: { pending: false, attempts: 0, nextAttempt: "9999-12-31T23:59:59.999Z" },
+    });
+  }
+
+  // Store the observed generation before sending anything. A committed
+  // exchange with a lost response is complete when that generation changes,
+  // even after native operation receipts have rotated out of the catalog.
+  async function deliverRevocation(row: Projection) {
+    const where = pendingVersion(row);
+    const { user } = await read(row.userId);
+    if (user?.active) {
+      const current = await call<Resolution>(o.sessionToken, "resolve", identity(row.userId));
+      if (
+        current.user.id !== user.id ||
+        !revision.test(current.credential_generation) ||
+        !revision.test(current.directory_revision)
+      )
+        throw denied();
+      if (!row.expectedGeneration) {
+        const saved = await database().updateMany({
+          model,
+          where: [...where, field("expectedGeneration", "")],
+          update: { expectedGeneration: current.credential_generation },
+        });
+        if (!saved) throw conflict;
+      } else if (!(await database().findOne({ model, where }))) return;
+      if (!row.expectedGeneration || row.expectedGeneration === current.credential_generation) {
+        await commit(o.sessionToken, current.directory_revision, {
+          op: "revoke_credentials",
+          id: user.id,
+        });
+      }
+    }
+    await acknowledge(row);
+  }
+
   async function reconcile(row: Projection) {
+    if (row.directory !== o.directory || row.key !== keyOf(row.userId, row.source)) throw denied();
+    if (row.source === "revoke") return deliverRevocation(row);
     const source = o[row.source];
-    if (!source || row.directory !== o.directory || row.key !== keyOf(row.userId, row.source))
-      throw denied();
+    if (!source) throw denied();
     // Observe the native revision first. An older worker can never overwrite
     // a newer completed projection, even after an application-side retry.
     const snapshot = await read(row.userId);
-    const where = [field("key", row.key), field("version", row.version), field("pending", true)];
+    const where = pendingVersion(row);
     if (!(await database().findOne({ model, where }))) return;
     let rev = snapshot.revision;
     let user = snapshot.user;
@@ -265,25 +323,115 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         await commit(source.token, rev, { op: "activate_user", id: user.id });
       }
     }
-    await database().update({ model, where, update: { pending: false } });
+    await acknowledge(row);
   }
 
-  async function flush(userId?: string) {
-    const where = [field("directory", o.directory), field("pending", true)];
-    if (userId) where.push(field("userId", userId));
-    const pending = await database().findMany<Projection>({ model, where, limit: 100 });
-    for (const row of pending.sort((a, b) => a.source.localeCompare(b.source))) {
-      for (let retry = 0; ; retry++) {
-        try {
-          await reconcile(row);
-          break;
-        } catch (error) {
-          if (error !== conflict || retry >= 3) throw error;
-        }
+  async function deliver(row: Projection) {
+    let current: Projection | null = row;
+    for (let retry = 0; current; retry++) {
+      try {
+        await reconcile(current);
+        return;
+      } catch (error) {
+        if (error !== conflict || retry >= 3) throw error;
+        // Reload the generation fence as well as the native revision.
+        current = await database().findOne<Projection>({ model, where: pendingVersion(row) });
       }
     }
-    if (userId && (await database().findOne({ model, where }))) throw denied();
-    return pending.length;
+  }
+
+  // A batch boundary must never strand one principal's SCIM operation
+  // behind their SSO projection. Fetch all sources for the selected users.
+  async function flush(userId?: string) {
+    const where = [field("directory", o.directory), field("pending", true)];
+    const now = new Date().toISOString();
+    if (userId) where.push(field("userId", userId));
+    else {
+      const due = await database().findMany<Projection>({
+        model,
+        where: [...where, { field: "nextAttempt", operator: "lte", value: now }],
+        sortBy: { field: "nextAttempt", direction: "asc" },
+        limit: 100,
+      });
+      if (!due.length) return 0;
+      const users = [...new Set(due.map((row) => row.userId))];
+      return flushRows(
+        await database().findMany<Projection>({
+          model,
+          where: [...where, { field: "userId", operator: "in", value: users }],
+          limit: users.length * 3,
+        }),
+        now,
+        false
+      );
+    }
+    const count = await flushRows(
+      await database().findMany<Projection>({ model, where, limit: 3 }),
+      now,
+      true
+    );
+    if (await database().findOne({ model, where })) throw denied();
+    return count;
+  }
+  async function flushRows(rows: Projection[], now: string, immediate: boolean) {
+    const byUser = new Map<string, Projection[]>();
+    for (const row of rows) {
+      const list = byUser.get(row.userId) ?? [];
+      list.push(row);
+      byUser.set(row.userId, list);
+    }
+    const failures: unknown[] = [];
+    for (const list of byUser.values()) {
+      list.sort((a, b) => order[a.source] - order[b.source]);
+      for (const [index, row] of list.entries()) {
+        let nextAttempt = row.nextAttempt;
+        if (immediate || nextAttempt <= now) {
+          try {
+            await deliver(row);
+            continue;
+          } catch (error) {
+            failures.push(error);
+            const attempts = Math.min(row.attempts + 1, 10);
+            const delay = Math.min(300000, 1000 * 2 ** (attempts - 1));
+            nextAttempt = new Date(
+              Date.now() + delay + Math.floor((Math.random() * delay) / 4)
+            ).toISOString();
+            await database().updateMany({
+              model,
+              where: pendingVersion(row),
+              update: { attempts, nextAttempt },
+            });
+          }
+        }
+        // Skip only dependent work. A later event resets its own schedule.
+        for (const waiting of list.slice(index + 1)) {
+          if (waiting.nextAttempt < nextAttempt)
+            await database().updateMany({
+              model,
+              where: pendingVersion(waiting),
+              update: { nextAttempt },
+            });
+        }
+        break;
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Antfly identity delivery pending");
+    return rows.length;
+  }
+
+  async function maintain() {
+    const source = o.scim ?? o.sso;
+    if (!source) throw denied();
+    const cleanup = async () => {
+      for (let n = 0; n < 8; n++) {
+        const { more } = await call<{ more: boolean }>(source.token, "maintenance", {});
+        if (!more) return;
+      }
+    };
+    // Both queues progress even when a projection needs operator attention.
+    const results = await Promise.allSettled([flush(), cleanup()]);
+    const failures = results.filter((r) => r.status === "rejected").map((r) => r.reason);
+    if (failures.length) throw new AggregateError(failures, "Antfly identity maintenance pending");
   }
   async function clearSessions(tx: Database, userId: string) {
     for (const table of ["session", "oauthAccessToken", "oauthRefreshToken"]) {
@@ -291,13 +439,11 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     }
   }
   async function revoke(userId: string) {
-    await clearSessions(database(), userId);
-    await revokeNative(userId);
-  }
-  async function revokeNative(userId: string) {
-    const { user, revision } = await read(userId);
-    if (user?.active)
-      await commit(o.sessionToken, revision, { op: "revoke_credentials", id: user.id });
+    await database().transaction(async (tx) => {
+      await stage(tx, userId, "revoke", false, []);
+      await clearSessions(tx, userId);
+    });
+    await flush(userId);
   }
 
   const plugin = {
@@ -315,6 +461,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           version: { type: "string", required: true },
           pending: { type: "boolean", required: true, index: true },
           mustDisable: { type: "boolean", required: true },
+          expectedGeneration: { type: "string", required: true, defaultValue: "" },
+          attempts: { type: "number", required: true, defaultValue: 0 },
+          nextAttempt: { type: "string", required: true, index: true, defaultValue: ready },
         },
       },
     },
@@ -326,7 +475,10 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             session: {
               delete: {
                 before: async (session) => {
-                  await revokeNative(session.userId);
+                  await stage(database(), session.userId, "revoke", false, []);
+                },
+                after: async (session) => {
+                  await flush(session.userId);
                 },
               },
             },
@@ -345,8 +497,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       after: [
         {
           matcher: (ctx) => ctx.path?.startsWith("/scim/") === true,
-          handler: createAuthMiddleware(async () => {
-            await flush();
+          handler: createAuthMiddleware(async (ctx) => {
+            // SCIM has committed. A failed older delivery must not make the
+            // caller repeat a successful create for a different account.
+            try {
+              await flush();
+            } catch (error) {
+              if (!(error instanceof AggregateError)) throw error;
+              ctx.context.logger.error("Antfly projection pending, retry via maintain()");
+            }
           }),
         },
       ],
@@ -354,10 +513,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   } satisfies BetterAuthPlugin;
 
   async function deactivate(userId: string) {
-    await clearSessions(database(), userId);
-    const source = o.scim ? "scim" : "sso";
-    await stage(database(), userId, source, false, []);
-    if (o.sso && o.scim) await stage(database(), userId, "sso", false, []);
+    await database().transaction(async (tx) => {
+      const source = o.scim ? "scim" : "sso";
+      await stage(tx, userId, source, false, []);
+      if (o.sso && o.scim) await stage(tx, userId, "sso", false, []);
+      await clearSessions(tx, userId);
+    });
     await flush(userId);
   }
 
@@ -499,8 +660,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       antfly_directory: o.directory,
       antfly_generation: res.credential_generation,
       antfly_revision: res.authorization_revision,
-      groups: res.group_external_ids,
+      groups: [] as string[],
     };
   }
-  return { plugin, scim, sso, customAccessTokenClaims, flush, revoke, deactivate };
+  return { plugin, scim, sso, customAccessTokenClaims, flush, maintain, revoke, deactivate };
 }

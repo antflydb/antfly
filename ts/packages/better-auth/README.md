@@ -95,7 +95,21 @@ When SCIM is omitted, the SSO writer also needs `identity.provision`. The SSO re
 
 Scope each bridge to its configured directory and issuer. Give separate directories distinct native service credentials and matching managed verifiers. The bridge uses a resource page's directory revision for provisioning and the resolved user's effective authorization revision for access tokens. A change to another user leaves existing tokens valid unless it changes a shared policy.
 
-SCIM and SSO stage changes in `antflyIdentityProjection` inside the Better Auth transaction. The plugin flushes after commit and before token issuance. Schedule `await bridge.flush()` on a worker to retry outages and deliver batches of up to 100 pending changes. Monitor pending rows and errors. A failed delivery leaves the previous native revision in force. A deactivation followed by reactivation during an outage still invalidates earlier credentials when delivery resumes. Ordinary session deletion advances the native user generation. Use `bridge.revoke(userId)` for account-wide logout and `bridge.deactivate(userId)` on organization offboarding. Both clear database-backed application sessions and OAuth credentials for that user. Invalidate any external application session cache as part of the same offboarding workflow.
+### Delivery and revocation
+
+Apply the generated Better Auth migration before starting the new workers. For an existing `antflyIdentityProjection` table, backfill the required columns below and index `nextAttempt`. Stop old workers first so they cannot process a revocation as a role assignment.
+
+| Column | Initial value |
+|---|---|
+| `expectedGeneration` | Empty string |
+| `attempts` | 0 |
+| `nextAttempt` | UTC string `1970-01-01T00:00:00.000Z` |
+
+SCIM and SSO stage changes in the application transaction. The plugin attempts delivery after commit. For background retries, schedule `await bridge.maintain()` every few seconds, allowing the previous run to finish first. The worker selects up to 100 due rows, includes other pending sources for those users and processes each user's revocation, SCIM and SSO in that order. It also runs up to eight bounded native roster cleanup requests. Use `bridge.flush()` for projection delivery alone. Both report failures after making progress on independent users. Monitor pending rows, attempt counts and errors. Retries use exponential backoff with jitter. A fresh login or token request checks that user's pending work immediately and fails if delivery cannot finish.
+
+Session deletion stages a generation change before deleting the session. The worker persists the observed native generation before submitting the change. If a response is lost, a later worker can confirm the generation advanced and acknowledge the intent without revoking a new login. The previous native authority remains valid until delivery or token expiry. A deactivation followed by reactivation during an outage still invalidates earlier credentials when delivery resumes.
+
+Use `bridge.revoke(userId)` for account-wide logout and `bridge.deactivate(userId)` on organization offboarding. Both persist the intent and clear database-backed application sessions and OAuth credentials in one transaction. Invalidate external application session caches separately.
 
 ## Cloudflare Workers
 

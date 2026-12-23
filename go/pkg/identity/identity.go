@@ -95,7 +95,7 @@ func (i Issuer) PublicKey() jose.JSONWebKey {
 const Lifetime = 5 * time.Minute
 
 func (i Issuer) Issue(user Identity, client string, now time.Time) (string, error) {
-	if user.Subject == "" || len(user.Groups) == 0 || i.URL == "" || i.Audience == "" || client == "" || i.Key == nil || i.Key.N.BitLen() < 2048 {
+	if user.Subject == "" || (user.Directory == "" && len(user.Groups) == 0) || i.URL == "" || i.Audience == "" || client == "" || i.Key == nil || i.Key.N.BitLen() < 2048 {
 		return "", errors.New("missing identity or signing configuration")
 	}
 	opt := new(jose.SignerOptions).WithType("at+jwt").WithHeader("kid", i.PublicKey().KeyID)
@@ -108,6 +108,15 @@ func (i Issuer) Issue(user Identity, client string, now time.Time) (string, erro
 		if !nativeID(user.Directory) || user.AuthorizationRevision == "" || user.CredentialGeneration == "" {
 			return "", ErrInvalid
 		}
+		// Also enforce the compact wire format for direct callers of Issue.
+		contributions := make([]string, 0)
+		for _, group := range user.Groups {
+			if strings.HasPrefix(group, "manual:") || strings.HasPrefix(group, "sso:") {
+				contributions = append(contributions, group)
+			}
+		}
+		claims["groups"] = contributions
+		user.Attributes = nil
 		claims["antfly_directory"] = user.Directory
 		claims["antfly_revision"] = user.AuthorizationRevision
 		claims["antfly_generation"] = user.CredentialGeneration

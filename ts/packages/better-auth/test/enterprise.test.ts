@@ -46,7 +46,31 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
   let subject = "";
   let active = false;
   const changes: string[] = [];
+  let conflicts = 0;
+  let lostResponse = false;
+  let blockedReads = 0;
   const transport: typeof fetch = async (input, init) => {
+    const req = new Request(input, init);
+    if (new URL(req.url).searchParams.get("value") === "blocked") {
+      blockedReads++;
+      return Response.json({}, { status: 503 });
+    }
+    const revoking =
+      req.method === "POST" &&
+      ((await req.clone().json()) as { change?: { op?: string } }).change?.op ===
+        "revoke_credentials";
+    if (revoking && conflicts > 0) {
+      conflicts--;
+      return Response.json({}, { status: 409 });
+    }
+    const response = await dispatch(input, init);
+    if (revoking && response.ok && lostResponse) {
+      lostResponse = false;
+      throw Error("connection lost after commit");
+    }
+    return response;
+  };
+  const dispatch: typeof fetch = async (input, init) => {
     const req = new Request(input, init);
     const path = new URL(req.url).pathname;
     expect(path).toContain(`/identity/v1/directories/${directory}`);
@@ -76,11 +100,13 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     }
     if (req.method === "GET")
       return Response.json({ revision: String(revision), items: subject ? [user] : [] });
+    if (path.endsWith("/maintenance")) return Response.json({ processed: 0, more: false });
     if (path.endsWith("/resolve")) {
       if (!active) return Response.json({}, { status: 404 });
       return Response.json({
         user,
         credential_generation: String(generation),
+        directory_revision: String(revision),
         authorization_revision: String(revision),
         group_external_ids: [],
       });
@@ -94,27 +120,29 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     return Response.json({ revision: String(++revision), id: user.id });
   };
   let account = "";
-  const enterprise = antflyEnterprise({
-    origin: "https://native.example",
-    directory,
-    issuer,
-    audience,
-    organizationId: "org",
-    scope: "database",
-    isMember: async () => member,
-    sessionToken: session,
-    fetch: transport,
-    scim: { token: service, connectionId: "directory", groups: { engineering: [role] } },
-    sso: {
-      token: ssoService,
-      issuer: "https://idp.example",
-      providerId: "provider",
-      groupClaim: "groups",
-      lifetimeSeconds: 300,
-      groups: { developers: [role] },
-      lookup: async (key) => (key.subject === "verified" ? account : null),
-    },
-  });
+  const makeBridge = () =>
+    antflyEnterprise({
+      origin: "https://native.example",
+      directory,
+      issuer,
+      audience,
+      organizationId: "org",
+      scope: "database",
+      isMember: async () => member,
+      sessionToken: session,
+      fetch: transport,
+      scim: { token: service, connectionId: "directory", groups: { engineering: [role] } },
+      sso: {
+        token: ssoService,
+        issuer: "https://idp.example",
+        providerId: "provider",
+        groupClaim: "groups",
+        lifetimeSeconds: 300,
+        groups: { developers: [role] },
+        lookup: async (key) => (key.subject === "verified" ? account : null),
+      },
+    });
+  const enterprise = makeBridge();
   const keys = jwt({
     jwks: { keyPairConfig: { alg: "RS256" } },
     jwt: { issuer, audience, expirationTime: "5m" },
@@ -233,6 +261,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     const sessionRecord = await ctx.internalAdapter.createSession(account);
     const claims = await grant();
     expect(claims.antfly_directory).toBe(directory);
+    expect(claims.groups).toEqual([]);
     const redirect = "https://app.example/callback";
     const login = await ctx.test.login({ userId: account });
     const client = await auth.api.adminCreateOAuthClient({
@@ -326,12 +355,32 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     await ctx.internalAdapter.deleteSession(nextSession.token);
     expect((await grant()).antfly_generation).not.toEqual(generationAfterRevoke);
     expect((await grant()).antfly_generation).not.toEqual(claims.antfly_generation);
-    const replay = (active: boolean) =>
+    const revokedSession = await ctx.internalAdapter.createSession(account);
+    const initial = BigInt((await grant()).antfly_generation ?? "invalid");
+    conflicts = 1;
+    lostResponse = true;
+    await expect(enterprise.revoke(account)).rejects.toThrow("delivery pending");
+    expect(conflicts).toBe(0);
+    expect(lostResponse).toBe(false);
+    expect(await ctx.internalAdapter.findSession(revokedSession.token)).toBeNull();
+    const committed = changes.filter((op) => op === "revoke_credentials").length;
+    // A fresh worker has only the committed projection and native state.
+    const replica = makeBridge();
+    const second = betterAuth({
+      ...options,
+      plugins: [replica.plugin, ...options.plugins.slice(1)],
+    });
+    await second.$context;
+    await replica.revoke(account);
+    expect(changes.filter((op) => op === "revoke_credentials")).toHaveLength(committed);
+    expect(BigInt((await grant()).antfly_generation ?? "invalid")).toBe(initial + 1n);
+
+    const replay = (active: boolean, userId = account) =>
       ctx.adapter.transaction((db) =>
         enterprise.scim.projection.reconcileUser(
           {
             provisioningDomainId: "org",
-            userId: account,
+            userId,
             active,
             sources: [{ connectionId: "directory" }],
             grants: [{ role }],
@@ -348,6 +397,49 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     await enterprise.flush();
     expect(changes.slice(before)).toContain("deactivate_user");
     expect(changes.slice(before)).toContain("activate_user");
+    // A failed revocation remains durable across a service outage. New
+    // grants must drain it, even during the scheduled retry delay.
+    unavailable = true;
+    await expect(enterprise.revoke(account)).rejects.toThrow();
+    await expect(grant()).rejects.toThrow();
+    unavailable = false;
+    const operations = changes.length;
+    await grant();
+    expect(changes.slice(operations)).toContain("revoke_credentials");
+    // Ordinary session logout also records the intent before the delete.
+    const logout = await ctx.internalAdapter.createSession(account);
+    unavailable = true;
+    await expect(ctx.internalAdapter.deleteSession(logout.token)).rejects.toThrow();
+    expect(await ctx.internalAdapter.findSession(logout.token)).toBeNull();
+    unavailable = false;
+    const afterLogout = changes.length;
+    await replica.flush(account);
+    expect(changes.slice(afterLogout)).toEqual(["revoke_credentials"]);
+    await replay(false, "blocked");
+    await replay(false);
+    const offset = changes.length;
+    await expect(enterprise.flush()).rejects.toThrow("delivery pending");
+    expect(changes.slice(offset)).toContain("deactivate_user");
+    expect(blockedReads).toBe(1);
+    const pending = database
+      .prepare(
+        "SELECT source, attempts, nextAttempt FROM antflyIdentityProjection WHERE userId = ? AND pending = 1 ORDER BY source"
+      )
+      .all("blocked");
+    expect(pending).toMatchObject([
+      { source: "scim", attempts: 1 },
+      { source: "sso", attempts: 0 },
+    ]);
+    expect(pending[1]?.nextAttempt).toBe(pending[0]?.nextAttempt);
+    await replica.maintain();
+    expect(blockedReads).toBe(1);
+    database
+      .prepare("UPDATE antflyIdentityProjection SET nextAttempt = ? WHERE userId = ?")
+      .run(new Date(0).toISOString(), "blocked");
+    await expect(replica.maintain()).rejects.toThrow("maintenance pending");
+    expect(blockedReads).toBe(2);
+    await replay(true);
+    await enterprise.flush(account);
     member = false;
     await expect(grant()).rejects.toThrow();
     member = true;
@@ -365,3 +457,46 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     database.close();
   }
 }, 30000);
+
+it("backfills pending projections when upgrading an existing database", async () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(`
+      CREATE TABLE antflyIdentityProjection (
+        id text PRIMARY KEY, key text UNIQUE NOT NULL, directory text NOT NULL, userId text NOT NULL,
+        source text NOT NULL, roleIds text NOT NULL, active integer NOT NULL, expiresAt text NOT NULL,
+        version text NOT NULL, pending integer NOT NULL, mustDisable integer NOT NULL
+      );
+      INSERT INTO antflyIdentityProjection VALUES
+        ('row', 'existing-key', 'directory', 'member', 'scim', '[]', 0, '', 'version', 1, 1);
+    `);
+    const bridge = antflyEnterprise({
+      origin: "https://native.example",
+      directory,
+      issuer,
+      audience,
+      organizationId: "org",
+      scope: "database",
+      isMember: async () => false,
+      sessionToken: secret(),
+      scim: { token: secret(), connectionId: "directory", groups: { engineering: [role] } },
+    });
+    const migration = await getMigrations({
+      database,
+      secret: secret(),
+      baseURL: issuer,
+      plugins: [bridge.plugin],
+    });
+    await migration.runMigrations();
+    expect(database.prepare("SELECT * FROM antflyIdentityProjection").get()).toMatchObject({
+      key: "existing-key",
+      pending: 1,
+      mustDisable: 1,
+      expectedGeneration: "",
+      attempts: 0,
+      nextAttempt: new Date(0).toISOString(),
+    });
+  } finally {
+    database.close();
+  }
+});

@@ -104,7 +104,7 @@ fn number(s: ?S, default: usize) !usize {
     return std.fmt.parseInt(usize, s orelse return default, 10) catch return error.Invalid;
 }
 
-pub const Action = enum { resolve, provision, resources, credentials, update_credentials };
+pub const Action = enum { resolve, provision, maintenance, resources, credentials, update_credentials };
 pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S {
     const credentials = action == .credentials or action == .update_credentials;
     const config = server.cfg.identity_config orelse return error.Missing;
@@ -114,6 +114,7 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     if (credentials) try writer.require("identity.credentials");
     if (action == .resolve) try writer.require("identity.resolve");
     if (action == .resources) try writer.require("identity.read");
+    if (action == .maintenance) try writer.require("identity.provision");
     const raw = (try ctx.body()) orelse "";
     if (raw.len > 512 * 1024) return error.TooLarge;
     if (action == .credentials or action == .resolve or action == .resources) {
@@ -145,6 +146,7 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
         try ledger.update(a, &txn, cfg, raw, now)
     else blk: {
         var state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
+        if (action == .maintenance) break :blk try state.collect();
         break :blk try state.apply(writer, raw, now, parseDate);
     };
     if (!result.changed) return result.body;
