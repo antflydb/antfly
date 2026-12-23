@@ -16,6 +16,7 @@
 package sdk
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
@@ -48,6 +49,24 @@ func TestCheckTenantPlacement(t *testing.T) {
 	if err := check(fixture()); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("learners in topology responses", func(t *testing.T) {
+		d := fixture()
+		var foreign oapi.ClusterDataReplicaStatus
+		if err := json.Unmarshal([]byte(`{"group_id":99,"node_id":4,"data_id":40,"replica_id":1,"peer_node_ids":[4],"learner_node_ids":[3]}`), &foreign); err != nil {
+			t.Fatal(err)
+		}
+		d.Replicas = append(d.Replicas, foreign)
+		if check(d) == nil {
+			t.Fatal("accepted a foreign learner on a reserved node")
+		}
+		d = fixture()
+		if err := json.Unmarshal([]byte(`{"learner_node_ids":[3]}`), &d.Replicas[0]); err != nil {
+			t.Fatal(err)
+		}
+		if check(d) == nil {
+			t.Fatal("accepted a tenant group with an unfinished learner")
+		}
+	})
 	t.Run("mixed family shares one topology cut", func(t *testing.T) {
 		d := fixture()
 		pool := []uint64{1, 2, 3}

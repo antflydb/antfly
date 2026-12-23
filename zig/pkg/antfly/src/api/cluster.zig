@@ -17,6 +17,7 @@ const std = @import("std");
 const common_secrets = @import("antfly_local_sources").common_secrets;
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
+const RestoreReadiness = @import("../metadata/restore_readiness.zig");
 const table_manager = @import("../metadata/table_manager.zig");
 const common_config = @import("antfly_local_sources").common_config;
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -204,8 +205,23 @@ pub const DataReplicaStatus = struct {
     node_id: u64,
     replica_id: u64,
     peer_node_ids: []const u64 = &.{},
+    learner_node_ids: []const u64 = &.{},
+
+    // Keep settled topologies compact and preserve the existing wire
+    // representation for peers that only consume the voter roster.
+    pub fn jsonStringify(self: DataReplicaStatus, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(DataReplicaStatus).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "learner_node_ids") or self.learner_node_ids.len != 0) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 
     pub fn deinit(self: *DataReplicaStatus, alloc: std.mem.Allocator) void {
+        alloc.free(self.learner_node_ids);
         alloc.free(self.peer_node_ids);
         self.* = undefined;
     }
@@ -342,6 +358,7 @@ pub fn dataFromSnapshot(alloc: std.mem.Allocator, snapshot: *const metadata_api.
         snapshot.tables,
         snapshot.ranges,
         snapshot.placement_intents,
+        snapshot.restore_progresses,
         snapshot.merged_group_statuses,
     );
     data.replicas = try cloneReplicaStatuses(alloc, snapshot.placement_intents);
@@ -396,12 +413,13 @@ fn cloneRangeStatuses(
     tables: []const table_manager.TableRecord,
     source_ranges: []const table_manager.RangeRecord,
     placement_intents: []const raft_reconciler.PlacementIntent,
+    restore_progresses: []const table_manager.RestoreProgressRecord,
     merged_group_statuses: []const metadata_reconciler.MergedGroupStatus,
 ) ![]DataRangeStatus {
     // A topology sample may span thousands of tenant ranges. Join by ID
     // once, keeping all borrowed metadata within this snapshot.
     const GroupView = struct {
-        status: *const metadata_reconciler.MergedGroupStatus,
+        status: ?*const metadata_reconciler.MergedGroupStatus = null,
         moving: bool = false,
     };
     var groups: std.AutoHashMapUnmanaged(u64, GroupView) = .empty;
@@ -413,7 +431,9 @@ fn cloneRangeStatuses(
     }
     for (placement_intents) |intent| {
         if (intent.serving_state == .serving and intent.learner_node_ids.len == 0) continue;
-        if (groups.getPtr(intent.record.group_id)) |group| group.moving = true;
+        const entry = try groups.getOrPut(alloc, intent.record.group_id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.moving = true;
     }
     var names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
     defer names.deinit(alloc);
@@ -428,16 +448,30 @@ fn cloneRangeStatuses(
         for (ranges[0..initialized]) |*range| range.deinit(alloc);
         alloc.free(ranges);
     }
+    var restores: ?RestoreReadiness = null;
+    defer if (restores) |*index| index.deinit();
     for (source_ranges, 0..) |range, i| {
-        const view = groups.get(range.group_id);
-        const group = if (view) |v| v.status else null;
+        const view = groups.get(range.group_id) orelse GroupView{};
+        const group = view.status;
+        // The merged status exists only after a healthy store reports.
+        // Resolve receipts lazily for a cold range, with the same identity
+        // and placement checks as the metadata projection.
+        var moving = view.moving;
+        if (group == null and !moving and RestoreReadiness.activeRange(&range)) {
+            if (restores == null) {
+                restores = try RestoreReadiness.init(alloc, tables, source_ranges);
+                try restores.?.indexProgress(restore_progresses);
+                restores.?.observePlacements(placement_intents);
+            }
+            moving = !restores.?.complete(range.group_id);
+        }
         const table_name = try alloc.dupe(u8, names.get(range.table_id) orelse "");
         errdefer alloc.free(table_name);
         const start_key = try alloc.dupe(u8, range.start_key);
         errdefer alloc.free(start_key);
         const end_key = if (range.end_key) |value| try alloc.dupe(u8, value) else null;
         errdefer if (end_key) |value| alloc.free(value);
-        const state = try alloc.dupe(u8, if (view) |v| rangeState(v.status, v.moving) else "unknown");
+        const state = try alloc.dupe(u8, if (moving) "transitioning" else if (group) |status| rangeState(status) else "unknown");
         ranges[i] = .{
             .group_id = range.group_id,
             .range_id = range.range_id,
@@ -471,12 +505,14 @@ fn cloneReplicaStatuses(
     }
     for (placement_intents, 0..) |intent, i| {
         const peer_node_ids = try alloc.dupe(u64, intent.peer_node_ids);
+        errdefer alloc.free(peer_node_ids);
         replicas[i] = .{
             .group_id = intent.record.group_id,
             .data_id = intent.store_id,
             .node_id = intent.record.local_node_id,
             .replica_id = intent.record.replica_id,
             .peer_node_ids = peer_node_ids,
+            .learner_node_ids = try alloc.dupe(u64, intent.learner_node_ids),
         };
         initialized += 1;
     }
@@ -550,10 +586,10 @@ pub fn applyRuntimeConfigHealth(
     };
 }
 
-fn rangeState(group: *const metadata_reconciler.MergedGroupStatus, moving: bool) []const u8 {
+fn rangeState(group: *const metadata_reconciler.MergedGroupStatus) []const u8 {
     // A voter can still report healthy while its placement is draining
     // or its range is waiting for a restore receipt.
-    if (moving or group.restore_pending or group.transition_pending) return "transitioning";
+    if (group.restore_pending or group.transition_pending) return "transitioning";
     if (group.replay_required and !group.replay_caught_up) return "replaying";
     if (group.leader_known and group.healthy_voter_reports > 0) return "healthy";
     return "unknown";
@@ -754,6 +790,32 @@ test "cluster topology owns snapshot data and reports unfinished placement and r
     try Check.states(&snapshot, "healthy", "transitioning");
     placements[1].learner_node_ids = &.{};
     try Check.states(&snapshot, "healthy", "unknown");
+
+    // A transition is already visible in the catalog before the first
+    // health report. Never fabricate healthy votes to expose the state.
+    var cold = snapshot;
+    cold.merged_group_statuses = &.{};
+    placements[0].serving_state = .bootstrapping;
+    placements[1].learner_node_ids = &.{9};
+    try Check.states(&cold, "transitioning", "transitioning");
+    placements[0].serving_state = .serving;
+    placements[1].learner_node_ids = &.{};
+    ranges[0].restore_backup_id = "backup";
+    ranges[0].restore_location = "dir";
+    try Check.states(&cold, "transitioning", "unknown");
+    var receipts = [_]table_manager.RestoreProgressRecord{.{
+        .table_id = 1,
+        .group_id = 11,
+        .node_id = 4,
+        .backup_id = "backup",
+        .location = "dir",
+        .primary_restored = true,
+        .runtime_repair_complete = true,
+    }};
+    cold.restore_progresses = &receipts;
+    try Check.states(&cold, "unknown", "unknown");
+    cold.placement_intents = &.{};
+    try Check.states(&cold, "transitioning", "unknown");
 }
 
 test "cluster topology owns snapshot data through serialization" {
@@ -791,6 +853,7 @@ test "cluster topology owns snapshot data through serialization" {
         .record = .{ .group_id = 11, .replica_id = 5, .local_node_id = 4 },
         .store_id = 3,
         .peer_node_ids = try source.dupe(u64, &.{ 4, 8 }),
+        .learner_node_ids = try source.dupe(u64, &.{9}),
     };
     const merged_group_statuses = try source.alloc(metadata_reconciler.MergedGroupStatus, 1);
     merged_group_statuses[0] = .{
@@ -823,6 +886,7 @@ test "cluster topology owns snapshot data through serialization" {
     try std.testing.expect(topology.data.ranges[0].table_name.ptr != tables[0].name.ptr);
     try std.testing.expect(topology.data.ranges[0].start_key.ptr != ranges[0].start_key.ptr);
     try std.testing.expect(topology.data.replicas[0].peer_node_ids.ptr != placement_intents[0].peer_node_ids.ptr);
+    try std.testing.expect(topology.data.replicas[0].learner_node_ids.ptr != placement_intents[0].learner_node_ids.ptr);
     try std.testing.expect(topology.data.groups[0].doc_identity_lifecycle.ptr != merged_group_statuses[0].doc_identity_lifecycle.ptr);
 
     source_arena.deinit();
@@ -837,14 +901,22 @@ test "cluster topology owns snapshot data through serialization" {
     try std.testing.expectEqualStrings("docs", topology.data.ranges[0].table_name);
     try std.testing.expectEqualStrings("doc:a", topology.data.ranges[0].start_key);
     try std.testing.expectEqualStrings("doc:z", topology.data.ranges[0].end_key.?);
-    try std.testing.expectEqualStrings("healthy", topology.data.ranges[0].state);
+    try std.testing.expectEqualStrings("transitioning", topology.data.ranges[0].state);
+    try std.testing.expectEqualSlices(u64, &.{9}, topology.data.replicas[0].learner_node_ids);
     try std.testing.expectEqualSlices(u64, &.{ 4, 8 }, topology.data.replicas[0].peer_node_ids);
     try std.testing.expectEqualStrings("ready", topology.data.groups[0].doc_identity_lifecycle);
+
+    var settled = topology.data.replicas[0];
+    settled.learner_node_ids = &.{};
+    const stable = try std.json.Stringify.valueAlloc(alloc, settled, .{});
+    defer alloc.free(stable);
+    try std.testing.expect(std.mem.indexOf(u8, stable, "learner_node_ids") == null);
 
     const encoded = try std.json.Stringify.valueAlloc(alloc, topology, .{});
     defer alloc.free(encoded);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"api_url\":\"http://127.0.0.1:8080\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"role\":\"data\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"learner_node_ids\":[9]") != null);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"state\":\"healthy\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"health_class\":\"healthy\"") != null);
 
@@ -871,6 +943,7 @@ test "cluster topology owns snapshot data through serialization" {
                 .record = .{ .group_id = 11, .replica_id = 5, .local_node_id = 4 },
                 .store_id = 3,
                 .peer_node_ids = &.{ 4, 8 },
+                .learner_node_ids = &.{9},
             }};
             var source_groups = [_]metadata_reconciler.MergedGroupStatus{.{
                 .group_id = 11,

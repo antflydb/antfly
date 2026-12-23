@@ -214,13 +214,18 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 				if node != nil && reserved[node.NodeId] {
 					return fmt.Errorf("group %d occupies a reserved store", replica.GroupId)
 				}
-				for _, peer := range replica.PeerNodeIds {
-					if reserved[peer] {
-						return fmt.Errorf("group %d includes a reserved peer", replica.GroupId)
+				for _, members := range [][]uint64{replica.PeerNodeIds, replica.LearnerNodeIds} {
+					for _, peer := range members {
+						if reserved[peer] {
+							return fmt.Errorf("group %d includes a reserved peer", replica.GroupId)
+						}
 					}
 				}
 			}
 			continue
+		}
+		if len(replica.LearnerNodeIds) != 0 {
+			return fmt.Errorf("group %d has pending learners", replica.GroupId)
 		}
 		if node == nil || node.NodeId != replica.NodeId || !node.Live || node.DrainRequested || node.HealthClass != "healthy" {
 			return fmt.Errorf("group %d has no eligible store %d on node %d", replica.GroupId, replica.DataId, replica.NodeId)

@@ -361,15 +361,18 @@ Antfly checks a linearizable administrative snapshot at cutover.
 For monitoring, use `sdk.CheckTenantPartitions` for Raft or
 `sdk.CheckQuePaxaTenantPartitions` for a known QuePaxa deployment.
 Pass a fresh public cluster snapshot and the entire pool inventory.
-The public API marks a pending restore, non-serving placement or learner
-as `transitioning`. For a restore, metadata joins each current placement to
+The `peer_node_ids` list contains voters. Each replica with learners also
+reports `learner_node_ids`. A pending restore, non-serving placement or
+learner makes a range `transitioning` even before the first health report.
+For a restore, metadata joins each current placement to
 a receipt for its table, group and node. The logical backup, artifact
 attempt, location, snapshot path, content digest and native manifest
 identity must all match. A matching primary receipt permits local bootstrap.
 Cutover still requires completed runtime repair on every assigned node.
 A range with no placement remains pending. Older servers may omit these
-signals. A settled leaderless range appears as `unknown`. The backend and voter
-fingerprint remain private. Never infer QuePaxa from leader loss.
+signals. A settled range without a health report or a known leader appears
+as `unknown`. The backend and voter fingerprint remain private.
+Never infer QuePaxa from leader loss.
 One successful observation cannot promise future node health.
 
 For a pool with both tenant-keyed spans and complete SQL relations, fetch
