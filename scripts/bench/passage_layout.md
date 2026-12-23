@@ -505,7 +505,8 @@ Individual runs ended at 91.42–109.26 MiB anonymous and pooled runs at
 73.23–101.67 MiB. The ranges overlap. Pooling spent 0.88 MiB more in
 requested WAL allocations while median anonymous memory declined about
 17%. All 192 idle samples agreed with the independent tree walk. All eight
-runs returned the same self-match ranks before and after collection. Each had one top-ten miss with the current vector
+runs returned the same self-match ranks before and after collection.
+Each had one top-ten miss with the current vector
 verified through the ID-constrained check. These runs preceded the
 full-order check below. No serving checkpoint was observed in this short
 comparison. Keep pooling opt-in pending larger tests under pressure.
@@ -535,3 +536,34 @@ normal threshold, pooled anonymous memory ended higher in this pair
 (169.52 vs 156.92 MiB). The shorter-run reduction did not repeat
 consistently. These four correctness runs shared the host with an
 allocator diagnostic. Exclude them from latency comparisons.
+
+##### Linux page census
+
+The separate 24-cycle census kept the ledger outside the measured DB
+allocator. Each row represents one diagnostic process. Sizes are MiB.
+The unoccupied columns count resident pages in the historical small-request
+set with no current overlap with any tracked DB allocation. Other memory,
+including the ledger, can contribute to process RSS.
+
+| Allocation | Idle anonymous | Idle unoccupied | Closed anonymous | Closed unoccupied | Closed tracked live |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Individual | 83.69 | 41.34 | 70.85 | 64.73 | 0 |
+| Pooled | 100.52 | 69.54 | 83.23 | 77.24 | 0 |
+| Page-backed diagnostic | 163.82 | 58.62 | 21.20 | 1.04 | 0 |
+
+Page-backed buckets requested 144.29 MiB of backing at idle and returned
+all tracked backing on close. They also changed the execution considerably.
+The instrumented bucket process took 2,211 seconds, while the other two
+took 46–47 seconds. It overlapped other diagnostic work. The bucket case
+ended with 57 transaction chunks versus 23, inferred from the difference
+between chunk allocations and logical bytes divided by the 48-byte header
+in this fixture. The live node counts agreed. At cycle 16 the bucket
+case missed the queried document in the approximate top ten both before
+and after collection. All three cases missed at cycle 20. Exact lookups
+found the current vector. Changes to batching prevent attributing the
+extra miss to memory placement alone.
+
+Resident pages after teardown support allocator retention as one source
+of the gap between DB allocations and process memory. The census cannot
+establish a byte count for the production server or explain the full
+post-ingestion change on the paper corpus.
