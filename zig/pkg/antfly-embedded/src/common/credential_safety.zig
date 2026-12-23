@@ -89,7 +89,10 @@ pub fn urlContainsCredentials(url: []const u8) bool {
                 break;
             }
         }
-        if (std.mem.indexOfScalar(u8, url[start..authority_end], '@') != null) return true;
+        const authority = url[start..authority_end];
+        if (std.mem.indexOfScalar(u8, authority, '@')) |at| {
+            if (!isAzureContainerScheme(url[0..start]) or std.mem.indexOfScalar(u8, authority[0..at], ':') != null) return true;
+        }
     }
 
     const fragment_start = std.mem.indexOfScalar(u8, url, '#');
@@ -102,6 +105,13 @@ pub fn urlContainsCredentials(url: []const u8) bool {
     if (fragment_start) |marker| {
         return parameterListContainsCredentials(url[marker + 1 ..]);
     }
+    return false;
+}
+
+/// abfss://container@account.dfs.core.windows.net names a container, not a user.
+fn isAzureContainerScheme(prefix: []const u8) bool {
+    for ([_][]const u8{ "abfss://", "abfs://", "wasbs://", "wasb://" }) |scheme|
+        if (std.ascii.eqlIgnoreCase(prefix, scheme)) return true;
     return false;
 }
 
@@ -174,6 +184,9 @@ test "credential URL detection covers authority query fragment and secret refere
     try std.testing.expect(urlContainsCredentials("https://example.com/v1?access%5Fkey%5Fid=secret"));
     try std.testing.expect(urlContainsCredentials("https://example.com/v1#access_token=secret"));
     try std.testing.expect(!urlContainsCredentials("https://example.com/v1?timeout=10#section"));
+    try std.testing.expect(!urlContainsCredentials("abfss://lake@account.dfs.core.windows.net/events"));
+    try std.testing.expect(urlContainsCredentials("abfss://lake:password@account.dfs.core.windows.net/events"));
+    try std.testing.expect(urlContainsCredentials("abfss://lake@account.dfs.core.windows.net/events?sig=secret"));
     try std.testing.expect(containsSecretReference("${secret:inference_url}"));
 }
 

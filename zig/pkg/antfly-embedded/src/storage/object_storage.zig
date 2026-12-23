@@ -48,6 +48,7 @@ pub const FilesystemObjectStorage = objectstore.FilesystemClient;
 pub const MemoryObjectStorage = objectstore.MemoryClient;
 pub const S3 = objectstore.S3;
 pub const Gcs = objectstore.Gcs;
+pub const Azure = objectstore.Azure;
 
 /// Thin wrapper for host-provided object storage callbacks.
 /// Hosts can provide an object-oriented blob implementation without exposing

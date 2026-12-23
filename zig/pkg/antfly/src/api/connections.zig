@@ -107,6 +107,7 @@ pub const WebSearchConnection = struct {
 pub const ExternalIoProtocol = enum {
     s3,
     gcs,
+    azure_blob,
     filesystem,
     http,
 };
@@ -1359,6 +1360,7 @@ fn externalIoProtocolFromConfig(protocol: common_config.Config.ExternalIoProtoco
     return switch (protocol) {
         .s3 => .s3,
         .gcs => .gcs,
+        .azure_blob => .azure_blob,
         .filesystem => .filesystem,
         .http => .http,
     };
@@ -1740,7 +1742,7 @@ fn resolveExternalIoProbes(
             connection.status = .connected;
             continue;
         }
-        if (protocol != .s3 and protocol != .gcs) {
+        if (protocol != .s3 and protocol != .gcs and protocol != .azure_blob) {
             connection.status = .unsupported;
             continue;
         }
@@ -1874,6 +1876,9 @@ fn objectProbeCacheKeyAlloc(arena: Allocator, name: []const u8, cfg: common_conf
     hashProbeOptionalField(&hash, cfg.gcs_credentials.service_account_json);
     hashProbeOptionalField(&hash, cfg.gcs_credentials.credentials_path);
     hashProbeOptionalField(&hash, cfg.gcs_credentials.scope);
+    hashProbeOptionalField(&hash, cfg.account);
+    hashProbeField(&hash, @tagName(cfg.azure_credentials.source));
+    inline for (common_config.Config.azure_credential_fields) |field| hashProbeOptionalField(&hash, @field(cfg.azure_credentials, field));
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hash.final(&digest);
     const digest_hex = std.fmt.bytesToHex(digest, .lower);
@@ -1993,6 +1998,7 @@ fn probeObjectBuckets(
     return switch (cfg.protocol) {
         .s3 => probeS3Buckets(arena, cfg, timeout_ms, failed_bucket, network_io, filesystem_io),
         .gcs => probeGcsBuckets(arena, cfg, timeout_ms, failed_bucket, network_io, filesystem_io),
+        .azure_blob => probeAzureContainers(arena, cfg, timeout_ms, failed_bucket, network_io, filesystem_io),
         else => error.InvalidConfig,
     };
 }
@@ -2019,6 +2025,25 @@ fn probeGcsBuckets(
             failed_bucket.* = bucket_index;
             return error.BucketNotFound;
         }
+    }
+}
+
+fn probeAzureContainers(
+    arena: Allocator,
+    cfg: common_config.Config.ExternalIoConnectionConfig,
+    timeout_ms: u64,
+    failed_bucket: *?usize,
+    network_io: ?std.Io,
+    filesystem_io: ?std.Io,
+) !void {
+    var azure_cfg = try backups_api.azureConfigForConnection(arena, cfg, network_io, filesystem_io);
+    azure_cfg.request_timeout_ms = timeout_ms;
+    var azure = try objectstore.Azure.Client.init(arena, azure_cfg);
+    var client = azure.client();
+    defer client.deinit();
+    for (cfg.buckets, 0..) |bucket, bucket_index| {
+        errdefer failed_bucket.* = bucket_index;
+        if (!try client.bucketExists(bucket)) return error.BucketNotFound;
     }
 }
 

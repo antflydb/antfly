@@ -23,6 +23,10 @@ pub const data_uri = @import("antfly_data_uri");
 // scraping; they do not need a direct dependency on the concrete object store.
 pub const GcsCredentialSource = objectstore.Gcs.CredentialSource;
 pub const GcsCredentialConfig = objectstore.Gcs.Credentials;
+pub const AzureCredentialSource = objectstore.Azure.CredentialSource;
+pub const AzureCredentialConfig = objectstore.Azure.Credentials;
+pub const validateAzureAccount = objectstore.Azure.validateAccount;
+pub const validateAzureContainer = objectstore.Azure.validateContainer;
 
 const Allocator = std.mem.Allocator;
 const default_max_download_size_bytes: u64 = 100 * 1024 * 1024;
@@ -35,7 +39,7 @@ pub const CancellationToken = objectstore.CancellationToken;
 
 /// Supported media transports. Shared with offline dependency inspection so
 /// destination evidence cannot enable a protocol this runtime cannot execute.
-pub const ContentScheme = enum { http, https, file, s3, gs, data };
+pub const ContentScheme = enum { http, https, file, s3, gs, az, abfss, data };
 
 pub fn contentScheme(scheme: []const u8) error{UnsupportedUrlScheme}!ContentScheme {
     inline for (@typeInfo(ContentScheme).@"enum".field_names) |name| {
@@ -234,21 +238,7 @@ pub fn parseGcsLocationAlloc(alloc: Allocator, uri: []const u8) !GcsLocation {
     if (!std.ascii.isAlphanumeric(bucket[0]) or !std.ascii.isAlphanumeric(bucket[bucket.len - 1])) return error.InvalidGcsUrl;
     if (!std.mem.startsWith(u8, parsed.path.percent_encoded, "/")) return error.InvalidGcsUrl;
     const encoded_key = parsed.path.percent_encoded[1..];
-    if (encoded_key.len == 0) return error.InvalidGcsUrl;
-    var encoded_index: usize = 0;
-    while (encoded_index < encoded_key.len) : (encoded_index += 1) {
-        const c = encoded_key[encoded_index];
-        if (c <= 0x20 or c == 0x7f) return error.InvalidGcsUrl;
-        if (c == '%') {
-            if (encoded_index + 2 >= encoded_key.len or !std.ascii.isHex(encoded_key[encoded_index + 1]) or !std.ascii.isHex(encoded_key[encoded_index + 2])) return error.InvalidGcsUrl;
-            encoded_index += 2;
-        }
-    }
-    const key = try alloc.dupe(u8, encoded_key);
-    defer alloc.free(key);
-    const decoded = std.Uri.percentDecodeInPlace(key);
-    for (decoded) |c| if (c < 0x20 or c == 0x7f) return error.InvalidGcsUrl;
-    const owned_key = try alloc.dupe(u8, decoded);
+    const owned_key = try decodedObjectKeyAlloc(alloc, encoded_key) orelse return error.InvalidGcsUrl;
     errdefer alloc.free(owned_key);
     var generation: ?[]u8 = null;
     if (parsed.query) |query| {
@@ -262,6 +252,89 @@ pub fn parseGcsLocationAlloc(alloc: Allocator, uri: []const u8) !GcsLocation {
     }
     errdefer if (generation) |value| alloc.free(value);
     return .{ .bucket = try alloc.dupe(u8, bucket), .key = owned_key, .generation = generation };
+}
+
+/// Borrowed view of an Azure Blob connection with the same scoping rules as
+/// `GcsContentConnection`. The account comes from the connection, so an az://
+/// or abfss:// URI can never direct its credentials to another account.
+pub const AzureContentConnection = struct {
+    account: ?[]u8 = null,
+    endpoint: ?[]u8 = null,
+    buckets: []const []u8 = &.{},
+    prefix: ?[]u8 = null,
+    credentials: AzureCredentialConfig = .{},
+
+    pub fn allows(self: *const AzureContentConnection, location: *const AzureLocation) bool {
+        const account = self.account orelse return false;
+        if (location.account) |named| if (!std.mem.eql(u8, named, account)) return false;
+        const allowed = for (self.buckets) |bucket| {
+            if (std.mem.eql(u8, bucket, location.container)) break true;
+        } else false;
+        if (!allowed) return false;
+        const prefix = self.prefix orelse return true;
+        return prefix.len == 0 or hasComponentPrefix(location.key, std.mem.trimEnd(u8, prefix, "/"), '/');
+    }
+};
+
+pub const AzureLocation = struct {
+    /// Set only by abfss:// authorities.
+    account: ?[]u8,
+    container: []u8,
+    key: []u8,
+
+    pub fn deinit(self: *AzureLocation, alloc: Allocator) void {
+        if (self.account) |value| alloc.free(value);
+        alloc.free(self.container);
+        alloc.free(self.key);
+        self.* = undefined;
+    }
+};
+
+/// Parses az://container/key and abfss://container@account.dfs.core.windows.net/key.
+/// Queries are rejected, so a SAS token cannot be embedded in a document.
+pub fn parseAzureLocationAlloc(alloc: Allocator, uri: []const u8) !AzureLocation {
+    const parsed = std.Uri.parse(uri) catch return error.InvalidAzureUrl;
+    if (parsed.password != null or parsed.port != null or parsed.query != null or parsed.fragment != null) return error.InvalidAzureUrl;
+    const host = (parsed.host orelse return error.InvalidAzureUrl).percent_encoded;
+    var account: ?[]const u8 = null;
+    const container = if (std.ascii.eqlIgnoreCase(parsed.scheme, "az")) blk: {
+        if (parsed.user != null) return error.InvalidAzureUrl;
+        break :blk host;
+    } else if (std.ascii.eqlIgnoreCase(parsed.scheme, "abfss")) blk: {
+        const user = (parsed.user orelse return error.InvalidAzureUrl).percent_encoded;
+        const authority = try std.fmt.allocPrint(alloc, "{s}@{s}", .{ user, host });
+        defer alloc.free(authority);
+        _ = objectstore.Azure.Location.parse(authority) catch return error.InvalidAzureUrl;
+        account = host[0 .. std.mem.indexOfScalar(u8, host, '.') orelse return error.InvalidAzureUrl];
+        break :blk user;
+    } else return error.InvalidAzureUrl;
+    validateAzureContainer(container) catch return error.InvalidAzureUrl;
+
+    if (!std.mem.startsWith(u8, parsed.path.percent_encoded, "/")) return error.InvalidAzureUrl;
+    const key = try decodedObjectKeyAlloc(alloc, parsed.path.percent_encoded[1..]) orelse return error.InvalidAzureUrl;
+    errdefer alloc.free(key);
+    const owned_account: ?[]u8 = if (account) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (owned_account) |value| alloc.free(value);
+    return .{ .account = owned_account, .container = try alloc.dupe(u8, container), .key = key };
+}
+
+/// Null when the key is empty, badly encoded, or contains control characters.
+fn decodedObjectKeyAlloc(alloc: Allocator, encoded: []const u8) !?[]u8 {
+    if (encoded.len == 0) return null;
+    var index: usize = 0;
+    while (index < encoded.len) : (index += 1) {
+        const c = encoded[index];
+        if (c <= 0x20 or c == 0x7f) return null;
+        if (c == '%') {
+            if (index + 2 >= encoded.len or !std.ascii.isHex(encoded[index + 1]) or !std.ascii.isHex(encoded[index + 2])) return null;
+            index += 2;
+        }
+    }
+    const scratch = try alloc.dupe(u8, encoded);
+    defer alloc.free(scratch);
+    const decoded = std.Uri.percentDecodeInPlace(scratch);
+    for (decoded) |c| if (c < 0x20 or c == 0x7f) return null;
+    return try alloc.dupe(u8, decoded);
 }
 
 pub const HTTPCredentialConfig = struct {
@@ -289,6 +362,7 @@ pub const RemoteContentConfig = struct {
     http: std.StringArrayHashMapUnmanaged(HTTPCredentialConfig) = .{},
     /// Derived only from canonical connections with content.fetch capability.
     gcs_connections: std.StringArrayHashMapUnmanaged(GcsContentConnection) = .{},
+    azure_connections: std.StringArrayHashMapUnmanaged(AzureContentConnection) = .{},
     /// Optional process-owned publisher for hot-reloadable configuration. The
     /// publisher is borrowed and must outlive every use of this facade.
     runtime: ?RemoteContentRuntime = null,
@@ -377,12 +451,13 @@ pub const RemoteContentConfig = struct {
         self.http.deinit(alloc);
         // Keys and connection values are borrowed from the owning Config.
         self.gcs_connections.deinit(alloc);
+        self.azure_connections.deinit(alloc);
         self.* = undefined;
     }
 };
 
 /// JSON payload for the compiled storage owner. It carries destination policy
-/// and every scoped credential (S3, HTTP and GCS), with secret references left
+/// and every scoped credential (S3, HTTP, GCS and Azure), with secret references left
 /// unresolved. The derived facade borrows values from this payload; only its
 /// maps are owned. Release them with `deinitConfig` before destroying the
 /// parsed payload.
@@ -392,6 +467,7 @@ pub const RemoteContentSnapshotData = struct {
     s3: []const NamedS3Credential = &.{},
     http: []const NamedHttpCredential = &.{},
     gcs_connections: []const NamedGcsConnection = &.{},
+    azure_connections: []const NamedAzureConnection = &.{},
 
     pub const NamedS3Credential = struct {
         name: []const u8,
@@ -417,6 +493,11 @@ pub const RemoteContentSnapshotData = struct {
         connection: GcsContentConnection,
     };
 
+    pub const NamedAzureConnection = struct {
+        name: []const u8,
+        connection: AzureContentConnection,
+    };
+
     pub fn configAlloc(self: *const @This(), alloc: Allocator) !RemoteContentConfig {
         var config = RemoteContentConfig{ .security = self.security, .default_s3 = self.default_s3 };
         errdefer deinitConfig(&config, alloc);
@@ -440,6 +521,11 @@ pub const RemoteContentSnapshotData = struct {
             if (result.found_existing) return error.InvalidRemoteContentConfig;
             result.value_ptr.* = entry.connection;
         }
+        for (self.azure_connections) |entry| {
+            const result = try config.azure_connections.getOrPut(alloc, entry.name);
+            if (result.found_existing) return error.InvalidRemoteContentConfig;
+            result.value_ptr.* = entry.connection;
+        }
         return config;
     }
 
@@ -450,6 +536,7 @@ pub const RemoteContentSnapshotData = struct {
         for (config.http.values()) |*credential| credential.headers.deinit(alloc);
         config.http.deinit(alloc);
         config.gcs_connections.deinit(alloc);
+        config.azure_connections.deinit(alloc);
     }
 };
 
@@ -565,6 +652,7 @@ fn downloadContentOutcomeAllocImpl(
             return .{ .ok = try downloadS3Alloc(alloc, maybe_context, parsed, security, s3_credentials) };
         },
         .gs => return error.GcsConnectionNotFoundOrOutOfScope,
+        .az, .abfss => return error.AzureConnectionNotFoundOrOutOfScope,
         .data => unreachable, // Handled before URI parsing.
     }
 }
@@ -1364,22 +1452,84 @@ fn downloadGcsContentAllocInternal(
     defer client.deinit();
     var store = client.client();
     store.allocator = alloc;
-    const max_bytes = maxDownloadSizeBytes(security);
-    const response_ceiling = std.math.add(u64, max_bytes, 1) catch max_bytes;
-    var result = store.getObject(location.bucket, location.key, .{
+    return readStoreObjectAlloc(alloc, &store, location.bucket, location.key, .{
         .version_id = location.generation,
         .skip_metadata_probe = location.generation != null,
-        .max_response_bytes = std.math.cast(usize, response_ceiling) orelse std.math.maxInt(usize),
         .cancellation = context.cancellation,
-    }) catch |err| return normalizeS3DownloadError(err);
+    }, security, ceiling);
+}
+
+fn readStoreObjectAlloc(
+    alloc: Allocator,
+    store: *objectstore.Client,
+    bucket: []const u8,
+    key: []const u8,
+    request: objectstore.GetOptions,
+    security: ?*const ContentSecurityConfig,
+    ceiling: DownloadCeiling,
+) !DownloadedContent {
+    const max_bytes = maxDownloadSizeBytes(security);
+    const response_ceiling = std.math.add(u64, max_bytes, 1) catch max_bytes;
+    var options = request;
+    options.max_response_bytes = std.math.cast(usize, response_ceiling) orelse std.math.maxInt(usize);
+    var result = store.getObject(bucket, key, options) catch |err| return normalizeS3DownloadError(err);
     defer result.deinit(alloc);
     if (result.body.len > max_bytes) return error.StreamTooLong;
-    const content_type = try alloc.dupe(u8, result.metadata.content_type orelse guessMimeType(location.key));
+    const content_type = try alloc.dupe(u8, result.metadata.content_type orelse guessMimeType(key));
     errdefer alloc.free(content_type);
     try ceiling.check();
     const data = result.body;
     result.body = &.{};
     return .{ .content_type = content_type, .data = data };
+}
+
+/// Fetch through an explicitly authorized Azure Blob connection. A bare az://
+/// or abfss:// URL never opts into ambient credentials.
+pub fn downloadAzureContentAlloc(
+    alloc: Allocator,
+    maybe_context: ?DownloadContext,
+    uri: []const u8,
+    security: ?*const ContentSecurityConfig,
+    connection: *const AzureContentConnection,
+) !DownloadedContent {
+    var transport: httpx.QuotaAllocator = .{ .backing = alloc, .limit = if (maybe_context) |ctx| ctx.transport_memory_limit_bytes else default_download_transport_memory_bytes };
+    return downloadAzureContentAllocInternal(alloc, maybe_context, uri, security, connection, &transport) catch |err| transportError(&transport, err);
+}
+
+fn downloadAzureContentAllocInternal(
+    alloc: Allocator,
+    maybe_context: ?DownloadContext,
+    uri: []const u8,
+    security: ?*const ContentSecurityConfig,
+    connection: *const AzureContentConnection,
+    transport: *httpx.QuotaAllocator,
+) !DownloadedContent {
+    const transport_alloc = transport.allocator();
+    var location = try parseAzureLocationAlloc(alloc, uri);
+    defer location.deinit(alloc);
+    if (!connection.allows(&location)) return error.AzureConnectionNotFoundOrOutOfScope;
+    const joined = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ location.container, location.key });
+    defer alloc.free(joined);
+    try validateS3PathSecurity(joined, security);
+    var local_io: ?std.Io.Threaded = if (maybe_context == null) std.Io.Threaded.init(alloc, .{}) else null;
+    defer if (local_io) |*owned| owned.deinit();
+    const context = maybe_context orelse DownloadContext{ .io = local_io.?.io() };
+    const ceiling = try DownloadCeiling.init(context, security);
+    try ceiling.check();
+    var client = blk: {
+        var cfg = try objectstore.Azure.configAlloc(transport_alloc, connection.credentials, connection.account, connection.endpoint, null, context.io, context.io);
+        errdefer cfg.deinit(transport_alloc);
+        try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
+        cfg.http_client_config = downloadHttpConfig(security, alloc);
+        const remaining = try ceiling.remainingTimeoutMs();
+        cfg.request_timeout_ms = remaining;
+        cfg.request_deadline_ns = if (remaining == 0) null else @import("antfly_platform").time.monotonicNs() +| (remaining *| std.time.ns_per_ms);
+        break :blk try objectstore.Azure.Client.init(transport_alloc, cfg);
+    };
+    defer client.deinit();
+    var store = client.client();
+    store.allocator = alloc;
+    return readStoreObjectAlloc(alloc, &store, location.container, location.key, .{ .cancellation = context.cancellation }, security, ceiling);
 }
 
 fn downloadS3Alloc(
@@ -2807,6 +2957,57 @@ test "GCS transport authenticates and verifies generation and byte bounds" {
         const security = ContentSecurityConfig{ .block_private_ips = false, .max_download_size_bytes = case.max_bytes };
         var thread = try std.testing.io.concurrent(TestHttpResponseServer.serve, .{&fixture});
         const result = downloadGcsContentAlloc(a, .{ .io = io }, "gs://bucket/objects/doc.pdf?generation=123", &security, &connection);
+        server.deinit(io);
+        server_open = false;
+        thread.await(std.testing.io);
+        if (fixture.failure) |err| return err;
+        if (case.expected) |err| try std.testing.expectError(err, result) else {
+            var downloaded = try result;
+            defer downloaded.deinit(a);
+            try std.testing.expectEqualStrings("PDF!", downloaded.data);
+        }
+    }
+}
+
+test "Azure locators and scopes stay within the connection account" {
+    const a = std.testing.allocator;
+    var location = try parseAzureLocationAlloc(a, "abfss://originals@acct.dfs.core.windows.net/objects/a%20b.pdf");
+    defer location.deinit(a);
+    try std.testing.expectEqualStrings("acct", location.account.?);
+    try std.testing.expectEqualStrings("originals", location.container);
+    try std.testing.expectEqualStrings("objects/a b.pdf", location.key);
+    for ([_][]const u8{
+        "az://originals/doc?sig=secret",                     "az://user@originals/doc",
+        "az://originals/",                                   "az://Originals/doc",
+        "az://originals/%ZZ",                                "abfss://acct.dfs.core.windows.net/doc",
+        "abfss://originals@acct.dfs.evil.test/doc",          "abfss://originals:key@acct.dfs.core.windows.net/doc",
+        "abfss://originals@acct.dfs.core.windows.net:1/doc",
+    }) |uri| try std.testing.expectError(error.InvalidAzureUrl, parseAzureLocationAlloc(a, uri));
+
+    const buckets = [_][]u8{@constCast("originals")};
+    const connection = AzureContentConnection{ .account = @constCast("acct"), .buckets = &buckets, .prefix = @constCast("objects/approved"), .credentials = .{ .source = .shared_key, .account_key = @constCast("not base64") } };
+    for ([_][]const u8{ "az://other/objects/approved/doc", "az://originals/objects/approved-elsewhere/doc", "abfss://originals@other.dfs.core.windows.net/objects/approved/doc" }) |uri|
+        try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, downloadAzureContentAlloc(a, null, uri, null, &connection));
+    try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, downloadContentAlloc(a, "az://originals/objects/approved/doc", null, null));
+}
+
+test "Azure transport sends the scoped credential and enforces byte bounds" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(a, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    for ([_]struct { max_bytes: u64, expected: ?anyerror }{ .{ .max_bytes = 4, .expected = null }, .{ .max_bytes = 3, .expected = error.StreamTooLong } }) |case| {
+        var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        var server_open = true;
+        defer if (server_open) server.deinit(io);
+        var fixture = TestHttpResponseServer{ .io = io, .server = &server, .body = "PDF!", .content_encoding = null, .expected_request_line = "GET /acct/originals/objects/doc.pdf?sig=fixture HTTP/1.1\r\n" };
+        const endpoint = try std.fmt.allocPrint(a, "http://{f}/acct", .{server.socket.address});
+        defer a.free(endpoint);
+        const buckets = [_][]u8{@constCast("originals")};
+        const connection = AzureContentConnection{ .account = @constCast("acct"), .endpoint = endpoint, .buckets = &buckets, .credentials = .{ .source = .sas, .sas_token = @constCast("?sig=fixture") } };
+        const security = ContentSecurityConfig{ .block_private_ips = false, .max_download_size_bytes = case.max_bytes };
+        var thread = try std.testing.io.concurrent(TestHttpResponseServer.serve, .{&fixture});
+        const result = downloadAzureContentAlloc(a, .{ .io = io }, "az://originals/objects/doc.pdf", &security, &connection);
         server.deinit(io);
         server_open = false;
         thread.await(std.testing.io);

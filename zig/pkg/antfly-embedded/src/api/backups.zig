@@ -205,8 +205,10 @@ pub fn authorizedObjectConnection(
     if (!capability_allowed) return error.ConnectionCapabilityDenied;
     if (external.buckets.len == 0) return error.ConnectionBucketDenied;
     var bucket_allowed = false;
+    // An Azure location may also name its account, which the client verifies.
+    const name = if (protocol == .azure_blob) object_storage.Azure.containerName(bucket) else bucket;
     for (external.buckets) |allowed| {
-        if (std.mem.eql(u8, allowed, bucket)) {
+        if (std.mem.eql(u8, allowed, name)) {
             bucket_allowed = true;
             break;
         }
@@ -304,6 +306,7 @@ pub const RemoteBackupStore = struct {
     io: std.Io,
     client: object_storage.ObjectStorage,
     gcs_client: ?*object_storage.Gcs.JsonApiClient = null,
+    azure_client: ?*object_storage.Azure.Client = null,
     s3_client: ?*object_storage.S3.Client = null,
     credential_context: ?*AwsCredentialContext = null,
     resolved_credentials: ?common_config.Config.ResolvedExternalIoCredentials = null,
@@ -321,13 +324,61 @@ pub const RemoteBackupStore = struct {
         defer switch (parsed) {
             .file => |value| alloc.free(value),
             .gcs => |*value| value.deinit(alloc),
-            .s3 => |*value| value.deinit(alloc),
+            .s3, .azure => |*value| value.deinit(alloc),
         };
 
         return switch (parsed) {
             .file => error.UnsupportedBackupLocation,
             .gcs => |value| try initGcsUri(alloc, value.bucket, value.prefix, options),
             .s3 => |value| try initS3Uri(alloc, value.bucket, value.prefix, options),
+            .azure => |value| try initAzureUri(alloc, value.bucket, value.prefix, options),
+        };
+    }
+
+    pub fn initAzureUri(alloc: std.mem.Allocator, bucket: []const u8, prefix: []const u8, options: OpenOptions) !RemoteBackupStore {
+        const io_impl: ?*std.Io.Threaded = if (options.network_io == null) try createOwnedThreadedIo(alloc) else null;
+        errdefer if (io_impl) |owned| {
+            owned.deinit();
+            alloc.destroy(owned);
+        };
+        const network_io = options.network_io orelse io_impl.?.io();
+        const azure = try alloc.create(object_storage.Azure.Client);
+        errdefer alloc.destroy(azure);
+        var create_bucket_if_missing = false;
+        var resolved_credentials: ?common_config.Config.ResolvedExternalIoCredentials = null;
+        errdefer if (resolved_credentials) |*credentials| credentials.deinit(alloc);
+        azure.* = blk: {
+            var cfg = if (options.connection) |connection_id| cfg: {
+                const external = try authorizedObjectConnection(
+                    options.node_config orelse return error.ConnectionConfigUnavailable,
+                    connection_id,
+                    .azure_blob,
+                    bucket,
+                    prefix,
+                    options.required_capability,
+                );
+                create_bucket_if_missing = external.bucket_provisioning == .create_if_missing;
+                resolved_credentials = try common_config.Config.resolveExternalIoCredentials(alloc, external, options.secret_store);
+                break :cfg try azureConfigForConnection(alloc, resolved_credentials.?.apply(external), network_io, options.filesystem_io);
+            } else try object_storage.Azure.configFromEnvAlloc(alloc, bucket, network_io, options.filesystem_io);
+            errdefer cfg.deinit(alloc);
+            break :blk try object_storage.Azure.Client.init(alloc, cfg);
+        };
+        errdefer azure.deinit();
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
+        const owned_prefix = try alloc.dupe(u8, prefix);
+
+        return .{
+            .alloc = alloc,
+            .io_impl = io_impl,
+            .io = network_io,
+            .client = azure.client(),
+            .azure_client = azure,
+            .resolved_credentials = resolved_credentials,
+            .create_bucket_if_missing = create_bucket_if_missing,
+            .bucket = owned_bucket,
+            .prefix = owned_prefix,
         };
     }
 
@@ -490,6 +541,7 @@ pub const RemoteBackupStore = struct {
     pub fn deinit(self: *RemoteBackupStore) void {
         if (self.owns_client) self.client.deinit();
         if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
+        if (self.azure_client) |azure| self.alloc.destroy(azure);
         if (self.s3_client) |s3| self.alloc.destroy(s3);
         if (self.credential_context) |context| {
             context.deinit();
@@ -1602,6 +1654,23 @@ pub fn gcsConfigForConnection(
     );
 }
 
+pub fn azureConfigForConnection(
+    alloc: std.mem.Allocator,
+    external: common_config.Config.ExternalIoConnectionConfig,
+    network_io: ?std.Io,
+    filesystem_io: ?std.Io,
+) !object_storage.Azure.Config {
+    return object_storage.Azure.configAlloc(
+        alloc,
+        external.azure_credentials,
+        external.account,
+        external.endpoint,
+        null,
+        network_io,
+        filesystem_io,
+    );
+}
+
 pub const S3SecretOverrides = struct {
     endpoint: ?[]u8 = null,
     access_key_id: ?[]u8 = null,
@@ -1718,7 +1787,7 @@ pub fn openBackupLocationWithOptions(
         }
         return .{ .file = try alloc.dupe(u8, try parseFileLocation(location)) };
     }
-    if (std.mem.startsWith(u8, location, "s3://") or std.mem.startsWith(u8, location, "gs://") or std.mem.startsWith(u8, location, "gcs://")) {
+    if (std.mem.startsWith(u8, location, "s3://") or std.mem.startsWith(u8, location, "gs://") or std.mem.startsWith(u8, location, "gcs://") or remote_uri.azureLocation(location) != null) {
         return .{ .remote = try RemoteBackupStore.initRemoteUri(alloc, location, options) };
     }
     return error.UnsupportedBackupLocation;
@@ -3877,7 +3946,7 @@ pub fn canonicalRestoreSourceIdentityAlloc(alloc: std.mem.Allocator, raw: []cons
     defer switch (parsed) {
         .file => |path| alloc.free(path),
         .gcs => |*value| value.deinit(alloc),
-        .s3 => |*value| value.deinit(alloc),
+        .s3, .azure => |*value| value.deinit(alloc),
     };
     return switch (parsed) {
         .file => |path| blk: {
@@ -3890,6 +3959,7 @@ pub fn canonicalRestoreSourceIdentityAlloc(alloc: std.mem.Allocator, raw: []cons
         },
         .gcs => |value| canonicalObjectStoreLocationAlloc(alloc, "gs", value),
         .s3 => |value| canonicalObjectStoreLocationAlloc(alloc, "s3", value),
+        .azure => |value| canonicalObjectStoreLocationAlloc(alloc, if (std.mem.indexOfScalar(u8, value.bucket, '@') == null) "az" else "abfss", value),
     };
 }
 

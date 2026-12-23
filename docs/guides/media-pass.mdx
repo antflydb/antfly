@@ -89,7 +89,7 @@ Declare the shared chunk producer once. A dense enrichment consumes its primary 
 ]
 ```
 
-For standalone indexes, the source field may contain a plain HTTP, HTTPS, S3, or GCS URL. The enrichment runtime fetches it under `remote_content` policy and passes the response MIME type and bytes to the model-aware chunker. Related named-output consumers share the prepared source without another download or media copy. Ordinary passage strings remain text inputs.
+For standalone indexes, the source field may contain a plain HTTP, HTTPS, S3, GCS, or Azure Blob URL. The enrichment runtime fetches it under `remote_content` policy and passes the response MIME type and bytes to the model-aware chunker. Related named-output consumers share the prepared source without another download or media copy. Ordinary passage strings remain text inputs.
 
 Use a versioned `source` object for large media that should stay on the range-based streaming path. HTTP sources in that form must honor byte ranges and the supplied strong ETag; an origin that only supports full downloads can use a plain URL within the configured download limit. A `media_output` asset must name an output declared by its upstream model-aware chunk producer.
 

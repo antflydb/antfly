@@ -50,6 +50,7 @@ pub const ObjectStore = struct {
     client: objectstore.Client,
     fs_client: ?*objectstore.FilesystemClient = null,
     gcs_client: ?*objectstore.Gcs.JsonApiClient = null,
+    azure_client: ?*objectstore.Azure.Client = null,
     s3_client: ?*objectstore.S3.Client = null,
     owns_client: bool = true,
     read_only: bool = false,
@@ -87,7 +88,7 @@ pub const ObjectStore = struct {
         defer switch (parsed) {
             .file => |value| alloc.free(value),
             .gcs => |*value| value.deinit(alloc),
-            .s3 => |*value| value.deinit(alloc),
+            .s3, .azure => |*value| value.deinit(alloc),
         };
 
         return switch (parsed) {
@@ -98,6 +99,7 @@ pub const ObjectStore = struct {
             },
             .gcs => |value| try initGcsUri(alloc, value.bucket, value.prefix),
             .s3 => |value| try initS3UriWithOptions(alloc, value.bucket, value.prefix, s3_options),
+            .azure => |value| try initAzureUri(alloc, value.bucket, value.prefix),
         };
     }
 
@@ -155,6 +157,28 @@ pub const ObjectStore = struct {
             .gcs_client = gcs,
             .bucket = owned_bucket,
             .prefix = owned_prefix,
+        };
+    }
+
+    pub fn initAzureUri(alloc: std.mem.Allocator, bucket: []const u8, prefix: []const u8) !ObjectStore {
+        const azure = try alloc.create(objectstore.Azure.Client);
+        errdefer alloc.destroy(azure);
+        azure.* = blk: {
+            var cfg = try objectstore.Azure.configFromEnvAlloc(alloc, bucket, null, null);
+            errdefer cfg.deinit(alloc);
+            break :blk try objectstore.Azure.Client.init(alloc, cfg);
+        };
+        var owned_client = azure.client();
+        errdefer azure.deinit();
+        if (!(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
+        return .{
+            .alloc = alloc,
+            .client = owned_client,
+            .azure_client = azure,
+            .bucket = owned_bucket,
+            .prefix = try alloc.dupe(u8, prefix),
         };
     }
 
@@ -260,6 +284,7 @@ pub const ObjectStore = struct {
         if (self.owns_client) self.client.deinit();
         if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| self.alloc.destroy(fs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.azure_client) |azure| self.alloc.destroy(azure);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.s3_client) |s3| self.alloc.destroy(s3);
         self.alloc.free(self.bucket);
         self.alloc.free(self.prefix);
@@ -297,7 +322,7 @@ pub const ObjectStore = struct {
     }
     pub fn artifactStore(self: *ObjectStore) artifact_store.ArtifactStore {
         return .{
-            .shared_across_owners = self.shared_namespace or self.s3_client != null or self.gcs_client != null,
+            .shared_across_owners = self.shared_namespace or self.s3_client != null or self.gcs_client != null or self.azure_client != null,
             .namespace_identity = self.namespace_identity,
             .allocator = self.alloc,
             .ptr = self,

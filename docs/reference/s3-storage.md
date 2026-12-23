@@ -1,4 +1,4 @@
-# Object storage (S3 and GCS)
+# Object storage (S3, GCS, and Azure Blob)
 
 Antfly's Zig serverless runtime uses object storage as the durable engine for
 artifacts, manifests, WAL, progress, and catalog state. Object storage is an
@@ -18,7 +18,7 @@ engine independently for each table.
 ```text
 deployment mode: serverless
 storage engine:  object
-protocol:        S3-compatible or Google Cloud Storage
+protocol:        S3-compatible, Google Cloud Storage, or Azure Blob Storage
 ```
 
 The directory-backed `local` engine and single-file `lite` engine do not accept
@@ -133,12 +133,56 @@ runtime reads the standard GCS/Google credential environment variables. Named
 GCS connections also support per-lane buckets, prefixes, credentials, custom
 JSON API endpoints, and `bucket_provisioning`, just like S3 connections.
 
+For Azure Blob Storage, select `azure_blob` and name the storage account.
+`buckets` lists container names:
+
+```json
+{
+  "external_io": {
+    "protocol": "azure_blob",
+    "account": "antflyproduction",
+    "buckets": ["antfly-data"],
+    "credentials": {"source": "workload_identity"}
+  }
+}
+```
+
+| `source` | Required fields | Optional fields |
+|----------|-----------------|-----------------|
+| `default` (or no `credentials`) | | |
+| `shared_key` | `account_key` | |
+| `sas` | `sas_token` | |
+| `client_secret` | `tenant_id`, `client_id`, `client_secret` | `authority_host` |
+| `workload_identity` | | `tenant_id`, `client_id`, `token_file`, `authority_host` |
+| `managed_identity` | | `client_id` |
+
+`default` first uses `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_KEY`, or
+`AZURE_STORAGE_SAS_TOKEN` when they belong to the selected account. It then uses
+a client secret or workload identity token from the standard `AZURE_*`
+variables, and finally the managed identity endpoint. `workload_identity` reads
+any omitted field from the variables that AKS injects. Reference `account_key`,
+`sas_token`, and `client_secret` through `${secret:...}`.
+
+Entra identities need the **Storage Blob Data Contributor** role on the
+container, and `create_if_missing` needs it on the storage account. Set
+`endpoint` for sovereign clouds, private endpoints, or the Azurite emulator.
+
+Use a storage account without a hierarchical namespace for primary storage.
+Accounts with one (Data Lake Storage Gen2) list names in a different order than
+flat accounts. If the account keeps blob versions or soft-deleted blobs, add a
+lifecycle rule to expire them, because Antfly deletes only the current version.
+
+Azure locations are written `az://container/prefix`. The Hadoop form
+`abfss://container@account.dfs.core.windows.net/prefix` is also accepted and
+names the account explicitly.
+
 Primary-storage credentials grant database write authority. Keep them separate
 from source-reading credentials. S3 template reads use `remote_content.s3`.
 Native `gs://` artifact reads use a named GCS external-I/O connection with an
 explicit `content.fetch` capability and a source-only bucket/prefix scope.
 See [private GCS source artifacts](../guides/artifact-indexes.mdx#private-gcs-source-artifacts)
-for generation-pinned URLs and Workload Identity configuration. Neither source
+for generation-pinned URLs and Workload Identity configuration. Azure `az://`
+and `abfss://` reads work the same way through an `azure_blob` connection. No source
 reader needs access to Antfly's durable state.
 
 ## Bucket provisioning

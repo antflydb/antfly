@@ -28,6 +28,7 @@ pub const durable_directory = @import("durable_directory.zig");
 pub const memory = @import("memory.zig");
 pub const s3 = @import("s3.zig");
 pub const gcs = @import("gcs.zig");
+pub const azure = @import("azure.zig");
 pub const s3_compat = @import("s3_compat.zig");
 pub const scripted_fault = @import("scripted_fault.zig");
 
@@ -64,6 +65,7 @@ pub const MemoryClient = memory.MemoryClient;
 pub const ScriptedFaultClient = scripted_fault.Client;
 pub const S3 = s3;
 pub const Gcs = gcs;
+pub const Azure = azure;
 
 pub const S3Scheme = s3_compat.Scheme;
 pub const S3AddressingStyle = s3_compat.AddressingStyle;
@@ -92,6 +94,8 @@ test "objectstore module compiles" {
     _ = memory;
     _ = s3;
     _ = gcs;
+    _ = azure;
+    _ = azure.auth;
     _ = s3_compat;
     _ = scripted_fault;
     _ = wasm_host;
@@ -118,6 +122,7 @@ test "objectstore module compiles" {
     _ = ScriptedFaultClient;
     _ = S3;
     _ = Gcs;
+    _ = Azure;
     _ = S3Scheme;
     _ = S3AddressingStyle;
     _ = S3Credentials;

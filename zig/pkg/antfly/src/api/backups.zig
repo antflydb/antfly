@@ -1753,6 +1753,8 @@ const RemoteBackupStore = @import("antfly_local_sources").api_local_backups.Remo
 
 pub const gcsConfigForConnection = @import("antfly_local_sources").api_local_backups.gcsConfigForConnection;
 
+pub const azureConfigForConnection = @import("antfly_local_sources").api_local_backups.azureConfigForConnection;
+
 const S3SecretOverrides = @import("antfly_local_sources").api_local_backups.S3SecretOverrides;
 
 const loadS3SecretOverrides = @import("antfly_local_sources").api_local_backups.loadS3SecretOverrides;
@@ -2016,6 +2018,10 @@ pub fn backupLocationErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingSecretAccessKey => "missing S3-compatible secret; set AWS_SECRET_ACCESS_KEY for s3:// backups",
         error.MissingServiceAccount => "missing GCS auth; set GCS_BEARER_TOKEN, GOOGLE_OAUTH_ACCESS_TOKEN, GOOGLE_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS for gs:// backups",
         error.MissingProjectId => "missing GCS project id; set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT for gs:// backups",
+        error.MissingAzureAccount => "missing Azure storage account; set AZURE_STORAGE_ACCOUNT for az:// backups or name it as abfss://container@account.dfs.core.windows.net/path",
+        error.AzureAccountMismatch => "backup location names a different Azure storage account than its credentials",
+        error.InvalidAzureLocation, error.InvalidAzureContainer, error.InvalidAzureAccount => "invalid Azure Blob location; expected az://container/path or abfss://container@account.dfs.core.windows.net/path",
+        error.InvalidAzureCredentials, error.InvalidAzureConnectionString, error.InvalidAzureEndpoint => "invalid Azure Blob credentials or endpoint configuration",
         error.ConnectionConfigUnavailable => "named backup connection is unavailable on this server",
         error.ConnectionNotFound => "backup connection was not found",
         error.ConnectionKindMismatch, error.ConnectionProtocolMismatch => "backup connection protocol does not match the location",

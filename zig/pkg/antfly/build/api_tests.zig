@@ -762,6 +762,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "current Go migration head rejects marker digest mismatch",
             "portable artifact availability rejects empty and non-regular local payloads",
             "remote uri canonicalizes object prefix separators",
+            "remote uri keeps the storage account of azure authorities",
             "remote backup metadata reads are size bounded",
             "remote backup key joins canonicalize only the prefix boundary",
             "cluster backup list uses top-level remote manifests without recursing into payloads",
