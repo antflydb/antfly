@@ -122,7 +122,10 @@ pub fn resolveCudaA4bGptInferenceConfig(
     // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB=0` keeps the default
     // reserve, and with it 256-row chunks for prompts past the coalescing limit.
     const prefill_scratch_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB") orelse backend_contracts.resident_expert_prefill_scratch_mb, 2048));
-    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb);
+    // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB=0` keeps the qualified
+    // weight share: no packed expert planes and no dense BF16 mirrors.
+    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb, 64 * 1024));
+    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
@@ -1007,6 +1010,7 @@ pub fn prepareWithOptions(
         return error.A4bCudaKernelUnavailable;
     }
     cuda_compute.gemma4.a4b_inference = a4b_inference;
+    cuda_compute.gemma4.prefill_weight_mirrors = if (a4b_inference) |a4b| backend_contracts.residentExpertPrefillWeightsAdmitted(a4b) else false;
     const dense_q16 = dense_gemma4 and blk: {
         const cfg = host_weights_owner.architecture.gpt;
         break :blk cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 8 and

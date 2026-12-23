@@ -118,6 +118,9 @@ pub const State = struct {
     /// Frozen load-time contract for the qualified resident Gemma 4 A4B path.
     /// A non-null value is fail-closed: generic MoE fallback is not permitted.
     a4b_inference: ?backend_contracts.A4bInferenceConfig = null,
+    /// The resident envelope carries the prefill weight share, so dense
+    /// Q4_0 projections keep a BF16 mirror for the vendor GEMM.
+    prefill_weight_mirrors: bool = false,
     a4b_runtime: ?CudaA4bRuntime = null,
     ple_gate_prefill_profile: PleGatePrefillProfile = .off,
 };
@@ -450,6 +453,9 @@ test "CUDA mapped A4B experts honor process capacity until retirement" {
 
 pub const CudaA4bRuntime = struct {
     packed_gate_up_min_rows: usize = 0,
+    /// Packets below this many rows keep the raw GGUF layout on both
+    /// projections even when packed planes are resident.
+    plane_min_rows: usize = 0,
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
     source_backing: buffer_mod.DeviceBuffer = .{},
@@ -1294,8 +1300,22 @@ pub fn loadA4bResidentFromHostStore(
     const intermediate: usize = config.geometry.expert_intermediate_size;
     const layout = try RoutedQ8Workspace.plan(max_a4b_prefill_rows, config.geometry.top_k, hidden, intermediate);
     const workspace_bytes = layout.bytes;
+    // Packed planes for both projections are the default where the envelope
+    // carries the prefill weight share and they fit it; the tiles on the raw
+    // GGUF layout need a second MMA a block to reproduce the row kernels'
+    // half-block sums. `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off`
+    // keeps those.
+    const both_planes: kernels_mod.KernelModule.RoutedPlaneScope = .both;
+    const planes_fit = backend_contracts.residentExpertPrefillWeightsAdmitted(config) and
+        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        hidden == 2816 and intermediate == 704 and config.geometry.expert_count == 128 and config.geometry.top_k == 8 and
+        self.kernels.supportsRoutedPlanes(both_planes) and
+        self.stats.resident_weight_bytes +| source_bytes +| workspace_bytes +| (config.geometry.moe_layer_count *| both_planes.layerBytes()) <=
+            config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes;
     const plane_scope: kernels_mod.KernelModule.RoutedPlaneScope = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES")) |name|
         std.meta.stringToEnum(kernels_mod.KernelModule.RoutedPlaneScope, name) orelse return error.InvalidRoutedPlaneScope
+    else if (planes_fit)
+        both_planes
     else
         .off;
     if (plane_scope != .off and (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
@@ -1337,8 +1357,27 @@ pub fn loadA4bResidentFromHostStore(
         if (plane_scope != .both) return error.InvalidRoutedPlaneScope;
         break :rows std.fmt.parseInt(usize, value, 10) catch return error.InvalidRoutedPlaneScope;
     } else 0;
-    var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows };
+    // The single-MMA planes round differently from the row kernels. Below
+    // 128 rows that buys little time and flipped one near-tie first token in
+    // the short-prompt comparison with llama.cpp, so shorter packets keep
+    // the bit-identical tiles unless the scope was asked for explicitly.
+    const plane_min_rows: usize = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES_MIN_ROWS") orelse
+        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES") == null) 128 else 0;
+    var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows, .plane_min_rows = plane_min_rows };
     self.kernels.routed_tile_min_rows = kernels_mod.routedTileMinRows();
+    // The resident path attends with the Q16 flash kernels from 512 rows
+    // (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the paged
+    // two-stage kernels). It changes greedy continuations and was
+    // requalified against llama.cpp (docs/design/inference/plan-execution.md).
+    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL") == null) self.kernels.q16_flash_prefill = .both;
+    // The dense BF16 mirrors serve the vendor GEMM from 128 rows, where it
+    // already ran on per-chunk dequantized weights with the same sums. Below
+    // that a mirror would move the projections off the Q4_0 tensor-core
+    // kernel: 75 against 118 ms at 35 tokens, but 8 of 16 short prompts
+    // matching llama.cpp for 64 tokens where the Q4_0 kernel matches 13.
+    // `ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS=2` takes the speed.
+    if (self.gemma4.prefill_weight_mirrors and platform.env.getenv("ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC") == null)
+        self.bf16_mirror_row_selector = .{ .diagnostic_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS") orelse 128) };
     var runtime_live = true;
     errdefer if (runtime_live) runtime.deinit(self);
     runtime.workspace = try allocRetainedDeviceBuffer(self, workspace_bytes);
@@ -1951,7 +1990,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
     var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
     errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
     var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, route_ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
-    projection_routes.planes = layer.prefill_planes;
+    if (request.total >= runtime.plane_min_rows) projection_routes.planes = layer.prefill_planes;
     // A short final chunk can use GGUF gate/up arithmetic while down still
     // needs the original packed bank layout and expert stride.
     var gate_routes = projection_routes;
@@ -2033,7 +2072,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
         request.top_k,
         request.hidden_size,
     );
-    if (projection_routes.tile_count != null and layer.prefill_planes.scope != .off) self.stats.a4b_prefill_plane_calls +|= 1;
+    if (projection_routes.tile_count != null and projection_routes.planes.scope != .off) self.stats.a4b_prefill_plane_calls +|= 1;
     runtime.route_calls +|= 1;
     if (request.total == 1) runtime.decode_calls +|= 1 else runtime.prefill_calls +|= 1;
     self.stats.launch_linear += 2;

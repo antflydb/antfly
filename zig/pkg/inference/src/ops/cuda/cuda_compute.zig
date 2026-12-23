@@ -11400,13 +11400,21 @@ fn cudaBertQ4Bf16PrefillEnabled(default_on: bool) bool {
 // which also requires the BF16 fast path to exist on the device and applies
 // the compiled-artifact capability.
 fn cudaQ4WeightBf16MirrorPolicyEnabled(name: []const u8, storage: weight_source_mod.QuantizedStorage, bert_default_on: bool) bool {
+    return cudaQ4WeightBf16MirrorPolicyFor(name, storage, bert_default_on, false);
+}
+
+/// `admitted` is a model's own default for the hybrid mirror, taken when
+/// `ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL` is not set.
+fn cudaQ4WeightBf16MirrorPolicyFor(name: []const u8, storage: weight_source_mod.QuantizedStorage, bert_default_on: bool, admitted: bool) bool {
     // Encoder prefill has M=batch*sequence rows, so dequantizing the static
     // Q4_0 projection once on upload and dispatching the existing BF16
     // cuBLASLt path is materially faster than repeatedly running the scalar
     // SIMT Q4 kernel. Keep decoder behavior opt-in, and enable the
     // device-resident BERT/XLM-R profile when its tensor-core artifact exists.
     const bert_encoder_weight = std.mem.startsWith(u8, name, "encoder.layer.");
-    if (!cudaHybridQ4Bf16WeightsEnabled() and
+    const hybrid = cudaHybridQ4Bf16WeightsEnabled() or
+        (admitted and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL") == null);
+    if (!hybrid and
         !(bert_encoder_weight and cudaBertQ4Bf16PrefillEnabled(bert_default_on)))
     {
         return false;
@@ -11443,10 +11451,11 @@ fn cudaShouldAttachBf16MirrorToQ4Weight(
             isKnownQuantStorage(storage, .Q4_0) and storage.shape.len == 2 and
             storage.shape[0] > 0 and storage.shape[1] > 0;
     }
-    return cudaQ4WeightBf16MirrorPolicyEnabled(
+    return cudaQ4WeightBf16MirrorPolicyFor(
         name,
         storage,
         cudaTensorCoreArtifactSupported(self.ctx.info.compute_major, self.ctx.info.compute_minor),
+        self.gemma4.prefill_weight_mirrors,
     );
 }
 

@@ -2432,8 +2432,8 @@ second arm, identical ids at all four lengths and on the image prompt:
 Where the 3,477-token CLI prefill spends its GPU time now (synchronized
 launches, 1.97 s): routed expert tiles 689 (gate/up 439, down 251), paged
 two-stage attention 785 (scores 458, values 327), vendor GEMM 186,
-activation conversion 61, Q4_0 to BF16 dequantization 43 (it was 284;
-it is paid once a chunk), expert combine 45.
+activation conversion 61, Q4_0 to BF16 dequantization 43 (291 in the 256-row packets above; it is paid once a
+chunk), expert combine 45.
 
 Measured and not kept, all with identical ids:
 
@@ -2452,32 +2452,146 @@ Measured and not kept, all with identical ids:
   projections of a 28-row packet) and is slower on a warm server (139
   against 120 ms at 35 tokens).
 
-What is left for A4B needs a decision, because both remaining steps
-change greedy ids:
-
-- **Attention.** The two paged stages sum a score as a fixed tree of F32
-  products of an F32 query and an F16 key, and a value as a serial fused
-  multiply-add chain in key order. A tensor-core kernel takes 16-bit
-  operands and accumulates inside the instruction in its own order, so it
-  cannot reproduce either sum; no reordering of scalar work is worth more
-  than about 1.3 times here. The existing Q16 flash kernels
-  (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=both`) take attention from
-  785 to 153 ms and the 3,485-token request from 1,991 to 1,357 ms (805
-  tokens: 371 to 328), and the greedy continuation of the long baseline
-  prompt changes (`be0d0fa27123` to `db3208872eee`).
-- **Short prompts.** At 35 tokens the dense Q4_0 projections run the
-  on-the-fly BF16 tensor-core kernel. Sending them to the vendor GEMM
-  from two rows (`ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS=2`)
-  is faster and changes the short baseline's ids.
-
-With the flash kernels A4B would still be 13% behind llama.cpp at 3,485
-tokens; the rest is the routed tiles and the dense products, which
-llama.cpp runs as one integer kernel family with weights unpacked once
-for up to 128 columns.
+The remaining A4B steps change greedy ids and are in the next section.
 
 E2B and E4B are unchanged by this: they already prefill in 2,048-row
 chunks, and remain ahead of llama.cpp to 800 tokens and 15% (207 against
 178 ms) and 13% (529 against 467 ms) behind at 3,481.
+
+### A4B prefill requalified against llama.cpp
+
+Three existing kernel families are now the A4B default on the GB10 where
+the device has room. All change the sums, so the A4B continuations were
+requalified against llama.cpp rather than against the earlier ids.
+
+- **Flash attention.** The Q16 flash kernels attend every chunk of 512
+  rows or more (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the
+  paged two-stage kernels). Attention at 3,477 tokens goes from 785 to
+  151 ms.
+- **Packed expert planes.** The routed tiles on the raw GGUF layout need a
+  second MMA a block to reproduce the row kernels' half-block sums. The
+  packed planes are a second copy of the expert weights laid out for one
+  MMA a block, the arithmetic llama.cpp's integer kernel uses. Both
+  projections take them from 128 rows
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off` restores the
+  tiles; `..._PLANES_MIN_ROWS` moves the threshold). Routed experts at
+  3,477 tokens go from 689 to 395 ms.
+- **Dense BF16 weight mirrors.** The 205 dense Q4_0 weights keep a BF16
+  mirror, so a chunk no longer dequantizes them before the vendor GEMM.
+  The mirrors serve packets of 128 rows or more
+  (`ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL=0` drops them;
+  `ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS` moves the threshold).
+
+The planes need 12,252 MiB and the mirrors 3,138 MiB beside the 16 GiB of
+resident weights. The earlier `ResidentExpertBudgetExceeded` with the
+planes was exactly that: 28.3 GB of weights against a 16.0 GB weight
+share; the 512 MiB scratch reserve and the dequantization space do not
+come near it. The device-sized request now adds a prefill weight share of
+15,400 MiB (`resident_expert_prefill_weights_mb`) when the device has that
+much room beside the grown KV cache and scratch reserve, and the planes
+and mirrors are built only when the envelope carries it
+(`residentExpertPrefillWeightsAdmitted`). On the GB10 the backend budget
+goes from about 24,000 to 39,400 MiB and a cold CLI process from 6.1 to
+9.2 s. `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB=0` keeps the
+qualified share, without planes or mirrors. A device without the room
+keeps the previous routes and ids.
+
+Validation, per the requalification rule: 13 text prompts of 28 to 3,477
+tokens plus 16 short ones of 20 to 101, 64 greedy tokens each, llama.cpp
+v1.2.0 CUDA fed the same token ids at temperature 0. "Old" is the three
+switches off in the same binary. llama.cpp bans the end-of-turn token
+under `ignore_eos`; a run that agrees until this runtime emits it (by a
+margin of 12 or more) is counted as agreeing to the end. The margin is the
+difference, on this runtime, between the logits of the two candidate
+tokens at the first divergence from llama.cpp.
+
+| Prompt | Tokens | Old: first divergence (margin) | New: first divergence (margin) | Last prefill logits, old against new: max abs, top 5 |
+|--------|--------|--------------------------------|--------------------------------|------|
+| short | 28 | none | none | 0, same |
+| q60 | 62 | end of turn at 46 | end of turn at 46 | 0, same |
+| c480 | 113 | 32 (0.010) | 32 (0.010) | 0, same |
+| p200 | 194 | none | none | 1.06, same |
+| c1400 | 304 | 6 (0.058) | 6 (0.205) | 0.31, same |
+| c2200 | 468 | 17 (0.014) | 2 (0.026) | 1.12, order differs |
+| p800 | 797 | 25 (0.025) | 20 (0.047) | 0.40, order differs |
+| c5200 | 1,087 | 48 (0.024) | 48 (0.028) | 1.65, same |
+| c7000 | 1,457 | 21 (0.096) | 22 (0.465) | 0.65, same |
+| c9000 | 1,871 | end of turn at 56 | end of turn at 56 | 0.53, same |
+| c11000 | 2,282 | 6 (0.062) | 11 (0.231) | 0.87, same |
+| c12500 | 2,593 | 39 (0.117) | 39 (0.287) | 1.85, order differs |
+| long | 3,477 | 1 (0.552) | 1 (0.177) | 1.04, order differs |
+
+Old and new each match llama.cpp exactly on 2 of 13 and to the end of
+turn on 4 of 13; every divergence on either side is a near tie (largest
+margin 0.55 old, 0.47 new, against logit gaps of 12 or more at a decided
+token). The 16 short prompts run the old routes and are bit-identical:
+10 exact and 13 to the end of turn on both sides. The first-token logits
+relative to the top token, compared with llama.cpp's top-5 log
+probabilities: mean absolute error 0.579 old and 0.598 new, maximum 1.505
+old and 1.315 new, the same top token on 13 of 13 and 62 of 65 top-5
+entries shared on both sides. The image prompt's 64 ids are unchanged.
+The flash kernels alone match on one prompt more (5 of 13, the long
+prompt to the end of turn at 55); the planes and mirrors move single
+near ties both ways.
+
+The thresholds are from the same rule. Mirrors at every packet size take
+the 35-token request from 120 to 75 ms, ahead of llama.cpp, but on the 16
+short prompts they match llama.cpp to the end on 8 where the on-the-fly
+Q4_0 kernel matches 13 (all flips near ties, largest 0.29); planes from
+64 rows flipped one first token at 79 rows (margin 0.048). Both stay
+opt-in below 128 rows (`ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS=2`,
+`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES_MIN_ROWS=0`).
+
+Baseline ids (md5 prefix of the printed ids; CLI, `--ignore-eos`,
+temperature 0): short `afdf0229ad95` and 194 tokens `e6d45a98382c`
+unchanged; 797 tokens `dcf02d23d90c` to `c64ceeef9343`; 3,477 tokens
+`be0d0fa27123` to `88657f42bdf6`; image `2175dc67415d` unchanged. The
+three switches off, or the weight share at 0 with flash off, give the old
+ids. E2B, E4B and Qwen3 ids are unchanged. No kernel image was
+regenerated.
+
+Warm servers, ReleaseFast, one-token requests, GPU idle at the start,
+arms alternated, median of seven (the switches-off column is from its own
+pair against the same defaults, median of five):
+
+| A4B prompt tokens | Switches off | Now | llama.cpp |
+|-------------------|--------------|-----|-----------|
+| 35 | 119.9 | 120.0 | 94.9 |
+| 202 | 153.5 | 110.9 | 157.3 |
+| 805 | 374.1 | 248.3 | 386.5 |
+| 3,485 | 2,029 | 1,019 | 1,215 |
+
+Decode on the same servers is 78 to 81 tok/s against 78 to 80 for
+llama.cpp. With every switch off it measured 1 to 3% above the new
+defaults in one pair (81.3 to 82.5 against 80.0 to 81.6).
+
+Where the 3,477-token prefill spends its GPU time now (synchronized
+launches, 968 ms from 1,972): expert planes 395 (gate/up 228, down 167),
+vendor GEMM 180, flash attention 151, expert combine 45, F32 to BF16
+conversion 39, no dequantization.
+
+What is left:
+
+- **A4B at 35 tokens** is behind llama.cpp under the rule above. Warm
+  attribution (118 ms of GPU): the on-the-fly Q4_0 BF16 tensor-core kernel
+  59, expert row kernels 37, F32 projections 9. The vendor GEMM on
+  mirrors takes the first to 20 and the request to 75 ms, at the cost
+  described. A variant of the on-the-fly kernel that reads the mirror
+  instead of unpacking Q4_0 would keep the sums and most of the time; it
+  is a new kernel and a regenerated image.
+- **E2B and E4B at 3,481 tokens** are 14% and 12% behind (208 against 182 ms and 532 against 473), and E4B at 31
+  is level. At 3,473 tokens E4B spends 491 ms of GPU: vendor BF16 GEMM
+  248, GELU-gate multiply 43, PLE gate slice 35, F32 to BF16 conversion
+  32, flash attention 41, norms 55. llama.cpp runs these products as its
+  integer Q4_0 kernel on 512-token batches with no conversion passes.
+  Measured without new kernels and not enough: BF16 weight mirrors (E4B
+  525 to 474, E2B 193 to 178 with changed long ids), the PLE gate fusion
+  off (476), BF16 norm outputs (no gain), the cuBLASLt tuning profile
+  (238 to 229 of GEMM time, with a nondeterministic algorithm choice),
+  512- and 768-row chunks (slower). Closing it takes new kernels: a fused
+  gate multiply that writes BF16 (about 29 ms on E4B), the PLE gate
+  through the GEMM (25), BF16-only norm outputs (10), or an integer
+  Q4_0 by q8_1 dense family.
 
 ## Not done
 
