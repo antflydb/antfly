@@ -50,9 +50,9 @@ const VisionFrameGroup = struct {
     streamed: bool = false,
     frame: submission.Scope,
     completion: submission.Pending,
-    held: [4]?CT = @splat(null),
+    held: [6]?CT = @splat(null),
     count: usize = 0,
-    pending: [4]?CT = @splat(null),
+    pending: [6]?CT = @splat(null),
     pending_count: usize = 0,
     submits: usize = 0,
     waits: usize = 0,
@@ -116,6 +116,37 @@ const VisionFrameGroup = struct {
                 self.submits += 1;
                 self.release();
             }
+        }
+    }
+
+    /// Whether the last block's frame stays open for the commands that follow
+    /// the tower (`ANTFLY_QWEN35_VISION_DISABLE_FRAMED_TAIL=1` closes it at
+    /// the block, and each later command is then submitted and awaited alone).
+    fn keepsTail(self: *const @This()) bool {
+        return self.frame.owns and !platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_FRAMED_TAIL");
+    }
+
+    /// Keeps a tensor the open frame reads until that frame has completed.
+    fn hold(self: *@This(), tensor: CT) void {
+        self.held[self.count] = tensor;
+        self.count += 1;
+    }
+
+    /// Submits the open frame and waits for it and for any frame before it.
+    fn finishTail(self: *@This()) !void {
+        if (!self.frame.owns) return;
+        if (self.streamed) {
+            try self.wait();
+            try self.frame.submitInto(&self.completion);
+            @memcpy(self.pending[0..self.count], self.held[0..self.count]);
+            self.pending_count = self.count;
+            self.count = 0;
+            self.submits += 1;
+            try self.wait();
+        } else {
+            try self.frame.finish();
+            self.submits += 1;
+            self.release();
         }
     }
 
@@ -1385,6 +1416,43 @@ fn encodeProjectedImagesFromStoreQualified(
 /// reside on the model compute backend. This is the BF16 counterpart of the
 /// split GGUF projector path and deliberately shares the exact preprocessing,
 /// M-RoPE, DeepStack, and decoder-injection graph.
+/// The still-image patch embedding as two device products over the patch
+/// rows, the first with the bias, then their sum: the host projection's
+/// operations in the same order, so only the products' summation order
+/// differs (the last bits of each value). The host pair of SGEMMs takes
+/// about 14 ms for 8,320 patches of 768; this takes the upload and about
+/// 2 ms of device time. `ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED=1`
+/// keeps the host projection and its rounding.
+fn deviceTemporalPatchEnabled() bool {
+    return !platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED") and !qwen3VlProfileEnabled() and
+        platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
+}
+
+fn embedTemporalPatchOnDevice(cb: *const ComputeBackend, metal: *metal_compute_mod.MetalCompute, weight: temporal_patch.Weights, patches: []const f32, rows: usize, allocator: std.mem.Allocator) !?CT {
+    if (comptime !build_options.enable_metal) return null;
+    const k = weight.input_dim;
+    const n = weight.output_dim;
+    if (rows < 8 or k < 128 or n < 128 or patches.len != try admissionMul(rows, k)) return null;
+    const input = (try metal_compute_mod.MetalCompute.importProjectedPatchRows(cb, patches, rows, k)) orelse return null;
+    defer cb.free(input);
+    const plane_shape = [_]i32{ @intCast(n), @intCast(k) };
+    const first_plane = try metal.importResidentF32(weight.first, &plane_shape);
+    defer cb.free(first_plane);
+    const second_plane = try metal.importResidentF32(weight.second, &plane_shape);
+    defer cb.free(second_plane);
+    const bias_values = try allocator.alloc(f32, n);
+    defer allocator.free(bias_values);
+    for (bias_values, weight.bias) |*value, bits| value.* = @bitCast(@as(u32, bits) << 16);
+    const bias = try metal.importResidentF32(bias_values, &.{@intCast(n)});
+    defer cb.free(bias);
+    const products = (try cb.dotGeneral2DMany(&.{ .allocator = allocator, .lhs = &.{ input, input }, .rhs = &.{ first_plane, second_plane }, .m = rows, .n = n, .k = k, .rhs_contract_axis = 1 })) orelse return null;
+    defer allocator.free(products.outputs);
+    defer for (products.outputs) |product| cb.free(product);
+    const biased = try cb.add(products.outputs[0], bias);
+    defer cb.free(biased);
+    return try cb.add(biased, products.outputs[1]);
+}
+
 fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
     const geometry = prepared.geometry;
     if (comptime build_options.enable_metal) if (weights.source == .resident and metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) {
@@ -1393,6 +1461,9 @@ fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: 
             const weight = owner.weights;
             const rows = geometry.patchCount();
             if (weight.output_dim != cfg.vision_hidden or weight.input_dim != cfg.patch_size * cfg.patch_size * 3) return error.InvalidPreparedImage;
+            if (prepared.projected == null and deviceTemporalPatchEnabled()) {
+                if (try embedTemporalPatchOnDevice(cb, metal, weight, prepared.patch_rows, rows, prepared.allocator)) |embedded| return embedded;
+            }
             var on_gate: ?[]f32 = null;
             defer if (on_gate) |values| prepared.allocator.free(values);
             const projected: []const f32 = if (prepared.projected) |result| prepared_rows: {
@@ -2084,6 +2155,8 @@ pub const PreparedImage = struct {
     /// keeps the model lease alive through consumption of its immutable result.
     pub fn projectTemporalPatch(self: *PreparedImage, weights: temporal_patch.Weights, allowance: usize, control: image_work_control.Control) !bool {
         if (qwen3VlProfileEnabled() or platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null) return false;
+        // The device embeds the retained spatial rows; see `embedTemporalPatchOnDevice`.
+        if (self.projected == null and deviceTemporalPatchEnabled()) return false;
         if (self.projected) |ready| {
             if (ready.owner != weights.first.ptr) return error.InvalidPreparedImage;
             try control.check();
@@ -2318,7 +2391,11 @@ fn prepareImageCpu(
         .merge = cfg.spatial_merge,
         .profile = timing,
     };
-    image.resizePillowRgb8Rows(allocator, decoded, geometry.width, geometry.height, &writer) catch |zig017_err| {
+    // The resize and the patch layout write disjoint rows, so bands of them
+    // run on threads with the serial bytes. ANTFLY_QWEN3VL_PREPROCESS_THREADS
+    // sets the band count (4; 1 keeps the request's own thread only).
+    const preprocess_bands = platform.env.getenvUsize("ANTFLY_QWEN3VL_PREPROCESS_THREADS") orelse 4;
+    image.resizePillowRgb8RowsBanded(allocator, decoded, geometry.width, geometry.height, &writer, preprocess_bands) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
@@ -2605,6 +2682,7 @@ fn encodePreparedSingleImage(
     const stream_frames = !collect_preprocess_evidence and limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
     var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
+    var framed_tail = false;
     const tower_scopes = VisionTowerScopes.begin(cb);
     defer tower_scopes.end();
     for (0..cfg.block_count) |layer| {
@@ -2626,7 +2704,12 @@ fn encodePreparedSingleImage(
         });
         const previous = hidden;
         hidden = next;
-        try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
+        const last_block = layer + 1 == cfg.block_count;
+        // The last block's frame also carries the final norm and the merge.
+        if (last_block and vision_trace_layer == null and cfg.deepstack_len == 0 and frame_group.keepsTail()) {
+            frame_group.hold(previous);
+            framed_tail = true;
+        } else try frame_group.finishBlock(previous, last_block);
         if (timing) blocks_ns +|= monotonicNowNs() -| block_started_at;
         if (vision_trace_layer != null and vision_trace_layer.? == layer) {
             const trace_host = (cb.toFloat32(hidden, allocator) catch |zig017_err| {
@@ -2680,15 +2763,19 @@ fn encodePreparedSingleImage(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    cb.free(hidden);
+    if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
     hidden = post_norm;
     failed_stage = "final_merge";
     const projected = (mergeProjectedNamed(cb, allocator, weights, cfg, post_norm, geometry, "mm.0", "mm.2") catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    cb.free(hidden);
+    if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
     hidden = projected;
+    if (framed_tail) (frame_group.finishTail() catch |zig017_err| {
+        zig017_return_error = zig017_err;
+        return zig017_err;
+    });
     failed_stage = if (publication == .device) "feature_publication" else "final_download";
     // A producer may be executing in an ordinal or borrowed arena. Publish
     // through the existing independent storage policy, never that raw view.
@@ -3366,7 +3453,8 @@ const PatchRowWriter = struct {
             4 => self.writeRgb(y, pixels, 4),
             else => unreachable,
         }
-        if (self.profile) self.elapsed_ns += monotonicNowNs() -| started;
+        // Bands of rows are written from several threads at once.
+        if (self.profile) _ = @atomicRmw(u64, &self.elapsed_ns, .Add, monotonicNowNs() -| started, .monotonic);
     }
 
     fn writeRgb(self: *@This(), y: usize, pixels: []const u8, comptime channels: usize) void {

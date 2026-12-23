@@ -966,6 +966,76 @@ pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: ImageU8, width: u
     }
 }
 
+/// `resizePillowRgb8Rows` with the target rows split into contiguous bands,
+/// each resized on its own thread. The samples are those of the serial
+/// resize. `sink.writeRow` is called from several threads at once, each row
+/// exactly once, in no particular order across bands. Only the calling
+/// thread's band polls the installed work control. A band whose thread cannot
+/// start runs on the caller.
+pub fn resizePillowRgb8RowsBanded(allocator: std.mem.Allocator, img: ImageU8, width: usize, height: usize, sink: anytype, max_bands: usize) !void {
+    try img.validate();
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    const max_band_count = 16;
+    const bands = @min(@min(max_bands, max_band_count), height / 64);
+    var view = img;
+    view.row_stride_bytes = try img.rowStride();
+    const identity = width == img.width and height == img.height;
+    if (@import("builtin").single_threaded or bands < 2 or (!identity and try solidRgb(view) != null))
+        return resizePillowRgb8Rows(allocator, img, width, height, sink);
+
+    const Band = struct {
+        view: ImageU8,
+        width: usize,
+        height: usize,
+        first_row: usize,
+        end_row: usize,
+        row: []u8 = &.{},
+        cache: PillowResizeCache = .{},
+        identity: bool,
+        sink: @TypeOf(sink),
+        failure: ?anyerror = null,
+        thread: ?std.Thread = null,
+
+        fn run(band: *@This()) void {
+            band.rows() catch |err| {
+                band.failure = err;
+            };
+        }
+
+        fn rows(band: *@This()) !void {
+            if (band.identity) {
+                const n = band.width * band.view.channels();
+                for (band.first_row..band.end_row) |y| {
+                    try @import("image_work_control").check();
+                    band.sink.writeRow(y, band.view.data[y * band.view.row_stride_bytes ..][0..n], band.view.channels());
+                }
+                return;
+            }
+            try pillowBicubicRows(band.view, .{ .row = band.row, .sink = band.sink }, band.width, band.height, undefined, undefined, undefined, &band.cache.plan.?, band.first_row, band.end_row);
+        }
+    };
+    var storage: [max_band_count]Band = undefined;
+    var prepared: usize = 0;
+    defer for (storage[0..prepared]) |*band| {
+        band.cache.deinit();
+        allocator.free(band.row);
+    };
+    // Every allocation happens here: the allocator need not be thread-safe.
+    for (0..bands) |index| {
+        storage[index] = .{ .view = view, .width = width, .height = height, .first_row = height * index / bands, .end_row = height * (index + 1) / bands, .identity = identity, .sink = sink };
+        prepared = index + 1;
+        if (identity) continue;
+        storage[index].row = try allocator.alloc(u8, try std.math.mul(usize, width, 3));
+        _ = try storage[index].cache.get(allocator, .{ .width = img.width, .height = img.height, .target_width = width, .target_height = height, .resample = .pillow_bicubic });
+    }
+    for (storage[1..bands]) |*band| band.thread = std.Thread.spawn(.{}, Band.run, .{band}) catch null;
+    storage[0].run();
+    for (storage[1..bands]) |*band| {
+        if (band.thread) |thread| thread.join() else band.run();
+    }
+    for (storage[0..bands]) |*band| if (band.failure) |err| return err;
+}
+
 pub fn normalizationTable(mean: [3]f32, std_dev: [3]f32, rescale_factor: f32) [3][256]f32 {
     var table: [3][256]f32 = undefined;
     for (&table, 0..) |*channel, c| {
@@ -987,6 +1057,25 @@ fn preprocessDecodedRectPillowBicubic(
     cache: *PillowResizeCache,
 ) !void {
     const plan = try cache.get(allocator, .{ .width = img.width, .height = img.height, .target_width = target_width, .target_height = target_height, .resample = resample });
+    return pillowBicubicRows(img, result, target_width, target_height, mean, std_dev, rescale_factor, plan, 0, target_height);
+}
+
+/// Target rows `first_row..end_row` of one resize. A row's samples depend
+/// only on the plan's integer coefficients and the source, so any split of
+/// the rows into ranges stores the same bytes. Each range needs its own plan:
+/// the plan owns the ring of horizontally filtered source rows.
+fn pillowBicubicRows(
+    img: ImageU8,
+    result: anytype,
+    target_width: usize,
+    target_height: usize,
+    mean: [3]f32,
+    std_dev: [3]f32,
+    rescale_factor: f32,
+    plan: *const PillowResizeCache.Plan,
+    first_row: usize,
+    end_row: usize,
+) !void {
     const horizontal_axis = plan.x;
     const vertical_axis = plan.y;
     const horizontal = plan.horizontal;
@@ -996,7 +1085,7 @@ fn preprocessDecodedRectPillowBicubic(
     var computed_through: usize = 0;
 
     const Vec = @Vector(8, i32);
-    for (0..target_height) |target_y| {
+    for (first_row..end_row) |target_y| {
         try @import("image_work_control").check();
         const start = vertical_axis.starts[target_y];
         const begin = vertical_axis.offsets[target_y];
@@ -1441,6 +1530,45 @@ test "Pillow horizontal SIMD matches wide scalar for packed and padded RGB RGBA"
                     try pillowHorizontal(image, axis, vector, target, true);
                     try std.testing.expectEqualSlices(u8, scalar, vector);
                 }
+            }
+        }
+    }
+}
+
+test "banded Pillow resize stores the serial bytes for resized and identity geometry" {
+    const a = std.testing.allocator;
+    const Rows = struct {
+        output: []u8,
+        width: usize,
+        written: []std.atomic.Value(u32),
+
+        pub fn writeRow(self: @This(), y: usize, row: []const u8, channels: usize) void {
+            const target = self.output[y * self.width * 3 ..][0 .. self.width * 3];
+            for (0..self.width) |x| target[x * 3 ..][0..3].* = row[x * channels ..][0..3].*;
+            _ = self.written[y].fetchAdd(1, .monotonic);
+        }
+    };
+    for ([_]PixelFormat{ .rgb8, .rgba8 }) |format| {
+        const channels: usize = @backingInt(format);
+        const width: usize = 211;
+        const height: usize = 389;
+        const pixels = try a.alloc(u8, width * height * channels);
+        defer a.free(pixels);
+        for (pixels, 0..) |*value, i| value.* = @intCast((i * 53 + i / 7 * 91 + i / 1009) % 256);
+        const image = ImageU8{ .data = pixels, .width = @intCast(width), .height = @intCast(height), .format = format, .row_stride_bytes = width * channels };
+        for ([_][2]usize{ .{ 157, 263 }, .{ 301, 517 }, .{ width, height }, .{ 97, 70 } }) |target| {
+            const serial = try resizePillowRgb8(a, image, target[0], target[1]);
+            defer a.free(serial);
+            for ([_]usize{ 1, 2, 3, 4, 7, 16, 64 }) |bands| {
+                const banded = try a.alloc(u8, serial.len);
+                defer a.free(banded);
+                @memset(banded, 0);
+                const written = try a.alloc(std.atomic.Value(u32), target[1]);
+                defer a.free(written);
+                for (written) |*count| count.* = .init(0);
+                try resizePillowRgb8RowsBanded(a, image, target[0], target[1], Rows{ .output = banded, .width = target[0], .written = written }, bands);
+                for (written) |*count| try std.testing.expectEqual(@as(u32, 1), count.load(.monotonic));
+                try std.testing.expectEqualSlices(u8, serial, banded);
             }
         }
     }

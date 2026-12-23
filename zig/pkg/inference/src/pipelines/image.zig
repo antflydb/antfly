@@ -1348,6 +1348,10 @@ pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: Image, width: usi
     return shared.resizePillowRgb8Rows(allocator, toSharedImage(img), width, height, sink);
 }
 
+pub fn resizePillowRgb8RowsBanded(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype, max_bands: usize) !void {
+    return shared.resizePillowRgb8RowsBanded(allocator, toSharedImage(img), width, height, sink, max_bands);
+}
+
 pub const normalizationTable = shared.normalizationTable;
 
 pub fn preprocessDecodedRectScaledWithResample(
