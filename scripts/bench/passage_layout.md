@@ -345,6 +345,107 @@ Addresses are specific to that binary. The census serializes bookkeeping
 and uses a separate page-backed map. Exclude those runs from timing and
 RSS comparisons.
 
+#### Fixed-index read phases
+
+Use the same database after the last idle/resumed pair. This isolates
+allocations made without ingestion or a restart.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases both --rows 4096 --cycles 2 --idle-ms 0 --read-repeats 408 --check-order
+```
+
+`summary.fixed_reads` holds three readings per counter. The first follows
+one lexical and one dense request. The second follows 408 repeats of the
+same dense request. The third follows 408 pairs of lexical and dense
+requests. Each call must reproduce the reference order for its channel.
+The dense checks also verify the current document revision and projection.
+After sampling, the fixture clears both mapping caches and repeats the
+checks on the same tree. This comparison avoids variations in partitioning
+across independent asynchronous builds. The synthetic workload repeats one
+query per channel. It does not model the distribution of a frozen corpus.
+
+#### Memory controls and counters
+
+* Each storage resource manager shares a capacity limit across both dense
+  ordinal hash tables and all its indexes. The automatic limit is 1/32 of
+  the hard memory budget up to 128 MiB, or 128 MiB without a hard budget.
+  Set `ANTFLY_DENSE_ORDINAL_MAP_MIB` to override it (0 disables admission,
+  maximum 4096). Growth accounts for both tables during a rehash. A growth
+  refusal falls back to storage. The existing ordinal page cache has its
+  own budget. Monitor `antfly_dense_ordinal_forward_bytes`,
+  `antfly_dense_ordinal_reverse_bytes`, `antfly_dense_ordinal_limit_bytes`
+  and `antfly_dense_ordinal_bypasses_total`. The bypass counter counts
+  refused growth attempts, including retries for the same key.
+* `antfly_dense_hot_posting_bytes` covers retained posting images and
+  outstanding reservations in the kernel. `antfly_dense_idle_workspace_bytes`
+  counts reusable HBC search buffers currently idle across indexes.
+  Workspace bytes already contribute to resource charges. Never sum
+  these metrics with process RSS.
+* On Linux, `ANTFLY_BENCH_OWNER_ALLOCATIONS=1` instruments allocations
+  through the linked storage owner's allocator. Confirm
+  `antfly_dense_probe_enabled` is 1. `antfly_dense_probe_live_bytes`
+  measures requested bytes outstanding, excluding allocator rounding.
+  `antfly_dense_probe_sampled_bytes` counts previously observed virtual
+  pages at a stride of 256 pages, up to 4096 slots. The first address in
+  a slot retains it. `antfly_dense_probe_idle_resident_bytes` counts
+  sampled pages still resident without an overlapping live allocation
+  from that owner. Other allocators may reuse addresses. The observations
+  are approximate under concurrency and cannot identify leaks or estimate
+  total fragmentation. Keep instrumented runs separate from latency gates.
+* `ANTFLY_EXPERIMENT_RSS_TRIM=1` lets Linux maintenance sample anonymous
+  RSS at most once a second after writes go quiet. Above the manager soft
+  limit the worker asks existing read-safe LSM reclaimers for up to 2 MiB
+  per tick and at most 1/8 of the cache soft limit per pressure episode.
+  It preserves at least 7/8 of that soft limit as its target floor. The
+  worker yields under read pressure, writes and latency-sensitive replay.
+  A new episode requires RSS to fall to 7/8 of the manager soft limit.
+  Disabling post-ingest reclamation also disables this experiment.
+
+##### Fixed query and allocation controls
+
+The stripped aarch64-linux-musl ReleaseFast v0.3.x development fixture
+ran in a fresh process for each row below. These are synthetic memory
+diagnostics using a tmpfs and a 3 GiB container limit on a four-vCPU
+Linux guest. The binary SHA-256 was
+`571d8ad8acc76a81e4bcf70eaca087a727da90769b0034c95d7cb2b3da6c6199`.
+The subsequent test-only cache clearing check runs after these samples.
+Each process updated the same 16,384 rows across four cycles with zero
+idle delay and a 1 MiB mapping limit. No page census ran in this table.
+
+```sh
+ANTFLY_DENSE_ORDINAL_MAP_MIB=1 python3 ../scripts/bench/passage_memory_cycles.py \
+  zig-out/bin/memory-cycle-bench --cases collect --rows 16384 --cycles 4 \
+  --idle-ms 0 --check-order --read-repeats 408
+```
+
+Use one case per invocation. The order check applies within the same
+serving tree. Each repeat count applies to both phases. All memory
+columns use MiB. Live bytes cover the fixture's tracked DB allocations.
+
+| Case | Repeats | Live before | Live after | Anonymous before | After dense | After paired | Anonymous after close |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| both | 408 | 267.38 | 267.38 | 594.49 | 594.51 | 594.53 | 535.62 |
+| collect | 408 | 61.09 | 61.05 | 351.07 | 360.45 | 370.05 | 340.60 |
+| buckets_collect | 408 | 53.20 | 53.20 | 248.97 | 249.60 | 249.65 | 14.91 |
+| collect | 2,048 | 61.10 | 61.09 | 322.83 | 355.94 | 355.94 | 326.49 |
+| buckets_collect | 2,048 | 53.28 | 53.28 | 252.21 | 252.96 | 253.02 | 18.54 |
+
+All tracked DB allocations returned to zero on close. Forced sync and
+source collection substantially changed the live working set. The page-backed
+diagnostic retained fewer anonymous pages after teardown in both comparisons,
+although its final cache occupancy was also lower (about 10 versus 16 MiB).
+The observations constrain the diagnosis to this allocator and workload.
+They do not attribute all anonymous memory to fragmentation, establish a
+latency improvement, or reproduce the large corpus's search-only growth.
+
+A separate run with 32,768 rows, two cycles, `collect` and 408 repeats
+used 586,112 forward and 426,008 reverse bytes at the fixed-query
+boundaries. The 1 MiB limit declined 20,284 growth attempts. Ordered
+results remained stable within each run. Independent asynchronous builds
+with the same settings can differ in top-ten order, so rebuilding is
+unsuitable as a cache-only correctness control.
+
 #### Fixed-cardinality diagnostic results
 
 Each arm used a fresh static aarch64 Linux Debug process, four CPUs and

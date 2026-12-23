@@ -74,9 +74,22 @@ pub fn memoryAttributionEnabled() bool {
     return enabled;
 }
 
+// Only scratch returned to a reusable slot counts as idle. These bytes
+// remain part of the normal search workspace charge while cached.
+const SearchRetention = struct {
+    var bytes: AtomicU64 = .init(0);
+};
+
+pub fn retainedWorkspaceBytes() u64 {
+    return SearchRetention.bytes.load(.monotonic);
+}
+
+pub fn hotPostingBytes() u64 {
+    return vectorindex_quantized_directory.hotLeafBytes();
+}
+
 // Count actual allocations once, regardless of how many readers and overlay
-// maps share them. No lock, allocation, or generation traversal at sample time.
-// These are process counters. The manager and shared cache may span indexes.
+// maps share them. These are process counters across indexes.
 const PostingLifetime = struct {
     var bytes: AtomicU64 = .init(0);
     var roots: AtomicU64 = .init(0);
@@ -11841,6 +11854,7 @@ pub const HBCIndex = struct {
             if (reclaimed >= target_bytes or !self.scratch_mu.tryLock()) break;
             var retired: SearchScratch = undefined;
             const bytes = self.detachSearchWorkspaceLocked(&slot, &retired, target_bytes - reclaimed, max_candidates);
+            self.noteIdleScratch(false, bytes);
             self.scratch_mu.unlock();
             if (bytes == 0) break;
             retired.deinit(self.alloc);
@@ -11863,6 +11877,14 @@ pub const HBCIndex = struct {
         // Preserve one serial slot after trimming all oversized buffers.
         retired.* = self.cached_search_scratches.pop() orelse return 0;
         return retired.bytes();
+    }
+
+    pub fn noteIdleScratch(_: *HBCIndex, add: bool, bytes: u64) void {
+        if (add) {
+            _ = SearchRetention.bytes.fetchAdd(bytes, .monotonic);
+        } else {
+            _ = SearchRetention.bytes.fetchSub(bytes, .monotonic);
+        }
     }
 
     pub fn searchScratchCacheLimit(self: *const HBCIndex) usize {
@@ -12759,10 +12781,12 @@ pub const HBCIndex = struct {
         self.alloc.free(self.metadata_clock_states);
         if (self.hilbert) |*hilbert| hilbert.deinit();
         if (self.cached_scratch) |*scratch| {
+            self.noteIdleScratch(false, scratch.bytes());
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| scratch.bytes());
             scratch.deinit(self.alloc);
         }
         for (self.cached_search_scratches.items) |*scratch| {
+            self.noteIdleScratch(false, scratch.bytes());
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| scratch.bytes());
             scratch.deinit(self.alloc);
         }
@@ -30723,6 +30747,8 @@ test "hbc cache reports byte usage to resource manager" {
 }
 
 test "hbc retains a bounded pool of concurrent search scratch" {
+    const initial_idle = retainedWorkspaceBytes();
+    defer std.testing.expectEqual(initial_idle, retainedWorkspaceBytes()) catch @panic("retained workspace bytes leaked");
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = allocator_state.allocator() };
@@ -30749,6 +30775,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
 
     try std.testing.expect(idx.cached_scratch != null);
     try std.testing.expectEqual(@as(usize, handles.len - 1), idx.cached_search_scratches.items.len);
+    try std.testing.expectEqual(initial_idle + allocated, retainedWorkspaceBytes());
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
     try std.testing.expectEqual(
         allocated,
@@ -30761,6 +30788,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
         handle.* = try idx.acquireSearchScratch();
         try std.testing.expect(handle.from_cache);
     }
+    try std.testing.expectEqual(initial_idle, retainedWorkspaceBytes());
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
     var spill = try idx.acquireSearchScratch();
     for (&handles) |*handle| idx.releaseSearchScratch(handle);

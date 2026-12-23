@@ -2771,6 +2771,10 @@ pub const HealthSource = struct {
         // One kernel snapshot supplies both ledgers and the cache metrics.
         const owner_metrics = if (comptime linked_storage) self.data_server.storageOwnerContextMetricsBestEffort() else null;
         var resource_snapshot = self.data_server.provisioned_storage.resource_manager.snapshot();
+        if (comptime !linked_storage) {
+            resource_snapshot.hot_posting = @import("antfly_local_sources").storage_hbc_adapter.hotPostingBytes();
+            resource_snapshot.idle_workspace = @import("antfly_local_sources").storage_hbc_adapter.retainedWorkspaceBytes();
+        }
         if (owner_metrics) |*metrics| DataServer.mergeStorageOwnerResourceStats(&resource_snapshot, metrics);
         try writeResourceMetricsSnapshot(writer, resource_snapshot);
         try writeLsmCacheMetrics(writer, if (comptime linked_storage)
@@ -3540,6 +3544,16 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_read_helpers_denied", "counter", "Bounded vector read helpers denied", snapshot.dense_read_tasks.denied);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_batches_total", "counter", "Rerank payload batches ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_batches);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_requests_total", "counter", "Rerank payload requests ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_requests);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_forward_bytes", "gauge", "Ordinal to vector hash allocation bytes across indexes", snapshot.ordinal_forward);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_reverse_bytes", "gauge", "Vector to ordinal hash allocation bytes across indexes", snapshot.ordinal_reverse);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_limit_bytes", "gauge", "Combined hash allocation limit in bytes", snapshot.ordinal_limit);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_bypasses_total", "counter", "Hash growth attempts skipped at the ordinal map limit", snapshot.ordinal_bypasses);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_hot_posting_bytes", "gauge", "Bytes held in hot posting blocks in this kernel", snapshot.hot_posting);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_idle_workspace_bytes", "gauge", "HBC search scratch bytes returned to idle slots in this kernel", snapshot.idle_workspace);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_enabled", "gauge", "Whether linked allocation measurement is enabled", snapshot.probe_enabled);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_live_bytes", "gauge", "Live requested bytes through the linked context allocator", snapshot.probe_live);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_sampled_bytes", "gauge", "Historical sampled page footprint in bytes, including unmapped addresses", snapshot.probe_sampled);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_idle_resident_bytes", "gauge", "Sampled resident page bytes with no live linked allocator overlap, including possible reuse outside this allocator", snapshot.probe_idle_resident);
     try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_nodes_bytes", "gauge", "Bytes in individually allocated serving WAL tree nodes", snapshot.serving_wal.nodes);
     try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_chunks_bytes", "gauge", "Bytes in shared serving WAL transaction buffers and headers", snapshot.serving_wal.chunks);
     try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_pool_bytes", "gauge", "Bytes reserved by serving WAL node pools including unused slots", snapshot.serving_wal.pool);
@@ -6924,6 +6938,16 @@ pub const DataServer = struct {
     /// bound, since independently recorded peaks need not occur together.
     fn mergeStorageOwnerResourceStats(stats: *resource_manager_mod.Stats, metrics: *const kernel_owner_client.ContextMetricsResult) void {
         stats.read_trim_bytes +|= metrics.read_trim_bytes;
+        stats.ordinal_forward +|= metrics.ordinal_forward;
+        stats.ordinal_reverse +|= metrics.ordinal_reverse;
+        stats.ordinal_limit = metrics.ordinal_limit;
+        stats.ordinal_bypasses +|= metrics.ordinal_bypasses;
+        stats.hot_posting = metrics.hot_posting;
+        stats.idle_workspace = metrics.idle_workspace;
+        stats.probe_enabled = metrics.probe_enabled;
+        stats.probe_live = metrics.probe_live;
+        stats.probe_sampled = metrics.probe_sampled;
+        stats.probe_idle_resident = metrics.probe_idle_resident;
         stats.serving_wal.nodes +|= metrics.serving_wal_nodes;
         stats.serving_wal.pooled_nodes +|= metrics.serving_wal_pooled_nodes;
         stats.serving_wal.chunks +|= metrics.serving_wal_chunks;
@@ -10483,7 +10507,7 @@ pub const DataServer = struct {
             // Use the existing worker tick. Do not wake unrelated compactions
             // just because foreground searches prevent a normal idle trim.
             const resources = &self.provisioned_storage.resource_manager;
-            if (resources.post_ingest_read_trim and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+            if ((resources.post_ingest_read_trim or resources.rss_trim) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
                 // Only the manager that owns the block cache observes both
                 // foreground sessions and the corresponding write epoch.
                 if (comptime linked_storage) {
@@ -42833,6 +42857,14 @@ fn consumerTests() type {
             snapshot.serving_wal.chunks = 19;
             const owner: kernel_owner_client.ContextMetricsResult = .{
                 .read_trim_bytes = 37,
+                .ordinal_forward = 812,
+                .ordinal_reverse = 318,
+                .hot_posting = 7800,
+                .idle_workspace = 1003,
+                .probe_enabled = 1,
+                .probe_live = 9087,
+                .probe_sampled = 8192,
+                .probe_idle_resident = 4096,
                 .serving_wal_chunks = 81,
                 .serving_wal_nodes = 80,
                 .serving_wal_replay = 120,
@@ -42849,6 +42881,12 @@ fn consumerTests() type {
             };
             DataServer.mergeStorageOwnerResourceStats(&snapshot, &owner);
             try std.testing.expectEqual(48, snapshot.read_trim_bytes);
+            try std.testing.expectEqual(812, snapshot.ordinal_forward);
+            try std.testing.expectEqual(318, snapshot.ordinal_reverse);
+            try std.testing.expectEqual(7800, snapshot.hot_posting);
+            try std.testing.expectEqual(1003, snapshot.idle_workspace);
+            try std.testing.expectEqual(9087, snapshot.probe_live);
+            try std.testing.expectEqual(4096, snapshot.probe_idle_resident);
             try std.testing.expectEqual(500, snapshot.serving_wal.retained());
             try std.testing.expectEqual(90, snapshot.serving_wal.pooled_nodes);
             const stats = storageOwnerLsmCacheStats(&owner);

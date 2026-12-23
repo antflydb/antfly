@@ -20542,37 +20542,45 @@ pub const IndexManager = struct {
             // primary probe. Retry outside the immutable scoring bundle.
             if (pinned != null) return error.IncompletePublishedSnapshot;
             if (self.primary_store) |store| {
-                var legacy_vector_ordinals = std.AutoHashMapUnmanaged(u64, doc_identity.DocOrdinal).empty;
-                defer legacy_vector_ordinals.deinit(self.alloc);
-                var needs_legacy_reverse = false;
-                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, i| {
-                    if (i % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
-                    if (maybe_metadata == null and !entry.vector_ordinals.contains(vector_id)) {
-                        needs_legacy_reverse = true;
-                        break;
-                    }
-                }
-                if (needs_legacy_reverse) {
-                    entry.ordinal_vector_ids.lockMask(0xffff, false);
-                    defer entry.ordinal_vector_ids.unlockMask(0xffff, false);
-                    var reverse_count: usize = 0;
-                    for (&entry.ordinal_vector_ids.stripes) |*part| {
-                        try legacy_vector_ordinals.ensureUnusedCapacity(self.alloc, part.values.count());
-                        var reverse_it = part.values.iterator();
-                        while (reverse_it.next()) |item| : (reverse_count += 1) {
-                            if (reverse_count % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
-                            legacy_vector_ordinals.putAssumeCapacity(item.value_ptr.*, item.key_ptr.*);
-                        }
-                    }
-                }
-
                 var identity_txn = try store.beginProbeTxn();
                 defer identity_txn.abort();
-                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, i| {
-                    if (i % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
+                // The reverse cache is optional. Prefer the committed mapping
+                // over rebuilding a whole reverse hash table on every miss.
+                // Very old rows can have only a forward cache entry.
+                var unresolved = std.AutoHashMapUnmanaged(u64, usize).empty;
+                defer unresolved.deinit(self.alloc);
+                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, j| {
+                    if (j % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
                     if (maybe_metadata != null) continue;
-                    const ordinal = entry.vector_ordinals.get(vector_id) orelse legacy_vector_ordinals.get(vector_id) orelse continue;
-                    fallback_doc_keys[i] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, ordinal);
+                    const ordinal = entry.vector_ordinals.get(vector_id) orelse
+                        try self.lookupDenseVectorOrdinalTxn(&identity_txn, entry.config.name, vector_id) orelse {
+                        try unresolved.put(self.alloc, vector_id, j);
+                        continue;
+                    };
+                    fallback_doc_keys[j] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, ordinal);
+                }
+                if (unresolved.count() != 0) {
+                    // Snapshot only missing candidates under the stripe gates.
+                    // Never hold those gates over a primary lookup.
+                    var found: std.ArrayListUnmanaged(struct { slot: usize, ordinal: doc_identity.DocOrdinal }) = .empty;
+                    defer found.deinit(self.alloc);
+                    try found.ensureTotalCapacity(self.alloc, unresolved.count());
+                    {
+                        entry.ordinal_vector_ids.lockMask(0xffff, false);
+                        defer entry.ordinal_vector_ids.unlockMask(0xffff, false);
+                        var walked: usize = 0;
+                        for (&entry.ordinal_vector_ids.stripes) |*part| {
+                            var it = part.values.iterator();
+                            while (it.next()) |item| : (walked += 1) {
+                                if (walked % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
+                                const match = unresolved.fetchRemove(item.value_ptr.*) orelse continue;
+                                found.appendAssumeCapacity(.{ .slot = match.value, .ordinal = item.key_ptr.* });
+                                if (unresolved.count() == 0) break;
+                            }
+                            if (unresolved.count() == 0) break;
+                        }
+                    }
+                    for (found.items) |row| fallback_doc_keys[row.slot] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, row.ordinal);
                 }
             }
         }
@@ -25215,7 +25223,10 @@ pub const IndexManager = struct {
                 var apply_mutex_owned = true;
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
+                const ordinal_budget = if (self.resource_manager) |rm| &rm.ordinal_maps else null;
                 var entry = DenseIndex{
+                    .ordinal_vector_ids = .{ .shared = ordinal_budget },
+                    .vector_ordinals = .{ .shared = ordinal_budget },
                     .apply_mutex = apply_mutex,
                     .capture_incarnation = self.allocateDenseCaptureIncarnation(),
                     .config = try types.IndexConfig.clone(self.alloc, cfg),
@@ -32198,8 +32209,8 @@ pub const IndexManager = struct {
             entry.ordinal_vector_ids.invalidate();
             entry.vector_ordinals.invalidate();
             for (updates) |update| {
-                entry.ordinal_vector_ids.stripe(update.ordinal).values.put(alloc, update.ordinal, update.vector_id) catch break;
-                reverse.values.put(alloc, update.vector_id, update.ordinal) catch break;
+                entry.ordinal_vector_ids.putLocked(alloc, update.ordinal, update.vector_id) catch break;
+                entry.vector_ordinals.putLocked(alloc, update.vector_id, update.ordinal) catch break;
             } else break :publish;
             // The transaction committed. Invalidate every affected key before
             // releasing either direction, including entries after the failure.
@@ -36778,7 +36789,7 @@ pub const IndexManager = struct {
                 };
                 if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                 const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                if (cache_current) try part.values.put(self.alloc, lookup_ordinals[pos], vector_id);
+                if (cache_current) try entry.ordinal_vector_ids.putLocked(self.alloc, lookup_ordinals[pos], vector_id);
                 try out.append(alloc, vector_id);
             }
         }
@@ -47822,6 +47833,16 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         }
     }
     for (ok) |result| try std.testing.expect(result);
+
+    // Exhaust both map budgets. Cold lookups must still find all committed
+    // mappings in either direction, without refilling either table.
+    entry.ordinal_vector_ids.deinit(alloc);
+    entry.vector_ordinals.deinit(alloc);
+    entry.ordinal_vector_ids = .{ .local = .{ .limit = 0 } };
+    entry.vector_ordinals = .{ .local = .{ .limit = 0 } };
+    try Concurrent.check(&manager, &store);
+    try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
+    try std.testing.expectEqual(0, entry.vector_ordinals.count());
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {

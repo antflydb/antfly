@@ -26,8 +26,9 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 92 requires native batch decoders to preserve commit prerequisites.
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
-/// Includes physical ownership of the serving vector WAL.
-pub const abi_version: u32 = 0x8000_0068;
+// Version 104 includes physical ownership of the serving vector WAL.
+// Version 105 includes dense map, residency, scratch and allocator counters.
+pub const abi_version: u32 = 0x8000_0069;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -316,6 +317,16 @@ pub const ContextMetricsResult = extern struct {
     /// Slices are indexed by the manager's slice ordinal.
     resource_memory: ContextResourceBudgetStats = .{},
     resource_slice_count: u32 = 0,
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_limit: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
+    probe_enabled: u64 = 0,
+    probe_live: u64 = 0,
+    probe_sampled: u64 = 0,
+    probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),
 };
 
