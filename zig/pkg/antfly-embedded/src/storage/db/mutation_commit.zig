@@ -325,7 +325,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             identity_visibility_deletes: std.ArrayListUnmanaged([]u8) = .empty,
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
-            vector_store_field_names: [][]u8 = &.{},
 
             fn stageCoverage(
                 buffers: *@This(),
@@ -390,9 +389,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
                 buffers.timestamp_writes.deinit(buffers.alloc);
-
-                for (buffers.vector_store_field_names) |field| buffers.alloc.free(field);
-                if (buffers.vector_store_field_names.len > 0) buffers.alloc.free(buffers.vector_store_field_names);
 
                 for (buffers.owned_store_values.items) |value| buffers.alloc.free(value);
                 buffers.owned_store_values.deinit(buffers.alloc);
@@ -1928,10 +1924,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = copied_key, .value = existing });
             };
             const vector_field_names_start_ns = monotonicTimeNs();
-            write_buffers.vector_store_field_names = if (relationalColumns(self) == null)
-                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldNamesAlloc(S.ownerField(self, "alloc").*)
+            const vector_fields: *const mapper.TopLevelFieldSet = if (effective_req.writes.len != 0 and relationalColumns(self) == null)
+                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldsForApply()
             else
-                &.{};
+                &.empty;
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_vector_field_names_ns, vector_field_names_start_ns);
 
             if (req.graph_endpoint_cleanup and !req.graph_endpoint_cleanup_planned) {
@@ -2269,7 +2265,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
-                        write_buffers.vector_store_field_names,
+                        vector_fields,
                         &write_buffers.owned_store_values,
                     );
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_strip_store_value_ns, strip_store_value_start_ns);
@@ -5587,7 +5583,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.RowPolicyMutationUnsupported;
             const bundle = if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             const schema = schema_view.tableSchema().*;
-            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal);
+            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal, bundle.parsed.value.records);
             defer requirements.deinit(S.ownerField(self, "alloc").*);
             const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(S.ownerField(self, "alloc").*, schema_view, principal, .select) else null;
             defer if (select_check) |evaluation| evaluation.deinit();

@@ -54,9 +54,11 @@ pub const RestoreProgress = struct {
 };
 
 pub const Head = struct {
+    write_bytes: ?u64 = null,
     sequence: u64 = 0,
     durable_from: ?u64 = null,
     indexed: bool = false,
+    search: ?@import("tenant_partitions.zig").State = null,
     raw_from: ?u64 = null,
 
     pub fn admitRaw(self: *Head, enabled: bool) !void {
