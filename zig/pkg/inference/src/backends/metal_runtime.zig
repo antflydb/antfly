@@ -2383,6 +2383,20 @@ pub fn retainPreparedEmbeddingF32(runtime: *RawMetalDecodeRuntime, key: Embeddin
     return MetalTensor.deviceRetainedExternal(@ptrCast(runtime), handle, offset, bytes, &shape);
 }
 
+/// Prepare an immutable F32 model table for device lookups. A table that lies
+/// in `mapped`, a file mapping the model owner keeps open past the runtime,
+/// is aliased in place and the mapping stays its only copy. Any other table
+/// is copied into a device buffer once.
+fn prepareF32TableValue(runtime: *RawMetalDecodeRuntime, table: [*c]const f32, rows: usize, dim: usize, key: EmbeddingTableIdentity, mapped: ?[]const u8) c_int {
+    if (mapped) |mapping| aliased: {
+        const expected = std.math.mul(usize, std.math.mul(usize, rows, dim) catch break :aliased, @sizeOf(f32)) catch break :aliased;
+        const bytes = @as([*]const u8, @ptrCast(table))[0..expected];
+        const span = mappedDenseRawSpan(bytes, mapping, expected, @alignOf(f32), .canonical_file_mapping) orelse break :aliased;
+        if (antfly_metal_prepare_embedding_table_mapped_value(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim, key.value, key.revision) == 0) return 0;
+    }
+    return antfly_metal_decode_runtime_prepare_embedding_table_value(runtime, table, rows, dim, key.value, key.revision);
+}
+
 pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
@@ -2429,8 +2443,9 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
         defer weight.deinit();
         const identity: ?EmbeddingTableIdentity = if (@hasField(@TypeOf(request), "model_identity")) request.model_identity else null;
         if (@hasField(@TypeOf(request), "model_identity") and identity == null) return null;
+        const mapped: ?[]const u8 = if (@hasField(@TypeOf(request), "model_mapping")) request.model_mapping else null;
         const prep_rc = if (identity) |key|
-            antfly_metal_decode_runtime_prepare_embedding_table_value(runtime, try tensorHostConstPtr(&weight), rows, request.dim, key.value, key.revision)
+            prepareF32TableValue(runtime, try tensorHostConstPtr(&weight), rows, request.dim, key, mapped)
         else
             antfly_metal_decode_runtime_prepare_embedding_table(runtime, try tensorHostConstPtr(&weight), rows, request.dim);
         if (prep_rc == 0) {
@@ -5172,7 +5187,7 @@ pub fn setWhisperPipelinedFrames(self: anytype, enabled: bool) bool {
 /// runtime token buffer, from a `[rows, dim]` f32 table (host or device;
 /// the prepared-table cache keeps it resident). Null when the runtime
 /// cannot serve it from the frame.
-pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTensor, token_slot: usize, dim: usize, identity: ?EmbeddingTableIdentity) !?MetalTensor {
+pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTensor, token_slot: usize, dim: usize, identity: ?EmbeddingTableIdentity, model_mapping: ?[]const u8) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
     if (dim == 0 or weight.ndim() != 2) return null;
@@ -5190,14 +5205,7 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
         var host_weight = try weight.readView();
         defer host_weight.deinit();
         const key = identity orelse return null;
-        if (antfly_metal_decode_runtime_prepare_embedding_table_value(
-            runtime,
-            try tensorHostConstPtr(&host_weight),
-            rows,
-            dim,
-            key.value,
-            key.revision,
-        ) != 0) return null;
+        if (prepareF32TableValue(runtime, try tensorHostConstPtr(&host_weight), rows, dim, key, model_mapping) != 0) return null;
     }
     const shape = [_]i32{ 1, @intCast(dim) };
     var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
@@ -21357,6 +21365,7 @@ pub extern fn antfly_metal_decode_runtime_prepare_embedding_table(
     dim: usize,
 ) c_int;
 pub extern fn antfly_metal_bind_shared_bf16_embedding(runtime: *RawMetalDecodeRuntime, handle: *anyopaque, weight: [*]const u8, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64) c_int;
+extern fn antfly_metal_prepare_embedding_table_mapped_value(runtime: ?*RawMetalDecodeRuntime, mapped: [*]const u8, mapped_bytes: usize, offset: usize, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64) c_int;
 extern fn antfly_metal_prepare_embedding_raw16_value(runtime: ?*RawMetalDecodeRuntime, weight: [*]const u8, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 extern fn antfly_metal_prepare_embedding_raw16_mapped_value(runtime: ?*RawMetalDecodeRuntime, mapped: [*]const u8, mapped_bytes: usize, offset: usize, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 
@@ -53711,6 +53720,51 @@ test "Metal semantic embedding cache separates actual values revisions and raw c
     var saved = try held.readView();
     defer saved.deinit();
     try std.testing.expectEqualSlices(f32, &moved, try tensorHostSlice(&saved));
+}
+
+test "Metal F32 model table inside a file mapping is aliased, not copied" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    // Stands in for a checkpoint mapping; it outlives the provider below.
+    const page = std.heap.page_size_min;
+    const mapping = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(page), 3 * page);
+    defer std.heap.page_allocator.free(mapping);
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime.?;
+    const table_offset = page + 8;
+    const values: []f32 = @alignCast(std.mem.bytesAsSlice(f32, mapping[table_offset..][0 .. 8 * @sizeOf(f32)]));
+    for (values, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+    const Check = struct {
+        fn run(target: anytype, data: []f32, key: EmbeddingTableIdentity, mapped: ?[]const u8, expected: []const f32) !void {
+            var table = MetalTensor.borrowed(data.ptr, data.len, &.{ 2, 4 });
+            defer table.deinit();
+            var result = (try decoderRuntimeEmbeddingLookup(target, .{ .weight = table, .model_identity = @as(?EmbeddingTableIdentity, key), .model_mapping = mapped, .ids = &[_]i64{1}, .total = 1, .dim = 4 })) orelse return error.MissingSemanticEmbedding;
+            defer result.deinit();
+            var host = try result.readView();
+            defer host.deinit();
+            try std.testing.expectEqualSlices(f32, expected, try tensorHostSlice(&host));
+        }
+    };
+    const aliased: EmbeddingTableIdentity = .{ .value = @import("../execution/source_identity.zig").next(), .revision = 0 };
+    try Check.run(&provider, values, aliased, mapping, &.{ 5, 6, 7, 8 });
+    {
+        // The prepared table is the mapping's own page, at the table's offset in it.
+        var held = (try retainPreparedEmbeddingF32(runtime, aliased, 2, 4)) orelse return error.MissingSemanticEmbedding;
+        defer held.deinit();
+        try std.testing.expectEqual(@as(usize, 8), held.deviceByteOffset());
+        var host = try held.readView();
+        defer host.deinit();
+        try std.testing.expectEqualSlices(f32, values, try tensorHostSlice(&host));
+    }
+    // A table outside the mapping it was offered with is copied as before.
+    var outside = [_]f32{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    const copied: EmbeddingTableIdentity = .{ .value = @import("../execution/source_identity.zig").next(), .revision = 0 };
+    try Check.run(&provider, &outside, copied, mapping, &.{ 15, 16, 17, 18 });
+    var held = (try retainPreparedEmbeddingF32(runtime, copied, 2, 4)) orelse return error.MissingSemanticEmbedding;
+    defer held.deinit();
+    try std.testing.expectEqual(@as(usize, 0), held.deviceByteOffset());
 }
 
 test "Metal model raw16 embedding cache separates F16 BF16 and revisions" {

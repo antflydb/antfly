@@ -44229,6 +44229,32 @@ int antfly_metal_prepare_embedding_raw16_mapped_value(antfly_metal_decode_runtim
     return antfly_metal_prepare_embedding_raw16_mapped_source(runtime, mapped, mapped_bytes, offset, bytes, rows, dim, identity, revision, format);
 }
 
+// An immutable F32 table that lies in the model's file mapping is read in
+// place: the page-aligned extent around it becomes a no-copy buffer and every
+// lookup binds the table's offset within it, so the mapping stays the table's
+// only copy. As for the 16-bit tables above, the model owner keeps the mapping
+// alive past every cached use.
+int antfly_metal_prepare_embedding_table_mapped_value(antfly_metal_decode_runtime *runtime, const uint8_t *mapped, size_t mapped_bytes, size_t offset, size_t bytes, size_t rows, size_t dim, uint64_t identity, uint64_t revision) {
+    size_t expected;
+    if (runtime == NULL || mapped == NULL || identity == 0) return -1;
+    if (runtime->device == nil || runtime->queue == nil) return -2;
+    if (rows == 0 || dim == 0 || !antfly_metal_size_mul3(rows, dim, sizeof(float), &expected) || bytes != expected) return -3;
+    if (offset % sizeof(float) != 0 || offset > mapped_bytes || expected > mapped_bytes - offset) return -5;
+    if (mapped_bytes > runtime->device.maxBufferLength || !antfly_metal_can_make_no_copy_buffer(mapped, mapped_bytes)) return -6;
+    const uintptr_t source_id = (uintptr_t)mapped;
+    if (antfly_metal_select_embedding_cache_source(runtime, source_id, offset, rows, dim, expected, identity, revision, 1)) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device
+            newBufferWithBytesNoCopy:(void *)mapped
+                              length:mapped_bytes
+                             options:MTLResourceStorageModeShared
+                         deallocator:nil], ANTFLY_BUFFER_ALIAS);
+        if (buffer == nil) return -7;
+        antfly_metal_store_embedding_cache_source(runtime, buffer, offset, source_id, offset, rows, dim, expected, identity, revision, 1);
+        return 0;
+    }
+}
+
 int antfly_metal_decode_runtime_prepare_embedding_table_device(
     antfly_metal_decode_runtime *runtime,
     void *src_handle,

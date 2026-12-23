@@ -1447,6 +1447,30 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // BEFORE closing these canonical checkpoint maps. No temporary map pin.
         return if (store.ownsMappedStorageSpan(mapped)) mapped else null;
     }
+    /// The checkpoint file mapping that holds an immutable F32 model table,
+    /// under the lifetime rule of `modelEmbeddingMap`. Null for a table that
+    /// was converted, copied or belongs to another provider.
+    fn modelF32TableMap(self: *MetalCompute, model: *const Buf) ?[]const u8 {
+        if (embeddingTableIdentity(model) == null or model.data.len == 0) return null;
+        if (self.owned_native_provider or self.data.shared_metal_native_provider != self.provider_impl) return null;
+        const store = self.data.tensor_store orelse return null;
+        const Containing = struct {
+            table: []const u8,
+            mapping: ?[]const u8 = null,
+            fn visit(ctx: *anyopaque, bytes: []const u8, class: @import("../execution/storage_inventory.zig").Class) !void {
+                const state: *@This() = @ptrCast(@alignCast(ctx));
+                if (class != .mapped_file or bytes.len < state.table.len) return;
+                const base = @intFromPtr(bytes.ptr);
+                const start = @intFromPtr(state.table.ptr);
+                if (start >= base and start - base <= bytes.len - state.table.len) state.mapping = bytes;
+            }
+        };
+        var containing = Containing{ .table = std.mem.sliceAsBytes(model.data) };
+        self.data.prefetch.lock();
+        defer self.data.prefetch.unlock();
+        _ = store.visitStorageSpans(.{ .ptr = &containing, .visit_fn = Containing.visit }) catch return null;
+        return containing.mapping;
+    }
     fn modelNative16Embedding(self: *MetalCompute, comptime bf16: bool, weight: *const Buf, bytes: []const u8, mapped: ?[]const u8, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
         const key = embeddingTableIdentity(weight) orelse return null;
         const shared = if (bf16) try sharedBf16Projection(weight, bytes) else null;
@@ -21792,6 +21816,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 if (try metal_runtime.decoderRuntimeEmbeddingLookup(self.provider_impl, .{
                     .weight = weight_mt,
                     .model_identity = embeddingTableIdentity(weight_buf),
+                    .model_mapping = self.modelF32TableMap(weight_buf),
                     .ids = ids,
                     .total = total,
                     .dim = dim,
@@ -25563,7 +25588,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (bufHasAnyQuantizedStorage(weight_buf) or weight_buf.native_dense_bytes != null or disableRuntimeEmbeddingLookup()) return null;
         var weight_mt = try self.ownedMetalTensorFromCt(weight);
         defer self.retireTemporaryWorkspaceValue(&weight_mt);
-        const tensor = try metal_runtime.decoderRuntimeEmbeddingLookupDeviceToken(self.provider_impl, weight_mt, token_slot, dim, embeddingTableIdentity(toBuf(weight))) orelse return null;
+        const tensor = try metal_runtime.decoderRuntimeEmbeddingLookupDeviceToken(self.provider_impl, weight_mt, token_slot, dim, embeddingTableIdentity(weight_buf), self.modelF32TableMap(weight_buf)) orelse return null;
         return try self.takeTensor(tensor);
     }
 
