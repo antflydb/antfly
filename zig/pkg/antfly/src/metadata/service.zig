@@ -16,6 +16,7 @@
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const std = @import("std");
+const RestoreReadiness = @import("restore_readiness.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
 const store_report_update = @import("store_report_update.zig");
 const storage_source_options = @import("storage_source_options");
@@ -18326,40 +18327,15 @@ fn syncLocalRestoreProgress(
     local_progress: []const metadata_table_manager.RestoreProgressRecord,
     projected_progress: []const metadata_table_manager.RestoreProgressRecord,
 ) !void {
-    for (local_progress) |record| {
-        const existing = findRestoreProgress(projected_progress, record.table_id, record.node_id, record.group_id);
-        if (existing != null and restoreProgressEquivalent(existing.?, record)) continue;
-        try service.upsertRestoreProgress(record);
-    }
-
-    for (projected_progress) |record| {
-        if (record.node_id != local_node_id) continue;
-        const local = findRestoreProgress(local_progress, record.table_id, record.node_id, record.group_id);
-        // A same-key local record may have just replaced stale projected
-        // content above. Presence, rather than equality with the pre-mutation
-        // snapshot, decides deletion; otherwise an update is immediately
-        // followed by a remove in the same synchronization pass.
-        if (local != null) continue;
-        try service.removeRestoreProgress(record.table_id, record.node_id, record.group_id);
-    }
-}
-
-fn restoreProgressEquivalent(a: metadata_table_manager.RestoreProgressRecord, b: metadata_table_manager.RestoreProgressRecord) bool {
-    return std.mem.eql(u8, a.backup_id, b.backup_id) and
-        std.mem.eql(u8, a.artifact_backup_id, b.artifact_backup_id) and
-        std.mem.eql(u8, a.location, b.location) and
-        std.mem.eql(u8, a.snapshot_path, b.snapshot_path) and
-        std.mem.eql(u8, a.artifact_sha256, b.artifact_sha256) and
-        a.native_manifest_size_bytes == b.native_manifest_size_bytes and
-        std.mem.eql(u8, a.native_manifest_sha256, b.native_manifest_sha256) and
-        a.primary_restored == b.primary_restored and
-        a.runtime_repair_complete == b.runtime_repair_complete and
-        std.mem.eql(u8, a.phase, b.phase) and
-        std.mem.eql(u8, a.last_error, b.last_error);
+    var delta = try metadata_table_manager.deriveRestoreProgressSync(service.alloc, local_node_id, local_progress, projected_progress);
+    defer delta.deinit(service.alloc);
+    for (delta.upserts) |record| try service.upsertRestoreProgress(record);
+    for (delta.removals) |key| try service.removeRestoreProgress(key.table_id, key.node_id, key.group_id);
 }
 
 test "restore progress synchronization replaces stale content without deleting the replacement" {
     const FakeService = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
         upserts: usize = 0,
         removals: usize = 0,
 
@@ -18451,35 +18427,16 @@ fn completeRestoreIntentsForService(
     // embedded rounds have no active restore, so the derived index returns
     // empty without scanning or cloning the global range projection. HTTP
     // rounds inspect their already-materialized consistent snapshot.
-    var active_range_count: usize = 0;
-    for (ranges) |range| {
-        if (range.restore_backup_id.len != 0 and range.restore_location.len != 0)
-            active_range_count += 1;
-    }
-    if (active_range_count == 0) return;
+    for (ranges) |*range| {
+        if (RestoreReadiness.activeRange(range)) break;
+    } else return;
 
     const tables = if (provided_tables) |tables| tables else try service.listProjectedTables(service.alloc);
     defer if (provided_tables == null) service.freeProjectedTables(service.alloc, @constCast(tables));
 
-    const RestoreProgressKey = struct { table_id: u64, node_id: u64, group_id: u64 };
-    const CompletionState = struct { found_placement: bool = false, complete: bool = true };
-
-    var table_ids = std.AutoHashMapUnmanaged(u64, void).empty;
-    defer table_ids.deinit(service.alloc);
-    try table_ids.ensureTotalCapacity(service.alloc, @intCast(tables.len));
-    for (tables) |table| table_ids.putAssumeCapacity(table.table_id, {});
-
-    var active_ranges = std.AutoHashMapUnmanaged(u64, *const metadata_table_manager.RangeRecord).empty;
-    defer active_ranges.deinit(service.alloc);
-    try active_ranges.ensureTotalCapacity(service.alloc, @intCast(active_range_count));
-    for (ranges) |*range| {
-        if (range.restore_backup_id.len == 0 or range.restore_location.len == 0) continue;
-        if (!table_ids.contains(range.table_id)) continue;
-        const entry = active_ranges.getOrPutAssumeCapacity(range.group_id);
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = range;
-    }
-    if (active_ranges.count() == 0) return;
+    var restores = try RestoreReadiness.init(service.alloc, tables, ranges);
+    defer restores.deinit();
+    if (restores.active.count() == 0) return;
 
     // A dangling range whose table has already disappeared is not actionable.
     // Do not copy placement or progress projections until at least one live
@@ -18489,93 +18446,13 @@ fn completeRestoreIntentsForService(
     const progress = if (provided_progress) |progress| progress else try service.listProjectedRestoreProgress(service.alloc);
     defer if (provided_progress == null) service.freeProjectedRestoreProgress(service.alloc, @constCast(progress));
 
-    var progress_by_replica = std.AutoHashMapUnmanaged(RestoreProgressKey, *const metadata_table_manager.RestoreProgressRecord).empty;
-    defer progress_by_replica.deinit(service.alloc);
-    try progress_by_replica.ensureTotalCapacity(service.alloc, @intCast(@min(progress.len, placements.len)));
-    for (progress) |*record| {
-        if (!active_ranges.contains(record.group_id)) continue;
-        const entry = try progress_by_replica.getOrPut(service.alloc, .{
-            .table_id = record.table_id,
-            .node_id = record.node_id,
-            .group_id = record.group_id,
-        });
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = record;
-    }
-
-    var completion_by_group = std.AutoHashMapUnmanaged(u64, CompletionState).empty;
-    defer completion_by_group.deinit(service.alloc);
-    try completion_by_group.ensureTotalCapacity(service.alloc, active_ranges.count());
-    var active_iterator = active_ranges.iterator();
-    while (active_iterator.next()) |entry|
-        completion_by_group.putAssumeCapacity(entry.key_ptr.*, .{});
-
-    // Join placements and replica progress once. This keeps an active restore
-    // O(ranges + placements + progress) instead of rescanning both global
-    // slices for every range.
-    for (placements) |intent| {
-        const range = active_ranges.get(intent.record.group_id) orelse continue;
-        const completion = completion_by_group.getPtr(intent.record.group_id).?;
-        completion.found_placement = true;
-        if (!completion.complete) continue;
-        const restored = progress_by_replica.get(.{
-            .table_id = range.table_id,
-            .node_id = intent.record.local_node_id,
-            .group_id = range.group_id,
-        }) orelse {
-            completion.complete = false;
-            continue;
-        };
-        completion.complete = restoreProgressMatchesRange(
-            restored.*,
-            range.*,
-            range.restore_backup_id,
-            range.restore_location,
-        );
-    }
-
-    // Preserve catalog range order so proposal order and diagnostics remain
-    // deterministic across metadata voters.
+    try restores.indexProgress(progress);
+    restores.observePlacements(placements);
+    // Preserve catalog order for deterministic proposals and diagnostics.
     for (ranges) |range| {
-        const completion = completion_by_group.get(range.group_id) orelse continue;
-        if (!completion.found_placement or !completion.complete) continue;
-
+        if (!restores.complete(range.group_id)) continue;
         try service.completeRestoreRange(metadata_table_manager.restoreIntentIdentity(range));
     }
-}
-
-fn restoreProgressMatchesRange(
-    restored: metadata_table_manager.RestoreProgressRecord,
-    range: metadata_table_manager.RangeRecord,
-    restore_backup_id: []const u8,
-    restore_location: []const u8,
-) bool {
-    return std.mem.eql(u8, restored.backup_id, restore_backup_id) and
-        std.mem.eql(u8, restored.artifact_backup_id, range.restore_artifact_backup_id) and
-        std.mem.eql(u8, restored.location, restore_location) and
-        std.mem.eql(u8, restored.snapshot_path, range.restore_snapshot_path) and
-        std.mem.eql(u8, restored.artifact_sha256, range.restore_artifact_sha256) and
-        restored.native_manifest_size_bytes == range.restore_native_manifest_size_bytes and
-        std.mem.eql(u8, restored.native_manifest_sha256, range.restore_native_manifest_sha256) and
-        restored.primary_restored and restored.runtime_repair_complete;
-}
-
-fn rangeRestoreIntentComplete(
-    table_id: u64,
-    range: metadata_table_manager.RangeRecord,
-    restore_backup_id: []const u8,
-    restore_location: []const u8,
-    placements: []const raft_reconciler.PlacementIntent,
-    progress: []const metadata_table_manager.RestoreProgressRecord,
-) bool {
-    var found_any_placement = false;
-    for (placements) |intent| {
-        if (intent.record.group_id != range.group_id) continue;
-        found_any_placement = true;
-        const restored = findRestoreProgress(progress, table_id, intent.record.local_node_id, range.group_id) orelse return false;
-        if (!restoreProgressMatchesRange(restored, range, restore_backup_id, restore_location)) return false;
-    }
-    return found_any_placement;
 }
 
 fn collectProjectedSplitObservations(
@@ -18619,18 +18496,6 @@ fn findSchemaProgress(
 ) ?metadata_table_manager.SchemaProgressRecord {
     for (records) |record| {
         if (record.table_id == table_id and record.node_id == node_id) return record;
-    }
-    return null;
-}
-
-fn findRestoreProgress(
-    records: []const metadata_table_manager.RestoreProgressRecord,
-    table_id: u64,
-    node_id: u64,
-    group_id: u64,
-) ?metadata_table_manager.RestoreProgressRecord {
-    for (records) |record| {
-        if (record.table_id == table_id and record.node_id == node_id and record.group_id == group_id) return record;
     }
     return null;
 }
@@ -25597,48 +25462,49 @@ test "metadata service clears restore intent once all placement replicas report 
 }
 
 test "metadata service keeps restore intent until runtime repair completes" {
+    const tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    const ranges = [_]metadata_table_manager.RangeRecord{.{
+        .group_id = 7001,
+        .table_id = 7,
+        .start_key = "",
+        .restore_backup_id = "snap1",
+        .restore_location = "file:///tmp/backups",
+        .restore_artifact_backup_id = "snap1-artifacts",
+        .restore_snapshot_path = "snap/groups/7001",
+        .restore_artifact_sha256 = "new-artifact",
+    }};
     const placements = [_]raft_reconciler.PlacementIntent{
-        .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .persisted }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
-        .{ .record = .{ .group_id = 7001, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .persisted }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
+        .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 1 }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
+        .{ .record = .{ .group_id = 7001, .replica_id = 2, .local_node_id = 2 }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
     };
-    const progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .primary_restored = true, .runtime_repair_complete = false, .phase = "runtime_repair" },
-    };
-
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
-        .group_id = 7001,
+    const complete: metadata_table_manager.RestoreProgressRecord = .{
         .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "snap1-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-    }, "snap1", "file:///tmp/backups", &placements, &progress));
-
-    const stale_progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "old-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "old-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-    };
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
+        .node_id = 1,
         .group_id = 7001,
-        .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "snap1-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-        .restore_artifact_sha256 = "new-artifact",
-    }, "snap1", "file:///tmp/backups", &placements, &stale_progress));
-
-    const stale_namespace_progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "old-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "new-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "old-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "new-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
+        .backup_id = "snap1",
+        .artifact_backup_id = "snap1-artifacts",
+        .location = "file:///tmp/backups",
+        .snapshot_path = "snap/groups/7001",
+        .artifact_sha256 = "new-artifact",
+        .primary_restored = true,
+        .runtime_repair_complete = true,
     };
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
-        .group_id = 7001,
-        .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "new-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-        .restore_artifact_sha256 = "new-artifact",
-    }, "snap1", "file:///tmp/backups", &placements, &stale_namespace_progress));
+    const Partial = enum { repairing, missing_primary, stale_digest, stale_attempt };
+    for (std.enums.values(Partial)) |case| {
+        var other = complete;
+        other.node_id = 2;
+        switch (case) {
+            .repairing => other.runtime_repair_complete = false,
+            .missing_primary => other.primary_restored = false,
+            .stale_digest => other.artifact_sha256 = "old-artifact",
+            .stale_attempt => other.artifact_backup_id = "old-artifacts",
+        }
+        var restores = try RestoreReadiness.init(std.testing.allocator, &tables, &ranges);
+        defer restores.deinit();
+        try restores.indexProgress(&.{ complete, other });
+        restores.observePlacements(&placements);
+        try std.testing.expect(!restores.complete(7001));
+    }
 }
 
 test "metadata http service catalog cache is independent from volatile projection traffic" {

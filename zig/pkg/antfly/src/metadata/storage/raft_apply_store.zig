@@ -41861,15 +41861,7 @@ pub const RaftApplyStore = struct {
                 };
                 const range = try decodeRangeRecord(self.alloc, encoded_range);
                 defer metadata_table_manager.freeRange(self.alloc, range);
-                if (range.table_id != record.table_id or
-                    range.restore_backup_id.len == 0 or range.restore_location.len == 0 or
-                    !std.mem.eql(u8, record.backup_id, range.restore_backup_id) or
-                    !std.mem.eql(u8, record.artifact_backup_id, range.restore_artifact_backup_id) or
-                    !std.mem.eql(u8, record.location, range.restore_location) or
-                    !std.mem.eql(u8, record.snapshot_path, range.restore_snapshot_path) or
-                    !std.mem.eql(u8, record.artifact_sha256, range.restore_artifact_sha256) or
-                    record.native_manifest_size_bytes != range.restore_native_manifest_size_bytes or
-                    !std.mem.eql(u8, record.native_manifest_sha256, range.restore_native_manifest_sha256)) return;
+                if (!record.matchesRange(&range)) return;
                 var key_buf: [224]u8 = undefined;
                 const key = try restoreProgressKeyForGroup(&key_buf, group_id, record.table_id, record.node_id, record.group_id);
                 const value = try encodeRestoreProgressRecord(self.alloc, record);

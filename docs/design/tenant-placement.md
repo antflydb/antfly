@@ -174,9 +174,18 @@ the pool. Existing reservations stay bound to the original roster.
 
 An undersized pool cannot reduce the desired replication factor. Add
 eligible nodes with suitable roles and failure domains before reserving a
-pool. Repair existing failures before moving healthy voters. QuePaxa
-requires a fresh eligible root for each replacement. Existing placements,
-in-flight splits and private ranges can temporarily use the old nodes.
+pool. Repair existing failures before moving healthy voters. If a
+relocation temporarily assigns one replica ID to two nodes, the planner
+keeps the current roster until enough independent replacements are
+available. Losing all eligible stores also preserves the assignments of
+existing ranges and unpublished split destinations during recovery.
+Once Raft retirement begins, the planner finishes publishing that voter
+set to the original surviving stores. A retired source can be selected
+again only after a surviving leader confirms the final set and metadata
+removes the old placement.
+
+QuePaxa requires a fresh eligible root for each replacement. Existing
+placements, in-flight splits and private ranges can temporarily use the old nodes.
 Do not claim physical exclusivity until roster inspection confirms every
 move. Keep separate capacity for shared ranges, metadata and control data.
 
@@ -348,8 +357,13 @@ For monitoring, use `sdk.CheckTenantPartitions` for Raft or
 `sdk.CheckQuePaxaTenantPartitions` for a known QuePaxa deployment.
 Pass a fresh public cluster snapshot and the entire pool inventory.
 The public API marks a pending restore, non-serving placement or learner
-as `transitioning`. Older servers may omit those signals. Otherwise a
-settled leaderless range appears as `unknown`. The backend and voter
+as `transitioning`. For a restore, metadata joins each current placement to
+a receipt for its table, group and node. The logical backup, artifact
+attempt, location, snapshot path, content digest and native manifest
+identity must all match. A matching primary receipt permits local bootstrap.
+Cutover still requires completed runtime repair on every assigned node.
+A range with no placement remains pending. Older servers may omit these
+signals. A settled leaderless range appears as `unknown`. The backend and voter
 fingerprint remain private. Never infer QuePaxa from leader loss.
 One successful observation cannot promise future node health.
 

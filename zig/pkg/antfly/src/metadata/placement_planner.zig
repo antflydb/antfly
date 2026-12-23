@@ -127,7 +127,27 @@ pub const PlacementPlanner = struct {
         private_ranges: []const table_manager.RangeRecord,
     ) ![]raft_reconciler.PlacementIntent {
         if (all_nodes.len == 0) return error.MissingCandidateNodes;
+        var groups = try IntentGroups.init(self.alloc, inventory);
+        defer groups.deinit(self.alloc);
+        return self.planGroupedIntents(manager, all_nodes, &groups, candidate_domains, provisioning_ranges, protected_group_ids, private_tables, private_ranges, null);
+    }
 
+    /// Reuse the same current roster for planning, voter expansion and
+    /// reporting. Reconciliation can omit blocked groups and defer them
+    /// in place. Snapshot callers receive owned copies of those groups.
+    pub fn planGroupedIntents(
+        self: *const PlacementPlanner,
+        manager: *table_manager.TableManager,
+        all_nodes: []const u64,
+        groups: *const IntentGroups,
+        candidate_domains: []const CandidateDomain,
+        provisioning_ranges: []const table_manager.RangeRecord,
+        protected_group_ids: []const u64,
+        private_tables: []const table_manager.TableRecord,
+        private_ranges: []const table_manager.RangeRecord,
+        deferred_groups: ?*DeferredGroups,
+    ) ![]raft_reconciler.PlacementIntent {
+        if (all_nodes.len == 0) return error.MissingCandidateNodes;
         var placements = try TenantProfile.PlacementIndex.init(self.alloc, self.tenant_profile);
         defer placements.deinit(self.alloc);
         var subset: std.ArrayList(u64) = .empty;
@@ -157,9 +177,7 @@ pub const PlacementPlanner = struct {
                 try ranges.append(self.alloc, range);
             }
         }
-        var groups = try IntentGroups.init(self.alloc, inventory);
-        defer groups.deinit(self.alloc);
-        std.mem.sort(Range, ranges.items, &groups, struct {
+        std.mem.sort(Range, ranges.items, groups, struct {
             fn lessThan(current: *const IntentGroups, a: Range, b: Range) bool {
                 const a_has_current = current.spans.contains(a.group_id);
                 const b_has_current = current.spans.contains(b.group_id);
@@ -180,7 +198,7 @@ pub const PlacementPlanner = struct {
         defer pair_by_nodes.deinit(self.alloc);
         var placement_load_by_node = std.AutoHashMapUnmanaged(u64, usize).empty;
         defer placement_load_by_node.deinit(self.alloc);
-        try seedCurrentPlacementLoads(self.alloc, &placement_load_by_node, inventory);
+        try seedCurrentPlacementLoads(self.alloc, &placement_load_by_node, groups.source);
         const force_reallocate = forcedReallocationRequested(candidate_domains);
 
         for (ranges.items) |range| {
@@ -191,9 +209,25 @@ pub const PlacementPlanner = struct {
             // Native-local owners are pinned by the enrolled Boot/descriptor,
             // not members of a DataRaft replica set. A heartbeat or generic
             // balancing policy must never relocate a volatile generation.
-            if (table.sql_persistence != null) continue;
+            if (table.sql_persistence != null or table.desired_replica_count == 0) continue;
 
             const current_intents = groups.get(range.group_id);
+            // A committed retirement fixes the survivors even if the next
+            // candidate snapshot omits one of them or reselects the source.
+            // Finish this membership change before planning another one.
+            if (publishedFinalPeers(current_intents)) |peers| {
+                if (!completeSurvivorSet(current_intents, range.group_id, peers)) {
+                    try self.deferGroup(deferred_groups, range.group_id, &out, current_intents);
+                    continue;
+                }
+                try out.ensureUnusedCapacity(self.alloc, peers.len);
+                for (peers) |node| {
+                    var survivor = findCurrentIntent(current_intents, range.group_id, node).?;
+                    survivor.peer_node_ids = peers;
+                    out.appendAssumeCapacity(try raft_reconciler.cloneIntentOwned(self.alloc, survivor));
+                }
+                continue;
+            }
             var candidate_node_ids = all_nodes;
             if (placements.plan.reserved.count() != 0) {
                 const pool = placements.pool(range.table_id, range.start_key, range.end_key orelse "");
@@ -219,12 +253,12 @@ pub const PlacementPlanner = struct {
                     }
                 }
                 const freeze = protected and !repairing and current_intents.len != 0;
-                if (freeze or countEligibleCandidates(subset.items, candidate_domains, table.placement_role) < table.desired_replica_count) {
-                    for (current_intents) |intent| {
-                        if (intent.record.group_id != range.group_id) continue;
-                        try out.ensureUnusedCapacity(self.alloc, 1);
-                        out.appendAssumeCapacity(try raft_reconciler.cloneIntentOwned(self.alloc, intent));
-                    }
+                if (freeze) {
+                    try retainCurrentIntents(self.alloc, &out, current_intents);
+                    continue;
+                }
+                if (countEligibleCandidates(subset.items, candidate_domains, table.placement_role) < table.desired_replica_count) {
+                    try self.deferGroup(deferred_groups, range.group_id, &out, current_intents);
                     continue;
                 }
                 // Relocate at most one healthy out-of-pool peer at a time.
@@ -242,7 +276,10 @@ pub const PlacementPlanner = struct {
                 candidate_node_ids = subset.items;
             }
             const replica_count = @min(@as(usize, table.desired_replica_count), countEligibleCandidates(candidate_node_ids, candidate_domains, table.placement_role));
-            if (replica_count == 0) continue;
+            if (replica_count == 0) {
+                try self.deferGroup(deferred_groups, range.group_id, &out, current_intents);
+                continue;
+            }
             const has_current_group = current_intents.len != 0;
 
             var selected = std.ArrayListUnmanaged(u64).empty;
@@ -315,6 +352,13 @@ pub const PlacementPlanner = struct {
                 if (containsNode(selected.items, node_id)) break;
                 try selected.append(self.alloc, node_id);
                 try selection_exclusions.append(self.alloc, node_id);
+            }
+            // The initial capacity check counts eligible nodes. A replacement
+            // can share a replica ID with a survivor and be excluded later.
+            // Never turn a partial selection into a voter contraction.
+            if (selected.items.len != replica_count) {
+                try self.deferGroup(deferred_groups, range.group_id, &out, current_intents);
+                continue;
             }
             try updateProjectedPlacementLoads(
                 self.alloc,
@@ -406,23 +450,62 @@ pub const PlacementPlanner = struct {
         return try out.toOwnedSlice(self.alloc);
     }
 
+    fn deferGroup(
+        self: *const PlacementPlanner,
+        deferred_groups: ?*DeferredGroups,
+        group_id: u64,
+        out: *std.ArrayListUnmanaged(raft_reconciler.PlacementIntent),
+        current: []const raft_reconciler.PlacementIntent,
+    ) !void {
+        if (deferred_groups) |pending| return pending.put(self.alloc, group_id, {});
+        try retainCurrentIntents(self.alloc, out, current);
+    }
+
     pub fn freeIntents(_: *const PlacementPlanner, alloc: std.mem.Allocator, intents: []raft_reconciler.PlacementIntent) void {
         for (intents) |intent| freeIntent(alloc, intent);
         alloc.free(intents);
     }
 };
 
+fn publishedFinalPeers(current: []const raft_reconciler.PlacementIntent) ?[]const u64 {
+    for (current) |intent| {
+        if (intent.serving_state == .retiring) return intent.peer_node_ids;
+    }
+    return null;
+}
+
+fn completeSurvivorSet(current: []const raft_reconciler.PlacementIntent, group_id: u64, peers: []const u64) bool {
+    if (peers.len == 0 or peers.len >= current.len) return false;
+    for (peers, 0..) |node, i| {
+        if (containsNode(peers[0..i], node)) return false;
+        const survivor = findCurrentIntent(current, group_id, node) orelse return false;
+        if (survivor.serving_state == .retiring) return false;
+    }
+    return true;
+}
+
+fn retainCurrentIntents(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(raft_reconciler.PlacementIntent),
+    current: []const raft_reconciler.PlacementIntent,
+) !void {
+    try out.ensureUnusedCapacity(alloc, current.len);
+    for (current) |intent| out.appendAssumeCapacity(try raft_reconciler.cloneIntentOwned(alloc, intent));
+}
+
+pub const DeferredGroups = std.AutoHashMapUnmanaged(u64, void);
+
 // Pool planning examines the current voters several times per range.
 // Index once, including for the range sort. Borrow grouped snapshots
 // directly and preserve input order within interleaved groups.
-const IntentGroups = struct {
+pub const IntentGroups = struct {
     const Intent = raft_reconciler.PlacementIntent;
     const Span = struct { start: usize, len: usize = 0 };
     spans: std.AutoHashMapUnmanaged(u64, Span) = .empty,
     source: []const Intent,
     owned: ?[]Intent = null,
 
-    fn init(a: std.mem.Allocator, source: []const Intent) !IntentGroups {
+    pub fn init(a: std.mem.Allocator, source: []const Intent) !IntentGroups {
         var groups = IntentGroups{ .source = source };
         errdefer groups.deinit(a);
         var grouped = true;
@@ -453,12 +536,12 @@ const IntentGroups = struct {
         return groups;
     }
 
-    fn get(self: *const IntentGroups, group: u64) []const Intent {
+    pub fn get(self: *const IntentGroups, group: u64) []const Intent {
         const span = self.spans.get(group) orelse return &.{};
         return self.source[span.start..][0..span.len];
     }
 
-    fn deinit(self: *IntentGroups, a: std.mem.Allocator) void {
+    pub fn deinit(self: *IntentGroups, a: std.mem.Allocator) void {
         if (self.owned) |items| a.free(items);
         self.spans.deinit(a);
     }
@@ -1671,6 +1754,27 @@ test "placement planner repairs quota-full duplicate replica ids" {
     };
 
     var planner = PlacementPlanner.init(std.testing.allocator);
+    // Three live nodes only cover two independent replicas. If a
+    // reservation removes the sole spare, publishing just those two
+    // peers would authorize a contraction before repair is possible.
+    planner.tenant_profile = .{
+        .tables = &.{},
+        .placement = .{ .overrides = &.{.{ .tenant_id = "other", .consensus_groups = .dedicated, .node_ids = &.{ 104, 105, 106 } }} },
+    };
+    const held = try planner.planAllIntentsWithConstraints(
+        &manager,
+        &.{ 101, 102, 103, 104 },
+        &current,
+        &candidates,
+        &.{},
+        &.{15301},
+    );
+    defer planner.freeIntents(std.testing.allocator, held);
+    try std.testing.expectEqual(current.len, held.len);
+    for (current, held) |before, after| try std.testing.expectEqualDeep(before, after);
+
+    // Releasing the spare permits the original repair.
+    planner.tenant_profile = null;
     const intents = try planner.planAllIntentsWithConstraints(
         &manager,
         &.{ 101, 102, 103, 104 },

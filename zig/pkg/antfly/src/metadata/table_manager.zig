@@ -1536,6 +1536,24 @@ pub const RestoreProgressRecord = struct {
     phase: []const u8 = "",
     last_error: []const u8 = "",
     updated_at_ms: u64 = 0,
+
+    pub fn identity(self: *const RestoreProgressRecord) RestoreProgressIdentity {
+        return .{ .table_id = self.table_id, .node_id = self.node_id, .group_id = self.group_id };
+    }
+
+    /// Bind progress to the exact artifact attempt. A logical backup ID
+    /// can recur at the same location with a different immutable namespace.
+    pub fn matchesRange(self: *const RestoreProgressRecord, range: *const RangeRecord) bool {
+        return self.table_id == range.table_id and self.group_id == range.group_id and
+            range.restore_backup_id.len != 0 and range.restore_location.len != 0 and
+            std.mem.eql(u8, self.backup_id, range.restore_backup_id) and
+            std.mem.eql(u8, self.artifact_backup_id, range.restore_artifact_backup_id) and
+            std.mem.eql(u8, self.location, range.restore_location) and
+            std.mem.eql(u8, self.snapshot_path, range.restore_snapshot_path) and
+            std.mem.eql(u8, self.artifact_sha256, range.restore_artifact_sha256) and
+            self.native_manifest_size_bytes == range.restore_native_manifest_size_bytes and
+            std.mem.eql(u8, self.native_manifest_sha256, range.restore_native_manifest_sha256);
+    }
 };
 
 /// Stable key for one node's durable restore-repair observation. Keeping the
@@ -1559,6 +1577,105 @@ pub const RestoreProgressSync = struct {
     upserts: []const RestoreProgressRecord = &.{},
     removals: []const RestoreProgressIdentity = &.{},
 };
+
+/// Owns the delta slices. Strings in the upserts borrow the local snapshot.
+pub const OwnedRestoreProgressSync = struct {
+    upserts: []RestoreProgressRecord,
+    removals: []RestoreProgressIdentity,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.upserts);
+        alloc.free(self.removals);
+        self.* = undefined;
+    }
+};
+
+/// Compute the exact local delta before submitting any proposals, preserving
+/// input order for both local updates and projected removals.
+pub fn deriveRestoreProgressSync(
+    alloc: std.mem.Allocator,
+    local_node_id: u64,
+    local: []const RestoreProgressRecord,
+    projected: []const RestoreProgressRecord,
+) !OwnedRestoreProgressSync {
+    // Each projected index is consumed exactly once. A null index marks
+    // a local record, including replacements of stale projected content.
+    var by_identity = std.AutoHashMapUnmanaged(RestoreProgressIdentity, ?usize).empty;
+    defer by_identity.deinit(alloc);
+    var projected_count: usize = 0;
+    for (projected) |*record| {
+        if (record.node_id == local_node_id) projected_count += 1;
+    }
+    try by_identity.ensureTotalCapacity(alloc, @intCast(@max(projected_count, local.len)));
+    for (projected, 0..) |*record, i| {
+        if (record.node_id != local_node_id) continue;
+        const entry = by_identity.getOrPutAssumeCapacity(record.identity());
+        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
+        entry.value_ptr.* = i;
+    }
+    var upserts = std.ArrayListUnmanaged(RestoreProgressRecord).empty;
+    errdefer upserts.deinit(alloc);
+    for (local) |*record| {
+        if (record.node_id != local_node_id) return error.InvalidRestoreProgressProjection;
+        const entry = try by_identity.getOrPut(alloc, record.identity());
+        var changed = true;
+        if (entry.found_existing) {
+            const i = entry.value_ptr.* orelse return error.InvalidRestoreProgressProjection;
+            changed = !restoreProgressEquivalent(projected[i], record.*);
+        }
+        entry.value_ptr.* = null;
+        if (changed) try upserts.append(alloc, record.*);
+    }
+    var removals = std.ArrayListUnmanaged(RestoreProgressIdentity).empty;
+    errdefer removals.deinit(alloc);
+    for (projected) |*record| {
+        if (record.node_id != local_node_id) continue;
+        if (by_identity.get(record.identity()).? != null) try removals.append(alloc, record.identity());
+    }
+    const owned_upserts = try upserts.toOwnedSlice(alloc);
+    errdefer alloc.free(owned_upserts);
+    const owned_removals = try removals.toOwnedSlice(alloc);
+    return .{ .upserts = owned_upserts, .removals = owned_removals };
+}
+
+fn restoreProgressEquivalent(
+    left: RestoreProgressRecord,
+    right: RestoreProgressRecord,
+) bool {
+    return std.mem.eql(u8, left.backup_id, right.backup_id) and
+        std.mem.eql(u8, left.artifact_backup_id, right.artifact_backup_id) and
+        std.mem.eql(u8, left.location, right.location) and
+        std.mem.eql(u8, left.snapshot_path, right.snapshot_path) and
+        std.mem.eql(u8, left.artifact_sha256, right.artifact_sha256) and
+        left.native_manifest_size_bytes == right.native_manifest_size_bytes and
+        std.mem.eql(u8, left.native_manifest_sha256, right.native_manifest_sha256) and
+        left.primary_restored == right.primary_restored and
+        left.runtime_repair_complete == right.runtime_repair_complete and
+        std.mem.eql(u8, left.phase, right.phase) and
+        std.mem.eql(u8, left.last_error, right.last_error);
+}
+
+test "metadata reconciler restore delta preserves attempt changes and rejects duplicate local reports" {
+    const Case = struct {
+        const old: RestoreProgressRecord = .{ .table_id = 3, .node_id = 2, .group_id = 9, .backup_id = "daily", .artifact_backup_id = "one" };
+        fn run(a: std.mem.Allocator) !void {
+            var current = old;
+            current.artifact_backup_id = "two";
+            var retired = old;
+            retired.group_id = 8;
+            var other = old;
+            other.node_id = 1;
+            var delta = try deriveRestoreProgressSync(a, 2, &.{current}, &.{ other, old, retired });
+            defer delta.deinit(a);
+            try std.testing.expectEqual(1, delta.upserts.len);
+            try std.testing.expectEqualStrings("two", delta.upserts[0].artifact_backup_id);
+            try std.testing.expectEqualSlices(RestoreProgressIdentity, &.{retired.identity()}, delta.removals);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try std.testing.expectError(error.InvalidRestoreProgressProjection, deriveRestoreProgressSync(std.testing.allocator, 2, &.{ Case.old, Case.old }, &.{}));
+    try std.testing.expectError(error.InvalidRestoreProgressProjection, deriveRestoreProgressSync(std.testing.allocator, 1, &.{Case.old}, &.{}));
+}
 
 pub const ReplicationSourceStatusRecord = struct {
     table_id: u64,

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const RestoreReadiness = @import("restore_readiness.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const placement_planner = @import("placement_planner.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
@@ -197,6 +198,36 @@ pub const PlacementVersionFence = struct {
     local_node_id: u64,
     version: u64,
 };
+
+/// Borrow a single current catalog snapshot for the lifetime of a plan.
+/// Desired records already have indexes in TableManager. Index current
+/// records once too, so an unchanged round does not scan the whole shared
+/// catalog for every table, range and placement.
+fn RecordIndex(comptime Record: type, comptime key: []const u8) type {
+    return struct {
+        records: []const Record,
+        positions: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+
+        fn init(alloc: std.mem.Allocator, records: []const Record) !@This() {
+            var result: @This() = .{ .records = records };
+            try result.positions.ensureTotalCapacity(alloc, @intCast(records.len));
+            for (records, 0..) |*record, i| {
+                const entry = result.positions.getOrPutAssumeCapacity(@field(record.*, key));
+                // Keep the first match, as in the snapshot's linear lookup.
+                if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
+            }
+            return result;
+        }
+
+        fn get(self: *const @This(), id: u64) ?Record {
+            return self.records[self.positions.get(id) orelse return null];
+        }
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.positions.deinit(alloc);
+        }
+    };
+}
 
 const PlacementVersionFenceKey = struct {
     group_id: u64,
@@ -418,6 +449,10 @@ pub const Reconciler = struct {
         );
         const desired_ranges = try manager.listRanges(self.alloc);
         defer manager.freeRanges(self.alloc, desired_ranges);
+        var current_tables = try RecordIndex(table_manager.TableRecord, "table_id").init(self.alloc, current.tables);
+        defer current_tables.deinit(self.alloc);
+        var current_ranges = try RecordIndex(table_manager.RangeRecord, "group_id").init(self.alloc, current.ranges);
+        defer current_ranges.deinit(self.alloc);
         var private_initial_group_ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer private_initial_group_ids.deinit(self.alloc);
         for (current.initial_fk_owner_group_ids) |group_id| {
@@ -434,10 +469,10 @@ pub const Reconciler = struct {
         for (current.ranges) |range| {
             if (!private_initial_group_ids.contains(range.group_id)) continue;
             observed_private_groups += 1;
-            if (findRangeRecord(desired_ranges, range.group_id) != null) continue;
-            const table = findTableRecord(current.tables, range.table_id) orelse return error.InvalidGenerationPublication;
+            if (manager.ranges.contains(range.group_id)) continue;
+            const table = current_tables.get(range.table_id) orelse return error.InvalidGenerationPublication;
             try private_initial_ranges.append(self.alloc, range);
-            if (findTableRecord(desired_tables, table.table_id) == null and
+            if (!manager.tables.contains(table.table_id) and
                 !private_initial_table_ids.contains(table.table_id))
             {
                 try private_initial_tables.append(self.alloc, table);
@@ -491,16 +526,21 @@ pub const Reconciler = struct {
             &evidence,
         );
         defer self.alloc.free(protected_placement_groups);
+        var current_groups = try placement_planner.IntentGroups.init(self.alloc, if (placement_candidate_node_ids.len == 0) &.{} else current.placement_intents);
+        defer current_groups.deinit(self.alloc);
+        var deferred_groups = placement_planner.DeferredGroups.empty;
+        defer deferred_groups.deinit(self.alloc);
         const desired_placements = if (placement_candidate_node_ids.len > 0)
-            try planner.planAllIntentsWithPrivate(
+            try planner.planGroupedIntents(
                 manager,
                 placement_candidate_node_ids,
-                current.placement_intents,
+                &current_groups,
                 candidate_domains,
                 split_provisioning_ranges,
                 protected_placement_groups,
                 private_initial_tables.items,
                 private_initial_ranges.items,
+                &deferred_groups,
             )
         else
             try self.alloc.alloc(raft_reconciler.PlacementIntent, 0);
@@ -579,6 +619,9 @@ pub const Reconciler = struct {
             merge_steps.deinit(self.alloc);
         }
 
+        var restores = try RestoreReadiness.init(self.alloc, desired_tables, desired_ranges);
+        defer restores.deinit();
+        try restores.indexProgress(current.restore_progresses);
         for (desired_placements) |desired| {
             {
                 if (!native_restore_capabilities.placementTargetCapable(desired)) continue;
@@ -590,12 +633,12 @@ pub const Reconciler = struct {
                 else if (!membership_index.needsExpansion(desired.record.group_id))
                     null
                 else
-                    try allocExpandedTransitionPeerNodeIds(self.alloc, current.placement_intents, desired);
+                    try allocExpandedTransitionPeerNodeIds(self.alloc, current_groups.get(desired.record.group_id), desired);
                 defer if (transition_peers) |peers| self.alloc.free(peers);
                 var transition_intent = desired;
                 transition_intent.peer_node_ids = latched_peers orelse transition_peers orelse desired.peer_node_ids;
 
-                const effective = effectivePlacementIntent(current, desired_tables, desired_ranges, &evidence, transition_intent);
+                const effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
                 const existing = membership_index.currentIntent(effective.record.group_id, effective.record.local_node_id);
                 if (existing == null or !placementIntentsEqual(existing.?, effective)) {
                     try placement_upserts.ensureUnusedCapacity(self.alloc, 1);
@@ -620,7 +663,7 @@ pub const Reconciler = struct {
         defer schema_readiness.deinit();
         for (desired_tables) |*desired| {
             try maybeFinalizeSchemaMigration(self.alloc, &schema_readiness, desired);
-            const existing = findTableRecord(current.tables, desired.table_id);
+            const existing = current_tables.get(desired.table_id);
             if (existing == null or !tableRecordsEqual(existing.?, desired.*)) {
                 if (active_transition_contracts.get(desired.table_id)) |contract| {
                     const current_table = existing orelse
@@ -642,7 +685,7 @@ pub const Reconciler = struct {
         }
         for (desired_ranges) |desired| {
             if (!native_restore_capabilities.rangeTargetsCapable(desired)) continue;
-            const existing = findRangeRecord(current.ranges, desired.group_id);
+            const existing = current_ranges.get(desired.group_id);
             if (active_transition_contracts.rangeMutationFenced(desired.group_id) or
                 (existing != null and
                     active_transition_contracts.rangeMutationFenced(existing.?.group_id)))
@@ -680,10 +723,7 @@ pub const Reconciler = struct {
                     (try @import("relational_topology_admission.zig").coordinated(self.alloc, desired.table_contract.schema_json) or
                         try @import("relational_topology_admission.zig").coordinated(self.alloc, desired.table_contract.read_schema_json))) continue;
                 try desired.table_contract.validateForSplit();
-                const current_table = findTableRecord(
-                    current.tables,
-                    desired.table_contract.table_id,
-                ) orelse continue;
+                const current_table = current_tables.get(desired.table_contract.table_id) orelse continue;
                 if (!tableMatchesTransitionContract(
                     current_table,
                     desired.table_contract,
@@ -739,10 +779,7 @@ pub const Reconciler = struct {
                 desired.table_contract.validateForMerge(
                     desired.allow_doc_identity_reassignment,
                 ) catch continue;
-                const current_table = findTableRecord(
-                    current.tables,
-                    desired.table_contract.table_id,
-                ) orelse continue;
+                const current_table = current_tables.get(desired.table_contract.table_id) orelse continue;
                 if (!tableMatchesTransitionContract(
                     current_table,
                     desired.table_contract,
@@ -786,22 +823,29 @@ pub const Reconciler = struct {
 
         for (current.placement_intents) |intent| {
             if (!membership_index.hasDesiredMember(intent.record.group_id, intent.record.local_node_id)) {
-                if (findRangeRecord(desired_ranges, intent.record.group_id)) |desired_range| {
+                // A registration gap can leave no candidates at all. Keep
+                // planned owners, including unpublished split destinations.
+                const group_id = intent.record.group_id;
+                if (placement_candidate_node_ids.len == 0 and
+                    (manager.ranges.contains(group_id) or private_initial_group_ids.contains(group_id) or
+                        findRangeRecord(split_provisioning_ranges, group_id) != null)) continue;
+                // Keep an existing drain's generation and watermarks current
+                // without changing the membership or starting a retirement.
+                const deferred = deferred_groups.contains(group_id);
+                if (deferred and intent.serving_state != .draining) continue;
+                if (manager.ranges.get(group_id)) |desired_range| {
                     // Do not contract a healthy generation while its planned
                     // replacement owners are fenced by the restore protocol.
                     if (!native_restore_capabilities.rangeTargetsCapable(desired_range)) continue;
                 }
-                const current_range = findRangeRecord(
-                    current.ranges,
-                    intent.record.group_id,
-                );
+                const current_range = current_ranges.get(group_id);
                 const transition_group =
                     active_transition_contracts.tableIdForGroup(
                         intent.record.group_id,
                     ) != null;
                 const dropping_active_table = if (current_range) |range|
                     active_transition_contracts.get(range.table_id) != null and
-                        findTableRecord(desired_tables, range.table_id) == null
+                        !manager.tables.contains(range.table_id)
                 else
                     false;
                 if (transition_group or dropping_active_table) {
@@ -810,14 +854,10 @@ pub const Reconciler = struct {
                     // termination. A table drop also retains unrelated ranges
                     // so the table cannot disappear beneath a live contract.
                     // Existing desired ranges may still heal or rebalance.
-                    if (current_range == null or
-                        findRangeRecord(desired_ranges, intent.record.group_id) == null)
-                    {
-                        continue;
-                    }
+                    if (current_range == null or !manager.ranges.contains(group_id)) continue;
                 }
                 if (membership_index.preserveCurrentPlacement(intent.record.group_id, intent.record.local_node_id)) continue;
-                if (membership_index.placementSafeToRemove(intent)) {
+                if (!deferred and membership_index.placementSafeToRemove(intent)) {
                     try placement_removals.append(self.alloc, .{
                         .group_id = intent.record.group_id,
                         .local_node_id = intent.record.local_node_id,
@@ -825,13 +865,13 @@ pub const Reconciler = struct {
                     });
                 } else {
                     var draining = intent;
-                    const contracting = membership_index.contracting(intent.record.group_id);
+                    const contracting = !deferred and membership_index.contracting(intent.record.group_id);
                     draining.serving_state = if (contracting) .retiring else .draining;
                     const desired = membership_index.representativeDesired(intent.record.group_id);
-                    const latched_peers = membership_index.latchedFinalPeers(intent.record.group_id);
+                    const latched_peers = if (deferred) null else membership_index.latchedFinalPeers(intent.record.group_id);
                     const transition_peers = if (!contracting and latched_peers == null and membership_index.needsExpansion(intent.record.group_id))
                         if (desired) |value|
-                            try allocExpandedTransitionPeerNodeIds(self.alloc, current.placement_intents, value)
+                            try allocExpandedTransitionPeerNodeIds(self.alloc, current_groups.get(intent.record.group_id), value)
                         else
                             null
                     else
@@ -867,7 +907,7 @@ pub const Reconciler = struct {
         }
         for (current.tables) |record| {
             if (private_initial_table_ids.contains(record.table_id)) continue;
-            if (findTableRecord(desired_tables, record.table_id) == null and
+            if (!manager.tables.contains(record.table_id) and
                 active_transition_contracts.get(record.table_id) == null)
             {
                 try table_removals.append(self.alloc, record.table_id);
@@ -875,11 +915,11 @@ pub const Reconciler = struct {
         }
         for (current.ranges) |record| {
             if (private_initial_group_ids.contains(record.group_id)) continue;
-            if (findRangeRecord(desired_ranges, record.group_id) != null) continue;
+            if (manager.ranges.contains(record.group_id)) continue;
             if (active_transition_contracts.rangeMutationFenced(record.group_id))
                 continue;
             if (active_transition_contracts.get(record.table_id) != null and
-                findTableRecord(desired_tables, record.table_id) == null)
+                !manager.tables.contains(record.table_id))
             {
                 continue;
             }
@@ -927,7 +967,8 @@ pub const Reconciler = struct {
         var repair_placement_groups: usize = 0;
         var rebalance_placement_groups: usize = 0;
         for (desired_ranges) |range| {
-            switch (classifyPlacementChange(range.group_id, desired_placements, current.placement_intents, candidate_domains)) {
+            if (placement_candidate_node_ids.len == 0 or deferred_groups.contains(range.group_id)) continue;
+            switch (membership_index.classifyPlacementChange(range.group_id, &current_groups, placement_candidate_node_ids, candidate_domains)) {
                 .repair_required => repair_placement_groups += 1,
                 .rebalance => rebalance_placement_groups += 1,
                 .stable => {},
@@ -965,6 +1006,8 @@ pub const Reconciler = struct {
         // operator's request.
         if (force_placement_reallocation and
             protected_placement_groups.len == 0 and
+            deferred_groups.count() == 0 and
+            placement_candidate_node_ids.len != 0 and
             placement_candidate_info.len != 0 and
             automatic_shard_planning_conclusive)
         {
@@ -1462,6 +1505,45 @@ fn placementIntentsEqual(a: raft_reconciler.PlacementIntent, b: raft_reconciler.
         std.mem.eql(u64, a.learner_node_ids, b.learner_node_ids);
 }
 
+test "metadata reconciler diffs unordered shared catalogs with sparse membership and range changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var manager = table_manager.TableManager.initProvisioning(a);
+    defer manager.deinit();
+
+    const count = 1024;
+    const tables = try a.alloc(table_manager.TableRecord, count);
+    const ranges = try a.alloc(table_manager.RangeRecord, count);
+    for (tables, 0..) |*table, i| {
+        const id = i + 1;
+        table.* = .{ .table_id = id, .name = try std.fmt.allocPrint(a, "tenant-{d}", .{id}), .desired_replica_count = 1 };
+        const range = &ranges[count - id];
+        range.* = .{ .group_id = 10_000 + id, .table_id = id, .start_key = "" };
+        try manager.upsertTable(table.*);
+        try manager.upsertRange(range.*);
+    }
+    // One table and range each are new, removed and changed. The rest must
+    // remain untouched despite the different orders of all four projections.
+    tables[0].table_id = count + 1;
+    ranges[count - 1].group_id = 10_000 + count + 1;
+    ranges[count - 1].table_id = count + 1;
+    tables[17].desired_replica_count = 3;
+    ranges[2].start_key = "stale";
+    var reconciler = Reconciler.init(a);
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{ .tables = tables, .ranges = ranges });
+    defer plan.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{count + 1}, plan.table_removals);
+    try std.testing.expectEqualSlices(u64, &.{10_000 + count + 1}, plan.range_removals);
+    try std.testing.expectEqual(2, plan.table_upserts.len);
+    try std.testing.expectEqual(2, plan.range_upserts.len);
+    try std.testing.expect(findTableRecord(plan.table_upserts, 1) != null);
+    try std.testing.expectEqual(1, findTableRecord(plan.table_upserts, 18).?.desired_replica_count);
+    try std.testing.expect(findRangeRecord(plan.range_upserts, 10_001) != null);
+    try std.testing.expectEqualStrings("", findRangeRecord(plan.range_upserts, ranges[2].group_id).?.start_key);
+}
+
 test "metadata reconciler detects learner membership changes" {
     const current: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 31, .replica_id = 1, .local_node_id = 1 },
@@ -1617,39 +1699,23 @@ const NativeRestoreCapabilityIndex = struct {
 };
 
 fn normalizeRestoreBootstrapIntent(
-    current: CurrentMetadataState,
-    tables: []const table_manager.TableRecord,
-    ranges: []const table_manager.RangeRecord,
+    restores: *const RestoreReadiness,
     intent: raft_reconciler.PlacementIntent,
 ) raft_reconciler.PlacementIntent {
+    const owner = restores.active.getPtr(intent.record.group_id) orelse return intent;
+    const range = owner.range;
     var effective = intent;
-    const range = findRangeRecord(ranges, intent.record.group_id) orelse return effective;
-    const table = findTableRecord(tables, range.table_id) orelse return effective;
-    if (range.restore_backup_id.len == 0 or range.restore_location.len == 0) return effective;
-    if (findRestoreProgress(
-        current.restore_progresses,
-        table.table_id,
-        intent.record.local_node_id,
-        intent.record.group_id,
-        range.restore_backup_id,
-        range.restore_location,
-        range.restore_snapshot_path,
-        range.restore_artifact_sha256,
-        range.restore_native_manifest_size_bytes,
-        range.restore_native_manifest_sha256,
-    )) |progress| {
-        if (!progress.primary_restored) return effective;
+    effective.record.snapshot_bootstrap = null;
+    if (restores.stage(range, intent.record.local_node_id) != .pending) {
         effective.record.bootstrap_mode = .persisted;
-        effective.record.snapshot_bootstrap = null;
         effective.record.backup_restore_bootstrap = null;
     } else {
         effective.record.bootstrap_mode = .fetch_snapshot;
-        effective.record.snapshot_bootstrap = null;
         effective.record.backup_restore_bootstrap = .{
-            .destination_table_name = table.name,
-            .destination_table_id = table.table_id,
-            .destination_shard_id = table_manager.rangeDocIdentityShardId(range),
-            .destination_range_id = table_manager.rangeDocIdentityRangeId(range),
+            .destination_table_name = owner.table_name,
+            .destination_table_id = range.table_id,
+            .destination_shard_id = table_manager.rangeDocIdentityShardId(range.*),
+            .destination_range_id = table_manager.rangeDocIdentityRangeId(range.*),
             .backup_id = range.restore_backup_id,
             .artifact_backup_id = range.restore_artifact_backup_id,
             .location = range.restore_location,
@@ -1665,13 +1731,11 @@ fn normalizeRestoreBootstrapIntent(
 }
 
 fn effectivePlacementIntent(
-    current: CurrentMetadataState,
-    tables: []const table_manager.TableRecord,
-    ranges: []const table_manager.RangeRecord,
+    restores: *const RestoreReadiness,
     evidence: *const StoreEvidenceIndex,
     intent: raft_reconciler.PlacementIntent,
 ) raft_reconciler.PlacementIntent {
-    var effective = normalizeRestoreBootstrapIntent(current, tables, ranges, intent);
+    var effective = normalizeRestoreBootstrapIntent(restores, intent);
     const existing = evidence.placementForMember(effective.record.group_id, effective.record.local_node_id);
     const has_current_group = evidence.placementCount(effective.record.group_id) > 0;
     if (!has_current_group) {
@@ -2252,8 +2316,7 @@ const MembershipTransitionIndex = struct {
         for (current.placement_intents) |*intent| {
             if (!self.desired_by_member.contains(placementNodeKey(intent.record.group_id, intent.record.local_node_id)))
                 self.groups.getPtr(intent.record.group_id).?.needs_expansion = true;
-            if (intent.serving_state != .retiring or
-                self.desired_by_member.contains(placementNodeKey(intent.record.group_id, intent.record.local_node_id))) continue;
+            if (intent.serving_state != .retiring) continue;
             const state = self.groups.getPtr(intent.record.group_id).?;
             const fingerprint = table_manager.voterSetFingerprint(intent.peer_node_ids, null);
             const voter_count = table_manager.normalizedVoterCount(intent.peer_node_ids, null);
@@ -2350,6 +2413,32 @@ const MembershipTransitionIndex = struct {
         return state.needs_expansion;
     }
 
+    fn classifyPlacementChange(
+        self: *const MembershipTransitionIndex,
+        group_id: u64,
+        current: *const placement_planner.IntentGroups,
+        nodes: []const u64,
+        domains: []const placement_planner.CandidateDomain,
+    ) PlacementChangeKind {
+        const state = self.groups.getPtr(group_id) orelse return .stable;
+        // With equal counts, every current member must still be desired.
+        // The transition pass already checked this for every group.
+        if (state.current_count == state.desired_count and !state.needs_expansion) return .stable;
+        if (state.current_count < state.desired_count) return .repair_required;
+        for (current.get(group_id)) |intent| {
+            const node = intent.record.local_node_id;
+            // Projected candidates omit failed stores entirely. Explicit
+            // candidate sets can instead mark them as excluded.
+            if (!containsU64(nodes, node)) return .repair_required;
+            for (domains) |candidate| {
+                if (candidate.node_id != node) continue;
+                if (candidate.status_tag == .excluded) return .repair_required;
+                break;
+            }
+        }
+        return .rebalance;
+    }
+
     fn contracting(self: *const MembershipTransitionIndex, group_id: u64) bool {
         const state = self.groups.get(group_id) orelse return false;
         if (state.latched_final_peers != null) return state.latched_valid;
@@ -2420,56 +2509,6 @@ fn voterSetMatchesIntent(
     if (@as(usize, status.voter_count) != expected_count) return false;
     const expected = table_manager.voterSetFingerprint(intent.peer_node_ids, intent.record.local_node_id);
     return std.mem.eql(u8, &status.voter_set_fingerprint, &expected);
-}
-
-fn findRestoreProgress(
-    records: []const table_manager.RestoreProgressRecord,
-    table_id: u64,
-    node_id: u64,
-    group_id: u64,
-    backup_id: []const u8,
-    location: []const u8,
-    snapshot_path: []const u8,
-    artifact_sha256: []const u8,
-    native_manifest_size_bytes: u64,
-    native_manifest_sha256: []const u8,
-) ?table_manager.RestoreProgressRecord {
-    for (records) |record| {
-        if (record.table_id != table_id) continue;
-        if (record.node_id != node_id) continue;
-        if (record.group_id != group_id) continue;
-        if (!std.mem.eql(u8, record.backup_id, backup_id)) continue;
-        if (!std.mem.eql(u8, record.location, location)) continue;
-        if (!std.mem.eql(u8, record.snapshot_path, snapshot_path)) continue;
-        if (!std.mem.eql(u8, record.artifact_sha256, artifact_sha256)) continue;
-        if (record.native_manifest_size_bytes != native_manifest_size_bytes) continue;
-        if (!std.mem.eql(u8, record.native_manifest_sha256, native_manifest_sha256)) continue;
-        return record;
-    }
-    return null;
-}
-
-fn classifyPlacementChange(
-    group_id: u64,
-    desired_intents: []const raft_reconciler.PlacementIntent,
-    current_intents: []const raft_reconciler.PlacementIntent,
-    candidate_domains: []const placement_planner.CandidateDomain,
-) PlacementChangeKind {
-    const desired_count = countPlacementIntents(desired_intents, group_id);
-    const current_count = countPlacementIntents(current_intents, group_id);
-    if (desired_count == 0 and current_count == 0) return .stable;
-    if (placementSetsEqual(group_id, desired_intents, current_intents)) return .stable;
-    if (current_count < desired_count) return .repair_required;
-    if (hasExcludedCurrentPeer(group_id, current_intents, candidate_domains)) return .repair_required;
-    return .rebalance;
-}
-
-fn countPlacementIntents(intents: []const raft_reconciler.PlacementIntent, group_id: u64) usize {
-    var count: usize = 0;
-    for (intents) |intent| {
-        if (intent.record.group_id == group_id) count += 1;
-    }
-    return count;
 }
 
 fn allocUnconvergedPlacementGroups(
@@ -2546,6 +2585,68 @@ fn allocUnconvergedPlacementGroups(
     }
     std.mem.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
     return try groups.toOwnedSlice(alloc);
+}
+
+fn expectPlacementDeferral(a: std.mem.Allocator, nodes: []const u64, source: raft_reconciler.PlacementServingState) !void {
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    const table: table_manager.TableRecord = .{ .table_id = 7, .name = "docs", .desired_replica_count = 3 };
+    const range: table_manager.RangeRecord = .{ .group_id = 701, .table_id = 7, .start_key = "" };
+    try manager.upsertTable(table);
+    try manager.upsertRange(range);
+
+    // The source at node 1 and successor at node 4 share a replica ID.
+    // A registration gap must preserve both the expanded membership
+    // during drain and the final membership after retirement.
+    var current: [5]raft_reconciler.PlacementIntent = undefined;
+    for (current[0..4], 1..) |*intent, node| intent.* = .{
+        .record = .{ .group_id = 701, .replica_id = if (node == 4) 1 else node, .local_node_id = node },
+        .store_id = node,
+        .peer_node_ids = if (source == .retiring) &.{ 2, 3, 4 } else &.{ 1, 2, 3, 4 },
+        .serving_state = if (node == 1) source else .serving,
+        .relocation_generation = 1,
+    };
+    // An actually dropped owner must still be collected in the same pass.
+    current[4] = .{
+        .record = .{ .group_id = 702, .replica_id = 1, .local_node_id = 1 },
+        .peer_node_ids = &.{1},
+        .serving_state = .serving,
+    };
+    // Interleave the groups to exercise the owned grouping scratch space.
+    std.mem.swap(raft_reconciler.PlacementIntent, &current[4], &current[2]);
+    var reconciler = Reconciler.initWithConfig(a, .{ .tenant_isolation = .{
+        .tables = &.{},
+        .placement = .{ .overrides = &.{.{ .tenant_id = "other", .consensus_groups = .dedicated, .node_ids = &.{ 5, 6, 7 } }} },
+    } });
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&manager, nodes, &.{}, .{
+        .tables = &.{table},
+        .ranges = &.{range},
+        .placement_intents = &current,
+    });
+    defer plan.deinit(a);
+    try std.testing.expectEqual(0, plan.placement_upserts.len);
+    try std.testing.expectEqual(1, plan.placement_removals.len);
+    try std.testing.expectEqual(702, plan.placement_removals[0].group_id);
+}
+
+test "metadata reconciler placement shortage preserves the latched retirement" {
+    try expectPlacementDeferral(std.testing.allocator, &.{ 1, 2, 5 }, .retiring);
+    try expectPlacementDeferral(std.testing.allocator, &.{ 1, 2, 5 }, .draining);
+}
+
+test "metadata reconciler placement shortage after excluding duplicate replica IDs" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, expectPlacementDeferral, .{ @as([]const u64, &.{ 1, 2, 4, 5 }), .draining });
+}
+
+test "metadata reconciler placement shortage cannot reselect the retired source as a replacement" {
+    // The old source is eligible again while its successor's heartbeat
+    // is missing. The published final set still takes precedence.
+    try expectPlacementDeferral(std.testing.allocator, &.{ 1, 2, 3, 5 }, .retiring);
+}
+
+test "metadata reconciler placement shortage with no candidates preserves live groups" {
+    try expectPlacementDeferral(std.testing.allocator, &.{}, .retiring);
 }
 
 test "metadata reconciler protects desired split quorum before admission projection" {
@@ -2725,17 +2826,6 @@ fn allocExpandedTransitionPeerNodeIds(
     }
     std.mem.sort(u64, peers.items, {}, std.sort.asc(u64));
     return try peers.toOwnedSlice(alloc);
-}
-
-fn placementSetsEqual(group_id: u64, desired_intents: []const raft_reconciler.PlacementIntent, current_intents: []const raft_reconciler.PlacementIntent) bool {
-    const desired_count = countPlacementIntents(desired_intents, group_id);
-    const current_count = countPlacementIntents(current_intents, group_id);
-    if (desired_count != current_count) return false;
-    for (desired_intents) |desired| {
-        if (desired.record.group_id != group_id) continue;
-        if (findPlacementIntent(current_intents, group_id, desired.record.local_node_id) == null) return false;
-    }
-    return true;
 }
 
 fn pruneAutomaticIntents(
@@ -3963,21 +4053,6 @@ fn tableMatchesTransitionContract(
         std.mem.eql(u8, table.schema_json, contract.schema_json) and
         std.mem.eql(u8, table.read_schema_json, contract.read_schema_json) and
         std.mem.eql(u8, table.indexes_json, contract.indexes_json);
-}
-
-fn hasExcludedCurrentPeer(
-    group_id: u64,
-    current_intents: []const raft_reconciler.PlacementIntent,
-    candidate_domains: []const placement_planner.CandidateDomain,
-) bool {
-    for (current_intents) |intent| {
-        if (intent.record.group_id != group_id) continue;
-        for (candidate_domains) |candidate| {
-            if (candidate.node_id != intent.record.local_node_id) continue;
-            return candidate.status_tag == .excluded;
-        }
-    }
-    return false;
 }
 
 fn cloneSplitRecord(alloc: std.mem.Allocator, record: transition_state.SplitTransitionRecord) !transition_state.SplitTransitionRecord {
@@ -5309,6 +5384,21 @@ test "metadata reconciler distinguishes repair from rebalance placement changes"
 
     try std.testing.expectEqual(@as(usize, 1), repair_plan.repair_placement_groups);
     try std.testing.expectEqual(@as(usize, 0), repair_plan.rebalance_placement_groups);
+
+    // Equal cardinality does not imply rebalancing. The second member
+    // can be excluded explicitly or absent from the live candidate list.
+    var excluded = candidates_rebalance;
+    excluded[1].status_tag = .excluded;
+    for ([_][]const u64{ &.{ 1, 2, 3 }, &.{ 1, 3 } }, 0..) |nodes, i| {
+        const available = [_]@import("state.zig").CandidatePlacementInfo{ excluded[0], excluded[2] };
+        var replaced = try reconciler.computePlan(&manager, nodes, if (i == 0) &excluded else &available, .{
+            .placement_intents = &current_rebalance,
+            .stores = &rebalance_stores,
+        });
+        defer replaced.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, replaced.repair_placement_groups);
+        try std.testing.expectEqual(0, replaced.rebalance_placement_groups);
+    }
 }
 
 test "metadata reconciler forced reallocation can place replicas on newly added nodes" {
@@ -5514,6 +5604,15 @@ test "metadata reconciler serializes forced placement movement behind split prov
         if (intent.record.group_id == 2102) destination_placements += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), destination_placements);
+
+    // A prefix may publish the destination placements before the split
+    // admission. A registration gap must keep these unpublished voters.
+    var retry = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+        .ranges = &ranges,
+        .placement_intents = plan.placement_upserts,
+    });
+    defer retry.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, retry.placement_removals.len);
 }
 
 test "metadata reconciler keeps in-flight group placement sticky across repeated reallocation" {
@@ -6008,6 +6107,35 @@ test "metadata reconciler latches final membership across planner churn" {
     try std.testing.expect(membership_index.deferDesiredPlacement(2233, 104));
     try std.testing.expect(membership_index.preserveCurrentPlacement(2233, 103));
     try std.testing.expect(!membership_index.preserveCurrentPlacement(2233, 101));
+
+    // A survivor's individual placement CAS can lose a race while the
+    // retirement commits. Repair its peer list even when it is absent
+    // from the next candidate snapshot. Do not replace its local root.
+    var partial = current;
+    partial[2].peer_node_ids = &.{ 101, 102, 103 };
+    partial[2].record.metadata_version = 8;
+    var manager = table_manager.TableManager.init(std.testing.allocator);
+    defer manager.deinit();
+    try manager.upsertTable(.{ .table_id = 223, .name = "docs", .desired_replica_count = 2 });
+    try manager.upsertRange(.{ .group_id = 2233, .table_id = 223, .start_key = "" });
+    var reconciler = Reconciler.init(std.testing.allocator);
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&manager, &.{ 102, 104 }, &.{}, .{ .placement_intents = &partial });
+    defer plan.deinit(std.testing.allocator);
+    const survivor = findPlacementIntent(plan.placement_upserts, 2233, 103) orelse return error.MissingSurvivor;
+    try std.testing.expectEqualSlices(u64, &.{ 102, 103 }, survivor.peer_node_ids);
+    try std.testing.expectEqual(103, survivor.store_id);
+    try std.testing.expectEqual(3, survivor.record.replica_id);
+    try std.testing.expectEqual(8, survivor.record.metadata_version);
+    try std.testing.expect(findPlacementIntent(plan.placement_upserts, 2233, 104) == null);
+    try std.testing.expectEqual(0, plan.placement_removals.len);
+
+    // If a final member is missing from metadata itself, its root
+    // cannot be inferred from a replacement candidate.
+    var incomplete = try reconciler.computePlan(&manager, &.{ 102, 104 }, &.{}, .{ .placement_intents = partial[0..2] });
+    defer incomplete.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, incomplete.placement_upserts.len);
+    try std.testing.expectEqual(0, incomplete.placement_removals.len);
 }
 
 test "metadata reconciler retires after exact final leader proof despite stale follower" {
@@ -6385,13 +6513,9 @@ test "metadata reconciler never regresses a promoted relocation voter to learner
     const current: CurrentMetadataState = .{ .placement_intents = (&[_]raft_reconciler.PlacementIntent{current_intent})[0..] };
     var evidence = try StoreEvidenceIndex.init(std.testing.allocator, current);
     defer evidence.deinit();
-    const effective = effectivePlacementIntent(
-        current,
-        &.{},
-        &.{},
-        &evidence,
-        desired,
-    );
+    var restores = try RestoreReadiness.init(std.testing.allocator, &.{}, &.{});
+    defer restores.deinit();
+    const effective = effectivePlacementIntent(&restores, &evidence, desired);
     try std.testing.expectEqual(
         raft_reconciler.PlacementServingState.cutover_ready,
         effective.serving_state,
@@ -10212,6 +10336,19 @@ test "metadata reconciler marks restore-active placements with fetch_snapshot un
     try std.testing.expect(second.record.backup_restore_bootstrap != null);
     try std.testing.expectEqualStrings("snap1", second.record.backup_restore_bootstrap.?.backup_id);
     try std.testing.expectEqualStrings("file:///tmp/backups", second.record.backup_restore_bootstrap.?.location);
+
+    // Changing only the artifact namespace invalidates even a completed
+    // primary restore. The old files cannot bootstrap this attempt.
+    var replacement = manager.ranges.get(4901).?;
+    replacement.restore_artifact_backup_id = "snap1-retry";
+    try manager.upsertRange(replacement);
+    var retry = try reconciler.computePlan(&manager, &.{ 1, 2 }, &.{}, .{
+        .restore_progresses = &progress,
+    });
+    defer retry.deinit(std.testing.allocator);
+    const retry_first = findPlacementIntent(retry.placement_upserts, 4901, 1).?;
+    try std.testing.expectEqual(@import("../raft/storage/catalog.zig").ReplicaBootstrapMode.fetch_snapshot, retry_first.record.bootstrap_mode);
+    try std.testing.expectEqualStrings("snap1-retry", retry_first.record.backup_restore_bootstrap.?.artifact_backup_id);
 }
 
 test "metadata reconciler prefers live median key lookup for automatic split" {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const RestoreReadiness = @import("restore_readiness.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const metadata_reconciler = @import("reconciler.zig");
 const reallocation_request = @import("reallocation_request.zig");
@@ -66,11 +67,7 @@ pub const CapturedCurrentState = struct {
     merge_observations: []metadata_reconciler.MergeRuntimeObservation,
 
     pub fn deinit(self: *CapturedCurrentState, alloc: std.mem.Allocator) void {
-        for (self.placement_intents) |intent| {
-            var record = intent.record;
-            record.deinit(alloc);
-            if (intent.peer_node_ids.len > 0) alloc.free(intent.peer_node_ids);
-        }
+        for (self.placement_intents) |intent| raft_reconciler.freeIntentOwned(alloc, intent);
         alloc.free(self.placement_intents);
         alloc.free(self.placement_version_fences);
         for (self.tables) |record| metadata_table_manager.freeTable(alloc, record);
@@ -209,6 +206,12 @@ pub const MetadataState = struct {
         const merge_records = try service.listProjectedMergeTransitions(self.alloc);
         defer service.freeProjectedMergeTransitions(self.alloc, merge_records);
 
+        // Reserve before taking ownership of cloned records. No append can
+        // fail between cloning and handing the record to the state.
+        try self.committed_nodes.ensureTotalCapacity(self.alloc, projected_nodes.len);
+        try self.committed_stores.ensureTotalCapacity(self.alloc, projected_stores.len);
+        try self.committed_splits.ensureTotalCapacity(self.alloc, split_records.len);
+        try self.committed_merges.ensureTotalCapacity(self.alloc, merge_records.len);
         _ = try self.projected.replaceProjectedTopology(projected_tables, projected_ranges);
         if (self.initial_fk_owner_group_ids.len > 0) self.alloc.free(self.initial_fk_owner_group_ids);
         self.initial_fk_owner_group_ids = initial_fk_groups;
@@ -241,7 +244,7 @@ pub const MetadataState = struct {
             projected_node_ids.deinit(self.alloc);
         }
         for (projected_nodes) |record| {
-            try self.committed_nodes.append(self.alloc, try metadata_table_manager.cloneNode(self.alloc, record));
+            self.committed_nodes.appendAssumeCapacity(try metadata_table_manager.cloneNode(self.alloc, record));
             if (metadata_table_manager.nodeLifecycleActive(record.lifecycle)) {
                 try projected_node_ids.append(self.alloc, record.node_id);
             }
@@ -265,10 +268,10 @@ pub const MetadataState = struct {
         }
         for (derived_store_candidates, 0..) |candidate, i| derived_store_node_ids[i] = candidate.node_id;
         for (projected_stores) |record| {
-            try self.committed_stores.append(self.alloc, try metadata_table_manager.cloneStore(self.alloc, record));
+            self.committed_stores.appendAssumeCapacity(try metadata_table_manager.cloneStore(self.alloc, record));
         }
-        for (split_records) |record| try self.committed_splits.append(self.alloc, try cloneSplitRecord(self.alloc, record));
-        for (merge_records) |record| try self.committed_merges.append(self.alloc, try cloneMergeRecord(self.alloc, record));
+        for (split_records) |record| self.committed_splits.appendAssumeCapacity(try cloneSplitRecord(self.alloc, record));
+        for (merge_records) |record| self.committed_merges.appendAssumeCapacity(try cloneMergeRecord(self.alloc, record));
         self.projected_store_candidates = derived_store_candidates;
         self.projected_store_node_ids = derived_store_node_ids;
         self.projected_store_topology_present = projected_stores.len > 0;
@@ -509,129 +512,73 @@ pub fn deriveStoreCandidateInfo(
     nodes: []const metadata_table_manager.NodeRecord,
     stores: []const metadata_table_manager.StoreRecord,
 ) ![]CandidatePlacementInfo {
-    const Candidate = struct {
-        node_id: u64,
-        store_id: u64,
-        role: []const u8,
-        health_priority: u8,
-        available_bytes: u64,
-        failure_domain: []const u8,
-        status_tag: metadata_store_observer.PlacementStatusTag,
-        lease_pressure: u32,
-        read_load: u32,
-        write_load: u32,
-        retain_current: bool,
-    };
-
-    var candidates = std.ArrayListUnmanaged(Candidate).empty;
-    errdefer {
-        for (candidates.items) |candidate| {
-            alloc.free(candidate.role);
-            alloc.free(candidate.failure_domain);
-        }
-        candidates.deinit(alloc);
+    // One entry per node. A null index excludes all stores on a draining
+    // node. A missing node record retains the legacy store-only behavior.
+    var by_node = std.AutoHashMapUnmanaged(u64, ?usize).empty;
+    defer by_node.deinit(alloc);
+    for (nodes) |node| {
+        if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle))
+            try by_node.put(alloc, node.node_id, null);
     }
 
+    // Borrow the input while choosing a winner. Replacing a candidate
+    // cannot free a string still needed by error cleanup.
+    var candidates = std.ArrayListUnmanaged(CandidatePlacementInfo).empty;
+    defer candidates.deinit(alloc);
     for (stores) |record| {
-        if (!storeNodeAcceptsPlacement(nodes, record.node_id)) continue;
-        const placement_status = metadata_store_observer.classifyStore(record);
-        if (placement_status.tag == .excluded) continue;
-        const health_priority = placement_status.priority;
-
-        var existing: ?*Candidate = null;
-        for (candidates.items) |*candidate| {
-            if (candidate.node_id == record.node_id) {
-                existing = candidate;
-                break;
-            }
-        }
-        if (existing) |candidate| {
-            if (health_priority < candidate.health_priority) {
-                candidate.health_priority = health_priority;
-                candidate.available_bytes = record.available_bytes;
-                candidate.lease_pressure = record.lease_pressure;
-                candidate.read_load = record.read_load;
-                candidate.write_load = record.write_load;
-                candidate.status_tag = placement_status.tag;
-                candidate.retain_current = placement_status.retain_current;
-                candidate.store_id = record.store_id;
-                alloc.free(candidate.role);
-                candidate.role = try alloc.dupe(u8, record.role);
-                alloc.free(candidate.failure_domain);
-                candidate.failure_domain = try alloc.dupe(u8, record.failure_domain);
-            } else if (health_priority == candidate.health_priority and storePressureLess(record, candidate.*)) {
-                candidate.store_id = record.store_id;
-                candidate.available_bytes = record.available_bytes;
-                candidate.lease_pressure = record.lease_pressure;
-                candidate.read_load = record.read_load;
-                candidate.write_load = record.write_load;
-                candidate.status_tag = placement_status.tag;
-                candidate.retain_current = placement_status.retain_current;
-                alloc.free(candidate.role);
-                candidate.role = try alloc.dupe(u8, record.role);
-                alloc.free(candidate.failure_domain);
-                candidate.failure_domain = try alloc.dupe(u8, record.failure_domain);
-            }
-            continue;
-        }
-        try candidates.append(alloc, .{
+        const status = metadata_store_observer.classifyStore(record);
+        if (status.tag == .excluded) continue;
+        const candidate: CandidatePlacementInfo = .{
             .node_id = record.node_id,
             .store_id = record.store_id,
-            .role = try alloc.dupe(u8, record.role),
-            .health_priority = health_priority,
+            .role = record.role,
+            .priority = status.priority,
             .available_bytes = record.available_bytes,
-            .failure_domain = try alloc.dupe(u8, record.failure_domain),
-            .status_tag = placement_status.tag,
+            .failure_domain = record.failure_domain,
+            .status_tag = status.tag,
             .lease_pressure = record.lease_pressure,
             .read_load = record.read_load,
             .write_load = record.write_load,
-            .retain_current = placement_status.retain_current,
-        });
+            .retain_current = status.retain_current,
+        };
+        const entry = try by_node.getOrPut(alloc, record.node_id);
+        if (entry.found_existing) {
+            const index = entry.value_ptr.* orelse continue;
+            if (preferCandidate({}, candidate, candidates.items[index]))
+                candidates.items[index] = candidate;
+        } else {
+            entry.value_ptr.* = candidates.items.len;
+            try candidates.append(alloc, candidate);
+        }
     }
 
-    std.mem.sort(Candidate, candidates.items, {}, struct {
-        fn lessThan(_: void, a: Candidate, b: Candidate) bool {
-            if (a.health_priority != b.health_priority) return a.health_priority < b.health_priority;
-            const a_pressure = metadata_store_observer.combinedPressure(a.lease_pressure, a.read_load, a.write_load);
-            const b_pressure = metadata_store_observer.combinedPressure(b.lease_pressure, b.read_load, b.write_load);
-            if (a_pressure != b_pressure) return a_pressure < b_pressure;
-            if (a.available_bytes == b.available_bytes) return a.node_id < b.node_id;
-            return a.available_bytes > b.available_bytes;
+    const out = try candidates.toOwnedSlice(alloc);
+    var owned: usize = 0;
+    errdefer {
+        for (out[0..owned]) |candidate| {
+            alloc.free(candidate.role);
+            alloc.free(candidate.failure_domain);
         }
-    }.lessThan);
-
-    const out = try alloc.alloc(CandidatePlacementInfo, candidates.items.len);
-    for (candidates.items, 0..) |candidate, i| out[i] = .{
-        .node_id = candidate.node_id,
-        .store_id = candidate.store_id,
-        .role = candidate.role,
-        .failure_domain = candidate.failure_domain,
-        .priority = candidate.health_priority,
-        .status_tag = candidate.status_tag,
-        .available_bytes = candidate.available_bytes,
-        .lease_pressure = candidate.lease_pressure,
-        .read_load = candidate.read_load,
-        .write_load = candidate.write_load,
-        .retain_current = candidate.retain_current,
-    };
-    candidates.deinit(alloc);
+        alloc.free(out);
+    }
+    for (out) |*candidate| {
+        const role = try alloc.dupe(u8, candidate.role);
+        errdefer alloc.free(role);
+        candidate.failure_domain = try alloc.dupe(u8, candidate.failure_domain);
+        candidate.role = role;
+        owned += 1;
+    }
+    std.mem.sort(CandidatePlacementInfo, out, {}, preferCandidate);
     return out;
 }
 
-fn storeNodeAcceptsPlacement(nodes: []const metadata_table_manager.NodeRecord, node_id: u64) bool {
-    for (nodes) |node| {
-        if (node.node_id != node_id) continue;
-        return metadata_table_manager.nodeLifecycleActive(node.lifecycle);
-    }
-    return true;
-}
-
-fn storePressureLess(record: metadata_table_manager.StoreRecord, candidate: anytype) bool {
-    const record_pressure = metadata_store_observer.combinedPressure(record.lease_pressure, record.read_load, record.write_load);
-    const candidate_pressure = metadata_store_observer.combinedPressure(candidate.lease_pressure, candidate.read_load, candidate.write_load);
-    if (record_pressure != candidate_pressure) return record_pressure < candidate_pressure;
-    if (record.available_bytes != candidate.available_bytes) return record.available_bytes > candidate.available_bytes;
-    return record.node_id < candidate.node_id;
+fn preferCandidate(_: void, a: CandidatePlacementInfo, b: CandidatePlacementInfo) bool {
+    if (a.priority != b.priority) return a.priority < b.priority;
+    const a_pressure = metadata_store_observer.combinedPressure(a.lease_pressure, a.read_load, a.write_load);
+    const b_pressure = metadata_store_observer.combinedPressure(b.lease_pressure, b.read_load, b.write_load);
+    if (a_pressure != b_pressure) return a_pressure < b_pressure;
+    if (a.available_bytes != b.available_bytes) return a.available_bytes > b.available_bytes;
+    return a.node_id < b.node_id;
 }
 
 const GroupStatusMergeCandidate = struct {
@@ -846,9 +793,20 @@ pub fn mergeHealthyGroupStatuses(
             merged[i].reads_ready_after_cutover = leader.report.reads_ready_after_cutover;
         }
     }
-    overlayDocIdentityNamespaceExpectations(merged, ranges);
+    for (ranges) |*range| {
+        const index = indexes.get(range.group_id) orelse continue;
+        markDocIdentityRebuildRequiredOnNamespaceMismatch(&merged[index], range.*);
+    }
     overlayTransitionObservationReadiness(merged, split_transitions, merge_transitions, split_observations, merge_observations);
-    overlayRestoreReadiness(merged, tables, ranges, placement_intents, restore_progresses);
+    var restores = try RestoreReadiness.init(alloc, tables, ranges);
+    defer restores.deinit();
+    try restores.indexProgress(restore_progresses);
+    restores.observePlacements(placement_intents);
+    var active = restores.active.keyIterator();
+    while (active.next()) |group_id| {
+        const index = indexes.get(group_id.*) orelse continue;
+        merged[index].restore_pending = !restores.complete(group_id.*);
+    }
     refreshDocIdentityLifecycles(merged);
     return merged;
 }
@@ -929,16 +887,6 @@ fn runtimeDocIdentitySameNamespace(
         left.namespace_range_id == right.namespace_range_id;
 }
 
-fn overlayDocIdentityNamespaceExpectations(
-    merged: []metadata_reconciler.MergedGroupStatus,
-    ranges: []const metadata_table_manager.RangeRecord,
-) void {
-    for (merged) |*status| {
-        const range = findRangeForGroup(ranges, status.group_id) orelse continue;
-        markDocIdentityRebuildRequiredOnNamespaceMismatch(status, range);
-    }
-}
-
 fn markDocIdentityRebuildRequiredOnNamespaceMismatch(
     status: *metadata_reconciler.MergedGroupStatus,
     range: metadata_table_manager.RangeRecord,
@@ -995,103 +943,6 @@ fn overlayTransitionObservationReadiness(
             }
         }
     }
-}
-
-fn overlayRestoreReadiness(
-    merged: []metadata_reconciler.MergedGroupStatus,
-    tables: []const metadata_table_manager.TableRecord,
-    ranges: []const metadata_table_manager.RangeRecord,
-    placement_intents: []const raft_reconciler.PlacementIntent,
-    restore_progresses: []const metadata_table_manager.RestoreProgressRecord,
-) void {
-    for (merged) |*status| {
-        const range = findRangeForGroup(ranges, status.group_id) orelse continue;
-        const table = findTableForId(tables, range.table_id) orelse continue;
-        if (range.restore_backup_id.len == 0 or range.restore_location.len == 0) continue;
-        status.restore_pending = groupRestorePending(
-            table.table_id,
-            range,
-            placement_intents,
-            restore_progresses,
-        );
-    }
-}
-
-fn groupRestorePending(
-    table_id: u64,
-    range: metadata_table_manager.RangeRecord,
-    placement_intents: []const raft_reconciler.PlacementIntent,
-    restore_progresses: []const metadata_table_manager.RestoreProgressRecord,
-) bool {
-    var expected: usize = 0;
-    var restored: usize = 0;
-    for (placement_intents) |intent| {
-        if (intent.record.group_id != range.group_id) continue;
-        expected += 1;
-        if (findRestoreProgress(
-            restore_progresses,
-            table_id,
-            intent.record.local_node_id,
-            range.group_id,
-            range.restore_backup_id,
-            range.restore_location,
-            range.restore_snapshot_path,
-            range.restore_artifact_sha256,
-            range.restore_native_manifest_size_bytes,
-            range.restore_native_manifest_sha256,
-        )) |progress| {
-            if (!progress.runtime_repair_complete) continue;
-            restored += 1;
-        }
-    }
-    return expected > 0 and restored < expected;
-}
-
-fn findRangeForGroup(
-    ranges: []const metadata_table_manager.RangeRecord,
-    group_id: u64,
-) ?metadata_table_manager.RangeRecord {
-    for (ranges) |range| {
-        if (range.group_id == group_id) return range;
-    }
-    return null;
-}
-
-fn findTableForId(
-    tables: []const metadata_table_manager.TableRecord,
-    table_id: u64,
-) ?metadata_table_manager.TableRecord {
-    for (tables) |table| {
-        if (table.table_id == table_id) return table;
-    }
-    return null;
-}
-
-fn findRestoreProgress(
-    records: []const metadata_table_manager.RestoreProgressRecord,
-    table_id: u64,
-    node_id: u64,
-    group_id: u64,
-    backup_id: []const u8,
-    location: []const u8,
-    snapshot_path: []const u8,
-    artifact_sha256: []const u8,
-    native_manifest_size_bytes: u64,
-    native_manifest_sha256: []const u8,
-) ?metadata_table_manager.RestoreProgressRecord {
-    for (records) |record| {
-        if (record.table_id != table_id) continue;
-        if (record.node_id != node_id) continue;
-        if (record.group_id != group_id) continue;
-        if (!std.mem.eql(u8, record.backup_id, backup_id)) continue;
-        if (!std.mem.eql(u8, record.location, location)) continue;
-        if (!std.mem.eql(u8, record.snapshot_path, snapshot_path)) continue;
-        if (!std.mem.eql(u8, record.artifact_sha256, artifact_sha256)) continue;
-        if (record.native_manifest_size_bytes != native_manifest_size_bytes) continue;
-        if (!std.mem.eql(u8, record.native_manifest_sha256, native_manifest_sha256)) continue;
-        return record;
-    }
-    return null;
 }
 
 fn findMergedGroupStatus(
@@ -1228,10 +1079,18 @@ test "metadata state captures committed transitions and observations" {
         }
 
         pub fn listProjectedPlacementIntents(_: *@This(), alloc: std.mem.Allocator) ![]raft_reconciler.PlacementIntent {
-            return try alloc.alloc(raft_reconciler.PlacementIntent, 0);
+            const intents = try alloc.alloc(raft_reconciler.PlacementIntent, 1);
+            errdefer alloc.free(intents);
+            intents[0] = try raft_reconciler.cloneIntentOwned(alloc, .{
+                .record = .{ .group_id = 71, .replica_id = 1, .local_node_id = 1 },
+                .peer_node_ids = &.{ 1, 2 },
+                .learner_node_ids = &.{3},
+            });
+            return intents;
         }
 
         pub fn freeProjectedPlacementIntents(_: *@This(), alloc: std.mem.Allocator, intents: []raft_reconciler.PlacementIntent) void {
+            for (intents) |intent| raft_reconciler.freeIntentOwned(alloc, intent);
             alloc.free(intents);
         }
 
@@ -1320,7 +1179,8 @@ test "metadata state captures committed transitions and observations" {
     var current = try state.captureCurrent(&fake);
     defer current.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 0), current.current.placement_intents.len);
+    try std.testing.expectEqual(@as(usize, 1), current.current.placement_intents.len);
+    try std.testing.expectEqualSlices(u64, &.{3}, current.current.placement_intents[0].learner_node_ids);
     try std.testing.expectEqual(@as(usize, 1), current.current.split_transitions.len);
     try std.testing.expectEqual(@as(usize, 1), current.current.merge_transitions.len);
     try std.testing.expectEqual(@as(usize, 1), current.current.split_observations.len);
@@ -1498,6 +1358,33 @@ test "metadata state skips orphan projected ranges during projected sync" {
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
     try std.testing.expectEqual(@as(u64, 7), ranges[0].table_id);
     try std.testing.expectEqual(@as(u64, 71), ranges[0].group_id);
+}
+
+fn expectOwnedPlacementCandidates(a: std.mem.Allocator) !void {
+    var rack = "rack-3".*;
+    const stores = [_]metadata_table_manager.StoreRecord{
+        .{ .store_id = 1, .node_id = 1, .role = "data", .failure_domain = "rack-1", .health_class = "degraded", .live = true },
+        .{ .store_id = 2, .node_id = 1, .role = "cold", .failure_domain = "rack-2", .health_class = "healthy", .live = true, .lease_pressure = 1 },
+        .{ .store_id = 3, .node_id = 1, .role = "hot", .failure_domain = &rack, .health_class = "healthy", .live = true },
+        .{ .store_id = 4, .node_id = 2, .role = "data", .failure_domain = "rack-4", .health_class = "healthy", .live = true },
+    };
+    const candidates = try deriveStoreCandidateInfo(a, &.{}, &stores);
+    defer {
+        for (candidates) |candidate| {
+            a.free(candidate.role);
+            a.free(candidate.failure_domain);
+        }
+        a.free(candidates);
+    }
+    rack[5] = 'x';
+    try std.testing.expectEqual(2, candidates.len);
+    try std.testing.expectEqual(3, candidates[0].store_id);
+    try std.testing.expectEqualStrings("hot", candidates[0].role);
+    try std.testing.expectEqualStrings("rack-3", candidates[0].failure_domain);
+}
+
+test "metadata state owns winning store candidates across allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, expectOwnedPlacementCandidates, .{});
 }
 
 test "metadata state prefers healthy stores before degraded stores" {
@@ -2600,6 +2487,32 @@ test "metadata state marks restore-pending groups as not yet ready" {
 
     try std.testing.expectEqual(@as(usize, 1), merged.len);
     try std.testing.expect(merged[0].restore_pending);
+
+    // Reusing a logical backup ID can leave a receipt for an earlier
+    // artifact namespace. Both primary restore and repair must finish.
+    var reports = restore_progresses;
+    for (&reports) |*report| {
+        report.primary_restored = true;
+        report.artifact_sha256 = ranges[0].restore_artifact_sha256;
+    }
+    for (0..3) |stage| {
+        reports[1].artifact_backup_id = if (stage == 0) "old-artifacts" else "";
+        reports[1].primary_restored = stage != 1;
+        const statuses = try mergeHealthyGroupStatuses(
+            std.testing.allocator,
+            &tables,
+            &ranges,
+            &placement_intents,
+            &reports,
+            &stores,
+            &.{},
+            &.{},
+            &.{},
+            &.{},
+        );
+        defer freeMergedGroupStatuses(std.testing.allocator, statuses);
+        try std.testing.expectEqual(stage != 2, statuses[0].restore_pending);
+    }
 }
 
 test "metadata state prefers higher-term leader despite a larger stale producer clock" {
