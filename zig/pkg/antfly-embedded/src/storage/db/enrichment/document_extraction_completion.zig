@@ -271,7 +271,7 @@ pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
 pub const Snapshot = struct {
     digest_pages: u64 = 0,
 
-    // Distinguish all-failed PDFs (safe to regenerate) from partial results.
+    // Count successful OCR pages to resume. Failed pages may still carry literal evidence.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
     quality_known: bool = false,

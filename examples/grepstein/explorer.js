@@ -76,7 +76,7 @@ function pageEvidence(match) {
   const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
   return {
     status: known ? q.status : "unknown",
-    partial: field("extraction_status") === "failed_ocr",
+    partial: field("extraction_status") === "failed_ocr" || field("tasks")?.ocr === "partial",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     method: field("method"), warning: field("extraction_warning"),
@@ -179,10 +179,12 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
         if (!signal.aborted && admin && data.review_evidence) {
           const evidence = data.review_evidence;
           more.append(element("strong", "Unverified OCR suggestions"));
-          more.append(element("p", "Compare each crop with the original before publishing. " +
+          more.append(element("p", "Compare each suggestion with the original before publishing. " +
             evidence.recovery_reader + " · " + evidence.width + " × " + evidence.height + " pixels, measured from the top left."));
           for (const candidate of evidence.candidates) {
-            more.append(element("small", "Crop [" + candidate.box.join(", ") + "]"));
+            const [x, y, right, bottom] = candidate.box;
+            const full = x === 0 && y === 0 && right === evidence.width && bottom === evidence.height;
+            more.append(element("small", full ? "Full-page transcription" : "Crop [" + candidate.box.join(", ") + "]"));
             more.append(element("pre", candidate.text));
           }
         }
@@ -192,7 +194,7 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
         if (error.name !== "AbortError") more.append(element("small", "Region map unavailable. Search again to retry."));
       });
   }
-  if (!platform && version && info.reviewsEnabled) reviewControls(more, url, page, version);
+  if (!platform && version && info.reviewsEnabled) reviewControls(more, url, page, version, info.pipeline);
   compare.append(text, frame, more);
   return { node: compare, close: () => lookup?.abort() };
 }

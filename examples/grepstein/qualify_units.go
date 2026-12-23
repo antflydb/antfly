@@ -69,8 +69,12 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 	return checkPublishedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, export, expectedAttempts, requirePDFIdentity, nil)
 }
 func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int) (int, error) {
+	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, export, expectedAttempts, requirePDFIdentity, failedPages, nil, nil, nil)
+}
+
+func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error) (int, error) {
 	var expectedPDF string
-	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits {
+	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
 		uri, err := url.Parse(source)
 		if err != nil {
 			return 0, err
@@ -88,13 +92,13 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence && export == nil && unitsArtifact == corpusUnits {
+		if profile.Evidence == pdfPageEvidence && export == nil && unitsArtifact == corpusUnits && visit == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
-		if profile.Evidence == pdfPageEvidence && !visual && unitsArtifact != corpusUnits && export == nil {
-			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
+			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -124,15 +128,20 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 				Live     bool            `json:"live_read"`
 				Hits     *struct {
 					Hits []struct {
-						ID     string   `json:"_id"`
-						Sort   []string `json:"_sort"`
-						Source struct {
+						ID        string `json:"_id"`
+						Hierarchy struct{ Artifact struct{ Name string } }
+						Sort      []string `json:"_sort"`
+						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
-								Digest  string `json:"source_sha256"`
+								Digest string `json:"source_sha256"`
+								Tasks  struct {
+									OCR string `json:"ocr"`
+								} `json:"tasks"`
 								Quality struct {
-									Status   string `json:"status"`
-									Verified bool   `json:"human_verified"`
+									Reasons  []string `json:"reasons"`
+									Status   string   `json:"status"`
+									Verified bool     `json:"human_verified"`
 								} `json:"quality"`
 								Method          string          `json:"method"`
 								Regions         json.RawMessage `json:"text_regions"`
@@ -178,13 +187,19 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
-			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF {
+			if name := hit.Hierarchy.Artifact.Name; name != "" && name != unitsArtifact {
+				return 0, fmt.Errorf("%s: unit belongs to another producer", id)
+			}
+			// A pre-digest v1 page is usable solely as a reference. Its raw
+			// manifest must bind the same PDF as the pinned source URL.
+			legacy := unitsArtifact == corpusUnits && baseline != nil && baseline.PDFDigest == expectedPDF && unit.Provenance.Digest == ""
+			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF && !legacy {
 				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
 			}
 			text := ""
 			if unit.Text != nil {
 				text = *unit.Text
-			} else if export != nil {
+			} else if export != nil || visit != nil {
 				return 0, fmt.Errorf("%s: missing unit text projection", id)
 			}
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
@@ -241,6 +256,7 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 			}
 			if profile.Evidence == pdfPageEvidence {
 				p := unit.Provenance
+				var reason string
 				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
 					// Only retain the original literal evidence. A generated replacement
 					// cannot satisfy an incomplete transcription.
@@ -249,6 +265,8 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 					}
 				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
+				} else if expectedPDF != "" && !visual && baseline == nil && unitsArtifact != corpusUnits && p.Attempted != nil {
+					reason = incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
 				}
 				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
 					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
@@ -268,6 +286,22 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 				}
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
+				}
+				if visit != nil {
+					if err := visit(units+1, text); err != nil {
+						return 0, err
+					}
+				}
+				// Human verification can resolve only the literal quality flag. All
+				// independent source, task, stamp and baseline checks still apply.
+				if reason != "" {
+					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+					if review == nil || !canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text) {
+						return 0, blocked
+					}
+					if err := review(units+1, text, reason); err != nil {
+						return 0, fmt.Errorf("%w: %w", blocked, err)
+					}
 				}
 				units++
 				continue
@@ -330,7 +364,34 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
 var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
 var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
-var figureMarkup = regexp.MustCompile(`(?i)</?figure\b|!\[image(:| (description:|of |[0-9]))`)
+var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (description:|of |[0-9]))|!\[[^\]]*\]\(`)
+
+// A completed extraction can publish a caption alongside partial OCR.
+// Earlier readers also marked risky transcripts completed. Use the independent
+// quality reasons for those generations. Visual-only defects do not invalidate text.
+func incompleteLiteral(attempted bool, task, quality string, reasons []string) string {
+	if attempted && task != "completed" && task != "partial" {
+		return "missing or incomplete OCR task"
+	}
+	if !attempted && task != "" && task != "not_applicable" && task != "unknown" {
+		return "inconsistent OCR task"
+	}
+	if quality == "failed" || quality == "unresolved" {
+		return "unresolved page quality"
+	}
+	if quality == "needs_review" {
+		for _, reason := range reasons {
+			switch reason {
+			case "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
+				return reason
+			}
+		}
+	}
+	if task == "partial" {
+		return "partial OCR task"
+	}
+	return ""
+}
 
 func candidateEvidence(id string, page int, text string) error {
 	if figureMarkup.MatchString(text) {

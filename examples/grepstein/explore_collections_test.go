@@ -387,6 +387,19 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	g.Grounding = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[1,2,30,50]}]}`
 	g.Recovery.Route, g.Recovery.Outcome, g.Recovery.Calls = "detected", "review", 1
 	g.Recovery.ModelHash = fmt.Sprintf("%x", sha256.Sum256([]byte("alternate")))
+	full := g
+	full.Recovery.Route = "quality_retry"
+	if full.reviewCandidates() != nil {
+		t.Fatal("full-page suggestion accepted crop geometry")
+	}
+	full.Grounding = strings.ReplaceAll(full.Grounding, "1,2,30,50", "0,0,500,900")
+	if full.reviewCandidates() == nil {
+		t.Fatal("missing valid full-page review")
+	}
+	full.Recovery.Calls = 2
+	if full.reviewCandidates() != nil {
+		t.Fatal("accepted multiple full-page invocations")
+	}
 	if got := g.reviewCandidates(); got == nil || got.Items[0].Text != "OPEN" {
 		t.Fatal(got)
 	}
@@ -405,6 +418,57 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		change(&bad)
 		if bad.reviewCandidates() != nil {
 			t.Fatal("invalid suggestion was returned")
+		}
+	}
+}
+
+func TestStagedPageIsOnlySelectableByAdmin(t *testing.T) {
+	version := strings.Repeat("a", 64) + ":1"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Header().Set("X-Antfly-Version", "1")
+			fmt.Fprintf(w, `{"version":%q,"mime_type":"application/pdf","metadata":{"original_pages":1}}`, version)
+			return
+		}
+		var request struct {
+			Hierarchy struct {
+				Children struct {
+					Artifact string
+					Alias    string `json:"index_alias"`
+				}
+			}
+		}
+		if json.NewDecoder(r.Body).Decode(&request) != nil {
+			t.Error("invalid unit query")
+			return
+		}
+		child := request.Hierarchy.Children
+		artifact, transcript := "document_units_v1", "serving"
+		if child.Artifact != "" {
+			if child.Alias != "" || child.Artifact != "document_units_v3" {
+				t.Error(child)
+			}
+			artifact, transcript = child.Artifact, "staged"
+		} else if child.Alias != "document_search" {
+			t.Error("missing serving alias")
+		}
+		fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"page_number":1,"page_bbox":[0,0,5,5]}}}]}}]}`, artifact, transcript)
+	}))
+	defer server.Close()
+	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
+	for _, tc := range []struct {
+		admin      bool
+		generation string
+		want       int
+	}{{false, "v3", 200}, {true, "v3", 200}, {true, "unsupported", 409}} {
+		req := httptest.NewRequest("GET", "/api/page-regions?id=x&page=1&pipeline="+tc.generation+"&version="+version, nil)
+		if tc.admin {
+			req = req.WithContext(context.WithValue(req.Context(), iapIdentity{}, "engineer@antfly.io"))
+		}
+		w := httptest.NewRecorder()
+		c.pageRegions(server.Client()).ServeHTTP(w, req)
+		if w.Code != tc.want || strings.Contains(w.Body.String(), "staged") != (tc.admin && tc.want == 200) {
+			t.Fatalf("%v: %d %s", tc, w.Code, w.Body.String())
 		}
 	}
 }

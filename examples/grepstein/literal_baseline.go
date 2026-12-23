@@ -1,0 +1,107 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
+)
+
+// A worker retains at most one source window. Neither a generated
+// description nor a stamp establishes that the literal page survived.
+type literalBaseline struct {
+	snapshot ocrSnapshot
+	endpoint string
+	pages    []string
+	failures int
+}
+
+func loadLiteralBaseline(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (*literalBaseline, error) {
+	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
+	raw, err := corpusRequestWithContext(ctx, client, "GET", ref.endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	var next ocrSnapshot
+	if err = json.Unmarshal(raw, &ref.snapshot); err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(candidate, &next); err != nil {
+		return nil, err
+	}
+	if ref.snapshot.Name != name || next.Name == name || ref.snapshot.ID != record.ID {
+		return nil, fmt.Errorf("%s: unexpected comparison producer", record.ID)
+	}
+	diff, err := compareOCR(ref.snapshot, next)
+	if err != nil {
+		return nil, fmt.Errorf("%s: compare %s: %w", record.ID, name, err)
+	}
+	if len(diff.NewlyFailed) > 0 {
+		return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, diff.NewlyFailed[0])
+	}
+	old, err := ref.snapshot.baseline()
+	if err != nil {
+		return nil, err
+	}
+	ref.failures = len(old.Pages)
+	remaining := 8 << 20
+	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, nil, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string) error {
+		// Bound both backing bytes and per-page entries, including blank pages.
+		if len(text)+16 > remaining {
+			return fmt.Errorf("%s: baseline window too large", record.ID)
+		}
+		remaining -= len(text) + 16
+		ref.pages = append(ref.pages, text)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("baseline %s: %w", name, err)
+	}
+	return ref, nil
+}
+
+func (ref *literalBaseline) compare(n int, text string) error {
+	if n < 1 || n > len(ref.pages) {
+		return fmt.Errorf("%s: unbound PDF page %d", ref.snapshot.ID, n)
+	}
+	if err := evidence.PreserveLiteral(ref.pages[n-1], text); err != nil {
+		return fmt.Errorf("%s: page %d regressed against %s generation %d: %w", ref.snapshot.ID, n, ref.snapshot.Name, ref.snapshot.Generation, err)
+	}
+	return nil
+}
+
+func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) error {
+	raw, err := corpusRequestWithContext(ctx, client, "GET", ref.endpoint, nil)
+	if err != nil {
+		return err
+	}
+	var current ocrSnapshot
+	if err = json.Unmarshal(raw, &current); err != nil {
+		return err
+	}
+	if _, err = current.baseline(); err != nil {
+		return err
+	}
+	if current.Name != ref.snapshot.Name || current.ID != ref.snapshot.ID || current.Generation != ref.snapshot.Generation || current.URL != ref.snapshot.URL || current.Raw != ref.snapshot.Raw {
+		return fmt.Errorf("%s: baseline changed during qualification", ref.snapshot.ID)
+	}
+	return nil
+}

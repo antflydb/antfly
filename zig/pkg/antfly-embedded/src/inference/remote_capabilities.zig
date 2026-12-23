@@ -211,6 +211,7 @@ pub fn generationHasMedia(messages: anytype) bool {
 
 pub const parent_request_id_header = "X-Antfly-Parent-Request-ID";
 pub const model_activation_header = "X-Antfly-Model-Activation";
+const startup_retry_header = "X-Antfly-Inference-Startup-Retry";
 const capability_wait_poll_ns: u64 = 25 * std.time.ns_per_ms;
 const capability_catalog_response_bytes: usize = 4 << 20;
 pub const capability_token_header = "X-Antfly-Capability-Token";
@@ -649,7 +650,7 @@ pub const Cache = struct {
                     err,
                 );
                 if (owner_context_error == null and completion.err != null and
-                    (err == error.RemoteCapabilityDiscoveryTransient or err == error.RemoteCapabilitySelectorAbsent or err == error.InferenceDiscoveryRequiresExactGeometry or err == error.InferenceDiscoveryRequiresJsonTransport or err == error.InferenceDiscoveryShapeRejected))
+                    (err == error.InferenceCapacityUnavailable or err == error.RemoteCapabilityDiscoveryTransient or err == error.RemoteCapabilitySelectorAbsent or err == error.InferenceDiscoveryRequiresExactGeometry or err == error.InferenceDiscoveryRequiresJsonTransport or err == error.InferenceDiscoveryShapeRejected))
                 {
                     // A failed cold flight has no lease to defer. Remember its
                     // cooldown in the same bounded cache as positive entries.
@@ -1762,8 +1763,19 @@ fn loadMissingModelInstance(
     };
     const body = try std.json.Stringify.valueAlloc(alloc, .{ .model = model, .task = kind }, .{});
     defer alloc.free(body);
+    // A reader can defer on a cold pool. A warm model load still owns
+    // the full activation deadline. Keep discovery GETs and legacy tasks unchanged.
+    var activation_headers: std.ArrayList([2][]const u8) = .empty;
+    defer activation_headers.deinit(alloc);
+    if (operation.task() == .read) {
+        try activation_headers.ensureTotalCapacity(alloc, headers.len + 1);
+        for (headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header[0], startup_retry_header)) activation_headers.appendAssumeCapacity(header);
+        }
+        activation_headers.appendAssumeCapacity(.{ startup_retry_header, "true" });
+    }
     var response = http.post(url, .{
-        .headers = headers,
+        .headers = if (operation.task() == .read) activation_headers.items else headers,
         .json = body,
         .max_retries = 0,
         .follow_redirects = false,
@@ -1780,7 +1792,7 @@ fn loadMissingModelInstance(
     if (response.ok()) return true;
     if (response.status.code == 404 or response.status.code == 405 or response.status.code == 501) return false;
     const failure = modelInstanceStatusError(alloc, response.status.code, response.body orelse "");
-    if (failure == error.RemoteCapabilityDiscoveryTransient) recordDiscoveryRetryHint(alloc, io, response, context);
+    if (failure == error.RemoteCapabilityDiscoveryTransient or failure == error.InferenceCapacityUnavailable) recordDiscoveryRetryHint(alloc, io, response, context);
     return failure;
 }
 
@@ -1798,6 +1810,8 @@ fn modelInstanceStatusError(alloc: std.mem.Allocator, status: u16, body: []const
     defer parsed.deinit();
     if (parsed.value.retryable) |retryable| {
         if (!retryable) return error.RemoteCapabilityDiscoveryRejected;
+        if (status == 503 and body.len <= 4096 and std.mem.eql(u8, parsed.value.@"error" orelse "", "INFERENCE_STARTING"))
+            return error.InferenceCapacityUnavailable;
         if (status == 409 and std.mem.eql(u8, parsed.value.@"error" orelse "", "INSTANCE_EVICTED"))
             return error.RemoteCapabilityDiscoveryTransient;
     }
@@ -2714,6 +2728,9 @@ const activation_test_catalog =
 fn expectActivationCredential(request: httpx.testing_mod.RequestInfo) !void {
     try std.testing.expectEqualStrings("Bearer reader-test", request.header("Authorization") orelse return error.MissingHeader);
     if (request.method == .POST) {
+        try std.testing.expectEqualStrings("true", request.header(startup_retry_header) orelse return error.MissingHeader);
+    } else try std.testing.expect(request.header(startup_retry_header) == null);
+    if (request.method == .POST) {
         try std.testing.expectEqualStrings("operation=read", request.query);
         const parsed = try std.json.parseFromSlice(struct { model: []const u8, task: []const u8 }, std.testing.allocator, request.body, .{});
         defer parsed.deinit();
@@ -2905,6 +2922,15 @@ test "remote Antfly discovery never activates without execution opt in and propa
             },
         }
     }
+}
+
+test "reader activation keeps observed startup separate from execution and arbitrary 503s" {
+    const a = std.testing.allocator;
+    const body = "{\"error\":\"INFERENCE_STARTING\",\"phase\":\"waiting_for_gpu_capacity\",\"retryable\":true}";
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, modelInstanceStatusError(a, 503, body));
+    try std.testing.expectEqual(error.InferenceEndpointAccessDenied, modelInstanceStatusError(a, 403, body));
+    try std.testing.expectEqual(error.RemoteCapabilityDiscoveryTransient, modelInstanceStatusError(a, 503, "{\"error\":\"INFERENCE_STARTING\"}"));
+    try std.testing.expectEqual(error.RemoteCapabilityDiscoveryRejected, modelInstanceStatusError(a, 503, "{\"error\":\"INFERENCE_STARTING\",\"retryable\":false}"));
 }
 
 test "model activation preserves the instance eviction retry contract without weakening rejections" {

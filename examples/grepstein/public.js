@@ -55,7 +55,7 @@ async function datasets() {
   add(main,"p","Each snapshot is a dated export. Live search may have changed since publication. Check release notes for exclusions and withdrawals.");
   notice.textContent = "Loading releases…";
   if (coverage) {
-    add(main,"h2","Latest inventory audit");
+    add(main,"h2","Published inventory audit");
     try { renderCoverage(await read("/coverage.json")); }
     catch { add(main,"p","No current audit available."); }
   }
@@ -108,6 +108,8 @@ function renderCoverage(data,parent=main) {
   add(parent,"p","Measured " + data.at + ". Counts are per collection. Missing measurements are unknown.");
   for (const c of data.collections) {
     add(parent,"h2",c.collection);
+    if (c.artifact) add(parent,"p","Extraction artifact · " + c.artifact);
+    if (c.unverified_records > 0) add(parent,"p","Some records could not be verified. Observed failures are a lower bound for this snapshot.");
     const list = add(parent,"dl","");
     for (const [key,n] of Object.entries(c)) if (typeof n === "number" || typeof n === "boolean") {
       add(list,"dt",key.replaceAll("_"," "));

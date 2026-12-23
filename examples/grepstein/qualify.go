@@ -81,6 +81,16 @@ func (f ocrFailure) guidance() string {
 	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
 	outcome, _, _ := strings.Cut(suffix, ";")
 	switch code {
+	case "InferenceCapacityUnavailable":
+		advice = "Wait for capacity and respect the retry interval before resuming"
+	case "ReadModelLoadTimeout":
+		advice = "Check model readiness and wait for activation before retrying"
+	case "ReadRequestTimeout":
+		advice = "The request deadline expired. Verify progress before retrying because execution may still be running"
+	case "ReadExecutionTimeout":
+		advice = "Check reader execution time and page size before retrying"
+	case "OcrEvidenceRegression":
+		advice = "The previous publication was retained. Compare an isolated producer against the original before switching"
 	case "InvalidReadResultCount":
 		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
 	case "DocumentUnresolved":
@@ -94,7 +104,9 @@ func (f ocrFailure) guidance() string {
 			advice = "The reader described a figure. Check the caption and select a tighter text crop"
 		case "missing_reference", "insufficient_band_reference", "reference_mismatch", "partial":
 			advice = "Recovery could not verify the whole page against the retained text. Review the original and crop transcripts before replacing text"
-		case "Timeout":
+		case "InferenceCapacityUnavailable", "ReadModelLoadTimeout":
+			advice = "Check alternate reader readiness and retry after capacity becomes available"
+		case "ReadRequestTimeout", "ReadExecutionTimeout", "Timeout":
 			advice = "The alternate reader timed out. Inspect the retained text and retry the incomplete page before considering full regeneration"
 		case "no_supported_layout", "unsupported_geometry":
 			advice = "Inspect the page rotation and layout and select crops manually"
@@ -146,6 +158,11 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	Baseline           string             `json:"baseline_units,omitempty"`
+	Compared           int                `json:"compared_pages,omitempty"`
+	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
+	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
+	RetainedFailures   int                `json:"still_failed_pages,omitempty"`
 	CaptionedPages     int                `json:"captioned_pages,omitempty"`
 	AbstainedPages     int                `json:"abstained_pages,omitempty"`
 	SkippedPages       int                `json:"skipped_pages,omitempty"`
@@ -224,11 +241,11 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	return inspectPipeline(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false)
 }
 func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool) (q extractionQualification, resultErr error) {
-	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, audit, false)
+	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, audit, false, "")
 }
-func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool, available bool) (q extractionQualification, resultErr error) {
+func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool, available bool, baseline string) (q extractionQualification, resultErr error) {
 	started := time.Now()
-	q = extractionQualification{UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
+	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
 	if concurrency < 1 || concurrency > 32 {
 		return q, fmt.Errorf("concurrency must be between 1 and 32")
@@ -309,13 +326,17 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available)
+			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available, baseline)
 			counts.Lock()
 			q.Checked++
 			if audit && err != nil {
 				q.Unverified++
 				err = nil
 			}
+			q.Compared += result.Compared
+			q.VerifiedPages += result.VerifiedPages
+			q.BaselineFailures += result.BaselineFailures
+			q.RetainedFailures += result.RetainedFailures
 			q.Records += result.Records
 			q.Pages += result.Pages
 			q.CaptionedPages += result.CaptionedPages
@@ -368,9 +389,9 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	return qualifyRecordExport(ctx, client, tableURL, record, profile, unitsArtifact, nil)
 }
 func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport) (q extractionQualification, resultErr error) {
-	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, export, false)
+	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, export, false, "")
 }
-func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport, available bool) (q extractionQualification, resultErr error) {
+func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport, available bool, baseline string) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -541,9 +562,33 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 			return q, nil
 		}
 	}
-	segments, err := checkPublishedUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true, failedPages)
+	var visit func(int, string) error
+	var reference *literalBaseline
+	if baseline != "" {
+		reference, err = loadLiteralBaseline(ctx, client, tableURL, record, profile, baseline, raw)
+		if err != nil {
+			return q, err
+		}
+		visit = reference.compare
+		q.BaselineFailures = reference.failures
+		q.RetainedFailures = len(failedPages)
+	}
+	var receipts verificationChecks
+	var review literalReview
+	if export == nil && profile.Evidence == pdfPageEvidence && (unitsArtifact == "document_units_v2" || unitsArtifact == "document_units_v3") {
+		review = func(n int, text, reason string) error {
+			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+		}
+	}
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true, failedPages, nil, review, visit)
 	if err != nil {
 		return q, err
+	}
+	if reference != nil {
+		if err := reference.verify(ctx, client); err != nil {
+			return q, err
+		}
+		q.Compared = *artifact.Units
 	}
 	// The unit cursor is retained, but it must also describe the current
 	// artifact generation rather than an accepted predecessor.
@@ -583,6 +628,10 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
+	if err := receipts.recheck(ctx, client); err != nil {
+		return q, err
+	}
+	q.VerifiedPages = receipts.pages
 	if checkReviews {
 		latest, err := publishedCorrections(finalDoc, version, int(first), int(last))
 		if err != nil {

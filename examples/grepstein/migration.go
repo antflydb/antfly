@@ -303,6 +303,17 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		}
 		return byName, nil
 	}
+	var baseline corpusPipeline
+	if !p.visual() && (*action == "promote" || (*action == "validate" && *expected != "")) {
+		// On first creation compare to v1. The alias CAS still requires absence.
+		baseline = originalPipeline
+		if *expected != "" && *expected != corpusTextIndex {
+			baseline, err = selectPipeline(strings.TrimPrefix(*expected, corpusTextIndex+"_"))
+			if err != nil || baseline.text != *expected || baseline.visual() || baseline == p {
+				return fmt.Errorf("--expected-index must name a different literal document index")
+			}
+		}
+	}
 	build := *action == "build"
 	if build && (p.visual() || *alias == p.text || *alias == p.pages || *key != "" || *expected != "") {
 		return fmt.Errorf("build only creates isolated literal indexes and cannot change a serving alias")
@@ -317,6 +328,18 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		catalog, e := inventory()
 		if e != nil {
 			return e
+		}
+		if baseline.units != "" {
+			if catalog[baseline.units].Kind != "asset" || catalog[baseline.chunks].Kind != "chunk" || catalog[baseline.chunks].Source != baseline.units {
+				return fmt.Errorf("cannot verify baseline producer %s", baseline.units)
+			}
+			raw, e := request("GET", "/indexes/"+baseline.text, nil)
+			if e != nil {
+				return e
+			}
+			if !pipelineTextIndex(raw, baseline.chunks) {
+				return fmt.Errorf("unexpected source for baseline %s", baseline.text)
+			}
 		}
 		if catalog[p.units].Kind != "asset" || catalog[p.chunks].Kind != "chunk" || catalog[p.chunks].Source != p.units {
 			return fmt.Errorf("expected %s to consume %s", p.chunks, p.units)
@@ -455,7 +478,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			} else {
 				// Reject a pending or misbound target before scanning every source.
 				// Recheck after the scan in case publication changed during qualification.
-				q, e = inspectPublication(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate", false, available)
+				q, e = inspectPublication(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate", false, available, baseline.units)
 				if e != nil {
 					return e
 				}

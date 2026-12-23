@@ -1,0 +1,262 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestVerifyPublishedTranscript(t *testing.T) {
+	const token = "01234567890123456789012345678901"
+	const artifact = "document_units_v3"
+	const table = "http://db/tables/source"
+	const route = "/api/reviews?id=pdf&page=3&pipeline=v3"
+	const generation = uint64(9007199254740993)
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_IAP_AUDIENCE", "")
+	t.Setenv("GREPSTEIN_REVIEWERS", `{"alice":"`+reviewHash([]byte(token))+`"}`)
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "writer")
+	t.Setenv("GREPSTEIN_OPERATOR_KEY", "operator")
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	hash := strings.Repeat("a", 64)
+	version := hash + ":9"
+	source := "gs://originals/objects/sha256/" + hash + ".pdf?generation=9"
+	doc := map[string]any{"url": source, "version": version, "mime_type": "application/pdf", "metadata": map[string]any{"page_start": 3.0, "page_end": 3.0, "original_pages": 4.0}}
+	row := corpusRecord{ID: "pdf", Document: doc}
+	profile, _ := processingProfile("pdf")
+	current := generation
+	text, baseline := "A B", "A B"
+	task, reason := "partial", "partial_review"
+	ledger := map[string]reviewEvent{}
+	var headKey, eventKey string
+	var commits int
+	var conflict, concurrent, wrongArtifact bool
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		path := r.URL.Path
+		status := 200
+		rowVersion := "42"
+		auth := r.Header.Get("Authorization")
+		var out any
+		switch {
+		case path == "/tables/source/documents/pdf":
+			out = doc
+		case strings.HasPrefix(path, "/tables/decisions/documents/"):
+			key := strings.TrimPrefix(path, "/tables/decisions/documents/")
+			event, ok := ledger[key]
+			if !ok {
+				status = 404
+			}
+			if concurrent && key == headKey && r.URL.Query().Has("fields") {
+				rowVersion = "43"
+			}
+			out = event
+		case strings.Contains(path, "/artifacts/"):
+			if auth != "Bearer operator" && auth != "Bearer reader" {
+				t.Fatal("manifest read with journal credential")
+			}
+			name := strings.Split(path, "/artifacts/")[1]
+			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+			raw, _ := json.Marshal(m)
+			m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
+			out = m
+		case path == "/tables/source/query":
+			if auth != "Bearer reader" {
+				t.Fatal("transcript must use ordinary read access")
+			}
+			var q struct {
+				Hierarchy struct{ Children struct{ Artifact string } }
+			}
+			if json.NewDecoder(r.Body).Decode(&q) != nil {
+				t.Fatal("invalid traversal")
+			}
+			literal := text
+			if q.Hierarchy.Children.Artifact == "document_units_v1" {
+				literal = baseline
+			}
+			producer := q.Hierarchy.Children.Artifact
+			if wrongArtifact {
+				producer = "document_units_v1"
+			}
+			out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"pdf_text","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_embedded_preferred","tasks":{"ocr":%q},"quality":{"status":"needs_review","reasons":[%q]}}}}]}}]}`, producer, literal, source, hash, task, reason))
+		case path == "/transactions/commit":
+			if auth != "Bearer writer" {
+				t.Fatal("commit without writer")
+			}
+			var tx struct {
+				Read   []struct{ Table, Key, Version string } `json:"read_set"`
+				Tables map[string]struct{ Inserts map[string]reviewEvent }
+			}
+			if json.NewDecoder(r.Body).Decode(&tx) != nil || len(tx.Tables) != 1 || len(tx.Tables["decisions"].Inserts) != 2 || len(tx.Read) != 4 || tx.Read[0].Version != "42" || tx.Read[2].Version != "0" || tx.Read[3].Version != "0" || !strings.Contains(tx.Read[3].Key, ":head:") {
+				t.Fatal("missing CAS guards or rewrote the document")
+			}
+			if conflict {
+				out = map[string]string{"status": "aborted"}
+				break
+			}
+			for k, e := range tx.Tables["decisions"].Inserts {
+				if strings.Contains(k, ":verified:") {
+					headKey = k
+				} else {
+					eventKey = k
+				}
+				ledger[k] = e
+			}
+			commits++
+			out = map[string]string{"status": "committed"}
+		default:
+			t.Fatalf("unexpected %s", path)
+		}
+		raw, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"X-Antfly-Version": {rowVersion}}, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+	})}
+	h := reviewHandler(table, client)
+	type preview struct {
+		Binding  *pageVerification `json:"verification"`
+		Verified bool
+		Text     string
+		Decision reviewEvent
+	}
+	request := func(path string, cmd *reviewCommand, code int) preview {
+		method := "GET"
+		if cmd != nil {
+			method = "POST"
+		}
+		raw, _ := json.Marshal(cmd)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("X-Grepstein-Reviewer", token)
+		w := httptest.NewRecorder()
+		h(w, req)
+		if w.Code != code {
+			t.Fatalf("%s expected %d got %d %s", method, code, w.Code, w.Body)
+		}
+		var p preview
+		if code == 200 && cmd == nil && json.Unmarshal(w.Body.Bytes(), &p) != nil {
+			t.Fatal("bad preview")
+		}
+		return p
+	}
+	check := func(want string) {
+		t.Helper()
+		q, err := inspectRecord(context.Background(), client, table, row, profile, artifact, nil, false, corpusUnits)
+		if want == "" {
+			if err != nil || q.VerifiedPages != 1 || q.Compared != 1 {
+				t.Fatalf("qualification %v %+v", err, q)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("wanted %s got %v", want, err)
+		}
+	}
+	check("incomplete literal")
+	request(route+"1", nil, 400)
+	p := request(route, nil, 200)
+	if p.Verified || p.Text != text || p.Binding == nil || p.Binding.Generation != "9007199254740993" || p.Binding.First != 3 {
+		t.Fatal("bad verification preview")
+	}
+	cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
+	cmd.Verification.Page++
+	request(route, &cmd, 409)
+	cmd.Verification.Page--
+	current++
+	request(route, &cmd, 409)
+	current--
+	text = "A B C"
+	request(route, &cmd, 409)
+	text = baseline
+	request(strings.Replace(route, "v3", "v2", 1), &cmd, 409)
+	request(strings.Split(route, "&pipeline")[0], &cmd, 400)
+	conflict = true
+	request(route, &cmd, 409)
+	conflict = false
+	request(route, &cmd, 200)
+	request(route, &cmd, 200)
+	head := ledger[headKey]
+	if head.Reviewer != "alice" || head.Page != 3 || commits != 1 || !request(route, nil, 200).Verified {
+		t.Fatal("verification attribution or replay")
+	}
+	check("")
+	wrongArtifact = true
+	check("another producer")
+	request(route, nil, 409)
+	wrongArtifact = false
+	concurrent = true
+	check("review state changed")
+	concurrent = false
+	baseline = "A B C"
+	check("regressed")
+	baseline = text
+	text += " C"
+	check("stale")
+	text = baseline
+	current++
+	check("stale")
+	current--
+	reason = "footer_only"
+	check("stale")
+	reason = "partial_review"
+	task = ""
+	check("missing or incomplete")
+	task = "partial"
+	delete(ledger, eventKey)
+	check("unverified journal event")
+	ledger[eventKey] = head
+	cmd.Action, cmd.Previous = "revoke", head.Event
+	request(route, &cmd, 200)
+	check("revoked")
+	if request(route, nil, 200).Verified || commits != 2 {
+		t.Fatal("verification remains active")
+	}
+	task, reason = "completed", "invalid_visual_geometry"
+	request(route, nil, 409)
+	past := request(route+"&event="+head.Event, nil, 200)
+	if past.Decision.Event != head.Event || past.Text != "" || past.Verified {
+		t.Fatal("revocation lost prior event")
+	}
+}
+
+func TestVerificationIsNeverAFragmentOrFailedPage(t *testing.T) {
+	for _, state := range []string{"failed_ocr", "pending_ocr", "completed_no_text", ""} {
+		if canVerifyLiteral(true, state, "partial", "needs_review", "text") {
+			t.Fatal(state)
+		}
+	}
+	for _, task := range []string{"pending", "failed", "unknown", ""} {
+		if canVerifyLiteral(true, "completed", task, "needs_review", "text") {
+			t.Fatal(task)
+		}
+	}
+	if canVerifyLiteral(true, "completed", "completed", "failed", "text") || canVerifyLiteral(true, "completed", "partial", "needs_review", "  ") {
+		t.Fatal("invalid literal")
+	}
+	event := reviewEvent{reviewCommand: reviewCommand{Action: "publish", Fragments: []reviewFragment{{Text: "correct", Box: []float64{0, 0, 1, 1}}}}, Event: "fragment"}
+	if _, err := bindTranscript(ocrSnapshot{}, 1, 1, event, "other", "partial_review"); err == nil {
+		t.Fatal("annotation qualified missing text")
+	}
+	binding, err := bindTranscript(ocrSnapshot{}, 1, 1, event, "correct", "partial_review")
+	if err != nil || binding.Fragment != "fragment" || event.matches(binding) {
+		t.Fatal("partial correction counted as verification")
+	}
+}

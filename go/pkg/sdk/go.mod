@@ -11,6 +11,7 @@ require (
 	github.com/kaptinlin/jsonschema v0.7.6
 	github.com/oapi-codegen/runtime v1.6.0
 	github.com/stretchr/testify v1.11.1
+	golang.org/x/net v0.57.0
 )
 
 require (

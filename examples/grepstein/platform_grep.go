@@ -131,8 +131,23 @@ func decodeTraversal(data []byte, v any) error {
 	}
 	return nil
 }
+
+// Explicitly restrict operations and serving aliases to known literal
+// pipelines. A staged artifact cannot be selected by a public request.
+var pdfGenerations = []string{"v1", "v2", "v3"}
+
+func pdfGeneration(index string) (corpusPipeline, bool) {
+	for _, name := range pdfGenerations {
+		p, _ := selectPipeline(name)
+		if index == p.text {
+			return p, true
+		}
+	}
+	return corpusPipeline{}, false
+}
+
 func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection, suffix string) error {
-	if suffix != "v1" && suffix != "v2" && suffix != "" {
+	if suffix != "" && !slices.Contains(pdfGenerations, suffix) {
 		return errors.New("unsupported GrepAF generation")
 	}
 	fallback, _ := selectPipeline(suffix)
@@ -244,11 +259,8 @@ func publicPipeline(w http.ResponseWriter, r *http.Request, client *http.Client,
 	raw, err := corpusRequestWithContext(r.Context(), client, "GET", c.tableURL+"/index-aliases/document_search", nil)
 	var alias struct{ Index string }
 	if err == nil && json.Unmarshal(raw, &alias) == nil {
-		v2, _ := selectPipeline("v2")
-		for _, candidate := range []corpusPipeline{originalPipeline, v2} {
-			if alias.Index == candidate.text {
-				return candidate, true
-			}
+		if candidate, ok := pdfGeneration(alias.Index); ok {
+			return candidate, true
 		}
 	}
 	http.Error(w, "Serving generation unavailable", 503)
