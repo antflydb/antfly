@@ -58,7 +58,7 @@ pub fn read(a: A, reader: *std.Io.Reader, renewable: bool) !Input {
             return .abort;
         },
         'p' => {
-            if (!renewable or size < 2 or size > 4097) return error.ProtocolViolation;
+            if (!renewable or size < 2 or size > @import("backend.zig").max_renewal_payload) return error.ProtocolViolation;
             const bytes = try a.alloc(u8, size);
             errdefer {
                 std.crypto.secureZero(u8, bytes);

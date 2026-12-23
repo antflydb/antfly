@@ -122,10 +122,16 @@ paths:
         Requires identity.read. Return only this directory's resources and
         managed membership edges, ordered by immutable ID. Filters match exactly.
         Supplying id selects a single resource. Pair field and value when filtering.
+        Each page contains at most 4 MiB of encoded JSON. Resume a short page
+        at offset plus the returned item count until reaching total.
       parameters:
         - { name: id, in: query, schema: { $ref: '#/components/schemas/Id' } }
         - { name: field, in: query, schema: { type: string, enum: [id, externalid, username, displayname] } }
         - { name: value, in: query, schema: { type: string } }
+        - name: members
+          in: query
+          description: For groups, false skips roster reads and returns an empty placeholder array.
+          schema: { type: boolean, default: true }
         - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
         - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 200, default: 100 } }
       responses:

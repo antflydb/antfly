@@ -22,9 +22,11 @@ const S = []const u8;
 const TestTx = struct {
     a: std.mem.Allocator,
     roster_reads: usize = 0,
+    group_reads: usize = 0,
     items: std.StringHashMapUnmanaged(S) = .empty,
     pub fn get(self: *TestTx, k: S) !S {
         if (std.mem.indexOf(u8, k, ":roster:") != null) self.roster_reads += 1;
+        if (std.mem.indexOf(u8, k, ":group:") != null or std.mem.indexOf(u8, k, ":group-policy:") != null) self.group_reads += 1;
         return self.items.get(k) orelse error.NotFound;
     }
     pub fn put(self: *TestTx, k: S, v: S) !void {
@@ -163,8 +165,8 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     const State = Catalog(TestTx);
     var state = try State.init(a, &tx, dir);
     const run = struct {
-        fn date(_: S) ?i64 {
-            return null;
+        fn date(value: S) ?i64 {
+            return if (model.eq(value, "deadline")) 20 else null;
         }
         fn apply(st: *State, writer: Writer, change: anytype) !S {
             const rev = try model.decimal(st.a, st.meta.revision);
@@ -179,6 +181,55 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     for (0..130) |i| {
         gid = try run(&state, w, .{ .op = "put_group", .external_id = try model.decimal(a, i), .display_name = "group", .members = .{uid} });
     }
+    // Roster-only associations can be resolved from the user record.
+    tx.group_reads = 0;
+    const before = try state.effectiveRevision(uid);
+    try std.testing.expectEqual(@as(usize, 130), (try state.resolve(null, uid, 1)).groups.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
+    _ = try run(&state, w, .{ .op = "put_user", .id = uid, .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .display_name = "Updated", .active = true });
+    try std.testing.expectEqual(before, try state.effectiveRevision(uid));
+    _ = try run(&state, w, .{ .op = "activate_user", .id = uid });
+    try std.testing.expectEqual(before, try state.effectiveRevision(uid));
+    var grant_writer = w;
+    grant_writer.actions = &.{"identity.assign"};
+    grant_writer.allowed_roles = &.{ first, second };
+    var runtime = model.DirectoryRuntime{};
+    try std.testing.expect(try runtime.current(std.testing.io, state, uid[0..32].*, before));
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = .{ first, second } });
+    const assigned = try state.effectiveRevision(uid);
+    try std.testing.expect(assigned > before);
+    try std.testing.expect(!(try runtime.current(std.testing.io, state, uid[0..32].*, before)));
+    tx.group_reads = 0;
+    try std.testing.expect(try runtime.current(std.testing.io, state, uid[0..32].*, assigned));
+    try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
+    try std.testing.expectEqual(@as(usize, 2), (try state.resolve(null, uid, 1)).roles.len);
+    const cache = try model.ResolutionCache.init(a);
+    const snapshot = try cache.resolve(true, std.testing.io, state, null, uid, 1);
+    tx.group_reads = 0;
+    try std.testing.expectEqualStrings(snapshot, try cache.resolve(true, std.testing.io, state, null, uid, 2));
+    const hit = try cache.resolve(false, std.testing.io, state, null, uid, 3);
+    try std.testing.expectEqual(@as(usize, 2), hit.roles.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.group_reads);
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = .{ second, first } });
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "user", .id = uid, .source = "scim", .roles = [_]S{} });
+    try std.testing.expectEqual(assigned, try state.effectiveRevision(uid));
+    _ = try run(&state, w, .{ .op = "put_user", .id = uid, .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .region = "north", .active = true });
+    try std.testing.expect((try state.effectiveRevision(uid)) > assigned);
+    const updated = try cache.resolve(false, std.testing.io, state, null, uid, 3);
+    try std.testing.expectEqualStrings("north", updated.user.region);
+    _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = gid, .source = "scim", .roles = .{first}, .expires_at = "deadline" });
+    const unexpired = try cache.resolve(false, std.testing.io, state, null, uid, 10);
+    try std.testing.expectEqual(@as(i64, 20), unexpired.deadline);
+    const warm = try cache.resolve(false, std.testing.io, state, null, uid, 19);
+    try std.testing.expectEqual(@as(i64, 20), warm.deadline);
+    try std.testing.expectEqual(@as(usize, 1), warm.roles.len);
+    const expired = try cache.resolve(false, std.testing.io, state, null, uid, 20);
+    try std.testing.expectEqual(@as(usize, 0), expired.roles.len);
+    const earlier = try cache.resolve(false, std.testing.io, state, null, uid, 12);
+    try std.testing.expectEqual(@as(usize, 1), earlier.roles.len);
+    tx.roster_reads = 0;
+    _ = try state.list(w, .{ .kind = .groups, .limit = 200, .omit_members = true });
+    try std.testing.expectEqual(@as(usize, 0), tx.roster_reads);
     tx.roster_reads = 0;
     _ = try run(&state, w, .{ .op = "deactivate_user", .id = uid });
     try std.testing.expectEqual(@as(usize, 0), tx.roster_reads);
@@ -202,4 +253,37 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     try std.testing.expectEqualStrings(gid, active.groups[0]);
     const page = try state.list(w, .{ .kind = .groups, .resource_id = gid });
     try std.testing.expect(std.mem.indexOf(u8, page, uid) != null);
+}
+
+test "byte-bounded native group pages resume after the last complete roster" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.read"} };
+    var tx = TestTx{ .a = a };
+    var state = try Catalog(TestTx).init(a, &tx, .{ .directory = first, .issuer = "realm", .services = &.{w} });
+    const count = 52;
+    const roster = try a.alloc(S, 2500);
+    for (roster, 0..) |*member, i| member.* = try std.fmt.allocPrint(a, "{x:0>32}", .{i});
+    const encoded = try model.encode(a, roster);
+    for (0..count) |i| {
+        const gid = try std.fmt.allocPrint(a, "{x:0>32}", .{i});
+        try tx.put(try std.mem.concat(a, u8, &.{ state.root, "group:", gid }), try model.encode(a, .{ .id = gid, .external_id = gid, .display_name = "Engineering", .owner = first, .policy = 1 }));
+        try tx.put(try std.mem.concat(a, u8, &.{ state.root, "roster:", gid, first }), encoded);
+    }
+    state.meta.groups = count;
+    var offset: usize = 0;
+    while (offset < count) {
+        const page = try state.list(w, .{ .kind = .groups, .offset = offset, .limit = 100 });
+        try std.testing.expect(page.len <= 4 * 1024 * 1024);
+        const result = try model.decode(struct { revision: S, total: usize, items: []const struct { id: S, external_id: S, display_name: S, members: []const S } }, a, page);
+        try std.testing.expectEqual(@as(usize, count), result.total);
+        try std.testing.expect(result.items.len > 0 and result.items.len < count);
+        for (result.items) |item| {
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{x:0>32}", .{offset}), item.id);
+            try std.testing.expectEqual(roster.len, item.members.len);
+            offset += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, count), offset);
 }

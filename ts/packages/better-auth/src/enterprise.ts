@@ -14,6 +14,7 @@
 // limitations under the License.
 
 import { randomUUID } from "node:crypto";
+import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 
@@ -181,6 +182,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     if (!db) throw new Error("Install the Antfly enterprise plugin first");
     return db;
   }
+  // Track at most one changed account. Bulk writes stay in the durable
+  // queue and never turn a single SCIM response into an unbounded drain.
+  const affected = defineRequestState(() => ({
+    user: undefined as string | undefined,
+    bulk: false,
+  }));
   const keyOf = (userId: string, source: Source) => JSON.stringify([o.directory, userId, source]);
   async function stage(
     tx: Database,
@@ -230,6 +237,11 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       });
       if (!result) throw conflict;
     } else await tx.create({ model, data });
+    if (source === "scim" && (await hasRequestState())) {
+      const change = await affected.get();
+      if (change.user !== undefined && change.user !== userId) change.bulk = true;
+      change.user = userId;
+    }
   }
   function pendingVersion(row: Projection) {
     return [field("key", row.key), field("version", row.version), field("pending", true)];
@@ -496,14 +508,17 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     hooks: {
       after: [
         {
-          matcher: (ctx) => ctx.path?.startsWith("/scim/") === true,
+          matcher: (ctx) =>
+            ctx.path?.startsWith("/scim/") === true &&
+            ["POST", "PUT", "PATCH", "DELETE"].includes(ctx.method ?? ctx.request?.method ?? ""),
           handler: createAuthMiddleware(async (ctx) => {
-            // SCIM has committed. A failed older delivery must not make the
-            // caller repeat a successful create for a different account.
+            // Only this request's committed work belongs on the response path.
+            // A failure is retried by maintain(), never by an unrelated request.
+            const { user, bulk } = await affected.get();
+            if (!user || bulk) return;
             try {
-              await flush();
-            } catch (error) {
-              if (!(error instanceof AggregateError)) throw error;
+              await flush(user);
+            } catch {
               ctx.context.logger.error("Antfly projection pending, retry via maintain()");
             }
           }),

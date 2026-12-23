@@ -17,6 +17,12 @@
 //! arena for every describe/execute call; returned slices must use that arena.
 //! Parameters remain typed values, never interpolated into SQL text.
 const std = @import("std");
+// The same protected gateway envelope is used at admission and during
+// normal, physical replication and logical replication renewal. PasswordMessage
+// framing adds one trailing NUL byte.
+pub const max_trusted_principal_bytes: usize = 256 * 1024;
+pub const max_renewal_payload = max_trusted_principal_bytes + 1;
+
 pub const replication_commands = @import("replication_commands.zig");
 pub const pgoutput = @import("pgoutput.zig");
 

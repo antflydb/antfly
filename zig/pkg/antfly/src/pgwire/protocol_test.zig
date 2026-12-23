@@ -65,6 +65,7 @@ const Mock = struct {
     authentications: usize = 0,
     renewable_auth: bool = false,
     renewals: usize = 0,
+    renewal_token: []const u8 = "renewed",
     disconnects: usize = 0,
     releases: usize = 0,
     fail_auth: bool = false,
@@ -440,7 +441,7 @@ const Mock = struct {
     }
     fn refresh(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, token: []const u8) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
-        if (!self.renewable_auth or !std.mem.eql(u8, token, "renewed")) return error.Unauthorized;
+        if (!self.renewable_auth or !std.mem.eql(u8, token, self.renewal_token)) return error.Unauthorized;
         self.renewals += 1;
     }
     fn descriptionCurrent(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, req: backend.Request, desc: backend.Description) !bool {
@@ -5049,6 +5050,30 @@ test "pgwire trusted renewal is private silent and preserves prepared portals" {
     var basic: Mock = .{};
     try std.testing.expectError(error.Unauthorized, run(&basic, input.written(), .{}));
     try std.testing.expectEqual(@as(usize, 0), basic.renewals);
+}
+
+test "pgwire accepts the full trusted envelope on renewal and bounds its terminator" {
+    const a = std.testing.allocator;
+    const token = try a.alloc(u8, backend.max_renewal_payload + 1);
+    defer a.free(token);
+    for ([_]usize{ backend.max_renewal_payload, backend.max_renewal_payload + 1 }) |len| {
+        @memset(token, 'x');
+        token[len - 1] = 0;
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        try frame(&input.writer, 'p', token[0..len]);
+        try frame(&input.writer, 'X', "");
+        var mock: Mock = .{ .renewable_auth = true, .renewal_token = token[0 .. len - 1] };
+        if (len > backend.max_renewal_payload) {
+            try std.testing.expectError(error.ProtocolViolation, run(&mock, input.written(), .{}));
+            try std.testing.expectEqual(@as(usize, 0), mock.renewals);
+        } else {
+            var output = try run(&mock, input.written(), .{});
+            defer output.deinit();
+            try std.testing.expectEqual(@as(usize, 1), mock.renewals);
+        }
+    }
 }
 
 test "pgwire trusted client receives its disconnect receipt after TCP write shutdown or planned listener drain" {

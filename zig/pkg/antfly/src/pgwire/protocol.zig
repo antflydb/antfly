@@ -428,7 +428,7 @@ pub const Session = struct {
                 if (!self.identity.?.renewable) return error.Unauthorized;
                 // PasswordMessage after startup is reserved for trusted gateway
                 // renewal. Never emit a client-visible response or retry work.
-                if (payload.len < 2 or payload.len > 4097 or payload[payload.len - 1] != 0) return error.ProtocolViolation;
+                if (payload.len < 2 or payload.len > backend.max_renewal_payload or payload[payload.len - 1] != 0) return error.ProtocolViolation;
                 const renew = self.source.vtable.refresh orelse return error.Unauthorized;
                 try renew(self.source.context, self.alloc, self.identity.?, payload[0 .. payload.len - 1]);
                 continue;
@@ -3069,14 +3069,15 @@ pub const Session = struct {
         return true;
     }
 
-    const LogicalFrame = struct { tag: u8, len: usize, body: [4097]u8 = undefined };
-    fn logicalFrame(reader: *std.Io.Reader) !LogicalFrame {
+    const LogicalFrame = struct { tag: u8, body: []u8 };
+    fn logicalFrame(reader: *std.Io.Reader, buffer: []u8) !LogicalFrame {
         const tag = try reader.takeByte();
         const size = try reader.takeInt(u32, .big);
-        if (size < 4 or size > 4101) return error.ProtocolViolation;
-        var result: LogicalFrame = .{ .tag = tag, .len = size - 4 };
-        try reader.readSliceAll(result.body[0..result.len]);
-        return result;
+        const limit = if (tag == 'p') buffer.len else 4097;
+        if (size < 4 or size - 4 > limit) return error.ProtocolViolation;
+        const body = buffer[0 .. size - 4];
+        try reader.readSliceAll(body);
+        return .{ .tag = tag, .body = body };
     }
     fn logicalTick(io: std.Io, backlog: bool) std.Io.Cancelable!void {
         try io.sleep(.fromMilliseconds(if (backlog) 1 else 250), .awake);
@@ -3092,11 +3093,19 @@ pub const Session = struct {
             logical.vtable.stop(logical.ptr, cleanup.allocator(), self.request("", &.{}, &.{})) catch {};
         }
         try self.writer.flush();
+        // Keep one bounded buffer off the stack. The next read starts only
+        // after the coordinator consumes the frame, and cancellation joins
+        // the reader before the buffer is cleared and freed.
+        const buffer = try self.alloc.alloc(u8, if (self.identity.?.renewable) backend.max_renewal_payload else 4097);
+        defer {
+            std.crypto.secureZero(u8, buffer);
+            self.alloc.free(buffer);
+        }
         const Outcome = union(enum) { frame: anyerror!LogicalFrame, tick: std.Io.Cancelable!void };
         var outcomes: [2]Outcome = undefined;
         var select = std.Io.Select(Outcome).init(self.io, &outcomes);
         defer select.cancelDiscard();
-        try select.concurrent(.frame, logicalFrame, .{self.reader});
+        try select.concurrent(.frame, logicalFrame, .{ self.reader, buffer });
         try select.concurrent(.tick, logicalTick, .{ self.io, true });
         while (true) switch (try select.await()) {
             .tick => |outcome| {
@@ -3113,32 +3122,33 @@ pub const Session = struct {
                 defer arena.deinit();
                 self.setDeadline(self.limits.statement_timeout_ms);
                 switch (frame.tag) {
-                    'd' => try logical.vtable.feedback(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}), frame.body[0..frame.len], self.writer),
+                    'd' => try logical.vtable.feedback(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}), frame.body, self.writer),
                     'c' => {
-                        if (frame.len != 0) return error.ProtocolViolation;
+                        if (frame.body.len != 0) return error.ProtocolViolation;
                         try logical.vtable.stop(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}));
                         try self.message('c', "");
                         try self.message('C', "COPY 0\x00");
                         return;
                     },
                     'p' => {
-                        if (!self.identity.?.renewable or frame.len < 2 or frame.body[frame.len - 1] != 0) return error.Unauthorized;
+                        defer std.crypto.secureZero(u8, frame.body);
+                        if (!self.identity.?.renewable or frame.body.len < 2 or frame.body[frame.body.len - 1] != 0) return error.Unauthorized;
                         const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                        try renew(self.source.context, self.alloc, self.identity.?, frame.body[0 .. frame.len - 1]);
+                        try renew(self.source.context, self.alloc, self.identity.?, frame.body[0 .. frame.body.len - 1]);
                     },
                     'f' => {
-                        if (frame.len == 0 or frame.body[frame.len - 1] != 0) return error.ProtocolViolation;
+                        if (frame.body.len == 0 or frame.body[frame.body.len - 1] != 0) return error.ProtocolViolation;
                         try logical.vtable.stop(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}));
                         try self.sendError("57014", "Logical replication was canceled by the client.");
                         return;
                     },
                     'X' => {
-                        if (frame.len != 0) return error.ProtocolViolation;
+                        if (frame.body.len != 0) return error.ProtocolViolation;
                         return error.EndOfStream;
                     },
                     else => return error.ProtocolViolation,
                 }
-                try select.concurrent(.frame, logicalFrame, .{self.reader});
+                try select.concurrent(.frame, logicalFrame, .{ self.reader, buffer });
             },
         };
     }

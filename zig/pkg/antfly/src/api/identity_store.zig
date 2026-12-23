@@ -39,13 +39,17 @@ pub const Binding = struct {
     dir: catalog.Directory,
     uid: [32]u8,
     revision: u64,
+    admitted: u64,
+    runtime: *catalog.DirectoryRuntime,
+    io: std.Io,
     pub fn current(self: Binding) bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var txn = self.store.beginRead() catch return false;
         defer txn.abort();
         const state = catalog.Catalog(@TypeOf(txn)).init(arena.allocator(), &txn, self.dir) catch return false;
-        return (state.effectiveRevision(&self.uid) catch return false) == self.revision;
+        if (state.meta.revision == self.admitted) return true;
+        return self.runtime.current(self.io, state, self.uid, self.revision) catch false;
     }
 };
 fn open(server: anytype) !*Store {
@@ -70,10 +74,8 @@ pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, n
     var txn = try store.beginRead();
     defer txn.abort();
     const state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
-    const r = if (c.managed_subject == .external)
-        try state.resolve(.{ .issuer = c.issuer, .subject = verified.subject }, null, now)
-    else
-        try state.resolve(null, verified.subject, now);
+    const external = c.managed_subject == .external;
+    const r = try config.resolutions.resolve(false, server.embedding_provider_runtime.io, state, if (external) .{ .issuer = c.issuer, .subject = verified.subject } else null, if (external) null else verified.subject, now);
     if (!catalog.eq(r.credential_generation, verified.generation) or !catalog.eq(r.authorization_revision, verified.revision)) return error.Unauthorized;
     // Only current rosters and permitted native role IDs select privileges.
     // The portable issuer can additionally contribute manual and SSO grants.
@@ -93,7 +95,7 @@ pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, n
     verified.expires = @min(verified.expires, r.deadline);
     verified.metadata = if (oauth.contains(c.attributes, "attr_region") and r.user.region.len > 0) try catalog.encode(a, .{ .attr_region = r.user.region }) else "{}";
     if (!catalog.id(r.user.id)) return error.Corrupt;
-    return .{ .alloc = server.alloc, .store = store, .dir = cfg, .uid = r.user.id[0..32].*, .revision = try std.fmt.parseInt(u64, r.authorization_revision, 10) };
+    return .{ .alloc = server.alloc, .store = store, .dir = cfg, .runtime = config.runtimeFor(directory), .io = server.embedding_provider_runtime.io, .admitted = state.meta.revision, .uid = r.user.id[0..32].*, .revision = try std.fmt.parseInt(u64, r.authorization_revision, 10) };
 }
 
 fn parseDate(s: S) ?i64 {
@@ -125,12 +127,12 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
         if (action == .resolve) {
             const who = try catalog.decode(@import("../usermgr/identity_catalog.zig").ExternalIdentity, a, raw);
             if (who.subject.len == 0 or who.issuer.len == 0) return error.Invalid;
-            const resolved = try state.resolve(who, null, now);
-            return resolved.json(a);
+            return config.resolutions.resolve(true, server.embedding_provider_runtime.io, state, who, null, now);
         }
         const kind = ctx.param("kind") orelse return error.Invalid;
         if ((ctx.query("field") == null) != (ctx.query("value") == null)) return error.Invalid;
         return state.list(writer, .{
+            .omit_members = catalog.eq(ctx.query("members") orelse "", "false"),
             .kind = if (catalog.eq(kind, "users")) .users else if (catalog.eq(kind, "groups")) .groups else return error.Invalid,
             .limit = try number(ctx.query("limit"), 100),
             .offset = try number(ctx.query("offset"), 0),
@@ -139,6 +141,15 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
             .value = (try ctx.queryDecoded("value")) orelse "",
         });
     }
+    // Local LSM batches publish atomically but lack Raft's read-set CAS.
+    // Acquire before opening the snapshot and hold through commit or abort.
+    // Credential and catalog keys are disjoint.
+    const runtime = config.runtimeFor(cfg.directory);
+    const mutex = if (credentials) &runtime.credential_writer else &runtime.catalog_writer;
+    const local = server.cfg.deployment_mode == .standalone;
+    const io = server.embedding_provider_runtime.io;
+    if (local) mutex.lockUncancelable(io);
+    defer if (local) mutex.unlock(io);
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();

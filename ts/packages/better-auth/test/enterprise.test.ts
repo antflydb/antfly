@@ -436,6 +436,24 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     database
       .prepare("UPDATE antflyIdentityProjection SET nextAttempt = ? WHERE userId = ?")
       .run(new Date(0).toISOString(), "blocked");
+    // Leave a failing, due account in the queue across both a read and
+    // another user's write. Only the maintenance worker may retry it.
+    const listing = await auth.handler(
+      new Request(`${issuer}/scim/v2/Users`, {
+        headers: { Authorization: `Bearer ${scimToken}` },
+      })
+    );
+    expect(listing.status).toBe(200);
+    expect(blockedReads).toBe(1);
+    await provision(
+      `Users/${user.id}`,
+      {
+        schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "active", value: true }],
+      },
+      "PATCH"
+    );
+    expect(blockedReads).toBe(1);
     await expect(replica.maintain()).rejects.toThrow("maintenance pending");
     expect(blockedReads).toBe(2);
     await replay(true);

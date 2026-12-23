@@ -46,6 +46,25 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	user := call("POST", "Users", `{"externalId":"alice","userName":"A","region":"west"}`, 201)
 	call("POST", "Users", `{"externalId":"alice","userName":"B"}`, 409)
 	group := call("POST", "Groups", `{"externalId":"team","displayName":"Readers","members":[{"value":"`+user.ID+`"}]}`, 201)
+	if got := call("GET", "Groups/"+group.ID+"?excludedAttributes=members", "", 200); len(got.Members) > 0 {
+		t.Fatal("members not excluded")
+	}
+	for _, tc := range []struct {
+		path string
+		size int
+	}{{"Groups?excludedAttributes=Members", 0}, {"Groups", 1}} {
+		req := httptest.NewRequest("GET", "/scim/v2/"+tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		res := httptest.NewRecorder()
+		dir.ServeHTTP(res, req)
+		var list struct {
+			Resources                  []Resource
+			TotalResults, ItemsPerPage int
+		}
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &list) != nil || list.TotalResults != 1 || list.ItemsPerPage != 1 || len(list.Resources) != 1 || len(list.Resources[0].Members) != tc.size {
+			t.Fatal(tc.path, res.Code, res.Body)
+		}
+	}
 	call("PATCH", "Groups/"+group.ID, `{"Operations":[{"op":"remove","path":"members"},{"op":"add","path":"members","value":[{"value":"missing"}]}]}`, 400)
 	if err = dir.Close(); err != nil {
 		t.Fatal(err)

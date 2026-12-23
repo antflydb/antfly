@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -79,6 +80,8 @@ func (s *nativeStore) Close() error {
 	return nil
 }
 
+var errNativePageSize = fmt.Errorf("%w: oversized native page", ErrUnavailable)
+
 func (s *nativeStore) call(ctx context.Context, method, path string, input, output any) error {
 	var body io.Reader
 	if input != nil {
@@ -114,6 +117,9 @@ func (s *nativeStore) call(ctx context.Context, method, path string, input, outp
 	}
 	const max = 8 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, max+1))
+	if len(data) > max && method == "GET" && strings.HasPrefix(path, "resources/") {
+		return errNativePageSize
+	}
 	if err != nil || len(data) > max || json.Unmarshal(data, output) != nil {
 		return ErrUnavailable
 	}
@@ -177,6 +183,9 @@ func (s *nativeStore) page(ctx context.Context, q DirectoryQuery, id string) ([]
 	if id != "" {
 		query.Set("id", id)
 	}
+	if q.OmitMembers && q.Kind == Groups {
+		query.Set("members", "false")
+	}
 	if q.Field != "" {
 		query.Set("field", q.Field)
 		query.Set("value", q.Value)
@@ -202,8 +211,10 @@ func (s *nativeStore) page(ctx context.Context, q DirectoryQuery, id string) ([]
 			out.External, out.Name, out.Region, out.Active = r.Identity.Subject, r.UserName, r.Region, r.Active
 		} else {
 			out.External = r.ExternalID
-			for _, v := range r.Members {
-				out.Members = append(out.Members, Member{v})
+			if !q.OmitMembers {
+				for _, v := range r.Members {
+					out.Members = append(out.Members, Member{v})
+				}
 			}
 		}
 		items = append(items, out)
@@ -212,8 +223,15 @@ func (s *nativeStore) page(ctx context.Context, q DirectoryQuery, id string) ([]
 }
 
 func (s *nativeStore) List(ctx context.Context, q DirectoryQuery) ([]Resource, int, error) {
-	page, total, _, err := s.page(ctx, q, "")
-	return page, total, err
+	// Older runtimes only limit the number of records. Retry just an
+	// oversized read, preserving the offset and the full result count.
+	for {
+		page, total, _, err := s.page(ctx, q, "")
+		if err != errNativePageSize || q.Limit <= 1 {
+			return page, total, err
+		}
+		q.Limit /= 2
+	}
 }
 
 func (s *nativeStore) Read(ctx context.Context, k ResourceKind, id string) (Resource, uint64, error) {

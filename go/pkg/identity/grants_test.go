@@ -112,6 +112,8 @@ func TestRestartAndRefreshReplay(t *testing.T) {
 }
 
 func TestSessionClient(t *testing.T) {
+	rotating := make(chan struct{})
+	finish := make(chan struct{})
 	var calls, revocations atomic.Int32
 	var server *httptest.Server
 	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +135,14 @@ func TestSessionClient(t *testing.T) {
 				if r.PostFormValue("refresh_token") != "original" {
 					t.Error("wrong refresh token")
 				}
-				calls.Add(1)
+				if calls.Add(1) == 1 {
+					close(rotating)
+					select {
+					case <-finish:
+					case <-r.Context().Done():
+						return
+					}
+				}
 				send(w, 200, map[string]any{"access_token": "new", "refresh_token": "rotated", "expires_in": 300, "token_type": "Bearer"})
 			default:
 				t.Error("unknown grant")
@@ -167,6 +176,24 @@ func TestSessionClient(t *testing.T) {
 	other.Issuer = "https://other.example"
 	if _, _, _, err := other.DatabaseCredential(ctx); err == nil {
 		t.Fatal("wrong issuer")
+	}
+	// The initiating request can leave during an exchange. Remaining
+	// clients must still share that exchange and its published successor.
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	exited := make(chan error, 1)
+	go func() { _, err := s.Token(first); exited <- err }()
+	select {
+	case <-rotating:
+	case <-ctx.Done():
+		close(finish)
+		t.Fatal(ctx.Err())
+	}
+	stop()
+	err := <-exited
+	close(finish)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("first reader", err)
 	}
 	var wg sync.WaitGroup
 	for range 3 {

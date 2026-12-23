@@ -83,6 +83,8 @@ Deactivation immediately invalidates memberships. The service wakes its cleanup 
 
 Native deactivation and credential revocation invalidate old authority at the next database checkpoint, including commit. Unrelated provisioning leaves sessions valid. Revoking a refresh family stops future refreshes. For database-wide invalidation of one user's credentials, submit `revoke_credentials` through a separate authorized administrator.
 
+SCIM group lists support `excludedAttributes=members` for clients that only need group metadata. Native pages may stop before the requested count to keep the encoded response within 4 MiB. Advance `startIndex` by `itemsPerPage` until you have consumed `totalResults`. The Go adapter retries an oversized list from older servers with a smaller count at the same offset.
+
 ## Saved logins and clients
 
 ```sh
@@ -91,7 +93,7 @@ antfly-identity psql --issuer https://login.example.com --host db.example.com
 antfly-identity logout --issuer https://login.example.com
 ```
 
-`login` requests `offline_access`. It stores one login per issuer in the OS user configuration directory under `antfly-identity`. Pass `--session-file` consistently for separate accounts. Use a private directory on local disk. The file contains plaintext credentials with owner-only permissions on Unix. Use a restrictive directory ACL on Windows. Commands serialize refreshes across processes. `token` prints only the access token. Without a saved session, `token` and `psql` use a single interactive authorization and leave no credentials on disk.
+`login` requests `offline_access`. It stores one login per issuer in the OS user configuration directory under `antfly-identity`. Pass `--session-file` consistently for separate accounts. Use a private directory on local disk. The file contains plaintext credentials with owner-only permissions on Unix. Use a restrictive directory ACL on Windows. Commands serialize refreshes across processes. Concurrent SDK callers share one fill per issuer and file. Fresh reads check file identity, mode, size and modification time without taking the writer lock. Use atomic file replacement when changing the login outside the CLI. The in-memory cache retains only access tokens, never refresh tokens. `token` prints only the access token. Without a saved session, `token` and `psql` use a single interactive authorization and leave no credentials on disk.
 
 The access token lasts five minutes. A saved login can rotate refresh tokens for up to eight hours from redemption. Each exchange uses the current SCIM and manual assignments. An SSO-only role requires another interactive login after its access token expires. An exchange that cannot fit a full access token before the deadline requires a new login. Reusing a spent refresh token revokes the entire chain. If a response is lost, log in again. `logout` deletes the file and requests revocation. If the server is unavailable it reports an error and the remote grant may remain valid. Close affected pools and discard other copies of the token.
 

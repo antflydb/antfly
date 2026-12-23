@@ -97,8 +97,106 @@ pub const Directory = struct {
     }
 };
 
+// All server configuration copies share the same per-directory state.
+pub const DirectoryRuntime = struct {
+    catalog_writer: std.Io.Mutex = .init,
+    credential_writer: std.Io.Mutex = .init,
+    revision_lock: std.Io.Mutex = .init,
+    entries: [256]Entry = @splat(.{}),
+    const Entry = struct { uid: [32]u8 = undefined, directory: u64 = 0, revision: u64 = 0 };
+
+    // Only reuse a result for the same immutable metadata revision and user.
+    pub fn current(self: *DirectoryRuntime, io: std.Io, state: anytype, uid: [32]u8, expected: u64) !bool {
+        const slot = &self.entries[std.hash.Wyhash.hash(0, &uid) % self.entries.len];
+        const at = state.meta.revision;
+        if (at == 0) return false;
+        self.revision_lock.lockUncancelable(io);
+        const cached = slot.*;
+        self.revision_lock.unlock(io);
+        if (cached.directory == at and eq(&cached.uid, &uid)) return cached.revision == expected;
+        const revision = try state.effectiveRevision(&uid);
+        self.revision_lock.lockUncancelable(io);
+        slot.* = .{ .uid = uid, .directory = at, .revision = revision };
+        self.revision_lock.unlock(io);
+        return revision == expected;
+    }
+};
+
+// Shared across the configured directories. The cache owns no transaction
+// memory. It can only answer after reading a fresh metadata snapshot, for
+// that exact directory revision and before the first effective grant expires.
+// A collision, oversized projection or clock rollback simply takes the read path.
+pub const ResolutionCache = struct {
+    const Entry = struct {
+        lock: std.Io.Mutex = .init,
+        key: [32]u8 = undefined,
+        revision: u64 = 0,
+        computed: i64 = 0,
+        deadline: i64 = 0,
+        bytes: []u8,
+        len: usize = 0,
+    };
+    entries: []Entry,
+
+    pub fn init(a: A) !ResolutionCache {
+        const entries = try a.alloc(Entry, 16);
+        for (entries) |*entry| entry.* = .{ .bytes = try a.alloc(u8, 128 * 1024) };
+        return .{ .entries = entries };
+    }
+
+    pub fn resolve(self: ResolutionCache, comptime as_json: bool, io: std.Io, state: anytype, external: ?External, uid: ?S, now: i64) !(if (as_json) S else Resolved) {
+        if (external) |who| if (!eq(who.issuer, state.meta.issuer)) return error.Missing;
+        var hash = Sha.init(.{});
+        hash.update(state.root);
+        hash.update(if (external != null) "external:" else "principal:");
+        hash.update(if (external) |who| who.subject else uid orelse return error.Invalid);
+        var key: [32]u8 = undefined;
+        hash.final(&key);
+        const slot = &self.entries[key[0] % self.entries.len];
+        var deadline: i64 = undefined;
+        const cached: ?S = hit: {
+            slot.lock.lockUncancelable(io);
+            defer slot.lock.unlock(io);
+            if (slot.len != 0 and slot.revision == state.meta.revision and now >= slot.computed and now < slot.deadline and eq(&slot.key, &key)) {
+                deadline = slot.deadline;
+                break :hit try state.a.dupe(u8, slot.bytes[0..slot.len]);
+            }
+            break :hit null;
+        };
+        if (cached) |bytes| {
+            if (as_json) return bytes;
+            return decodeProjection(state.a, bytes, deadline);
+        }
+        const r = try state.resolve(external, uid, now);
+        if (!as_json and r.groups.len < 16) return r;
+        const bytes = try r.json(state.a);
+        if (bytes.len <= slot.bytes.len) {
+            slot.lock.lockUncancelable(io);
+            defer slot.lock.unlock(io);
+            @memcpy(slot.bytes[0..bytes.len], bytes);
+            slot.key = key;
+            slot.revision = state.meta.revision;
+            slot.computed = now;
+            slot.deadline = r.deadline;
+            slot.len = bytes.len;
+        }
+        return if (as_json) bytes else r;
+    }
+    fn decodeProjection(a: A, bytes: S, deadline: i64) !Resolved {
+        var r = try std.json.parseFromSliceLeaky(Resolved, a, bytes, .{});
+        r.deadline = deadline;
+        return r;
+    }
+};
+
 pub const Config = struct {
+    resolutions: ResolutionCache,
+    runtime: []DirectoryRuntime,
     directories: []const Directory,
+    pub fn runtimeFor(self: Config, directory: S) *DirectoryRuntime {
+        for (self.directories, 0..) |dir, i| if (eq(dir.directory, directory)) return &self.runtime[i];
+        unreachable;
+    }
     pub fn parse(a: A, raw: S) !Config {
         const dirs = if (std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "["))
             try decode([]const Directory, a, raw)
@@ -115,7 +213,9 @@ pub const Config = struct {
             if ((try ids.getOrPut(a, dir.directory)).found_existing) return error.InvalidConfig;
             for (dir.services) |w| if ((try tokens.getOrPut(a, w.token_sha256)).found_existing) return error.InvalidConfig;
         }
-        return .{ .directories = dirs };
+        const runtime = try a.alloc(DirectoryRuntime, dirs.len);
+        @memset(runtime, .{});
+        return .{ .directories = dirs, .runtime = runtime, .resolutions = try .init(a) };
     }
     pub fn lookup(self: Config, directory: S) ?Directory {
         for (self.directories) |dir| if (eq(dir.directory, directory)) return dir;
@@ -132,10 +232,12 @@ pub fn namespace(a: A, dir: S) !S {
     return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
 }
 
-const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
+const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
 const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
 const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bool };
-const Link = struct { group: S, writer: S };
+// The group external ID is immutable. Roster-only links need no group
+// read until a policy changes. Older links fall back to full resolution.
+const Link = struct { group: S, writer: S, external_id: S = "", enrolled: u64 = 0 };
 const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
 const Record = struct { user: User, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
@@ -165,8 +267,8 @@ pub const Resolved = struct {
     authorization_revision: S,
     credential_generation: S,
     directory_revision: S,
-    expires_at: ?S,
-    deadline: i64,
+    expires_at: ?S = null,
+    deadline: i64 = std.math.maxInt(i64),
     pub fn json(self: Resolved, a: A) !S {
         return std.json.Stringify.valueAlloc(a, .{
             .user = self.user,
@@ -180,8 +282,9 @@ pub const Resolved = struct {
         }, .{ .emit_null_optional_fields = false });
     }
 };
-pub const Query = struct { kind: enum { users, groups }, offset: usize = 0, limit: usize = 100, field: S = "", value: S = "", resource_id: S = "" };
+pub const Query = struct { kind: enum { users, groups }, offset: usize = 0, limit: usize = 100, field: S = "", value: S = "", resource_id: S = "", omit_members: bool = false };
 const Effective = struct {
+    seen: std.StringHashMapUnmanaged(void) = .empty,
     roles: std.ArrayList(S) = .empty,
     deadline: i64 = std.math.maxInt(i64),
     expires: ?S = null,
@@ -194,7 +297,7 @@ const Effective = struct {
                     self.expires = g.expires_at;
                 }
             }
-            for (g.roles) |role| if (!has(self.roles.items, role)) try self.roles.append(a, role);
+            for (g.roles) |role| if (!(try self.seen.getOrPut(a, role)).found_existing) try self.roles.append(a, role);
         }
     }
 };
@@ -308,7 +411,13 @@ pub fn Catalog(comptime Tx: type) type {
             const rec = try self.loadUser(uid);
             if (!rec.user.active) return error.Missing;
             var rev = rec.revision;
-            for (rec.links) |link| rev = @max(rev, (try self.loadGroup(link.group)).policy);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (rec.links) |link| {
+                if (link.external_id.len != 0 and link.enrolled >= self.meta.last_group_policy) continue;
+                if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
+                const stamp = try self.get(u64, "group-policy", link.group) orelse (try self.loadGroup(link.group)).policy;
+                rev = @max(rev, stamp);
+            }
             return rev;
         }
         pub fn resolve(self: Self, external: ?External, uid: ?S, now: i64) !Resolved {
@@ -323,8 +432,14 @@ pub fn Catalog(comptime Tx: type) type {
             var groups: std.ArrayList(S) = .empty;
             var names: std.ArrayList(S) = .empty;
             var rev = rec.revision;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (rec.links) |link| {
-                if (has(groups.items, link.group)) continue;
+                if ((try seen.getOrPut(self.a, link.group)).found_existing) continue;
+                if (link.external_id.len != 0 and link.enrolled >= self.meta.last_group_policy) {
+                    try groups.append(self.a, link.group);
+                    try names.append(self.a, link.external_id);
+                    continue;
+                }
                 const g = try self.loadGroup(link.group);
                 rev = @max(rev, g.policy);
                 try groups.append(self.a, g.id);
@@ -372,16 +487,29 @@ pub fn Catalog(comptime Tx: type) type {
                 }
             }
             var cache: ?Retired = null;
-            const items = try a.alloc(T, ids.items.len);
+            // Encode at most a page plus one candidate. A short page still
+            // reports the full match count, so offset + items.len resumes it.
+            var out: std.Io.Writer.Allocating = .init(a);
+            const stream = &out.writer;
+            try stream.print("{{\"revision\":\"{d}\",\"total\":{d},\"items\":[", .{ self.meta.revision, total });
             for (ids.items, 0..) |uid, i| {
+                const before = stream.end;
+                if (i != 0) try stream.writeByte(',');
                 if (users) {
-                    items[i] = (try self.loadUser(uid)).user;
+                    try std.json.Stringify.value((try self.loadUser(uid)).user, .{}, stream);
                 } else {
                     const g = try self.loadGroup(uid);
-                    items[i] = .{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = try self.visibleRoster(uid, writer.authority, &cache) };
+                    const item = T{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = if (q.omit_members) &.{} else try self.visibleRoster(uid, writer.authority, &cache) };
+                    try std.json.Stringify.value(item, .{}, stream);
+                }
+                if (stream.end + 2 > 4 * 1024 * 1024) {
+                    if (i == 0) return error.TooLarge;
+                    stream.end = before;
+                    break;
                 }
             }
-            return encode(a, .{ .revision = try decimal(a, self.meta.revision), .total = total, .items = items });
+            try stream.writeAll("]}");
+            return out.written();
         }
         pub fn list(self: Self, w: Writer, q: Query) !S {
             try w.require("identity.read");
@@ -421,7 +549,12 @@ pub fn Catalog(comptime Tx: type) type {
                 if (next.get(uid).?) continue;
                 var rec = self.loadUser(uid) catch |err| return if (err == error.Missing) error.Invalid else err;
                 if (!rec.user.active) return error.Invalid;
-                try append(self.a, &rec.links, .{ .writer = writer, .group = g.id });
+                try append(self.a, &rec.links, .{
+                    .writer = writer,
+                    .group = g.id,
+                    .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
+                    .enrolled = self.meta.revision,
+                });
                 rec.revision = self.meta.revision;
                 try self.put("user", uid, rec);
             }
@@ -492,6 +625,7 @@ pub fn Catalog(comptime Tx: type) type {
             var account = model.Account{ .active = rec.user.active, .id = undefined, .credential_generation = rec.generation, .authorization_revision = rec.revision };
             _ = try std.fmt.hexToBytes(&account.id, rec.user.id);
             const updated = try account.changed(rec.revision, event);
+            if (updated.active == rec.user.active and updated.credential_generation == rec.generation) return;
             rec.user.active = updated.active;
             rec.generation = updated.credential_generation;
             rec.revision = self.meta.revision;
@@ -521,6 +655,8 @@ pub fn Catalog(comptime Tx: type) type {
                 if (!eq(rec.user.user_name, p.user_name)) try self.del("username", try digest(self.a, rec.user.user_name));
                 if (!eq(rec.user.display_name, p.display_name)) try self.del("user-display", try self.displayKey(rec.user.display_name, uid));
                 try self.lifecycle(&rec, if (p.active) .activate else .deactivate);
+                // Region is the only profile attribute used in database policy.
+                if (!eq(rec.user.region, user.region)) rec.revision = self.meta.revision;
                 rec.user = user;
             } else {
                 if (try self.raw(try self.key("user", uid)) != null) return error.Conflict;
@@ -594,7 +730,7 @@ pub fn Catalog(comptime Tx: type) type {
                     try self.put("group-display", try self.displayKey(entry.display_name, entry.id), true);
                     try self.storeGroup(entry);
                 },
-                .replace_roles => {
+                .replace_roles => assign: {
                     const g = try change(struct { op: Op, id: S, subject_kind: Kind, source: Source, roles: Strings, expires_at: ?S = null }, a, v);
                     if (g.source != w.source) return error.Forbidden;
                     try distinct(a, g.roles);
@@ -606,19 +742,33 @@ pub fn Catalog(comptime Tx: type) type {
                     var group: Group = undefined;
                     const grants = if (g.subject_kind == .user) blk: {
                         user = try self.loadUser(g.id);
-                        user.revision = self.meta.revision;
                         break :blk &user.grants;
                     } else blk: {
                         group = try self.loadGroup(g.id);
-                        group.policy = self.meta.revision;
                         break :blk &group.grants;
                     };
-                    for (grants.*, 0..) |prev, i| if (prev.source == g.source and eq(prev.writer, w.authority)) {
+                    for (grants.*, 0..) |prev, i| {
+                        if (prev.source != g.source or !eq(prev.writer, w.authority)) continue;
+                        if (prev.deadline == deadline and prev.roles.len == g.roles.len) {
+                            var existing: std.StringHashMapUnmanaged(void) = .empty;
+                            for (prev.roles) |role| try existing.put(a, role, {});
+                            for (g.roles) |role| {
+                                if (!existing.contains(role)) break;
+                            } else break :assign;
+                        }
                         remove(grants, i);
                         break;
-                    };
+                    } else if (g.roles.len == 0) break :assign;
                     if (g.roles.len > 0) try append(a, grants, .{ .writer = w.authority, .source = g.source, .roles = g.roles, .expires_at = g.expires_at, .deadline = deadline });
-                    if (g.subject_kind == .user) try self.put("user", g.id, user) else try self.storeGroup(group);
+                    if (g.subject_kind == .user) {
+                        user.revision = self.meta.revision;
+                        try self.put("user", g.id, user);
+                    } else {
+                        group.policy = self.meta.revision;
+                        self.meta.last_group_policy = group.policy;
+                        try self.put("group-policy", g.id, group.policy);
+                        try self.storeGroup(group);
+                    }
                 },
                 else => {
                     const cmd = try change(struct { op: Op, id: S }, a, v);
@@ -632,6 +782,7 @@ pub fn Catalog(comptime Tx: type) type {
                         try self.replaceRoster(&g, w.authority, &.{});
                         try self.del("external", try digest(a, g.external_id));
                         try self.del("group-display", try self.displayKey(g.display_name, g.id));
+                        try self.del("group-policy", g.id);
                         try self.del("group", g.id);
                         self.meta.groups -= 1;
                     } else {

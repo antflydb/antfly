@@ -1923,7 +1923,7 @@ pub const Adapter = struct {
         // Neither a startup username nor database name creates authority.
         if (self.server.tenantProfile()) |profile| if (!profile.pgwire_reads) return error.Unauthorized;
         const manager = self.server.cfg.user_manager;
-        if (username.len == 0 or username.len > 256 or password.len > 4096) return error.Unauthorized;
+        if (username.len == 0 or username.len > 256 or password.len > (if (std.mem.eql(u8, username, trusted_principal_username)) max_trusted_principal_bytes else @as(usize, 4096))) return error.Unauthorized;
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
         } else if (self.server.cfg.oauth_verifier != null and (std.mem.eql(u8, username, "__antfly_oauth__") or std.mem.eql(u8, username, "__antfly_oauth_sasl__"))) blk: {
@@ -3414,6 +3414,8 @@ const StreamJob = struct {
 
 /// Reserved proxy login. A username alone never grants access: the password
 /// must be a valid token signed with this instance's configured HTTP authority.
+// Per-table SQL capabilities travel on both admission and renewal.
+const max_trusted_principal_bytes = wire.max_trusted_principal_bytes;
 pub const trusted_principal_username = "__antfly_trusted_principal__";
 
 const ImportedSnapshot = struct {
@@ -3534,7 +3536,7 @@ const Credential = struct {
     }
 
     fn authenticateTrusted(alloc: std.mem.Allocator, server: *http.ApiHttpServer, manager: ?*usermgr.UserManager, token: []const u8) !*Credential {
-        if (token.len == 0 or token.len > 4096) return error.Unauthorized;
+        if (token.len == 0 or token.len > max_trusted_principal_bytes) return error.Unauthorized;
         var admitted = try server.authenticateRequest(.{ .trusted_principal = token });
         defer admitted.deinit(server.alloc);
         if (admitted.is_internal_service) return error.Unauthorized;

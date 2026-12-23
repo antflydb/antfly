@@ -39,6 +39,7 @@ type DirectoryQuery struct {
 	Kind          ResourceKind
 	Field, Value  string
 	Offset, Limit int
+	OmitMembers   bool
 }
 
 // DirectoryChange is a full replacement after protocol validation. An empty

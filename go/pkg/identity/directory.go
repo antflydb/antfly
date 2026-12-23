@@ -176,12 +176,24 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := 200
 	switch r.Method {
 	case "GET":
+		query := r.URL.Query()
+		omitMembers := false
+		if change.Kind == Groups {
+			for _, attr := range strings.Split(query.Get("excludedAttributes"), ",") {
+				if strings.EqualFold(strings.TrimSpace(attr), "members") {
+					omitMembers = true
+					break
+				}
+			}
+		}
 		if id != "" {
 			change.Resource.Schemas = schemas
+			if omitMembers {
+				change.Resource.Members = nil
+			}
 			send(w, 200, change.Resource)
 			return
 		}
-		query := r.URL.Query()
 		field, wanted, _, err := EqualityFilter(query.Get("filter"))
 		if err != nil {
 			scimError(w, 400)
@@ -202,7 +214,7 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		page, total, err := d.store.List(ctx, DirectoryQuery{Kind: change.Kind, Field: strings.ToLower(field), Value: wanted, Offset: start - 1, Limit: min(count, 200)})
+		page, total, err := d.store.List(ctx, DirectoryQuery{OmitMembers: omitMembers, Kind: change.Kind, Field: strings.ToLower(field), Value: wanted, Offset: start - 1, Limit: min(count, 200)})
 		if err != nil {
 			scimFailure(w, err)
 			return
@@ -322,6 +334,9 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 	offset := min(q.Offset, len(list))
 	page := slices.Clip(list[offset:min(offset+q.Limit, len(list))])
 	for i := range page {
+		if q.OmitMembers && q.Kind == Groups {
+			page[i].Members = nil
+		}
 		page[i] = page[i].clone()
 	}
 	return page, len(list), nil

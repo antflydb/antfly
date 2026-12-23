@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import requests
@@ -195,6 +196,15 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
         with closing(connect()) as writer, closing(connect()) as reader:
             writer.execute("INSERT INTO managed_rows (id) VALUES (1)")
             reader.execute("SELECT id FROM managed_rows", prepare=True).fetchall()
+            # A connector may send the same profile on every sync. The
+            # provisioning cursor advances without invalidating live authority.
+            unchanged = _provision(
+                api, headers, change["expected_revision"], {"op": "put_user", **user}
+            )
+            change["expected_revision"] = unchanged["revision"]
+            assert requests.get(server.url + "/auth/v1/me", headers=auth, timeout=5).ok
+            reader.execute("SELECT id FROM managed_rows", prepare=True).fetchall()
+            assert mcp("tools/list", {}).ok
             change["change"] = {"op": "revoke_credentials", "id": user["id"]}
             revoked = requests.post(
                 api + "/provision", json=change, headers=headers, timeout=5
@@ -961,6 +971,38 @@ def test_expiry_and_atomic_credential_changes(tmp_path):
             assert r.json() == {"removed": expected}
         assert read(second["key"])["version"] == replacement["version"]
         assert read(SCOPE)["version"]
+
+        # Two replicas rotating the same credential must observe exactly
+        # one winner. The losing transaction must leave no additional entry.
+        barrier = Barrier(2, timeout=10)
+
+        def rotate(pair):
+            barrier.wait()
+            return requests.put(
+                api, headers=headers, json={"entries": pair}, timeout=10
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            current = replacement
+            for _ in range(12):
+                until = int(time.time()) + 300
+                pairs = [
+                    [
+                        {
+                            **entry(current["key"], until),
+                            "expected_version": current["version"],
+                        },
+                        entry("family:" + secrets.token_hex(32), until),
+                    ]
+                    for _ in range(2)
+                ]
+                statuses = list(pool.map(rotate, pairs))
+                assert sorted(statuses) == [200, 409]
+                current, winner = pairs[statuses.index(200)]
+                loser = pairs[statuses.index(409)][1]
+                assert read(current["key"])["version"] == current["version"]
+                assert read(winner["key"])["version"] == winner["version"]
+                assert not read(loser["key"])["version"]
     finally:
         server.stop()
 
