@@ -3081,6 +3081,67 @@ def verify(copy, args, verified_sources, blob_reports=None):
     return retirement_result(args, copy, result)
 
 
+def directory_bindings(item, row):
+    """Bind authenticated local directory evidence within and across audits."""
+    fmt = item["format"]
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        # Native archives authenticate the inner envelope but do not report
+        # its store ID. Compare the fields shared with standalone copies.
+        owners = {p["group_id"]: p["owner"] for p in item["native_primary_owners"]}
+        for primary in row["native_primaries"]:
+            digest = primary["envelope_sha256"]
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("invalid native primary envelope digest")
+            owner = owners[primary["group_id"]]
+            yield digest, ("directory_key", owner, primary["wrapping_key_id"])
+        return
+    if fmt == "directory_key":
+        digest = item["sha256"]
+    elif fmt.startswith("directory_") and "envelope_sha256" in row:
+        digest = row["envelope_sha256"]
+    else:
+        return
+    owner = item["owner"]
+    store = row["object_id"]
+    if not re.fullmatch("[0-9a-f]{32}", store):
+        raise ValueError("invalid directory store identity")
+    yield digest, ("directory_key", owner, row["wrapping_key_id"])
+    yield ("store_id", digest), store
+    # A rewrap preserves physical identity and owner. An owner may have
+    # several retained generations with different store IDs.
+    yield ("store_owner", store), owner
+
+
+def history_bindings(item, row):
+    """Match a QuePaxa ready cut across voters and a manifest across mirrors."""
+    if "quepaxa_history" in item:
+        owner = item["owner"]
+        history = item["quepaxa_history"]
+        _, catalog, application, group, epoch, _ = owner.split("/")
+        # Voters seal a common cut. Their compaction and transfer evidence
+        # can vary by manifest, but must agree across mirrors of that manifest.
+        yield (
+            ("quepaxa_predecessor", catalog, group, epoch),
+            (application, history["voters"], history["ready"]),
+        )
+        yield (
+            ("quepaxa_manifest", history["manifest_sha256"]),
+            (owner, history, row.get("quepaxa_transfer")),
+        )
+
+
+def conflicting_directory_evidence(copies, results):
+    seen = {}
+    for item, row in zip(copies, results, strict=True):
+        if row["status"] in ("unverified", "destruction_confirmed"):
+            continue
+        for claims in (directory_bindings, history_bindings):
+            for identity, binding in claims(item, row):
+                if seen.setdefault(identity, binding) != binding:
+                    return True
+    return False
+
+
 def mark_unverified(result, reason):
     identity = {
         field: result[field]
@@ -3711,6 +3772,11 @@ def main(argv=None):
         report["retiring_archive_ciphers"] = list(
             dict.fromkeys(args.retiring_archive_ciphers)
         )
+    # Keep per-copy dependencies visible even if the aggregate evidence
+    # disagrees. A verified replacement cannot clear a conflicting mirror.
+    if conflicting_directory_evidence(copies, results):
+        statuses.add("unverified")
+        report["reason"] = "conflicting_directory_evidence"
     try:
         stable_inventory = current_generations([inventory_generation])
     except OSError:

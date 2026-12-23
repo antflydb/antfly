@@ -16037,6 +16037,15 @@ to reject extra keys as well as missing keys. Include pending voters.
 Version 3 resume checkpoints bind retirement blockers to the evidence.
 Regenerate earlier PR checkpoints before resuming.
 
+The local and fleet verifiers share directory identity checks. A single
+local audit now compares sealed QuePaxa history across voters and
+mirrors, including transfer evidence. It also matches primary envelopes
+inside native exports against standalone copies. A conflict blocks
+clearance even when none of the individual copies reports the target
+key. The local report preserves each copy's result. Include an
+[independently pinned inventory](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+in the fleet plan for sealed history.
+
 For fleet retirement use a version 3 through 9 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within

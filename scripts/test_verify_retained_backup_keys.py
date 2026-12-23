@@ -351,6 +351,7 @@ PROTECTED_STORES = (
     [
         ("complete", 0, None),
         ("historical", 1, None),
+        ("shared_store_id", 2, None),
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
@@ -502,7 +503,7 @@ def test_directory_envelope_coverage(
             "sha256": digest,
             "index_format": "primary" if requested == primary_only else "graph",
             "required_wal_cipher": "aes256-gcm",
-            "store_id": "12" * 16,
+            "store_id": "12" * 16 if scenario == "shared_store_id" else digest[:32],
             "wrapping_key_id": "old" if requested == second else "successor",
         }
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
@@ -535,6 +536,9 @@ def test_directory_envelope_coverage(
     )
     report = json.loads(capsys.readouterr().out)
     (coverage,) = report["directory_envelope_coverage"]
+    if scenario == "shared_store_id":
+        assert report["reason"] == "conflicting_directory_evidence"
+        assert report["status"] == "unverified"
     if reason is None:
         assert coverage["status"] == "verified"
         assert coverage["envelope_count"] == 2
@@ -3812,6 +3816,93 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         pin[fault] = dict(node=True, voters=4, extra=1, compacted=1)[fault]
     with pytest.raises(ValueError):
         retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["rewrap", "peer", "plan", "cut", "voters", "application", "manifest", "transfer"],
+)
+@pytest.mark.parametrize("retiring", ["old", "unused"])
+def test_local_history_reconciles_verified_copies(
+    sealed_history, monkeypatch, capsys, change, retiring
+):
+    args, first, _ = sealed_history
+    second = json.loads(json.dumps(first))
+    second.update(ref="other", path="other/wal/directory.key", sha256="ab" * 32)
+    pin = second["quepaxa_history"]
+    peer = change not in ("rewrap", "transfer")
+    if peer:
+        pin.update(node=2, manifest_sha256="bc" * 32)
+        second["owner"] = first["owner"][:-1] + "2"
+    if change == "plan":
+        pin["ready"]["plan_digest"][0] += 1
+    elif change == "cut":
+        pin["ready"]["cut"]["index"] += 1
+    elif change == "voters":
+        pin["voters"] = 5
+    elif change == "application":
+        second["owner"] = second["owner"].replace("/2/42/", "/3/42/")
+    elif change == "manifest":
+        pin["manifest_sha256"] = first["quepaxa_history"]["manifest_sha256"]
+
+    def verified(copy, *_):
+        original = copy["ref"] == "sealed"
+        transfer = history_transfer()
+        if change == "transfer" and not original:
+            transfer["primary_key_id"] = "different"
+        return dict(
+            status="requires_key"
+            if original and retiring == "old"
+            else "verified_other_key",
+            object_id="aa" * 16 if original or not peer else "bb" * 16,
+            wrapping_key_id="old" if original else "new",
+            quepaxa_history=copy["quepaxa_history"],
+            quepaxa_transfer=transfer,
+        )
+
+    monkeypatch.setattr(retention, "verify_with_deadline", verified)
+    args.inventory.write_text(json.dumps(dict(version=1, copies=[first, second])))
+    code = retention.main([str(args.inventory), "--retiring-key", retiring])
+    report = json.loads(capsys.readouterr().out)
+    assert report["copies"][0]["status"] == (
+        "requires_key" if retiring == "old" else "verified_other_key"
+    )
+    if change in ("rewrap", "peer"):
+        if retiring == "old":
+            assert code == 1 and report["status"] == "retirement_dependency"
+        else:
+            assert code == 0 and report["status"] == "verified_clear"
+    else:
+        assert code == 2 and report["status"] == "unverified"
+        assert report["reason"] == "conflicting_directory_evidence"
+
+
+@pytest.mark.parametrize("change", [None, "owner", "key"])
+def test_local_native_archive_matches_direct_envelope(change):
+    digest = "ab" * 32
+    items = [
+        dict(format="directory_key", owner="table", sha256=digest),
+        dict(
+            format="native_primary_afe",
+            native_primary_owners=[
+                dict(group_id=1, owner="other" if change == "owner" else "table")
+            ],
+        ),
+    ]
+    rows = [
+        dict(status="verified_other_key", object_id="12" * 16, wrapping_key_id="new"),
+        dict(
+            status="verified_other_key",
+            native_primaries=[
+                dict(
+                    group_id=1,
+                    envelope_sha256=digest,
+                    wrapping_key_id="other" if change == "key" else "new",
+                )
+            ],
+        ),
+    ]
+    assert retention.conflicting_directory_evidence(items, rows) is bool(change)
 
 
 def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):

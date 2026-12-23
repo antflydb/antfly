@@ -159,6 +159,8 @@ from verify_retained_backup_keys import (
     current_generations,
     destruction_receipt_digest,
     directory_artifact_identity,
+    directory_bindings,
+    history_bindings,
     evidence_rows,
     index_control_members,
     inventory as local_inventory,
@@ -1463,6 +1465,7 @@ def match_report(entry, report, start, end, now, fleet):
         status = local_status(report, scope, keys, ciphers, fleet)
         if "inventory" not in entry and any(
             copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
+            or "quepaxa_history" in copy
             for copy in report["copies"]
         ):
             raise ValueError("artifact owner requires a pinned inventory")
@@ -1591,9 +1594,9 @@ def match_local_inventory(
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
+    directory_claims = set()
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
-    envelopes = set()
     bindings = []
     controls, members = [], []
     for item in expected:
@@ -1621,24 +1624,6 @@ def match_local_inventory(
         match_local_artifact(item, row)
         if snapshot_paths is not None:
             snapshot_paths.register(inventory_dir, item, row)
-        if "quepaxa_history" in item:
-            # All voters sealed one ready cut for this catalog group and
-            # epoch. Each manifest fixes the node and snapshot presence,
-            # while envelope rewraps may change the digest and key ID.
-            history = item["quepaxa_history"]
-            _, catalog, application, group, epoch, _ = item["owner"].split("/")
-            bindings.append(
-                (
-                    ("quepaxa_predecessor", catalog, group, epoch),
-                    (application, history["voters"], history["ready"]),
-                )
-            )
-            bindings.append(
-                (
-                    ("quepaxa_manifest", history["manifest_sha256"]),
-                    (item["owner"], history, row.get("quepaxa_transfer")),
-                )
-            )
         if item["format"] in (
             "aflite",
             "afe",
@@ -1673,21 +1658,6 @@ def match_local_inventory(
                     ),
                 )
             )
-        if item["format"] == "directory_key" or (
-            item["format"].startswith("directory_") and "envelope_sha256" in row
-        ):
-            # Compare all claims at fleet reconciliation, including distinct
-            # claims in this scope, so a conflict preserves known dependencies.
-            digest = (
-                item["sha256"]
-                if item["format"] == "directory_key"
-                else row["envelope_sha256"]
-            )
-            if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
-                raise ValueError("invalid directory store identity")
-            envelopes.add(
-                (digest, item["owner"], row["object_id"], row["wrapping_key_id"])
-            )
         if row["format"] == "managed_afe":
             actual = managed_table_inventory(
                 {**row, "tables": [table["table"] for table in row["tables"]]}
@@ -1700,14 +1670,6 @@ def match_local_inventory(
                 raise ValueError("native primary coverage differs from inventory")
             owners = {p["group_id"]: p["owner"] for p in item["native_primary_owners"]}
             native_archive_descriptors(row, owners=owners)
-            for primary in row["native_primaries"]:
-                digest = primary["envelope_sha256"]
-                if not re.fullmatch("[0-9a-f]{64}", digest):
-                    raise ValueError("invalid native primary envelope digest")
-                owner = owners[primary["group_id"]]
-                bindings.append(
-                    (digest, ("directory_key", owner, primary["wrapping_key_id"]))
-                )
         elif row["format"] in RAFT_DIRECTORY_FORMATS:
             descriptor = item["descriptor"]
             if row["format"] == ORDINARY_STATE_FORMAT:
@@ -1715,6 +1677,12 @@ def match_local_inventory(
             if row["descriptor"] != descriptor:
                 raise ValueError("Raft generation differs from inventory")
 
+        # Collapse repeated segment references without dropping distinct
+        # claims about the same envelope or the history of its voter.
+        directory_claims.update(directory_bindings(item, row))
+        bindings.extend(history_bindings(item, row))
+
+    bindings.extend(directory_claims)
     if inventory_dir is not None:
         for coverage in report.get("directory_envelope_coverage", []):
             voters, payloads = raft_snapshot_members(
@@ -1739,15 +1707,6 @@ def match_local_inventory(
     reconcile_index_control_members(controls, members)
     if any(row["status"] == UNVERIFIED for row in members):
         raise ValueError("retained index control membership differs from inventory")
-    # The native inspector authenticates owner and key but does not expose
-    # the store ID. Compare that additional identity across direct copies.
-    for digest, owner, store_id, key_id in envelopes:
-        bindings.append((digest, ("directory_key", owner, key_id)))
-        bindings.append((("store_id", digest), store_id))
-        # A rewrap preserves both physical identity and authenticated owner.
-        # Transferring to a different owner creates a fresh store and key.
-        # The reverse is not unique: an owner can have retained generations.
-        bindings.append((("store_owner", store_id), owner))
     return bindings
 
 

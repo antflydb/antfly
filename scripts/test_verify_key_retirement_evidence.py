@@ -8464,6 +8464,27 @@ def test_native_cold_read_matches_each_signed_provider_copy(fault):
 
 
 @pytest.mark.parametrize("version", [1, 2])
+def test_history_retirement_requires_pinned_owner(retirement, version):
+    _, reports, write, now = fleet_plan(retirement) if version == 2 else retirement
+    reports["local"]["copies"][0]["quepaxa_history"] = dict(
+        manifest_sha256="ab" * 32,
+        node=1,
+        voters=3,
+        compacted=False,
+        ready=dict(
+            group=42,
+            predecessor_epoch=7,
+            plan_digest=[17] * 32,
+            cut=dict(index=33, hash=[37] * 32),
+        ),
+    )
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    local = next(row for row in result["scopes"] if row["id"] == "local")
+    assert local["reason"] == "artifact owner requires a pinned inventory"
+
+
+@pytest.mark.parametrize("version", [1, 2])
 def test_native_retirement_requires_replayable_inventory(retirement, version):
     _, reports, write, now = fleet_plan(retirement) if version == 2 else retirement
     reports["local"]["copies"].append(

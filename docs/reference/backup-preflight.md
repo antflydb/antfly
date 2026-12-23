@@ -467,15 +467,24 @@ appropriate recovery environment for each. The fleet verifier compares
 the replay evidence to the pinned inventory. A successful envelope check
 alone cannot clear an archived voter.
 
-For fleet plans with independent inventories (version 3 or later), use
-the exact directory owner recorded by the voter. For a given catalog
+Use the exact directory owner recorded by the voter. Fleet retirement
+of sealed QuePaxa history requires an independently pinned inventory
+(plan version 3 or later). The local verifier compares archives within
+one audit. The fleet verifier also compares them across scopes.
+For a given catalog
 incarnation, group and predecessor epoch, all archived voters must agree
 on the application ID, voter count, successor plan digest, cut index and
 cut hash. Voters can have different manifests and compaction states.
 Copies of one manifest must agree on the owner, including the node ID,
-and on compaction. Conflicting scopes remain unverified and known key
-dependencies stay visible. These checks compare the supplied archives
-and cannot detect a voter omitted from every inventory.
+and on compaction and transfer evidence. An envelope must have the
+same owner and wrapping key wherever it appears, including inside a
+native primary export. Rewrapping a store preserves its ID and owner.
+
+If these checks disagree locally, the audit exits with code 2 and
+reports `unverified` with reason `conflicting_directory_evidence`.
+Individual copy results still show known dependencies. Resolve the
+disagreement and repeat the audit before retiring any key. These checks
+cannot detect a voter omitted from every inventory.
 
 For an AFE export of managed native primaries, use `native_primary_afe`.
 Pin the exact ciphertext digest in `sha256` and supply
