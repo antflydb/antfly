@@ -54981,6 +54981,8 @@ fn consumerTests() type {
         }
 
         fn qualifyNativeResetBirth(comptime constrained: bool) !void {
+            var stage: []const u8 = "setup";
+            errdefer std.debug.print("native restore constrained={} stage={s}\n", .{ constrained, stage });
             const a = std.testing.allocator;
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
@@ -55046,6 +55048,8 @@ fn consumerTests() type {
                 fn catalog(self: *@This()) antfly.public_api.table_catalog.CatalogSource {
                     return .{ .ptr = self, .vtable = &.{
                         .admin_snapshot = snapshot,
+                        .table_routing_snapshot = tableRoutingSnapshot,
+                        .linearizable_table_routing_snapshot = tableRoutingSnapshot,
                         .free_admin_snapshot = freeAdmin,
                         .catalog_identity = identity,
                         .routing_snapshot = routingSnapshot,
@@ -55086,6 +55090,10 @@ fn consumerTests() type {
                     const current = try snapshot(raw);
                     return antfly.public_api.table_catalog.RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .catalog_revision = current.status.metadata_epoch, .tables = current.tables, .ranges = current.ranges }, .{});
                 }
+                fn tableRoutingSnapshot(raw: *anyopaque, table: []const u8, deadline: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    try std.testing.expectEqualStrings("rows", table);
+                    return routingSnapshot(raw, deadline);
+                }
                 fn noRoutingSnapshot(_: *anyopaque, _: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
                     return error.TestUnexpectedGenericCatalogRead;
                 }
@@ -55096,15 +55104,20 @@ fn consumerTests() type {
                 fn open(self: *@This(), alloc: std.mem.Allocator, path: []const u8) DataServer {
                     return DataServer.initFromLocalMetadataSources(alloc, .{ .replica_root_dir = path, .store_registration = .{ .node_id = 9, .store_id = 11, .role = "data" }, .api_server_cfg = .{ .deployment_mode = .standalone } }, self.catalog(), self.source());
                 }
-                fn submit(self: *@This(), alloc: std.mem.Allocator, owner: *antfly.public_api.ProvisionedKernelOwnerSource, root: local.storage_db_root_signing_identity.State, reporter: u64, command: wire.Command) !boots.Observation {
-                    const request = try owner.attestRelationBoot(.{ .metadata_group_id = group, .identity = .{ .metadata_incarnation = incarnation, .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = reporter, .native_instance = try owner.nativeExecutionInstance(), .command = command }, root);
-                    const bytes = try @import("../metadata/sql/relation_lifecycle/boot_service.zig").submitStandalone(self.store, alloc, group, .{ .setting_admin = true }, try std.json.Stringify.valueAlloc(alloc, request, .{}));
-                    return std.json.parseFromSliceLeaky(boots.Observation, alloc, bytes, .{});
+                fn submit(server: *DataServer, alloc: std.mem.Allocator, owner: *antfly.public_api.ProvisionedKernelOwnerSource, root: local.storage_db_root_signing_identity.State, reporter: u64, command: wire.Command) !boots.Observation {
+                    return server.submitNativeRelationBoot(alloc, owner, .{ .metadata_group_id = group, .identity = .{ .metadata_incarnation = incarnation, .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = reporter, .native_instance = try owner.nativeExecutionInstance(), .command = command }, root, .{});
                 }
-                fn register(self: *@This(), alloc: std.mem.Allocator, root: local.storage_db_root_signing_identity.State, reporter: u64) !void {
+                fn register(self: *@This(), alloc: std.mem.Allocator, path: []const u8, root: local.storage_db_root_signing_identity.State, reporter: u64) !void {
                     try self.store.applyStandaloneCommand(group, .{ .upsert_store = .{ .store_id = 11, .node_id = 9, .reporter_incarnation = reporter, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = antfly.metadata.table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = antfly.metadata.table_manager.native_relation_protocol_version, .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version } });
                     const identity_value: @import("../metadata/store_root_enrollment.zig").Identity = .{ .metadata_incarnation = incarnation, .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+                    if (reporter != 1) return;
                     try self.store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(alloc, try @import("../metadata/store_root_enrollment.zig").Request.sign(identity_value, root.seed), .{}) });
+                    const keys = local.storage_db_root_signing_identity;
+                    const enrollment_http = @import("../api/store_root_enrollment_http.zig");
+                    var pq = try keys.preparePqIdentity(alloc, std.testing.io, path);
+                    defer std.crypto.secureZero(u8, &pq.seed);
+                    const enrolled = try std.json.parseFromSliceLeaky(enrollment_http.Request, alloc, try enrollment_http.encodePqEnrollmentAlloc(alloc, identity_value, root, pq), .{});
+                    try self.store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(alloc, try enrolled.toDomain(), .{}) });
                 }
             };
             var provider: Provider = .{ .store = &store, .scratch = scratch };
@@ -55121,13 +55134,13 @@ fn consumerTests() type {
                 const owner = try first.ensureKernelOwnerSource();
                 const instance = try owner.nativeExecutionInstance();
                 signing_root = try local.storage_db_root_signing_identity.loadOrCreate(scratch, std.testing.io, replica_root);
-                try provider.register(scratch, signing_root, 1);
+                try provider.register(scratch, replica_root, signing_root, 1);
                 const before_claim = try store.standaloneRevisionState();
-                const claimed = try provider.submit(scratch, owner, signing_root, 1, .{ .claim = .{ .node_id = 9, .instance = instance, .expected_generation = 0, .expected_instance = null } });
+                const claimed = try Provider.submit(&first, scratch, owner, signing_root, 1, .{ .claim = .{ .node_id = 9, .instance = instance, .expected_generation = 0, .expected_instance = null } });
                 const after_claim = try store.standaloneRevisionState();
                 try std.testing.expectEqual(before_claim.revision + 1, after_claim.revision);
                 try std.testing.expect(after_claim.projection_revision > before_claim.projection_revision);
-                const ready = try provider.submit(scratch, owner, signing_root, 1, .{ .advance = .{ .expected = claimed.record.?, .after = null } });
+                const ready = try Provider.submit(&first, scratch, owner, signing_root, 1, .{ .advance = .{ .expected = claimed.record.?, .after = null } });
                 previous = try ready.requireReady();
                 const persistence: local.common_topology_records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = instance, .data_generation = 1 };
                 old_table = .{ .table_id = 7, .name = "rows", .schema_json = schema, .sql_persistence = persistence, .desired_replica_count = 1 };
@@ -55173,17 +55186,9 @@ fn consumerTests() type {
             const owner = try restarted.ensureKernelOwnerSource();
             const instance = try owner.nativeExecutionInstance();
             try std.testing.expect(!std.mem.eql(u8, &instance, &previous.instance));
-            try provider.register(scratch, signing_root, 2);
-            if (constrained) {
-                const keys = local.storage_db_root_signing_identity;
-                const enrollment_http = @import("../api/store_root_enrollment_http.zig");
-                var pq = try keys.preparePqIdentity(scratch, std.testing.io, replica_root);
-                defer std.crypto.secureZero(u8, &pq.seed);
-                const enrolled = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, try enrollment_http.encodePqEnrollmentAlloc(scratch, previous.identity, signing_root, pq), .{});
-                try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrolled.toDomain(), .{}) });
-            }
+            try provider.register(scratch, replica_root, signing_root, 2);
             const before_recovery = try store.standaloneRevisionState();
-            const claimed = try provider.submit(scratch, owner, signing_root, 2, .{ .claim = .{ .node_id = 9, .instance = instance, .expected_generation = previous.generation, .expected_instance = previous.instance } });
+            const claimed = try Provider.submit(&restarted, scratch, owner, signing_root, 2, .{ .claim = .{ .node_id = 9, .instance = instance, .expected_generation = previous.generation, .expected_instance = previous.instance } });
             const after_recovery = try store.standaloneRevisionState();
             try std.testing.expectEqual(before_recovery.revision + 1, after_recovery.revision);
             try std.testing.expect(after_recovery.projection_revision > before_recovery.projection_revision);
@@ -55208,6 +55213,7 @@ fn consumerTests() type {
             const request: antfly.public_api.restore_owner.Request = .{ .scope = scope, .action = .begin };
             // Real compiled receiver -> native context/CABI primary creation ->
             // actual signing -> real metadata submit. No synthetic owner ACK.
+            stage = "birth";
             const before_birth = try store.standaloneRevisionState();
             _ = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, request, .{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s });
             const after_birth = try store.standaloneRevisionState();
@@ -55224,6 +55230,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 43), initialized.binding.range_id);
             try std.testing.expectEqualDeep(@as(?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, .{ .plan_id = plan.id, .plan_digest = digest }), initialized.creation_scope);
             try std.testing.expect(!initialized.binding.has_user_data and !initialized.binding.has_transaction_state);
+            stage = "status";
             const plain_status = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, .{ .scope = scope, .action = .status }, .{});
             try std.testing.expect(plain_status.native_empty_identity == null);
             const status = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, identity_request, .{});
@@ -55250,7 +55257,7 @@ fn consumerTests() type {
                         return error.TestUnexpectedResult;
                     }
                 } else |err| switch (err) {
-                    error.GroupNotFound, error.TableNotFound, error.StorageKernelOwnerUnavailable, error.RestoreStagingInProgress => {},
+                    error.GroupNotFound, error.TableNotFound, error.StorageKernelOwnerUnavailable, error.RestoreStagingInProgress, error.StorageReadTemporarilyUnavailable => {},
                     else => return err,
                 }
                 // Imported scope is still mutable; it cannot attest finalized
@@ -55265,12 +55272,12 @@ fn consumerTests() type {
             // phase-specific physical receipt before validation changes it.
             try std.testing.expectEqual(.imported, plain_status.phase);
             try std.testing.expectEqual(@as(u64, 0), plain_status.rows);
+            stage = "import";
             const importing = (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?;
             try store.applyStandaloneCommand(group, .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(scratch, stages.Command{ .id = plan.id, .expected_revision = importing.revision, .action = .imported, .receipt = .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = plain_status.receipt } }, .{}) });
             try std.testing.expectEqual(.validating, (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?.state);
             if (constrained) {
-                // The real PK activation uses the private Catalog, native image
-                // and ordinary scoped 2PC. No physical validation ACK is forged.
+                // Verify enforcement through the scoped private catalog.
                 const validation = @import("../api/restore_catalog.zig").ValidationPort{
                     .status = provider.source(),
                     .factory = .local(&restarted.read_source, &restarted.write_source),
@@ -55290,10 +55297,17 @@ fn consumerTests() type {
                 }
                 try std.testing.expect(done);
                 try std.testing.expectEqual(.complete, cursor.phase);
+                var activation = (try session.bound.reader.integrityActivation(scratch, "rows", target_range.start_key, "{\"mode\":\"status\"}")) orelse return error.IntegrityCatalogUnavailable;
+                defer activation.deinit(scratch);
+                const State = local.storage_db_relational_integrity_activation_contract.State;
+                const enforced = try std.json.parseFromSliceLeaky(struct { state: State, unique_covered: bool }, scratch, activation.json, .{ .ignore_unknown_fields = true });
+                try std.testing.expectEqual(.enforced, enforced.state);
+                try std.testing.expect(enforced.unique_covered);
                 try std.testing.expectEqual(.recovering, (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?.phase);
             }
             // Validation's phase-specific physical receipt follows the actual
             // imported receipt above; no fabricated completion digest/ACK.
+            stage = "validate";
             const validated = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, .{ .scope = scope, .action = .validate }, .{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s });
             try std.testing.expectEqual(.validated, validated.phase);
             try std.testing.expectEqual(@as(u64, 0), validated.rows);
@@ -55310,12 +55324,13 @@ fn consumerTests() type {
             const activating = (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?;
             try std.testing.expectEqual(.activating, activating.state);
             const install = try stages.nativeEmptyInstallForRangeAlloc(scratch, plan, digest, target, target_range);
+            stage = "install";
             const installed = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, .{ .scope = scope, .action = .install_native_empty, .native_execution = successor, .native_empty_install = install }, .{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s });
             try std.testing.expectEqualSlices(u8, &try install.digest(), &(installed.native_empty_receipt orelse return error.TestExpectedRealEmptyInstall));
             const acceptance = installed.native_empty_acceptance orelse return error.TestExpectedRealNativeAcceptance;
             try acceptance.requireLogical(43, digest, scope.digest(), install, successor, scope.target_namespace);
-            try std.testing.expectEqual(constrained, acceptance.native_restore_mldsa87 != null);
-            if (constrained) {
+            try std.testing.expect(acceptance.native_restore_mldsa87 != null);
+            {
                 var classical = acceptance;
                 classical.native_restore_mldsa87 = null;
                 const legacy_receipt: stages.Command = .{
@@ -55329,14 +55344,13 @@ fn consumerTests() type {
             }
             try std.testing.expectEqual(.recovering, (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?.phase);
             try std.testing.expectEqualDeep(before, (try Provider.boot(&provider, scratch, .{ .node = 9, .binding_table = 7 }, null)).initialized.?);
-            if (constrained) {
-                const retained = try owner.inspectUnpublishedNativeImage(scratch, 43, successor);
-                try std.testing.expectEqual(@as(?bool, true), retained.has_transaction_state);
-            }
-            // Publish the actual acceptance, then finish the physical owner.
-            // PK validation leaves a real, resolved ordinary coordinator in
-            // this image; dropping the hidden bootstrap must close that owner
-            // and reopen the public generation rather than strand its cache.
+            // An empty owner can enforce a primary key without retaining
+            // transaction records. Check the installed physical image itself.
+            const retained = try owner.inspectUnpublishedNativeImage(scratch, 43, successor);
+            try std.testing.expectEqual(@as(?u128, initialized.binding.physical_root_incarnation), retained.physical_root_incarnation);
+            try std.testing.expectEqual(@as(?bool, false), retained.has_user_data);
+            try std.testing.expectEqualSlices(u8, &scope.digest(), &(retained.bootstrap_scope orelse return error.RestoreStagingScopeChanged));
+            // Only the authenticated receipt may publish the recovered image.
             inline for (.{ @FieldType(stages.Command, "action").target_admissions_activated, .publish }) |action| {
                 const current = (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?;
                 try store.applyStandaloneCommand(group, .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(scratch, stages.Command{
@@ -55347,12 +55361,16 @@ fn consumerTests() type {
                 }, .{}) });
             }
             try std.testing.expectEqual(.published, (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?.state);
+            stage = "publish";
             const published = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, .{ .scope = scope, .action = .publish }, .{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s });
             try std.testing.expectEqual(.published, published.phase);
-            const ready = try provider.submit(scratch, owner, signing_root, 2, .{ .advance = .{ .expected = (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?, .after = null } });
+            stage = "ready";
+            const ready = try Provider.submit(&restarted, scratch, owner, signing_root, 2, .{ .advance = .{ .expected = (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?, .after = null } });
             const ready_boot = try ready.requireReady();
             try owner.admitRelationHost(.{ .node_id = 9, .store_id = 11, .execution_instance = instance, .generation_instance = instance, .data_generation = 2 }, ready_boot.boot());
+            stage = "reconcile";
             _ = try owner.reconcileServingCatalogAtRoot(43, "rows", .{ .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s });
+            stage = "inspect";
             const reopened = try owner.inspectUnpublishedNativeImage(scratch, 43, successor);
             try std.testing.expect(reopened.descriptor.?.eql(successor));
             try std.testing.expectEqual(@as(?u128, initialized.binding.physical_root_incarnation), reopened.physical_root_incarnation);

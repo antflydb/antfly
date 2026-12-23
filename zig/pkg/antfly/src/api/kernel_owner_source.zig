@@ -10343,6 +10343,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var controls: ReadControls = .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation };
         const captured = try self.nativeProofForDescriptor(descriptor, controls);
         const attempt = captured.attempt orelse return error.SqlRelationRecoveryIncomplete;
+        const key_id = captured.native_restore_pq_key_id orelse return error.StoreRootEnrollmentChanged;
         // Reuse this exact fresh metadata cut for the retained owner open,
         // rather than issuing a second independent Boot/attempt RPC.
         controls.native_initialized = captured.initialized;
@@ -10409,12 +10410,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         result.proof = try result.proof.sign(root, try result.digest());
         try result.requireLogical(group, input.scope.plan_digest, input.scope.digest(), input.native_empty_install.?, binding.descriptor, input.scope.target_namespace);
         try result.requireInitialized(captured.initialized, captured.boot.generation, captured.boot.instance, attempt);
-        if (captured.native_restore_pq_key_id) |key_id| {
-            const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
-            var pq = (try keys.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            try result.countersign(&pq, key_id);
-        }
+        const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try keys.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        try result.countersign(&pq, key_id);
         return result;
     }
 

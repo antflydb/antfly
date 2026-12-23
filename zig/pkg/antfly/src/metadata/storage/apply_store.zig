@@ -5830,7 +5830,18 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try std.testing.expectError(error.StoreRootEnrollmentChanged, target.storeRootControlJson(a, group, .{ .preflight_enrollment = legacy }));
     try std.testing.expectError(error.InvalidMetadataSnapshot, target.snapshotBuilder().installSnapshot(a, group, 3, legacy_snapshot));
     var key_buf: [256]u8 = undefined;
+    {
+        var read = try source.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect(!try source.nativeRestoreMldsa87ActiveTxn(&read, group, identity, 4, null));
+    }
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.native_restore_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
+    {
+        var read = try source.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, source.nativeRestoreMldsa87ActiveTxn(&read, group, identity, 4, null));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativeRestoreMldsa87ActiveTxn(&read, group, upgrade.identity, 4, null));
+    }
     const before_required = try source.snapshotBuilder().buildSnapshot(a, group);
     const required_key = try store_root_enrollment.nativeRestorePqRequiredKey(&key_buf, group, identity.store_id, identity.root_incarnation);
     const effect = effect: {
@@ -25953,11 +25964,12 @@ pub const ApplyStore = struct {
 
     fn requireNativeRestoreRootEvidenceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, accepted: *const @import("../native_restore_acceptance.zig").Acceptance) !void {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, accepted.proof.identity)) orelse return error.StoreRootEnrollmentChanged;
-        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
         var buf: [256]u8 = undefined;
         const key = try store_root_enrollment.nativeRestorePqRequiredKey(&buf, group, enrolled.store_id, enrolled.root_incarnation);
         const pinned = try stagingGet(txn, key);
-        if (try self.nativeRestoreMldsa87ActiveTxn(txn, group, enrolled, accepted.proof.reporter_incarnation, pinned)) {
+        const active = try self.nativeRestoreMldsa87ActiveTxn(txn, group, enrolled, accepted.proof.reporter_incarnation, pinned);
+        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        if (active) {
             try accepted.verifyPq(public orelse return error.StoreRootEnrollmentChanged);
             if (pinned == null) try txn.put(key, &enrolled.pq_key_id.?);
         } else if (accepted.native_restore_mldsa87 != null) return error.TableTopologyProtocolUpgradeRequired;
@@ -25967,21 +25979,25 @@ pub const ApplyStore = struct {
         // Current receipts use an exact key lookup. Only an as-yet unpinned
         // root needs to consult its store's earlier physical enrollments.
         const required = pinned != null or try self.storeHasNativeRestorePqHistoryTxn(txn, group, enrolled.store_id);
-        const key_id = enrolled.pq_key_id orelse {
-            if (required) return error.StoreRootEnrollmentChanged;
-            return false;
-        };
-        if (pinned) |id| if (!std.mem.eql(u8, id, &key_id)) return error.StoreRootEnrollmentChanged;
+        // A pin borrows the read buffer. Validate it before the activation lookup.
+        if (pinned) |id| {
+            const key_id = enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged;
+            if (!std.mem.eql(u8, id, &key_id)) return error.StoreRootEnrollmentChanged;
+        }
+        // Only ordered replay before activation can admit classical receipts.
         _ = self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version()) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => if (!required) return false else return err,
             else => return err,
         };
+        if (enrolled.pq_key_id == null) return error.StoreRootEnrollmentChanged;
         const current = (try self.loadStoreHeaderTxn(txn, group, enrolled.store_id)) orelse return error.StoreRootEnrollmentChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (!current.live or current.node_id != enrolled.node_id or current.reporter_incarnation != reporter or
             current.replica_root_incarnation != enrolled.root_incarnation or !std.mem.eql(u8, &current.replica_root_public_key, &enrolled.public_key))
             return error.StoreRootEnrollmentChanged;
-        return required or current.native_generation_restore_version >= metadata_table_manager.native_generation_restore_mldsa87_version;
+        if (!required and current.native_generation_restore_version < metadata_table_manager.native_generation_restore_mldsa87_version)
+            return error.TableTopologyProtocolUpgradeRequired;
+        return true;
     }
 
     fn storeHasNativeRestorePqHistoryTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, store_id: u64) !bool {

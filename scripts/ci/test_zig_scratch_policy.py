@@ -705,6 +705,26 @@ class HybridProofPolicy(unittest.TestCase):
                 self.assertIn("ConsensusProof.sign(", source)
                 self.assertIn("self.proof.verify(", source)
 
+    def test_native_restore_requires_enrollment_before_opening_owner(self):
+        root = ROOT / "antfly/src"
+        signing = function_flow(
+            (root / "api/kernel_owner_source.zig").read_text(),
+            "attestNativeRestoreAcceptance",
+        )
+        self.assertLess(
+            signing.index("captured.native_restore_pq_key_idorelsereturn"),
+            signing.index("self.acquireDescriptorWithMode("),
+        )
+        self.assertIn("tryresult.countersign(&pq,key_id)", signing)
+        admission = function_flow(
+            (root / "metadata/storage/apply_store.zig").read_text(),
+            "requireNativeRestoreRootEvidenceTxn",
+        )
+        self.assertLess(
+            admission.index("self.nativeRestoreMldsa87ActiveTxn("),
+            admission.index("self.storeRootPqKeyTxn("),
+        )
+
     def test_detached_proof_adapters_use_enrolled_evidence(self):
         # SQL persists binary signatures and native restore distinguishes a
         # malformed staging record from a signature rejected at publication.
