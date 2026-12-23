@@ -783,7 +783,7 @@ pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
         const compute = self.backend_data.cuda.compute;
         const cfg = getGptConfig(session) orelse return error.WrongArchitecture;
-        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(cfg) and
+        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").e4bConfig(cfg) and
             compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1)
             try compute.configureGemma4Projector(.qualification);
     }

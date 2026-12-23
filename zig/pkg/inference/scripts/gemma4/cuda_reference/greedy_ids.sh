@@ -18,6 +18,7 @@
 # change that must not move outputs is compared with.
 #
 #   ANTFLY_BIN=<antfly-inference-dev> [PROMPTS="short long p200 p800"] \
+#       [GENERATE_ARGS="--prefill-chunk-size 512"] \
 #       greedy_ids.sh <tag> <E2B,E4B,A4B or model directories> [ENV=V]...
 #
 # Prints `IDS <tag> <model> <prompt> rc= md5= n= prefill= decode_tok_per_s=`;
@@ -42,9 +43,9 @@ for m in ${models//,/ }; do
   for p in ${PROMPTS:-short long}; do
     f=$O/$tag-$(basename "$m")-$p
     if [ "$p" = short ]; then
-      env "$@" "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$D" "$SHORT" --backend cuda --temperature 0 --ignore-eos --print-timing --print-token-ids --max-tokens 48 > "$f.out" 2> "$f.err" < /dev/null
+      env "$@" "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$D" "$SHORT" --backend cuda --temperature 0 --ignore-eos --print-timing --print-token-ids --max-tokens 48 $GENERATE_ARGS > "$f.out" 2> "$f.err" < /dev/null
     else
-      env "$@" "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$D" --prompt-file "$W/prompts/$p.txt" --backend cuda --temperature 0 --ignore-eos --print-timing --print-token-ids --max-tokens 32 > "$f.out" 2> "$f.err" < /dev/null
+      env "$@" "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$D" --prompt-file "$W/prompts/$p.txt" --backend cuda --temperature 0 --ignore-eos --print-timing --print-token-ids --max-tokens 32 $GENERATE_ARGS > "$f.out" 2> "$f.err" < /dev/null
     fi
     rc=$?
     ids=$(cat "$f.out" "$f.err" | grep -a -m1 -E '^(token_ids|raw_token_ids|ids)')

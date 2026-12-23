@@ -20,6 +20,9 @@
 #   server.sh start <name> <port> llama <model.gguf>    # $LLAMA_BIN/llama-server -ngl 99 -c 8192 -np 1
 #   server.sh stop <name>
 #
+# RUN_ARGS adds arguments to our server, e.g. RUN_ARGS="--config chunks.json"
+# with {"inference":{"generation_batching":{"max_idle_prefill_chunk_size":512}}}.
+#
 # ANTFLY_BIN is antfly-inference-dev; LLAMA_BIN defaults to
 # ~/ref/llama.cpp-build/bin; logs and pid files go to $WORK/srv (default
 # ./cuda-reference). Each server gets its own session: our server forks the
@@ -42,7 +45,7 @@ fi
 port=$3; kind=$4; gguf=$5; shift 5
 LLAMA_BIN=${LLAMA_BIN:-$HOME/ref/llama.cpp-build/bin}
 if [ "$kind" = ours ]; then
-  env "$@" setsid nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 > "$D/$name.log" 2>&1 &
+  env "$@" setsid nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 $RUN_ARGS > "$D/$name.log" 2>&1 &
 else
   LD_LIBRARY_PATH=$LLAMA_BIN setsid nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c 8192 --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
 fi

@@ -1023,8 +1023,11 @@ pub fn prepareWithOptions(
     const dense_gemma4 = cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt and
         host_weights_owner.architecture.gpt.usesGemma4Channels() and
         !host_weights_owner.architecture.gpt.usesMoe() and !host_weights_owner.architecture.gpt.gemma4_mtp_assistant;
+    const gemma4_ple_host = @import("../ops/cuda/families/gemma4/ple_host.zig");
     try cuda_compute.configureGemma4Dense(dense_gemma4, dense_gemma4 and
-        @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
+        gemma4_ple_host.e4bConfig(host_weights_owner.architecture.gpt));
+    cuda_compute.gemma4.ple_host_enabled = dense_gemma4 and gemma4_ple_host.requested() and
+        gemma4_ple_host.eligibleConfig(host_weights_owner.architecture.gpt);
     if (cuda_compute.gemma4.ple_host_lease != null and !cuda_compute.gemma4.ple_host_enabled)
         return error.InvalidCudaState;
     if (cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt) {
