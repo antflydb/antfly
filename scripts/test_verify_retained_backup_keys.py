@@ -346,6 +346,32 @@ PROTECTED_STORES = (
 )
 
 
+def test_ordinary_raft_inventory_does_not_cover_sibling_vector_stores(tmp_path):
+    root = tmp_path.resolve()
+    node = root / "node"
+    source = node / "snapshots/source-vectors"
+    source.mkdir(parents=True)
+    (source / "CURRENT").write_bytes(b"member")
+    item = dict(
+        format="raft_ordinary_state",
+        path=node.name,
+        descriptor={"group": 1},
+        sha256="ab" * 32,
+    )
+    receipt = dict(status="verified", files=1)
+
+    def verify():
+        _, _, generations, _ = retention.directory_envelope_members(root)
+        retention.check_vector_coverage(root, generations, [item], [receipt], root)
+
+    verify()
+    sibling = node / "table-db/source-vectors"
+    sibling.mkdir(parents=True)
+    (sibling / "CURRENT").write_bytes(b"unlisted")
+    with pytest.raises(ValueError, match="unlisted mounted vector member"):
+        verify()
+
+
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "reason"),
     [
@@ -356,6 +382,11 @@ PROTECTED_STORES = (
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("repaired_index", 0, None),
+        ("omitted_vector", 2, "incomplete_vector_inventory"),
+        ("orphan_control", 2, "incomplete_vector_inventory"),
+        ("unfinished_vector", 2, "incomplete_vector_inventory"),
+        ("empty_vector_wal", 0, None),
+        ("appended_vector_wal", 2, "directory_envelope_contents_changed"),
         ("missing_repair_stage", 2, "incomplete_directory_envelopes"),
         ("unknown_repair_root", 2, "incomplete_directory_envelopes"),
         ("partial_table", 2, "unverified_directory_envelope"),
@@ -402,6 +433,17 @@ def test_directory_envelope_coverage(
     if scenario in ("missing_frozen_import", "invalid_frozen_import"):
         digest = "ac" * 32 if scenario == "missing_frozen_import" else "bad"
         (group / f"table-db.frozen-import-{digest}.enrolled").touch()
+    vector_member = {
+        "omitted_vector": "indexes/vector-blocks/block-2-1.afvb",
+        "orphan_control": "source-vectors/SOURCE_DIRECTORY",
+        "unfinished_vector": "indexes/dense/posting-segments/segment-9.afps.tmp-7",
+        "empty_vector_wal": "source-vectors/wal-3.afvw",
+        "appended_vector_wal": "source-vectors/wal-3.afvw",
+    }.get(scenario)
+    if vector_member:
+        vector_path = primary / ".repair-shadow-123-0" / vector_member
+        vector_path.parent.mkdir(parents=True)
+        vector_path.write_bytes(b"" if scenario.endswith("_wal") else b"retained")
     first = primary / "directory.key"
     second = journal / "directory.key"
     first.write_bytes(b"encrypted primary")
@@ -489,6 +531,8 @@ def test_directory_envelope_coverage(
     def verify_envelope(command, **_):
         requested = Path(command[3])
         digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+        if requested == first and scenario == "appended_vector_wal":
+            vector_path.write_bytes(b"new frame")
         if requested == first and scenario == "changed":
             first.write_bytes(b"replacement envelope")
         if requested == first and scenario == "new_envelope":

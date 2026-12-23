@@ -55,12 +55,16 @@ from recovery.generations import (
 )
 from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
+    INDEX_DIRECTORIES,
+    VectorInventory,
+    native_member,
     SOURCE_CONTROL_NAMES,
     index_control_members,
     valid_checksum,
     validated_index_wal_counts,
 )
 from recovery.retirement_targets import RetirementTargets
+from recovery.snapshots import MOUNTED_TREES
 from recovery.key_dependency import (
     PARTIAL_CIPHER_FORMATS,
     RetainedDependencies,
@@ -3284,7 +3288,11 @@ def directory_envelope_members(root, *, track_payloads=False):
                     directories.append(member)
                 elif not item.is_file(follow_symlinks=False):
                     raise ValueError("unexpected directory envelope root member")
-                elif snapshot_entry or track_payloads:
+                elif (
+                    snapshot_entry
+                    or track_payloads
+                    or directory.name in INDEX_DIRECTORIES
+                ):
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
@@ -3334,6 +3342,45 @@ def raft_snapshot_members(root, copies, inventory_dir):
     return voters, declared
 
 
+def check_vector_coverage(root, generations, copies, results, inventory_dir):
+    """Reconcile native files in the same physical walk as envelope coverage."""
+    inventory = VectorInventory()
+    aggregates = set()
+    for item, row in zip(copies, results, strict=True):
+        if "disposition" in item or row["status"] == "unverified":
+            continue
+        source = inventory_dir / item["path"]
+        path = Path(os.path.abspath(source))
+        if item["format"] in MOUNTED_TREES:
+            if not (path.is_relative_to(root) or root.is_relative_to(path)):
+                continue
+            if source.resolve(strict=True) != path:
+                raise ValueError("ambiguous generation root")
+            # Ordinary Raft evidence covers only its declared subtrees.
+            aggregate = MOUNTED_TREES[item["format"]](path, item, row)
+            aggregates.update(aggregate.trees)
+        elif path.is_relative_to(root) and (identity := native_member(path)):
+            if (
+                path not in generations
+                or path in inventory.members
+                or source.resolve(strict=True) != path
+            ):
+                raise ValueError("missing or duplicate vector inventory path")
+            inventory.register(path, identity, item, row)
+    inventory.validate()
+    for path, generation in generations.items():
+        if path.parent.name not in INDEX_DIRECTORIES:
+            continue
+        # Whole-generation receipts already authenticate their own trees.
+        if aggregates and any(parent in aggregates for parent in path.parents):
+            continue
+        if identity := native_member(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
+                raise ValueError("vector member changed during inventory")
+            inventory.check_file(path, identity, info.st_size)
+
+
 def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
     declared = {}
     for copy, result in zip(copies, results, strict=True):
@@ -3359,7 +3406,12 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
                 status="unverified", reason="directory_envelope_contents_changed"
             )
             continue
-        envelopes, required, _, snapshot_files = snapshot
+        envelopes, required, generations, snapshot_files = snapshot
+        try:
+            check_vector_coverage(root, generations, copies, results, inventory_dir)
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_vector_inventory")
+            continue
         try:
             voters, payloads = raft_snapshot_members(root, copies, inventory_dir)
             # Each retained name needs its own receipt even if it is still

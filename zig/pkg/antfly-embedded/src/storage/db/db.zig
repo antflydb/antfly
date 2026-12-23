@@ -181781,7 +181781,55 @@ test "enrolled source vector database exports the protected pinned payload after
         var source = try DB.open(a, root, options);
         defer source.close();
         try source.core.store.put(key, original);
+        try source.local_execution.source_vectors.load(.acquire).?.checkpoint();
         try source.sync(true);
+    }
+    // Audit the stopped store using only the retained envelope, physical
+    // checkpoint and keyring. An in-memory reader could mask a stale cut.
+    {
+        const audit = @import("../../common/backup_files.zig");
+        const envelope = try std.fs.path.join(a, &.{ root, "directory.key" });
+        defer a.free(envelope);
+        const current = try std.fs.path.join(a, &.{ root, "source-vectors", "CURRENT" });
+        defer a.free(current);
+        const control = try audit.verifyDirectoryIndexControl(a, io, .{
+            .path = current,
+            .envelope = envelope,
+            .owner = "profiles",
+            .keyring = key_path,
+            .kind = .source_vector,
+        }, 1 << 24);
+        defer a.free(control);
+        const manifest = try std.json.parseFromSlice(std.json.Value, a, control, .{});
+        defer manifest.deinit();
+        const segments = manifest.value.object.get("segments").?.array.items;
+        try std.testing.expect(segments.len != 0);
+        for (segments) |segment| {
+            const id: u64 = @intCast(segment.object.get("generation").?.integer);
+            const shard: u32 = @intCast(segment.object.get("shard").?.integer);
+            const file = try std.fmt.allocPrint(a, "{s}/source-vectors/block-{d}-{d}.afvb", .{ root, id, shard });
+            defer a.free(file);
+            const raw = try audit.verifyDirectoryIndexArtifact(a, io, .{
+                .path = file,
+                .envelope = envelope,
+                .owner = "profiles",
+                .keyring = key_path,
+                .kind = .source_vector_block,
+                .artifact_id = id,
+                .shard = shard,
+            }, 1 << 24);
+            defer a.free(raw);
+            const receipt = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+            defer receipt.deinit();
+            const block = receipt.value.object;
+            try std.testing.expectEqualStrings("aes256-gcm", block.get("index_cipher").?.string);
+            inline for (.{ "logical_bytes", "admission_checksum", "shard" }) |field| {
+                try std.testing.expectEqual(segment.object.get(field).?.integer, block.get(field).?.integer);
+            }
+            inline for (.{ "envelope_sha256", "store_id", "wrapping_key_id" }) |field| {
+                try std.testing.expectEqualStrings(manifest.value.object.get(field).?.string, block.get(field).?.string);
+            }
+        }
     }
     var source = try DB.open(a, root, options);
     defer source.close();

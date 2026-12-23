@@ -9592,7 +9592,9 @@ def test_shared_local_mount_rejects_conflicting_commitments(tmp_path, fmt):
         "empty_append",
     ],
 )
-def test_mounted_vector_membership_is_bound_to_the_directory(tmp_path, store, fault):
+@pytest.mark.parametrize("mode", ["local", "mounted"])
+def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mode):
+    import verify_retained_backup_keys as retention
     from recovery.index_controls import native_member
 
     root = tmp_path.resolve()
@@ -9629,6 +9631,7 @@ def test_mounted_vector_membership_is_bound_to_the_directory(tmp_path, store, fa
         (late / "CURRENT").write_bytes(current.read_bytes())
 
     def verify():
+        items, rows = [], []
         for path in (wal, block, current):
             identity = native_member(path)
             if path == block:
@@ -9653,7 +9656,15 @@ def test_mounted_vector_membership_is_bound_to_the_directory(tmp_path, store, fa
                 item["control_ref"] = (
                     "other" if fault == "other_control" else current.name
                 )
-            pins.register(root, item, audit if path == current else {})
+            row = audit if path == current else {}
+            if mode == "local":
+                items.append(item)
+                rows.append(dict(row, status="verified"))
+            else:
+                pins.register(root, item, row)
+        if mode == "local":
+            _, _, generations, _ = retention.directory_envelope_members(root)
+            return retention.check_vector_coverage(root, generations, items, rows, root)
         combined = evidence.SnapshotPaths()
         combined.include(pins)
         # An overlapping live scope can use its own reference names.
@@ -9674,7 +9685,9 @@ def test_mounted_vector_membership_is_bound_to_the_directory(tmp_path, store, fa
         )
 
     if fault in (None, "empty_append"):
-        assert verify()["verified_payloads"] == 3
+        result = verify()
+        if mode == "mounted":
+            assert result["verified_payloads"] == 3
     else:
         with pytest.raises(ValueError, match="vector"):
             verify()

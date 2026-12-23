@@ -13405,8 +13405,10 @@ segments and 12 WAL segments each for forward graph, reverse graph and
 sparse indexes. These are probe counts, including repeated files. The
 clusters produced no source-vector files. The native WAL test covers
 all three layouts, including invalid prefix boundaries and torn tails.
-Mounted inventory tests cover the source maintenance controls and
-reject unfinished vector publications and build spools.
+Local and mounted inventories share the same physical membership checks,
+including source maintenance controls. Both reject unfinished vector
+publications and build spools. An ordinary Raft generation receipt covers
+only its declared subtrees. A sibling table needs independent evidence.
 
 These are offline wrapping-key rotations for one replicated data group.
 The transfer key stays in place. The Raft drill checks any snapshot
@@ -13514,7 +13516,11 @@ manifest, and the optional `SOURCE_DIRECTORY`, `SOURCE_CHECKPOINT` and
 `GC_DEADLINE` maintenance files. Query cuts retain the encrypted blocks and
 sealed WALs and charge active ciphertext bytes to the copy budget. The
 portable backup reader resolves payload references against the pinned source
-store.
+store. The [enrolled source-vector test](pkg/antfly-embedded/src/storage/db/db.zig)
+closes a checkpointed store and verifies every listed block against the
+authenticated manifest using the retained keyring. It checks the envelope,
+store identity, wrapping key, shard, checksum and logical length before
+reopening the source and recovering the pinned vector after a replacement.
 
 [Exact vector reads](pkg/antfly-embedded/src/storage/vector_block_store.zig)
 resolve the reference map and source generation before selecting a read

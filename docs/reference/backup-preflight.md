@@ -675,6 +675,15 @@ keyring that can authenticate each envelope, or use named recovery
 profiles when the journal, projection, table, and retained copies use
 different keyrings.
 
+For native vector stores inside a coverage root, also inventory each
+`CURRENT`, block, posting segment, maintenance control and nonempty WAL.
+The local scan checks the same filenames and checkpoint membership as a
+mounted restore. A verified whole-tree receipt covers only the subtrees
+it authenticates. For example, an ordinary Raft state receipt does not
+cover its sibling table database. An unlisted vector file yields
+`incomplete_vector_inventory`. If the root changes during verification,
+take a new immutable snapshot and repeat the audit.
+
 The `directory_envelope_coverage` report records stable enrollment
 coverage separately from retirement matches. A QuePaxa table enrollment
 marker requires both the primary and change-journal envelopes. An empty

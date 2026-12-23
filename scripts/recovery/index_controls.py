@@ -175,3 +175,45 @@ def validated_index_wal_counts(report):
     ):
         raise ValueError("missing authenticated index WAL records")
     return {cipher for cipher, count in counts.items() if count}
+
+
+class VectorInventory:
+    """Bind one recovery scope's vector receipts to native checkpoint paths."""
+
+    def __init__(self):
+        self.members = set()
+        self.links = {}
+        self.required = {}
+
+    def validate(self):
+        # Check within each scope before combining overlapping live mounts.
+        # A different scope cannot supply a control's missing member.
+        for path, control in self.required.items():
+            if self.links.get(path) != control:
+                raise ValueError("missing mounted vector checkpoint member")
+
+    def register(self, path, identity, item, audit):
+        if any(
+            type(item.get(k)) is not type(v) or item[k] != v
+            for k, v in identity.items()
+        ):
+            raise ValueError("mounted vector identity differs from filename")
+        control = item.get("control_ref")
+        self.members.add(path)
+        if self.links.setdefault(path, control) != control:
+            raise ValueError("conflicting mounted vector membership")
+        if identity["format"] == "directory_index_control":
+            for member, _ in checkpoint_members(path, identity, audit):
+                if self.required.setdefault(member, item["ref"]) != item["ref"]:
+                    raise ValueError("conflicting mounted vector controls")
+
+    def check_file(self, path, identity, size, directory=False):
+        # Empty append targets contain no key dependency. A committed
+        # extent must nevertheless have a verified, nonempty receipt.
+        empty_wal = identity["format"] == "directory_index_wal" and size == 0
+        if (
+            directory
+            or (empty_wal and path in self.members)
+            or (not empty_wal and (not size or path not in self.members))
+        ):
+            raise ValueError("unlisted mounted vector member")
