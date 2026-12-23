@@ -3266,6 +3266,7 @@ const ImportedDenseTargets = struct {
     alloc: Allocator,
     catalog: dense_counters.DenseArtifactCounterCatalog = .{},
     counts: []u64 = &.{},
+    name_scratch: std.ArrayListUnmanaged(u8) = .empty,
 
     fn init(alloc: Allocator, store: *DocStore) !@This() {
         var targets: @This() = .{ .alloc = alloc };
@@ -3287,23 +3288,16 @@ const ImportedDenseTargets = struct {
     fn deinit(self: *@This()) void {
         self.catalog.deinit(self.alloc);
         self.alloc.free(self.counts);
+        self.name_scratch.deinit(self.alloc);
     }
 
     fn observe(raw: *anyopaque, key: []const u8, value: []const u8) !void {
-        if (!@import("artifact_payload.zig").isEmbeddingKey(key)) return;
+        // Skip other artifact families before scanning a possibly long
+        // document key or growing scratch for an escaped sparse name.
         const dims = enrichment_artifact_codec.decodeDenseEmbeddingDims(value) catch return;
         if (dims == 0) return;
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (try internal_keys.artifactNameView(key)) |name| {
-            self.count(name, dims);
-            return;
-        }
-        var identity = (try artifact_ids.decodeEmbeddingArtifactIdentityAlloc(self.alloc, key)) orelse return;
-        defer identity.deinit(self.alloc);
-        self.count(identity.embedding_name, dims);
-    }
-
-    fn count(self: *@This(), name: []const u8, dims: u32) void {
+        const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&self.name_scratch, self.alloc, key)) orelse return;
         for (self.catalog.targetsFor(name, dims)) |i| self.counts[i] += 1;
     }
 
@@ -3321,6 +3315,42 @@ const ImportedDenseTargets = struct {
         try batch.commit();
     }
 };
+
+test "portable dense counters borrow window stream names and reuse escaped name storage" {
+    const a = std.testing.allocator;
+    var targets: ImportedDenseTargets = .{ .alloc = a };
+    defer targets.deinit();
+    try targets.catalog.addConfigs(a, &.{
+        .{ .name = "plain", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":2,\"external\":true}" },
+        .{ .name = "other", .kind = .dense_vector, .config_json = "{\"field\":\"vec\",\"dims\":2,\"embedding_name\":\"a\\u0000b\"}" },
+    });
+    targets.counts = try a.alloc(u64, 2);
+    @memset(targets.counts, 0);
+    const chunk = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "a\x00b", "chunks", "unit\x00id", 7);
+    defer a.free(chunk);
+    const window = try internal_keys.mediaWindowKeyAlloc(a, chunk, 42);
+    defer a.free(window);
+    const plain = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, window, "plain");
+    defer a.free(plain);
+    const escaped = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, window, "a\x00b");
+    defer a.free(escaped);
+    const vector = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 0, 1 });
+    defer a.free(vector);
+
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    targets.alloc = denied.allocator();
+    defer targets.alloc = a;
+    try ImportedDenseTargets.observe(&targets, escaped, "invalid");
+    try ImportedDenseTargets.observe(&targets, plain, vector);
+    try ImportedDenseTargets.observe(&targets, window, vector);
+    try ImportedDenseTargets.observe(&targets, plain[0 .. plain.len - 1], vector);
+    try std.testing.expectError(error.OutOfMemory, ImportedDenseTargets.observe(&targets, escaped, vector));
+    targets.alloc = a;
+    try ImportedDenseTargets.observe(&targets, escaped, vector);
+    targets.alloc = denied.allocator();
+    try ImportedDenseTargets.observe(&targets, escaped, vector);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, targets.counts);
+}
 
 /// Prepare an unpublished store and return the new journal's next sequence.
 /// A portable image preserves document incarnations but omits the source
