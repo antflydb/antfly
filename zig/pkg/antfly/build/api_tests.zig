@@ -816,6 +816,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "cluster backup maintenance queue expires inactive repositories",
             "restore repository contention backoff is bounded and increasing",
             "restore retry deadline wakeup is interruptible without polling",
+            "public batch topology retries treat both definite refusal forms alike",
             "owned backup runtime has a finite worker ceiling",
             "remote backup connection retains network io instead of filesystem io",
             "dynamic gcs credentials borrow distinct network and filesystem authorities",
@@ -2829,6 +2830,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "table definition stamp distinguishes rejection from all post-admission failures",
             "SQL unknown mutation keeps native reconciliation receipt without allocation",
             "SQL default lifecycle retries only definite read admission",
+            "SQL write admission retries only definite idle not-applied mutations",
             "mounted SQL ICU collation catalog originals",
             "mounted SQL disconnected subscription original",
             "mounted SQL publication originals",
@@ -3309,7 +3311,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_column_comment_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-column-comment-lifecycle-test", "Verify original column COMMENT, stable identities, unchanged rows and cold metadata recovery")
         .dependOn(&sql_column_comment_run.step);
-    const sql_owner_admission_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "SQL default lifecycle retries only definite read admission" });
+    const sql_owner_admission_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "SQL default lifecycle retries only definite read admission", "SQL write admission retries only definite idle not-applied mutations" });
     sql_owner_admission_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-owner-admission-test", "Verify SQL owner campaigns never replay admitted or ambiguous writes")
         .dependOn(&sql_owner_admission_run.step);

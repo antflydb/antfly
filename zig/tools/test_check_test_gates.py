@@ -44,6 +44,8 @@ jobs:
           echo zig build message-test
           zig build filtered-test -Dtest-filter=one
           zig build other-unit-test -- forwarded-test
+          zig build skipped-unit-test -- --skip-test-filter sql
+          zig build strict-unit-test -- --require-no-skips
           bash "$GITHUB_WORKSPACE/scripts/ci/zig_vopr_qualify.sh" audit
       - run: >-
           python3 tools/run_bounded_zig_build.py --zig zig -- build
@@ -52,5 +54,5 @@ jobs:
             )
             self.assertEqual(
                 workflow_targets(root),
-                {"aggregate-test", "other-unit-test", "audit-test"},
+                {"aggregate-test", "strict-unit-test", "audit-test"},
             )

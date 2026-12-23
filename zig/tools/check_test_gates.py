@@ -82,12 +82,24 @@ def build_targets(script: str):
             # cannot vouch for the default compile and runtime selections.
             if any(arg.startswith("-Dtest-filter=") for arg in words[start:]):
                 break
-            for arg in words[start:]:
-                if arg == "--":
-                    break
+            args = words[start:]
+            separator = args.index("--") if "--" in args else len(args)
+            # Test runners accept passthrough filters after `--`. A run that
+            # narrows its selection there cannot vouch for the whole step.
+            if narrows_runtime_selection(args[separator + 1 :]):
+                break
+            for arg in args[:separator]:
                 if re.fullmatch(r"[a-z][a-z0-9-]*", arg):
                     yield arg
             break
+
+
+def narrows_runtime_selection(runtime_args: list[str]) -> bool:
+    """Whether test-runner arguments select or skip a subset of tests."""
+    for arg in runtime_args:
+        if "filter" in arg or not arg.startswith("-"):
+            return True
+    return False
 
 
 def workflow_targets(root: Path) -> set[str]:

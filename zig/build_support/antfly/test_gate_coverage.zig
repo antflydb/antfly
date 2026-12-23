@@ -104,14 +104,17 @@ pub fn add(b: *std.Build, unit_baseline: *std.Build.Step, exemptions: []const Ex
             // A binary no gate runs is a manual product: a benchmark, or a
             // hardware or model qualification. Partial selections of gated
             // binaries are what rot unseen.
-            const gate = gated.get(entry.key_ptr.*) orelse {
+            const gate = gated.getPtr(entry.key_ptr.*) orelse {
                 manual_binaries.put(entry.key_ptr.*, {}) catch @panic("OOM");
                 continue;
             };
             for (entry.value_ptr.items) |run| {
-                if (covers(gate, run.selection)) continue;
+                if (covers(gate.*, run.selection)) continue;
                 added += 1;
                 aggregate.dependOn(run.step);
+                // The aggregate now runs this selection, so a later step whose
+                // selection it already covers adds no second execution.
+                gate.append(alloc, run) catch @panic("OOM");
                 step_absorbed = true;
             }
         }
