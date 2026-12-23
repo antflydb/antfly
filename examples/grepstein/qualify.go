@@ -80,6 +80,16 @@ func (f ocrFailure) guidance() string {
 	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
 	outcome, _, _ := strings.Cut(suffix, ";")
 	switch code {
+	case "InferenceCapacityUnavailable":
+		advice = "Wait for capacity and respect the retry interval before resuming"
+	case "ReadModelLoadTimeout":
+		advice = "Check model readiness and wait for activation before retrying"
+	case "ReadRequestTimeout":
+		advice = "The request deadline expired. Verify progress before retrying because execution may still be running"
+	case "ReadExecutionTimeout":
+		advice = "Check reader execution time and page size before retrying"
+	case "OcrEvidenceRegression":
+		advice = "The previous publication was retained. Compare an isolated producer against the original before switching"
 	case "InvalidReadResultCount":
 		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
 	case "DocumentUnresolved":
@@ -93,7 +103,9 @@ func (f ocrFailure) guidance() string {
 			advice = "The reader described a figure. Check the caption and select a tighter text crop"
 		case "missing_reference", "insufficient_band_reference", "reference_mismatch", "partial":
 			advice = "Recovery could not verify the whole page against the retained text. Review the original and crop transcripts before replacing text"
-		case "Timeout":
+		case "InferenceCapacityUnavailable", "ReadModelLoadTimeout":
+			advice = "Check alternate reader readiness and retry after capacity becomes available"
+		case "ReadRequestTimeout", "ReadExecutionTimeout", "Timeout":
 			advice = "The alternate reader timed out. Inspect the retained text and retry the incomplete page before considering full regeneration"
 		case "no_supported_layout", "unsupported_geometry":
 			advice = "Inspect the page rotation and layout and select crops manually"
@@ -145,6 +157,11 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	Baseline           string             `json:"baseline_units,omitempty"`
+	Compared           int                `json:"compared_pages,omitempty"`
+	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
+	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
+	RetainedFailures   int                `json:"still_failed_pages,omitempty"`
 	CaptionedPages     int                `json:"captioned_pages,omitempty"`
 	AbstainedPages     int                `json:"abstained_pages,omitempty"`
 	SkippedPages       int                `json:"skipped_pages,omitempty"`
@@ -218,11 +235,11 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 	return qualifyPipeline(ctx, client, tableURL, state, concurrency, originalPipeline, true)
 }
 func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool) (q extractionQualification, resultErr error) {
-	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false)
+	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false, "")
 }
-func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool) (q extractionQualification, resultErr error) {
+func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool, baseline string) (q extractionQualification, resultErr error) {
 	started := time.Now()
-	q = extractionQualification{UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
+	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
 	if concurrency < 1 || concurrency > 32 {
 		return q, fmt.Errorf("concurrency must be between 1 and 32")
@@ -303,8 +320,12 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available)
+			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline)
 			counts.Lock()
+			q.Compared += result.Compared
+			q.VerifiedPages += result.VerifiedPages
+			q.BaselineFailures += result.BaselineFailures
+			q.RetainedFailures += result.RetainedFailures
 			q.Records += result.Records
 			q.Pages += result.Pages
 			q.CaptionedPages += result.CaptionedPages
@@ -354,9 +375,9 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 
 // Each worker proves both the current source and its native extraction evidence.
 func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string) (q extractionQualification, resultErr error) {
-	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, false)
+	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, false, "")
 }
-func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool) (q extractionQualification, resultErr error) {
+func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool, baseline string) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -493,9 +514,33 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
-	segments, err := checkPublishedUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages)
+	var visit func(int, string) error
+	var reference *literalBaseline
+	if baseline != "" {
+		reference, err = loadLiteralBaseline(ctx, client, tableURL, record, profile, baseline, raw)
+		if err != nil {
+			return q, err
+		}
+		visit = reference.compare
+		q.BaselineFailures = reference.failures
+		q.RetainedFailures = len(failedPages)
+	}
+	var receipts verificationChecks
+	var review literalReview
+	if profile.Evidence == pdfPageEvidence && (unitsArtifact == "document_units_v2" || unitsArtifact == "document_units_v3") {
+		review = func(n int, text, reason string) error {
+			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+		}
+	}
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit)
 	if err != nil {
 		return q, err
+	}
+	if reference != nil {
+		if err := reference.verify(ctx, client); err != nil {
+			return q, err
+		}
+		q.Compared = *artifact.Units
 	}
 	// The unit cursor is retained, but it must also describe the current
 	// artifact generation rather than an accepted predecessor.
@@ -552,6 +597,10 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 		q.AudioRecords = 1
 		q.TranscriptSegments = segments
 	}
+	if err := receipts.recheck(ctx, client); err != nil {
+		return q, err
+	}
+	q.VerifiedPages = receipts.pages
 	q.Records++
 	q.Units = *artifact.Units
 	return q, nil

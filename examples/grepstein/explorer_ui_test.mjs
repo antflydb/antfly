@@ -174,6 +174,8 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
+      verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
   });
   await flush();
@@ -184,6 +186,14 @@ test("review controls bind a decision to its source and never send a reviewer id
   const token = descendants(panel).find(x => x.type === "password");
   token.value = "secret";
   await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  const reviewButton = label => descendants(panel).find(el => el.textContent === label);
+  await reviewButton("Review full v3 transcript").onclick();
+  assert.ok(reviewButton("Whole <script> page"));
+  await reviewButton("I verified the entire transcript").onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"verify",version:"fixture:1",row_version:"42",
+    previous:"",verification:{generation:"9007199254740993",reason:"partial_review"}});
+  assert.equal(token.value, "");
+  token.value = "secret";
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
   descendants(panel).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
   await descendants(panel).find(x => x.textContent === "Publish fragments").onclick();

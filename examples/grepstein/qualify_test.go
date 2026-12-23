@@ -171,7 +171,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 }
 
 func TestOCRFailureGuidance(t *testing.T) {
-	for outcome, want := range map[string]string{"missing_reference": "retained text", "footer_echo": "repeated the footer", "generated_description": "described a figure", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
+	for outcome, want := range map[string]string{"ReadModelLoadTimeout": "readiness", "InferenceCapacityUnavailable": "capacity", "ReadRequestTimeout": "timed out", "ReadExecutionTimeout": "timed out", "missing_reference": "retained text", "footer_echo": "repeated the footer", "generated_description": "described a figure", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
 		f := ocrFailure{Code: "ReadOutputTruncated", Message: "private; region_recovery=" + outcome + "; region_calls=2"}
 		if got := f.guidance(); !strings.Contains(got, want) || strings.Contains(got, "private") {
 			t.Fatalf("bad recovery guidance %q", got)
@@ -180,7 +180,7 @@ func TestOCRFailureGuidance(t *testing.T) {
 	if got := (ocrFailure{Message: "pdf_ocr failed: PdfRenderTimeout; private"}).guidance(); !strings.Contains(got, "PdfRenderTimeout") || strings.Contains(got, "private") {
 		t.Fatalf("missing legacy PDF guidance %q", got)
 	}
-	for _, code := range []string{"InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
+	for _, code := range []string{"OcrEvidenceRegression", "InferenceCapacityUnavailable", "ReadModelLoadTimeout", "ReadRequestTimeout", "ReadExecutionTimeout", "InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
 		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
 		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {
 			t.Fatalf("unexpected guidance %q", got)
@@ -198,7 +198,7 @@ func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
 	digest := strings.TrimSuffix(filepath.Base(name), ".pdf")
 	hits := []any{}
 	for _, n := range pages {
-		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "tasks": map[string]string{"ocr": "completed"}, "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 }
