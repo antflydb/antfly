@@ -775,7 +775,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
     if (startup) {
         const Inspection = struct {
             fn run(src: *Source) !void {
-                var descriptor = try src.loadDescriptorForAdmission(src.alloc, 2, "docs", src.catalog.budget(null), true);
+                var descriptor = try src.loadDescriptorForAdmission(src.alloc, 2, "docs", src.catalog.budget(null), .applied);
                 defer descriptor.deinit(src.alloc);
                 var controls = descriptor.readControls(.{});
                 controls.startup_shared_open = true;
@@ -855,7 +855,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
     // first read. Waiting for that signal again would strand this lookup
     // until dense recovery finishes, even though the primary is readable.
     {
-        var descriptor = try reader.loadDescriptorForAdmission(a, 2, "docs", catalog.budget(null), true);
+        var descriptor = try reader.loadDescriptorForAdmission(a, 2, "docs", catalog.budget(null), .applied);
         defer descriptor.deinit(a);
         const encoded = try table_reads.encodeStorageKernelLookupRequest(a, "last", .{ .include_all_fields = true });
         defer a.free(encoded);
@@ -5539,7 +5539,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const d = self.descriptor;
             const deadline = self.options.admission_deadline_ns;
             if (d.catalog_observation) |before| {
-                var current = source.loadDescriptorForAdmission(source.alloc, self.group, self.table, source.catalog.budget(deadline), true) catch |err| switch (err) {
+                var current = source.loadDescriptorForAdmission(source.alloc, self.group, self.table, source.catalog.budget(deadline), .applied) catch |err| switch (err) {
                     error.StorageReadTemporarilyUnavailable => return self.declined("catalog_unavailable"),
                     error.CatalogRoutingUnavailable => try source.loadDescriptorWithDeadline(source.alloc, self.group, self.table, deadline),
                     else => return err,
@@ -5951,7 +5951,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // owner acquisition. A miss cannot authorize a fallback owner.
         var refreshed = false;
         while (true) {
-            var descriptor = try self.loadDescriptorForAdmission(alloc, group_id, table_name, budget, true);
+            var descriptor = try self.loadDescriptorForAdmission(alloc, group_id, table_name, budget, if (refreshed) .refresh else .applied);
             errdefer descriptor.deinit(alloc);
             self.preflightReplicatedWrite(alloc, group_id, table_name, &descriptor, req, context) catch |err| {
                 try context.ensureActive();
@@ -6608,7 +6608,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         budget: table_catalog.RoutingBudget,
     ) !LoadedDescriptor {
-        return self.loadDescriptorForAdmission(alloc, group_id, table_name, budget, false);
+        return self.loadDescriptorForAdmission(alloc, group_id, table_name, budget, .routed);
     }
 
     fn loadDescriptorForAdmission(
@@ -6617,15 +6617,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         group_id: u64,
         table_name: []const u8,
         budget: table_catalog.RoutingBudget,
-        applied_only: bool,
+        mode: enum { routed, applied, refresh },
     ) !LoadedDescriptor {
-        const projection = (if (applied_only)
-            try table_catalog.appliedTableGroupDescriptor(alloc, self.catalog, table_name, group_id, budget)
+        // Copy the watermark only on a stale retry. Never wait on an owner
+        // transition or hold the registry over a metadata read. Admission
+        // checks the live watermark again after the read.
+        const minimum = if (mode == .refresh and self.catalog.vtable.refresh_applied_table != null and self.mutex.state.tryLock()) blk: {
+            defer self.mutex.unlock();
+            break :blk self.catalog_observations.get(group_id);
+        } else null;
+        const projection = (if (mode == .routed)
+            try table_catalog.tableGroupDescriptorProjectionControlled(alloc, self.catalog, table_name, group_id, budget)
         else
-            try table_catalog.tableGroupDescriptorProjectionControlled(alloc, self.catalog, table_name, group_id, budget)) orelse {
+            try table_catalog.appliedTableGroupDescriptorAtLeast(alloc, self.catalog, table_name, group_id, budget, minimum)) orelse {
             // An applied point cut cannot certify absence. Return to the
             // routing caller so it can retry outside structural admission.
-            return if (applied_only) error.StorageReadTemporarilyUnavailable else error.TableNotFound;
+            return if (mode == .routed) error.TableNotFound else error.StorageReadTemporarilyUnavailable;
         };
         return self.loadDescriptorFromProjection(alloc, group_id, projection);
     }
@@ -6963,7 +6970,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         while (true) {
             controls = input;
             if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=load_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-            var descriptor = try self.loadDescriptorForAdmission(self.alloc, group_id, table_name, budget, has_point_projection);
+            var descriptor = try self.loadDescriptorForAdmission(self.alloc, group_id, table_name, budget, if (refreshed) .refresh else if (has_point_projection) .applied else .routed);
             defer descriptor.deinit(self.alloc);
             try controls.check();
             var view = descriptor.view();
@@ -7013,7 +7020,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Durable recovery only needs the applied descriptor here. The
         // signed owner binding and writer rejoin current placement separately.
         const applied = input.durable_catalog and input.historical_raft_apply and self.catalog.vtable.table_routing_snapshot != null;
-        var descriptor = try self.loadDescriptorForAdmission(self.alloc, group, table, input.catalogBudget(self.catalog), applied);
+        var descriptor = try self.loadDescriptorForAdmission(self.alloc, group, table, input.catalogBudget(self.catalog), if (applied) .applied else .routed);
         defer descriptor.deinit(self.alloc);
         if (descriptor.sql_persistence == null) return self.acquireWithControls(group, table, input);
         var controls = input;
@@ -16721,6 +16728,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
     const Source = ProvisionedKernelOwnerSource;
     const Fixture = struct {
         captures: usize = 0,
+        refreshes: usize = 0,
         confirmations: usize = 0,
         keep_stale: bool = false,
         missing: bool = false,
@@ -16741,6 +16749,15 @@ test "owner descriptor admission refreshes stale point captures once before exec
             if (self.missing) result.ranges = &.{};
             return result;
         }
+        fn refresh(ptr: *anyopaque, table: []const u8, budget: table_catalog.RoutingBudget, minimum: metadata_api.CatalogRoutingChangeToken) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(11, minimum.metadata_group_id);
+            try std.testing.expectEqual(42, minimum.revision);
+            try budget.checkpoint();
+            self.refreshes += 1;
+            return capture(ptr, table, budget.deadline_ns);
+        }
         fn confirm(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.confirmations += 1;
@@ -16752,9 +16769,13 @@ test "owner descriptor admission refreshes stale point captures once before exec
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
-    for (0..4) |mode| {
+    for (0..5) |mode| {
         var fixture: Fixture = .{ .keep_stale = mode == 1, .cancel = mode == 2, .missing = mode == 3 };
-        var source = Source.init(std.testing.allocator, "/unused", .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .linearizable_table_routing_snapshot = Fixture.confirm, .free_routing_snapshot = Fixture.freeRouting } }, read_gate.alreadyReadSafeBarrier());
+        var source = Source.init(std.testing.allocator, "/unused", .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .refresh_applied_table = Fixture.refresh, .linearizable_table_routing_snapshot = Fixture.confirm, .free_routing_snapshot = Fixture.freeRouting } }, read_gate.alreadyReadSafeBarrier());
+        // Local and legacy sources can still recapture the applied cut.
+        var vtable = source.catalog.vtable.*;
+        if (mode == 4) vtable.refresh_applied_table = null;
+        source.catalog.vtable = &vtable;
         defer source.entries.deinit(std.testing.allocator);
         defer source.physical_catalogs.deinit(std.testing.allocator);
         defer source.catalog_observations.deinit(std.testing.allocator);
@@ -16776,7 +16797,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
         try source.entries.append(std.testing.allocator, &entry);
         try source.catalog_observations.put(std.testing.allocator, 2, .{ .metadata_group_id = 11, .revision = 42 });
         const controls: Source.ReadControls = .{ .cancellation = .fromAtomic(&fixture.canceled) };
-        if (mode == 0) {
+        if (mode == 0 or mode == 4) {
             var lease = try source.acquireWithControls(2, "docs", controls);
             defer lease.deinit();
             try std.testing.expect(lease.entry == &entry);
@@ -16784,6 +16805,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
             try std.testing.expectError(if (mode == 1) error.StorageKernelOwnerStaleDescriptor else if (mode == 2) error.Canceled else error.StorageReadTemporarilyUnavailable, source.acquireWithControls(2, "docs", controls));
         }
         try std.testing.expectEqual(@as(usize, 2), fixture.captures);
+        try std.testing.expectEqual(@as(usize, if (mode == 4) 0 else 1), fixture.refreshes);
         try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
         try std.testing.expect(!entry.retired);
         try std.testing.expectEqual(@as(u64, 0), source.owner_cache_misses.load(.monotonic));
@@ -17312,6 +17334,7 @@ test "source owner admits a Raft document against one descriptor and releases th
 
     const Fixture = struct {
         captures: usize = 0,
+        refreshes: usize = 0,
         canceled: std.atomic.Value(bool) = .init(false),
         cancel_on_read: bool = false,
 
@@ -17327,6 +17350,13 @@ test "source owner admits a Raft document against one descriptor and releases th
             if (self.captures == 3) return .{ .metadata_group_id = 11, .catalog_revision = 1, .tables = @constCast(&tables), .ranges = @constCast(&stale) };
             return .{ .metadata_group_id = 11, .catalog_revision = self.captures, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
         }
+        fn refresh(ptr: *anyopaque, table: []const u8, budget: table_catalog.RoutingBudget, minimum: metadata_api.CatalogRoutingChangeToken) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(11, minimum.metadata_group_id);
+            try std.testing.expectEqual(2, minimum.revision);
+            self.refreshes += 1;
+            return capture(ptr, table, budget.deadline_ns);
+        }
         fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
             return error.UnexpectedCatalogFallback;
@@ -17334,7 +17364,7 @@ test "source owner admits a Raft document against one descriptor and releases th
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
     var f: Fixture = .{};
-    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting } };
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .refresh_applied_table = Fixture.refresh, .free_routing_snapshot = Fixture.freeRouting } };
     var source = ProvisionedKernelOwnerSource.init(alloc, root, catalog, read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     const local = source.writeSource();
@@ -17366,6 +17396,7 @@ test "source owner admits a Raft document against one descriptor and releases th
     var refreshed = (try source.preflightDocumentProposal(alloc, local, 2, "docs", req, context)).?;
     defer refreshed.deinit(alloc);
     try std.testing.expectEqual(4, f.captures);
+    try std.testing.expectEqual(1, f.refreshes);
     try std.testing.expectEqual(4, refreshed.catalog_observation.?.revision);
     try std.testing.expectEqual(3, refreshed.identity.range_id);
 

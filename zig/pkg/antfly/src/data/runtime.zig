@@ -37412,6 +37412,7 @@ const RemoteMetadataSource = struct {
                 .routing_snapshot = remoteRoutingSnapshot,
                 .table_routing_snapshot = remoteTableRoutingSnapshot,
                 .table_routing_snapshot_with_budget = remoteTableRoutingWithBudget,
+                .refresh_applied_table = remoteRefreshAppliedTable,
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = remoteLinearizableTableRoutingSnapshot,
                 .owner_readiness = remoteOwnerReadiness,
@@ -39004,7 +39005,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const budget = self.routingRetryBudget(input_budget);
         while (true) {
-            return self.readTableRoutingPass(table_name, budget, linearizable) catch |err| switch (err) {
+            return self.readTableRoutingPass(table_name, budget, linearizable, null) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => {
                     try waitForRoutingExecutor(budget);
                     continue;
@@ -39012,6 +39013,18 @@ const RemoteMetadataSource = struct {
                 else => return err,
             };
         }
+    }
+
+    fn remoteRefreshAppliedTable(
+        ptr: *anyopaque,
+        table_name: []const u8,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        minimum: antfly.metadata_api.CatalogRoutingChangeToken,
+    ) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        // Admission already tried a point read. Give each peer one chance
+        // under the remaining budget without a read-index or admin fallback.
+        return self.readTableRoutingPass(table_name, self.routingRetryBudget(budget), false, minimum);
     }
 
     fn routingRetryBudget(self: *RemoteMetadataSource, input: antfly.public_api.table_catalog.RoutingBudget) antfly.public_api.table_catalog.RoutingBudget {
@@ -39028,7 +39041,13 @@ const RemoteMetadataSource = struct {
         try budget.sleepNs(@min(budget.deadline_ns.? -| budget.nowNs(), 10 * std.time.ns_per_ms));
     }
 
-    fn readTableRoutingPass(self: *RemoteMetadataSource, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+    fn readTableRoutingPass(
+        self: *RemoteMetadataSource,
+        table_name: []const u8,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        linearizable: bool,
+        minimum: ?antfly.metadata_api.CatalogRoutingChangeToken,
+    ) !antfly.metadata_api.CatalogRoutingSnapshot {
         try budget.checkpoint();
         const deadline = budget.deadline_ns.?;
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
@@ -39061,13 +39080,24 @@ const RemoteMetadataSource = struct {
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
                 if (err == error.UnsupportedOperation) {
-                    try legacy_endpoints.append(self.alloc, index);
+                    if (minimum != null) {
+                        last_err = error.StorageReadTemporarilyUnavailable;
+                    } else {
+                        try legacy_endpoints.append(self.alloc, index);
+                    }
                     continue;
                 }
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
             defer parsed.deinit();
+            if (minimum) |required| {
+                const token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(parsed.value);
+                if (!token.authorityEql(required) or token.revision < required.revision) {
+                    last_err = error.StorageReadTemporarilyUnavailable;
+                    continue;
+                }
+            }
             var owned = self.ownedTableRoutingSnapshotUntil(
                 parsed.value.metadata_group_id,
                 parsed.value.metadata_incarnation,
@@ -64150,6 +64180,7 @@ fn consumerTests() type {
         test "remote table descriptors prefer ordered peers before legacy fallback" {
             const Stub = struct {
                 modern: bool,
+                lagging: bool = false,
                 slow_modern: bool = false,
                 affinity_target: ?*RemoteMetadataSource = null,
                 clock: *@import("vopr").vopr_io.VoprIo,
@@ -64163,7 +64194,9 @@ fn consumerTests() type {
                         self.point_calls += 1;
                         if (std.mem.startsWith(u8, request.uri, "http://old.test")) {
                             if (self.affinity_target) |source| source.noteMetadataReadSuccess(1);
-                            return .{ .status = 404 };
+                            if (!self.lagging) return .{ .status = 404 };
+                            const stale: antfly.metadata_api.CatalogRoutingSnapshot = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = 39, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+                            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, stale, .{}) };
                         }
                         if (!self.modern) return .{ .status = 404 };
                         if (self.slow_modern) {
@@ -64186,6 +64219,50 @@ fn consumerTests() type {
                     return error.TestUnexpectedResult;
                 }
             };
+            // An ordinary point read may hit a lagging replica. A retry for
+            // a known revision must make progress without a quorum barrier.
+            {
+                var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+                defer clock.deinit();
+                var stub: Stub = .{ .modern = true, .lagging = true, .clock = &clock };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://old.test", "http://new.test" }, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
+                defer source.deinit();
+                const catalog = source.catalogSource();
+                const budget = catalog.budget(std.time.ns_per_s);
+                var initial = try RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, false);
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &initial);
+                try std.testing.expectEqual(39, initial.catalog_revision);
+                try std.testing.expectEqual(1, stub.point_calls);
+                const required: antfly.metadata_api.CatalogRoutingChangeToken = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .revision = 42 };
+                stub.affinity_target = &source;
+                const refresh = catalog.vtable.refresh_applied_table orelse return error.MissingAppliedRefresh;
+                var current = try refresh(catalog.ptr, "docs", budget, required);
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &current);
+                try std.testing.expectEqual(42, current.catalog_revision);
+                try std.testing.expectEqual(3, stub.point_calls);
+                try std.testing.expectEqual(1, source.preferred_read_uri_index);
+                stub.affinity_target = null;
+                source.noteMetadataReadSuccess(0);
+                stub.modern = false;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, required));
+                try std.testing.expectEqual(5, stub.point_calls);
+                try std.testing.expectEqual(0, stub.legacy_calls);
+                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                // A larger number from a different incarnation is unrelated.
+                stub.modern = true;
+                var foreign = required;
+                foreign.metadata_incarnation = @splat('2');
+                foreign.revision = 1;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, foreign));
+                try std.testing.expectEqual(7, stub.point_calls);
+                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                var canceled = std.atomic.Value(bool).init(true);
+                var stopped = budget;
+                stopped.cancellation = .fromAtomic(&canceled);
+                try std.testing.expectError(error.Canceled, refresh(catalog.ptr, "docs", stopped, required));
+                try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, refresh(catalog.ptr, "docs", catalog.budget(0), required));
+                try std.testing.expectEqual(7, stub.point_calls);
+            }
             for ([_]bool{ false, true }) |linearizable| {
                 const Scenario = enum { legacy_only, ordered, timed_out_ordered, affinity_changed };
                 for ([_]Scenario{ .legacy_only, .ordered, .timed_out_ordered, .affinity_changed }) |scenario| {
