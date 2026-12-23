@@ -331,7 +331,8 @@ pub const Store = struct {
     };
 
     const ReadView = struct {
-        retired: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+        // Keep identical layouts across the test consumer and linked owner.
+        retired: bool = false,
         refs: std.atomic.Value(usize) = .init(1),
         alloc: Allocator,
         opened: native.Opened,

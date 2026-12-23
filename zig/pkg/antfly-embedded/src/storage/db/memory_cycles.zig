@@ -418,7 +418,6 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             .ttl_cleanup = .{ .enabled = false },
             .table_storage = .{ .dense_embeddings = .vector_store },
         });
-        db.core.index_manager.test_ann_checkpoint_bytes = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ANN_CUT") orelse 0;
         var open = true;
         defer if (open) db.close();
         try db.setSchemaJson(a,
