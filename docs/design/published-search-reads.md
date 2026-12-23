@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | Run 1432 passed 2,336 reads across 1,200 replacements and ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1432 passed without public failures or internal timeouts. Upstream failed 451 of 800 isolated reads. | Resolve baseline comparison failures and qualify release settings. |
+| No avoidable search failures | 1436 returned 4,061 correct timed reads with migration enabled. Off had 84 timeouts and upstream failed both runs. | Resolve baseline comparison failures and qualify release settings. |
 | Bounded readers with writer progress | 1432 retired 1,224 decisions and overlapped 14 commits with one scan. Peak RSS was 2.58 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Repeat the full ladder after the post-seal
@@ -535,8 +535,35 @@ never replay an unconfirmed mutation to collect more samples.
     retirement budget and recover interrupted decisions from durable state.
     Run 1434 passed 128/128 build steps including 11 admission tests.
     The untraced migration binary passed 278 reads, 20 replacements and
-    both changed-bucket checks with no admission errors. Explicitly
-    interrupt a queued job during shutdown before closing this gate.
+    both changed-bucket checks with no admission errors.
+    Run 1438 passed 319 runtime tests including interruption of a real
+    owner job between dequeue and ACK. Storage shutdown now closes job
+    admission and signals cancellation before closing apply dispatch.
+    Assert cancellation before roster validation and a reclaimed slot
+    after draining the owner. Repeat the recovery suite on this revision.
+
+- [ ] Run 1436 compared `5c36dad8d1` and `ac9340631a` using
+  `scripts/ci/zig-statement-compare.py BASELINE OUTPUT --size release`.
+  Each of the six fresh 16-shard clusters held 120,000 documents. One
+  unrelated Zig compiler overlapped every run. **Invalid for timing and
+  release.** Keep correctness failures visible. No write was resubmitted.
+
+  | Arm in mirrored order | Replacements | Correct timed reads | Failure | Writer seconds | Write p99 ms |
+  |---|---:|---:|---|---:|---:|
+  | Upstream | 6 | 0 | 8 HTTP 503, batch 7 confirmation 503 | — | — |
+  | Off | 1,200 | 1,059 | 31 query timeouts | 412 | 575 |
+  | Migrate | 1,200 | 2,010 | None | 526 | 826 |
+  | Migrate | 1,200 | 2,051 | None | 525 | 891 |
+  | Off | 1,200 | 1,057 | 53 query timeouts | 415 | 578 |
+  | Upstream | 3 | 0 | 8 HTTP 503, batch 4 precommit abort | — | — |
+
+  Both candidate modes passed both final changed-bucket checks in
+  both orders. Migrate recorded 11 and 3 deferred recovery reads.
+  Off recorded 4 and 10 read-index timeouts. Investigate the writer
+  cost with matched demand. Require compiler-free preflight and sampling
+  during measurement, and separate writer-window completions from
+  readers finishing after the last write. Resource samples taken at
+  endpoints and every tenth write can miss transient read-only peaks.
 
 #### Native reader boundary
 

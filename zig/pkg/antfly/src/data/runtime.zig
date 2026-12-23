@@ -14454,6 +14454,10 @@ pub const DataServer = struct {
     // ordered completion on the driver, including any preceding checkpoints.
     // A timed-out shutdown keeps the pool and owners alive for another pass.
     fn finishStorageWork(self: *DataServer, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) !void {
+        // A sealed retirement may be waiting for its own ACK to apply.
+        // Cancel its wait and close job admission before stopping dispatch.
+        // Leave flush and checkpoint maintenance available to the drain.
+        self.background_jobs_shutdown.store(true, .release);
         const sm = self.data_raft_apply orelse return;
         while (true) {
             if (self.data_raft_mutex.tryLock()) {
@@ -68574,6 +68578,52 @@ fn consumerTests() type {
                 .run = Job.run,
                 .deinit = Job.deinit,
             });
+            // Pause a real owner job between dequeue and acknowledgment.
+            // The drain must cancel it even before the owner is joined.
+            const Gate = struct {
+                io: std.Io,
+                job: *DataServer.RetirementJob,
+                entered: std.Io.Event = .unset,
+                proceed: std.Io.Event = .unset,
+                result: ?anyerror = null,
+
+                fn run(ptr: *anyopaque) !void {
+                    const gate: *@This() = @ptrCast(@alignCast(ptr));
+                    gate.entered.set(gate.io);
+                    gate.proceed.waitUncancelable(gate.io);
+                    DataServer.RetirementJob.run(gate.job) catch |err| {
+                        gate.result = err;
+                    };
+                }
+
+                fn releaseJob(ptr: *anyopaque) void {
+                    const gate: *@This() = @ptrCast(@alignCast(ptr));
+                    DataServer.RetirementJob.release(gate.job);
+                }
+            };
+            try std.testing.expect(!runtime.durable_jobs.executesInline());
+            const job = try server.alloc.create(DataServer.RetirementJob);
+            // An invalid roster would fail validation if shutdown were missed.
+            job.* = .{ .server = &server, .slot = 1, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .deadline_ns = std.math.maxInt(u64) };
+            var gate = Gate{ .io = io, .job = job };
+            server.timeline_recovery_slots.store(1, .release);
+            runtime.durable_jobs.submit(.{
+                .owner_id = owner_id,
+                .class = .maintenance,
+                .ptr = &gate,
+                .run = Gate.run,
+                .deinit = Gate.releaseJob,
+            }) catch |err| {
+                Gate.releaseJob(&gate);
+                return err;
+            };
+            gate.entered.waitUncancelable(io);
+            const drained = server.finishStorageWork(antfly.common.runtime_lifecycle.ShutdownDeadline.afterMilliseconds(1000));
+            gate.proceed.set(io);
+            server.drainDataServerBackgroundJobs();
+            try drained;
+            try std.testing.expect(gate.result != null and gate.result.? == error.Canceled);
+            try std.testing.expectEqual(@as(u64, 0), server.timeline_recovery_slots.load(.acquire));
             server.quiesceBackgroundWork();
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.acquire));
             try std.testing.expectError(error.BackgroundOwnerClosing, server.dataServerBackgroundOwnerId(runtime));

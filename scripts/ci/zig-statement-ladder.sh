@@ -48,6 +48,7 @@ reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
 echo "Statement qualification reports in $reports"
 zig build "${targets[@]}" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
@@ -59,6 +60,7 @@ for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
     "placement planner counts established voters outside an incremental planning pass" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
+    "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \

@@ -36,7 +36,13 @@ def git(path, *args):
 
 
 def host_sample():
-    sample = dict(load=os.getloadavg())
+    executables = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True)
+    sample = dict(
+        load=os.getloadavg(),
+        zig_processes=sum(
+            Path(name.strip()).name == "zig" for name in executables.splitlines()
+        ),
+    )
     if sys.platform == "darwin":
         for key, cmd in (
             ("swap", ["sysctl", "-n", "vm.swapusage"]),
@@ -212,11 +218,19 @@ def main():
         previous = [r["pre_load"][0] for r in manifest["runs"]]
         sample = host_sample()
         if args.size == "release":
-            while not comparable(sample["load"][0], previous, os.cpu_count()):
+            while sample["zig_processes"] or not comparable(
+                sample["load"][0], previous, os.cpu_count()
+            ):
                 if time.monotonic() - start >= 300:
                     manifest.update(complete=False, busy_before=arm, host_sample=sample)
                     save()
-                    print("No comparable host load before", arm, flush=True)
+                    print(
+                        "Host busy before",
+                        arm,
+                        sample["zig_processes"],
+                        "Zig processes",
+                        flush=True,
+                    )
                     return 1
                 time.sleep(5)
                 sample = host_sample()
@@ -282,6 +296,13 @@ def main():
         ):
             print("Checkout changed during comparison", path)
             failed = True
+    # A control can finish the workload and still return a torn result.
+    # Never count that as a passing comparison or use it to claim a speedup.
+    manifest["measured_all_arms"] = len(manifest["runs"]) == len(order) and all(
+        "outcomes" in r.get("metrics", {})
+        and r["metrics"]["batches"] == r["metrics"]["requested"]
+        for r in manifest["runs"]
+    )
     manifest["complete"] = not failed and len(manifest["runs"]) == len(order)
     save()
     return int(not manifest["complete"])

@@ -446,6 +446,7 @@ def test_hourly_comparison(stateful_api):
     def reader(index):
         exact = index == 3
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
+        completions = []
         with requests.Session() as client:
             client.auth = api.s.auth
             client.headers.update(api.s.headers)
@@ -470,12 +471,15 @@ def test_hourly_comparison(stateful_api):
                     status = check_read(response, expected, active, exact, route)
                 except requests.RequestException as exc:
                     status = type(exc).__name__
-                ms = (time.monotonic_ns() - started + 999999) // 1000000
+                finished = time.monotonic_ns()
+                if not isolated:
+                    completions.append((finished, status == "ok"))
+                ms = (finished - started + 999999) // 1000000
                 routes.update(route)
                 key = next(iter(route)) if status == "ok" else "failed"
                 times[key][ms] += 1
                 outcomes[status] += 1
-        return times, outcomes, routes
+        return times, outcomes, routes, completions
 
     compiler_overlap = {}
     sampler_ns = []
@@ -534,8 +538,17 @@ def test_hourly_comparison(stateful_api):
     latency = defaultdict(Counter)
     normal, scan, outcomes = Counter(), Counter(), Counter()
     route_counts = []
+    window = Counter()
     for i, future in enumerate(futures):
-        times, counts, routes = future.result()
+        times, counts, routes, completions = future.result()
+        for finished, correct in completions:
+            if finished < writer_start:
+                window["before"] += 1
+            elif finished >= clock[1]:
+                window["drained"] += 1
+            else:
+                window["completed"] += 1
+                window["correct"] += int(correct)
         route_counts.append(routes)
         for route, bins in times.items():
             kind = "forced" if i == 3 else "normal"
@@ -568,6 +581,17 @@ def test_hourly_comparison(stateful_api):
         missed=scheduled - outcomes.total() if period else None,
         workload=workload,
         writer_seconds=(clock[1] - writer_start) / 1e9,
+        reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,
+        writer_window=None
+        if isolated
+        else dict(
+            before=window["before"],
+            completed=window["completed"],
+            correct=window["correct"],
+            drained=window["drained"],
+            correct_reads_s=window["correct"] * 1e9 / max(1, clock[1] - writer_start),
+        ),
+        resource_sampling="endpoints and every tenth write",
         writer_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
         sentinel=sentinel,
         sentinel_receipts=sentinel_receipts,
