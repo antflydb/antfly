@@ -188,10 +188,10 @@ def test_checkpoint_verifier_archive_requires_original_digest(storage, tmp_path)
     assert output.read_bytes() == original
 
 
-def _hybrid_rows():
-    address, encoded = _enrollment(100)
+def _hybrid_rows(root=100):
+    address, encoded = _enrollment(root)
     # The archive checks the binding of encoded public bytes, without signing.
-    public = hashlib.shake_256(b"fixture verifier").digest(2592)
+    public = hashlib.shake_256(f"fixture verifier {root}".encode()).digest(2592)
     fingerprint = hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
     identity = json.loads(encoded)
     identity["pq_key_id"] = list(fingerprint)
@@ -248,3 +248,34 @@ def test_checkpoint_verifier_archive_rejects_invalid_pairs(storage, tmp_path):
         data = _checkpoint(rows)
         source.write_bytes(data)
         storage(source, output, hashlib.sha256(data).hexdigest(), reject=True)
+
+
+def test_checkpoint_verifier_archive_retains_both_root_generations(storage, tmp_path):
+    previous = _hybrid_rows(99)
+    successor = _hybrid_rows(100)
+    records = (*previous[:2], *successor[:2])
+    markers = (previous[2], successor[2])
+    checkpoint = tmp_path / "checkpoint"
+    archive = tmp_path / "public.afver"
+    original = _checkpoint([*records, *markers])
+    pin = hashlib.sha256(original).hexdigest()
+    checkpoint.write_bytes(original)
+    storage(checkpoint, archive, pin, pq_verifiers=2)
+
+    # Each incarnation needs its own verifier even when its successor
+    # has the same store ID. Keep both activation markers in the seed.
+    for mask in range(1 << len(records)):
+        remaining = [row for i, row in enumerate(records) if mask & (1 << i)]
+        checkpoint.write_bytes(_checkpoint([*remaining, *markers]))
+        output = tmp_path / f"recovered-{mask}"
+        report = storage(checkpoint, output, pin, archive=archive, pq_verifiers=2)
+        assert report["restored_rows"] == len(records) - len(remaining)
+        assert output.read_bytes() == original
+
+    for old, new in ((previous, successor), (successor, previous)):
+        # An existing verifier, even an enrolled one from this store, must
+        # never be silently repaired over an unrelated incarnation.
+        checkpoint.write_bytes(_checkpoint([*markers, (old[1][0], new[1][1])]))
+        storage(checkpoint, tmp_path / "conflicting", pin, archive=archive, reject=True)
+        checkpoint.write_bytes(_checkpoint([old[2]]))
+        storage(checkpoint, tmp_path / "lost-marker", pin, archive=archive, reject=True)

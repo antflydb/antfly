@@ -72,11 +72,13 @@ SESSION_CASES = {
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
+STANDBY_FOCUS = "encrypted-standby-recovery"
 PEER_FOCUS = "consensus-peer-tls"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 VOLUME_FOCUSES = (
+    STANDBY_FOCUS,
     ROTATION_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
@@ -123,6 +125,12 @@ OWNER_CASES = {
     )
 }
 FOCUSED = {
+    STANDBY_FOCUS: {
+        "test_standby": {
+            "test_standby_promotion_preserves_context_vectors": (None,),
+            "test_standby_promotion_preserves_artifact_source_access": (None,),
+        },
+    },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
             "test_live_replica_rotation_waits_for_quorum": (None,),
@@ -538,9 +546,12 @@ def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
     archive_marker = "encrypted_archive_destination_remount"
     checkpoint_marker = "encrypted_checkpoint_volume"
+    standby_marker = "encrypted_standby_verifier_remount"
     marker = None
     if matrix == FOCUSED[NATIVE_FOCUS]:
         marker = archive_marker
+    elif matrix == FOCUSED[STANDBY_FOCUS]:
+        marker = standby_marker
     elif require_volume or matrix in (
         FOCUSED[ROTATION_FOCUS],
         FOCUSED[REPLICA_FOCUS],
@@ -562,7 +573,8 @@ def verify_results(path, matrix, *, require_volume=False):
             markers = [
                 (prop.get("name"), prop.get("value"))
                 for prop in case.findall("./properties/property")
-                if prop.get("name") in (archive_marker, checkpoint_marker)
+                if prop.get("name")
+                in (archive_marker, checkpoint_marker, standby_marker)
             ]
             if markers != [(marker, volume_profile())]:
                 raise ValueError(
@@ -723,7 +735,7 @@ def qualify_focused(binary, focus):
             "architecture": platform.machine(),
             "verified_cases": len(cases),
         }
-        if focus == NATIVE_FOCUS:
+        if focus in (NATIVE_FOCUS, STANDBY_FOCUS):
             report["volume_recovery"]["verified_remounts"] = len(cases)
     return report
 

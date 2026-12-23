@@ -64,15 +64,15 @@ def results(path, names, *, volume=False):
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
         if volume:
-            native = name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS])
+            marker = "encrypted_checkpoint_volume"
+            if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
+                marker = "encrypted_archive_destination_remount"
+            elif name in local.expected_cases(local.FOCUSED[local.STANDBY_FOCUS]):
+                marker = "encrypted_standby_verifier_remount"
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
-                name=(
-                    "encrypted_archive_destination_remount"
-                    if native
-                    else "encrypted_checkpoint_volume"
-                ),
+                name=marker,
                 value=local.volume_profile(),
             )
         if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
@@ -372,6 +372,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
+        ("encrypted-standby-recovery", 2, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
@@ -429,6 +430,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         )
         mounted = focus in (
             local.ROTATION_FOCUS,
+            local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
             local.SESSION_FOCUS,
@@ -514,7 +516,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "kernel": local.platform.release(),
             "architecture": local.platform.machine(),
             "verified_cases": count,
-            **({"verified_remounts": 4} if focus == local.NATIVE_FOCUS else {}),
+            **(
+                {"verified_remounts": count}
+                if focus in (local.NATIVE_FOCUS, local.STANDBY_FOCUS)
+                else {}
+            ),
         }
     else:
         assert "volume_recovery" not in report
@@ -570,6 +576,7 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
         local.REPLICA_FOCUS,
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
+        local.STANDBY_FOCUS,
     ],
 )
 def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
@@ -583,16 +590,25 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
 
 
 @pytest.mark.parametrize(
-    "change", ["checkpoint-only", "unverified", "duplicate", "conflicting"]
+    "change",
+    ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
 )
-def test_native_archive_requires_one_remount_per_case(tmp_path, change):
+@pytest.mark.parametrize("focus", [local.NATIVE_FOCUS, local.STANDBY_FOCUS])
+def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
     path = tmp_path / "results.xml"
-    matrix = local.FOCUSED[local.NATIVE_FOCUS]
+    matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
     properties = suite[0].find("properties")
     marker = properties.find("property")
     if change == "checkpoint-only":
         marker.set("name", "encrypted_checkpoint_volume")
+    elif change == "other-archive":
+        marker.set(
+            "name",
+            "encrypted_archive_destination_remount"
+            if focus == local.STANDBY_FOCUS
+            else "encrypted_standby_verifier_remount",
+        )
     elif change == "unverified":
         marker.set("value", "unverified")
     elif change == "conflicting":

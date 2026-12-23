@@ -46,6 +46,7 @@ from conftest import (
     wait_for_server,
 )
 from port_reservations import LoopbackPortReservations
+from recovery_files import BLOCK, assert_same_contents, file_sha256
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
@@ -659,9 +660,12 @@ def test_admin_capture_can_outlive_server_preflight_without_replay(
 
 
 class HACluster:
-    def __init__(self, binary: str):
+    def __init__(self, binary: str, *, workspace=None):
         with ExitStack() as setup:
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-ha-standby-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-ha-standby-e2e-", dir=workspace
+            )
+            self.verifier_volume = None
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name).resolve()
             self.admin_token_env = "ANTFLY_HA_E2E_ADMIN_TOKEN"
@@ -893,7 +897,27 @@ class HACluster:
 
 
 @pytest.fixture
-def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
+def standby_storage(request):
+    if os.environ.get(
+        "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
+    ) != "1" or request.node.name not in (
+        "test_standby_promotion_preserves_context_vectors",
+        "test_standby_promotion_preserves_artifact_source_access",
+    ):
+        yield None, None
+        return
+    from encrypted_volumes import encrypted_disk, encrypted_image
+
+    with (
+        encrypted_image("standby-seed") as workspace,
+        encrypted_disk("standby-verifiers") as (archive, offline),
+    ):
+        assert workspace.stat().st_dev != archive.stat().st_dev
+        yield workspace, (archive, offline, request)
+
+
+@pytest.fixture
+def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).exists():
         pytest.skip(f"Antfly binary not found: {binary}")
@@ -904,8 +928,12 @@ def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    cluster = HACluster(binary)
+    workspace, volume = standby_storage
+    cluster = HACluster(binary, workspace=workspace)
     try:
+        if workspace:
+            assert cluster.root.stat().st_dev == workspace.stat().st_dev
+            cluster.verifier_volume = volume
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
@@ -2470,6 +2498,73 @@ def _standby_verifier(primary):
     return proof["identity"]
 
 
+def _strip_verifier_rows(checkpoint, incomplete):
+    """Copy only non-enrollment frames, bounded independently of seed size."""
+    removed = 0
+    with (
+        checkpoint.open("rb") as source,
+        open(
+            incomplete, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
+        ) as target,
+    ):
+        target.write(source.read(8))
+        while header := source.read(12):
+            key_len, value_len = struct.unpack("<IQ", header)
+            key = source.read(min(key_len, 128))
+            remaining = key_len - len(key) + value_len
+            if key_len == len(key) and re.fullmatch(
+                rb"metadata:[0-9a-f]{16}:store-root-enrollment:[0-9a-f]{16}:[0-9a-f]{32}(:mldsa87)?",
+                key,
+            ):
+                source.seek(remaining, os.SEEK_CUR)
+                removed += 1
+                continue
+            target.write(header)
+            target.write(key)
+            while remaining:
+                chunk = source.read(min(BLOCK, remaining))
+                assert chunk, "truncated seed frame"
+                target.write(chunk)
+                remaining -= len(chunk)
+        assert source.tell() == checkpoint.stat().st_size
+    return removed
+
+
+def _check_repaired_seed(binary, checkpoint, archive, saved):
+    """Run the retirement verifier against the actual repaired standby pair."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.standby import validate_pin, verify_standby
+        from verify_retained_backup_keys import recovery_generation, current_generations
+
+    row = dict(
+        ref="captured",
+        checkpoint=str(checkpoint),
+        archive=str(archive),
+        checkpoint_sha256=saved["checkpoint_sha256"],
+        archive_sha256=saved["output_sha256"],
+        enrollments=saved["enrollments"],
+        pq_verifiers=saved["pq_verifiers"],
+    )
+    raw = json.dumps(dict(version=1, copies=[row])).encode()
+    pin = dict(
+        refs=[row["ref"]],
+        path=checkpoint.parent / "inventory.json",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        antfly_sha256=file_sha256(Path(binary)).hex(),
+    )
+    observed = []
+
+    def observe(path):
+        observed.append(recovery_generation(path))
+        return observed[-1][1]
+
+    validate_pin(pin)
+    report = verify_standby(pin, raw, binary, observe)
+    assert current_generations(observed)
+    assert report["status"] == "verified" and report["copy_count"] == 1
+
+
 def _recover_captured_verifiers(cluster, capture):
     """Reassemble a seed using only the original manifest and public archive."""
     root = Path(capture["content_root"])
@@ -2481,7 +2576,8 @@ def _recover_captured_verifiers(cluster, capture):
         for path in root.rglob("*"):
             if path.is_file():
                 assert path.stat().st_mode & 0o077 == 0, path
-    archive = cluster.root / "public.afver"
+    volume = cluster.verifier_volume
+    archive = (volume[0] if volume else cluster.root) / "public.afver"
     incomplete = cluster.root / "incomplete.bin"
     storage = [cluster.primary.binary, "storage"]
 
@@ -2491,31 +2587,38 @@ def _recover_captured_verifiers(cluster, capture):
         )
 
     saved = invoke("archive-checkpoint-verifiers", checkpoint, archive)
+    assert saved["checkpoint_sha256"] == pin
+    if os.name == "posix":
+        assert archive.stat().st_mode & 0o077 == 0
     assert saved["enrollments"] > 0
     assert saved["pq_verifiers"] == 1
     # Drop only the enrollment and public key frames, leaving policy and
     # application rows untouched. Never edit the authoritative capture.
-    data = checkpoint.read_bytes()
-    stripped = bytearray(data[:8])
-    offset = 8
-    removed = 0
-    while offset < len(data):
-        k, v = struct.unpack_from("<IQ", data, offset)
-        end = offset + 12 + k + v
-        assert end <= len(data)
-        key = data[offset + 12 : offset + 12 + k]
-        if b":store-root-enrollment:" in key and (
-            key.count(b":") == 4 or key.endswith(b":mldsa87")
-        ):
-            removed += 1
-        else:
-            stripped.extend(data[offset:end])
-        offset = end
+    removed = _strip_verifier_rows(checkpoint, incomplete)
     assert removed == saved["enrollments"] + saved["pq_verifiers"]
-    with open(
-        incomplete, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
-    ) as stream:
-        stream.write(stripped)
+    if volume:
+        mount, offline, request = volume
+        assert (
+            checkpoint.stat().st_dev
+            == cluster.root.stat().st_dev
+            != archive.stat().st_dev
+        )
+        with offline():
+            assert not archive.exists()
+            unavailable = cluster.root / "unavailable.bin"
+            for command, extra in (
+                ("verify-checkpoint-verifiers", ()),
+                ("restore-checkpoint-verifiers", (unavailable,)),
+            ):
+                refused = subprocess.run(
+                    [*storage, command, incomplete, archive, *extra, pin],
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert refused.returncode > 0 and not refused.stdout
+                assert not unavailable.exists()
+                assert not list(cluster.root.glob("unavailable.bin.partial-*"))
+        assert mount.is_mount() and file_sha256(archive).hex() == saved["output_sha256"]
     destination = cluster.root / "recovered-content"
     shutil.copytree(root, destination, ignore=shutil.ignore_patterns(artifact["path"]))
     output = destination / artifact["path"]
@@ -2524,7 +2627,13 @@ def _recover_captured_verifiers(cluster, capture):
     repaired = invoke("restore-checkpoint-verifiers", incomplete, archive, output)
     assert preview == repaired
     assert repaired["restored_rows"] == removed
-    assert output.read_bytes() == data
+    assert_same_contents(output, checkpoint)
+    if volume:
+        from encrypted_volumes import record_volume_evidence
+
+        assert output.stat().st_dev == checkpoint.stat().st_dev != archive.stat().st_dev
+        _check_repaired_seed(cluster.primary.binary, output, archive, saved)
+        record_volume_evidence(request, verifier_remount=True)
     return {**capture, "content_root": str(destination)}
 
 

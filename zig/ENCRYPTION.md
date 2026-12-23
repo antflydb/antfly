@@ -15533,8 +15533,34 @@ administrator observing a different fingerprint receives HTTP 409. HA
 continues to reject enrollment writes. The retained pin identifies the
 source verifier and does not authorize the standby to sign as the source.
 
-Both drills and the four offline archive cases passed on stripped Debug
-CLI `1c96193302d6` on macOS arm64. The drills checked source authorization
+To exercise both promotion paths with an independently mounted public
+archive, run the following from the repository root on macOS or a Linux
+host with the encrypted volume fixture prerequisites.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-standby-recovery --binary zig/zig-out/bin/antfly
+```
+
+The fixture places the seed, staged files and activated generation on one
+encrypted volume and the public archive on another. It unmounts the archive
+during recovery, requires verification and restore to fail without publishing
+a checkpoint, then remounts it. The reconstructed bytes must match the
+original capture. The fleet standby verifier must accept the repaired pair
+before import. The runner checks a separate verifier remount marker for
+each promotion and records the CLI digest. Production qualification also
+requires an independently approved inventory and snapshot identities.
+
+The offline suite in
+[test_checkpoint_verifier_archive.py](e2e/antfly/test_checkpoint_verifier_archive.py)
+covers all 16 subsets of the public enrollment and ML-DSA-87 rows for
+two successive root incarnations of one store. It rejects exchanged
+verifiers and missing activation markers.
+
+Both promotion drills and all five offline archive cases passed on
+macOS arm64 CLI `b3534d78db02`. The focused runner recorded two APFS
+verifier remounts. With the archive unavailable, neither preview nor
+restore created an output or a staging file that survived the command. The drills checked source authorization
 after promotion, restrictive permissions on captured and staged files and
 the activated catalog, and the absence of signing checkpoint filenames in
 the seed copy, staging tree and activated generation before startup.
