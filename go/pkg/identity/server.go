@@ -31,12 +31,12 @@ type Config struct {
 }
 
 type Service struct {
-	grants      *grantStore
+	credentials CredentialStore
+	closeStore  func() error
 	traffic     traffic
 	url         string
 	issuer      TokenIssuer
-	dir         DirectoryBackend
-	sessions    Sessions
+	dir         DirectoryLookup
 	audit       *slog.Logger
 	assignments Assignments
 	mux         *http.ServeMux
@@ -63,10 +63,16 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 	if c.RequestsPerMinute < 0 || c.RequestsPerMinute > 1000000 {
 		return nil, errors.New("invalid rate limit")
 	}
+	if adapters.OpenStorage != nil && (adapters.OpenDirectory != nil || adapters.Sessions != nil || c.DirectoryFile != "" || c.GrantFile != "") {
+		return nil, errors.New("shared storage cannot be combined with file or partial adapters")
+	}
+	if adapters.OpenDirectory == nil && len(scimToken) < 32 {
+		return nil, errors.New("missing SCIM credential")
+	}
 	if c.GrantFile == "" && c.DirectoryFile != "" {
 		c.GrantFile = c.DirectoryFile + ".grants"
 	}
-	if c.GrantFile == "" {
+	if adapters.OpenStorage == nil && c.GrantFile == "" {
 		return nil, errors.New("a distinct grant file is required")
 	}
 	if err := validateFiles(c); err != nil {
@@ -75,13 +81,10 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 	if err := withAdditionalKeys(&adapters, c.AdditionalJWKSFile); err != nil {
 		return nil, err
 	}
-	if adapters.Sessions == nil {
-		adapters.Sessions = &memorySessions{}
-	}
 	if adapters.Audit == nil {
 		adapters.Audit = slog.Default()
 	}
-	s := &Service{url: c.Issuer, issuer: adapters.Tokens, mux: http.NewServeMux(), sessions: adapters.Sessions, audit: adapters.Audit, assignments: c.Assignments}
+	s := &Service{url: c.Issuer, issuer: adapters.Tokens, mux: http.NewServeMux(), audit: adapters.Audit, assignments: c.Assignments}
 	realm := "oidc:" + c.OIDCIssuer
 	if c.OIDCIssuer != "" {
 		if !validHTTPS(c.OIDCIssuer, false) || c.ClientID == "" || clientSecret == "" {
@@ -126,32 +129,64 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 		})
 		s.mux.HandleFunc("POST /acs", s.callback)
 	}
-	if adapters.OpenDirectory != nil {
-		s.dir, err = adapters.OpenDirectory(realm)
-	} else {
-		var dir *Directory
-		dir, err = OpenDirectory(c.DirectoryFile, realm, scimToken)
-		if err == nil {
-			dir.audit = s.audit
-			s.dir = dir
+	scope := StorageScope{Issuer: c.Issuer, Audience: c.Audience, Realm: realm, ClientID: c.ClientID}
+	var scim http.Handler
+	if adapters.OpenStorage != nil || (adapters.OpenDirectory == nil && adapters.Sessions == nil) {
+		var store Storage
+		if adapters.OpenStorage != nil {
+			store, err = adapters.OpenStorage(ctx, scope)
+		} else {
+			var files *FileStorage
+			files, err = OpenFileStorage(scope, c.DirectoryFile, c.GrantFile, scimToken)
+			if err == nil {
+				store = files
+			}
 		}
-	}
-	if err == nil && s.dir == nil {
-		return nil, errors.New("missing directory")
-	}
-	if err != nil {
-		return nil, err
-	}
-	s.grants, err = openGrants(c.GrantFile, digest(strings.Join([]string{c.Issuer, c.Audience, realm, c.ClientID}, "\x00")))
-	if err != nil {
-		_ = s.dir.Close()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		if store == nil {
+			return nil, errors.New("missing identity storage")
+		}
+		s.dir, s.credentials, s.closeStore = store, store, store.Close
+		scim = scimHandler{store, sha256.Sum256([]byte(scimToken)), s.audit}
+	} else {
+		// Compatibility for applications embedding the original partial
+		// adapters. They retain the exclusive file-backed grant ledger.
+		var directory DirectoryBackend
+		if adapters.OpenDirectory != nil {
+			directory, err = adapters.OpenDirectory(realm)
+		} else {
+			var dir *Directory
+			dir, err = OpenDirectory(c.DirectoryFile, realm, scimToken)
+			if err == nil {
+				dir.audit = s.audit
+				directory = dir
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if directory == nil {
+			return nil, errors.New("missing directory")
+		}
+		grants, err := openGrants(c.GrantFile, scope.binding())
+		if err != nil {
+			_ = directory.Close()
+			return nil, err
+		}
+		if adapters.Sessions == nil {
+			adapters.Sessions = &memorySessions{}
+		}
+		s.dir, scim = directory, directory
+		s.credentials = &localCredentials{grantStore: grants, sessions: adapters.Sessions}
+		s.closeStore = func() error { return errors.Join(directory.Close(), grants.close()) }
 	}
 	s.traffic.limit = c.RequestsPerMinute
 	if s.traffic.limit == 0 {
 		s.traffic.limit = 1800
 	}
-	s.mux.Handle("/scim/v2/", s.dir)
+	s.mux.Handle("/scim/v2/", scim)
 	s.mux.HandleFunc("GET /jwks", func(w http.ResponseWriter, r *http.Request) {
 		keys := s.issuer.Keys()
 		for _, key := range keys.Keys {
@@ -174,7 +209,7 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 	s.mux.HandleFunc("POST /revoke", s.revoke)
 	return s, nil
 }
-func (s *Service) Close() error { return errors.Join(s.dir.Close(), s.grants.close()) }
+func (s *Service) Close() error { return s.closeStore() }
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -207,19 +242,7 @@ func (s *Service) device(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	id := RandomID()
 	code := RandomID()[:12]
-	added := false
-	err := s.sessions.Update(r.Context(), func(devices map[string]*Device) {
-		for id, d := range devices {
-			if !d.Expires.After(now) {
-				delete(devices, id)
-			}
-		}
-		if len(devices) < 1024 {
-			devices[id] = &Device{Offline: offline, UserCode: code, Expires: now.Add(10 * time.Minute)}
-			added = true
-		}
-	})
-	if err != nil || !added {
+	if err := s.credentials.CreateDevice(r.Context(), digest(id), digest(code), offline, now.Add(10*time.Minute)); err != nil {
 		failure(w, "temporarily_unavailable")
 		return
 	}
@@ -241,39 +264,28 @@ func (s *Service) activate(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(r.PostFormValue("code"))
 	var target string
 	cookie := &http.Cookie{Name: cookieName, Value: RandomID(), HttpOnly: true, Secure: true, Path: "/", MaxAge: 600, SameSite: http.SameSiteLaxMode}
-	err := s.sessions.Update(r.Context(), func(devices map[string]*Device) {
-		for _, d := range devices {
-			if code == "" || d.UserCode != code || !d.Expires.After(time.Now()) {
-				continue
-			}
-			d.UserCode = ""
-			state := RandomID()
-			d.Nonce = RandomID()
-			if s.oidc != nil {
-				d.PKCE = oauth2.GenerateVerifier()
-				target = s.oidc.AuthCodeURL(state, oidc.Nonce(d.Nonce), oauth2.S256ChallengeOption(d.PKCE))
-			} else {
-				cookie.SameSite = http.SameSiteNoneMode
-				dest := s.sp.GetSSOBindingLocation(saml.HTTPRedirectBinding)
-				if !strings.HasPrefix(dest, "https://") {
-					return
-				}
-				req, err := s.sp.MakeAuthenticationRequest(dest, saml.HTTPRedirectBinding, saml.HTTPPostBinding)
-				if err != nil {
-					return
-				}
-				d.RequestID = req.ID
-				redirect, err := req.Redirect(state, s.sp)
-				if err != nil {
-					return
-				}
-				target = redirect.String()
-			}
-			d.Browser = browserBinding(state, cookie.Value)
+	state := RandomID()
+	challenge := BrowserChallenge{Browser: browserBinding(state, cookie.Value), Nonce: RandomID()}
+	if s.oidc != nil {
+		challenge.PKCE = oauth2.GenerateVerifier()
+		target = s.oidc.AuthCodeURL(state, oidc.Nonce(challenge.Nonce), oauth2.S256ChallengeOption(challenge.PKCE))
+	} else {
+		cookie.SameSite = http.SameSiteNoneMode
+		dest := s.sp.GetSSOBindingLocation(saml.HTTPRedirectBinding)
+		req, err := s.sp.MakeAuthenticationRequest(dest, saml.HTTPRedirectBinding, saml.HTTPPostBinding)
+		if err != nil || !strings.HasPrefix(dest, "https://") {
+			failure(w, "invalid_code")
 			return
 		}
-	})
-	if err != nil || target == "" {
+		challenge.RequestID = req.ID
+		redirect, err := req.Redirect(state, s.sp)
+		if err != nil {
+			failure(w, "invalid_code")
+			return
+		}
+		target = redirect.String()
+	}
+	if code == "" || s.credentials.BindBrowser(r.Context(), digest(code), challenge) != nil {
 		failure(w, "invalid_code")
 		return
 	}
@@ -295,18 +307,7 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		state = r.PostFormValue("RelayState")
 	}
 	binding := browserBinding(state, cookie.Value)
-	var key string
-	var selected Device
-	err = s.sessions.Update(r.Context(), func(devices map[string]*Device) {
-		for id, d := range devices {
-			if d.Browser == binding && d.Expires.After(time.Now()) {
-				selected = *d
-				d.Browser = ""
-				key = id
-				return
-			}
-		}
-	})
+	key, selected, err := s.credentials.ClaimBrowser(r.Context(), binding)
 	if err != nil || key == "" {
 		failure(w, "invalid_request")
 		return
@@ -322,16 +323,8 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		failure(w, "access_denied")
 		return
 	}
-	approved := false
-	err = s.sessions.Update(r.Context(), func(devices map[string]*Device) {
-		d := devices[key]
-		if d != nil && d.Subject == "" && d.Nonce == selected.Nonce && d.Expires.After(time.Now()) {
-			d.Subject, d.UserID, d.Version = subject, who.Subject, version
-			d.SSO = selected.SSO
-			approved = true
-		}
-	})
-	if err != nil || !approved {
+	selected.UserID, selected.Version = who.Subject, version
+	if err = s.credentials.ApproveDevice(r.Context(), key, selected); err != nil {
 		failure(w, "access_denied")
 		return
 	}
@@ -345,8 +338,8 @@ func (s *Service) subject(r *http.Request, d *Device) (string, error) {
 		if err != nil || assertion.Subject == nil || assertion.Subject.NameID == nil || assertion.Issuer.Value != s.sp.IDPMetadata.EntityID || assertion.Subject.NameID.Format != string(saml.PersistentNameIDFormat) {
 			return "", errors.New("invalid SAML assertion")
 		}
-		if assertion.Conditions == nil || s.grants.consume("saml", assertion.ID, assertion.Conditions.NotOnOrAfter.Add(saml.MaxClockSkew)) != nil {
-			return "", errGrant
+		if assertion.Conditions == nil || assertion.ID == "" || s.credentials.ConsumeAssertion(r.Context(), digest("saml\x00"+assertion.ID), assertion.Conditions.NotOnOrAfter.Add(saml.MaxClockSkew)) != nil {
+			return "", ErrInvalidGrant
 		}
 		if attr := s.assignments.GroupClaim; attr != "" {
 			for _, statement := range assertion.AttributeStatements {
@@ -383,7 +376,7 @@ func (s *Service) subject(r *http.Request, d *Device) (string, error) {
 			}
 		}
 	}
-	if err := s.grants.consume("oidc", raw, id.Expiry); err != nil {
+	if err := s.credentials.ConsumeAssertion(r.Context(), digest("oidc\x00"+raw), id.Expiry); err != nil {
 		return "", err
 	}
 	return id.Subject, nil
@@ -401,42 +394,25 @@ func (s *Service) token(w http.ResponseWriter, r *http.Request) {
 		failure(w, "invalid_request")
 		return
 	}
-	id := r.PostFormValue("device_code")
-	var d Device
-	reason := "expired_token"
-	err := s.sessions.Update(r.Context(), func(devices map[string]*Device) {
-		current := devices[id]
-		if current == nil || !current.Expires.After(time.Now()) {
-			return
-		}
-		now := time.Now()
-		if now.Before(current.NextPoll) {
-			current.Interval += 5 * time.Second
-			current.NextPoll = now.Add(current.Interval)
-			reason = "slow_down"
-			return
-		}
-		if current.Subject == "" {
-			if current.Interval == 0 {
-				current.Interval = 5 * time.Second
-			}
-			current.NextPoll = now.Add(current.Interval)
-			reason = "authorization_pending"
-			return
-		}
-		d = *current
-		delete(devices, id)
-		reason = ""
-	})
+	next := RandomID()
+	d, err := s.credentials.RedeemDevice(r.Context(), digest(r.PostFormValue("device_code")), digest(next), time.Now())
 	if err != nil {
-		failure(w, "temporarily_unavailable")
+		switch {
+		case errors.Is(err, ErrInvalidGrant):
+			failure(w, "expired_token")
+		case errors.Is(err, ErrPending):
+			failure(w, "authorization_pending")
+		case errors.Is(err, ErrSlowDown):
+			failure(w, "slow_down")
+		default:
+			failure(w, "temporarily_unavailable")
+		}
 		return
 	}
-	if reason != "" {
-		failure(w, reason)
-		return
+	if !d.Offline {
+		next = ""
 	}
-	s.issue(w, r, d, "")
+	s.issue(w, r, d, next, false)
 }
 
 func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
@@ -444,34 +420,36 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 		failure(w, "invalid_scope")
 		return
 	}
-	d, next, err := s.grants.exchange(r.PostFormValue("refresh_token"), false, time.Now())
+	next := RandomID()
+	d, err := s.credentials.RotateRefresh(r.Context(), digest(r.PostFormValue("refresh_token")), digest(next), time.Now())
 	if err != nil {
-		if errors.Is(err, errReplay) {
+		if errors.Is(err, ErrReplay) {
 			s.audit.Warn("refresh replay revoked login")
 		}
-		if errors.Is(err, errStore) {
+		if !errors.Is(err, ErrReplay) && !errors.Is(err, ErrInvalidGrant) {
 			failure(w, "temporarily_unavailable")
 			return
 		}
 		failure(w, "invalid_grant")
 		return
 	}
-	s.issue(w, r, d, next)
+	s.issue(w, r, d, next, true)
 }
 
-func (s *Service) issue(w http.ResponseWriter, r *http.Request, d Device, next string) {
+func (s *Service) issue(w http.ResponseWriter, r *http.Request, d Device, next string, refreshing bool) {
 	issued := time.Now()
-	refreshing := next != ""
-	if refreshing {
-		// Clean up the rotated grant if account resolution or signing fails.
+	if next != "" {
+		// Clean up an initial or rotated grant if account resolution or signing fails.
 		defer func() {
 			if next != "" {
-				_, _, _ = s.grants.exchange(next, true, time.Now())
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+				defer cancel()
+				_ = s.credentials.RevokeRefresh(ctx, digest(next), time.Now())
 			}
 		}()
 	}
 	user, _, ok := s.resolve(r.Context(), d)
-	if !ok || !issued.Before(d.Expires) || (refreshing && issued.Add(Lifetime).After(d.Expires)) {
+	if !ok || d.Subject == "" || d.UserID == "" || !issued.Before(d.Expires) || (refreshing && issued.Add(Lifetime).After(d.Expires)) {
 		if refreshing {
 			failure(w, "invalid_grant")
 		} else {
@@ -483,13 +461,6 @@ func (s *Service) issue(w http.ResponseWriter, r *http.Request, d Device, next s
 	if err != nil || token == "" || len(token) > 4096 {
 		failure(w, "access_denied")
 		return
-	}
-	if d.Offline {
-		next, err = s.grants.issue(d, issued)
-		if err != nil {
-			failure(w, "temporarily_unavailable")
-			return
-		}
 	}
 	reply := map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": int(Lifetime.Seconds())}
 	if next != "" {
@@ -505,8 +476,8 @@ func (s *Service) revoke(w http.ResponseWriter, r *http.Request) {
 		failure(w, "invalid_request")
 		return
 	}
-	_, _, err := s.grants.exchange(r.PostFormValue("token"), true, time.Now())
-	if errors.Is(err, errStore) {
+	err := s.credentials.RevokeRefresh(r.Context(), digest(r.PostFormValue("token")), time.Now())
+	if err != nil && !errors.Is(err, ErrInvalidGrant) {
 		http.Error(w, "unavailable", 503)
 		return
 	}

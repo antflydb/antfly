@@ -34,15 +34,17 @@ func TestRestartAndRefreshReplay(t *testing.T) {
 	}
 	now := time.Now()
 	id := RandomID()
-	if err := s.consume("saml", id, now.Add(time.Minute)); err != nil {
+	if err := s.ConsumeAssertion(t.Context(), digest("saml\x00"+id), now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	login := Device{UserID: "account", Subject: "upstream", Version: 2, SSO: []string{"old"}, Expires: now.Add(time.Minute)}
-	token, err := s.issue(login, now)
+	token := RandomID()
+	err = s.issue(login, digest(token), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.issue(login, now)
+	second := RandomID()
+	err = s.issue(login, digest(second), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,20 +64,21 @@ func TestRestartAndRefreshReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.close()
-	if !errors.Is(s.consume("saml", id, now.Add(time.Minute)), errReplay) {
+	if !errors.Is(s.ConsumeAssertion(t.Context(), digest("saml\x00"+id), now.Add(time.Minute)), ErrReplay) {
 		t.Fatal("assertion replay after restart")
 	}
 	var wg sync.WaitGroup
 	rotated := make(chan string, 2)
 	for range 2 {
 		wg.Go(func() {
-			d, next, err := s.exchange(token, false, now)
+			next := RandomID()
+			d, err := s.RotateRefresh(t.Context(), digest(token), digest(next), now)
 			if err == nil {
 				if len(d.SSO) != 0 || d.Version != 2 || !d.Expires.Equal(now.Add(RefreshLifetime)) {
 					t.Error("stale claims or sliding deadline")
 				}
 				rotated <- next
-			} else if !errors.Is(err, errReplay) {
+			} else if !errors.Is(err, ErrReplay) {
 				t.Error(err)
 			}
 		})
@@ -84,24 +87,26 @@ func TestRestartAndRefreshReplay(t *testing.T) {
 	if len(rotated) != 1 {
 		t.Fatal("expected exactly one successful rotation")
 	}
-	if _, _, err := s.exchange(<-rotated, false, now); err == nil {
+	if _, err := s.RotateRefresh(t.Context(), digest(<-rotated), digest(RandomID()), now); err == nil {
 		t.Fatal("replay did not revoke login")
 	}
-	_, last, err := s.exchange(second, false, now)
+	last := RandomID()
+	_, err = s.RotateRefresh(t.Context(), digest(second), digest(last), now)
 	if err != nil {
 		t.Fatal("other login affected", err)
 	}
-	if _, _, err := s.exchange(last, true, now); err != nil {
+	if err := s.RevokeRefresh(t.Context(), digest(last), now); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.exchange(last, false, now); err == nil {
+	if _, err := s.RotateRefresh(t.Context(), digest(last), digest(RandomID()), now); err == nil {
 		t.Fatal("revoked token accepted")
 	}
-	expired, err := s.issue(login, now)
+	expired := RandomID()
+	err = s.issue(login, digest(expired), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.exchange(expired, false, now.Add(RefreshLifetime)); err == nil {
+	if _, err := s.RotateRefresh(t.Context(), digest(expired), digest(RandomID()), now.Add(RefreshLifetime)); err == nil {
 		t.Fatal("expired family")
 	}
 }
@@ -183,11 +188,12 @@ func TestSessionClient(t *testing.T) {
 
 func TestLimitsAndAudit(t *testing.T) {
 	var log bytes.Buffer
-	s := &Service{sessions: &memorySessions{}, audit: slog.New(slog.NewJSONHandler(&log, nil)), mux: http.NewServeMux()}
+	sessions := &memorySessions{}
+	s := &Service{credentials: &localCredentials{sessions: sessions}, audit: slog.New(slog.NewJSONHandler(&log, nil)), mux: http.NewServeMux()}
 	s.mux.HandleFunc("POST /token", s.token)
 	s.traffic.limit = 2
 	secret := RandomID()
-	s.sessions.(*memorySessions).items = map[string]*Device{secret: {Expires: time.Now().Add(time.Minute)}}
+	sessions.items = map[string]*Device{digest(secret): {Expires: time.Now().Add(time.Minute)}}
 	for _, expected := range []string{"authorization_pending", "slow_down", "temporarily_unavailable"} {
 		form := url.Values{"client_id": {client}, "grant_type": {deviceGrant}, "device_code": {secret}}
 		req := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))

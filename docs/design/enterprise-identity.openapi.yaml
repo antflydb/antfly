@@ -1,0 +1,238 @@
+openapi: 3.1.0
+info:
+  title: Antfly protected identity catalog
+  version: 1.0.0
+  description: >-
+    Design contract for a future native metadata service. No routes are installed
+    by this specification. Require verified TLS and an independently scoped
+    service credential. The server binds the directory, immutable issuer,
+    writer identity, allowed assignment sources and permitted target IDs.
+security:
+  - serviceCredential: []
+paths:
+  /identity/v1/directories/{directory}/resolve:
+    parameters:
+      - $ref: '#/components/parameters/Directory'
+    post:
+      operationId: resolveExternalIdentity
+      description: >-
+        Requires identity.resolve. Read one authoritative snapshot by the
+        exact issuer and subject. Inactive and missing identities return 404.
+        Never create an account on lookup. Do not log the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalIdentity' }
+      responses:
+        '200':
+          description: Active identity and effective grants with cache control set to no-store
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Resolved' }
+        '404': { description: No active binding in the directory }
+        default: { $ref: '#/components/responses/Error' }
+  /identity/v1/directories/{directory}/resources/{kind}:
+    parameters:
+      - $ref: '#/components/parameters/Directory'
+      - name: kind
+        in: path
+        required: true
+        schema: { type: string, enum: [users, groups] }
+    get:
+      operationId: listDirectoryResources
+      description: >-
+        Requires identity.read. Return only this directory's resources and
+        managed membership edges, ordered by immutable ID. Filters match exactly.
+        Supplying id selects a single resource. Pair field and value when filtering.
+      parameters:
+        - { name: id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: field, in: query, schema: { type: string, enum: [id, externalid, username, displayname] } }
+        - { name: value, in: query, schema: { type: string } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: Revision-consistent page with cache control set to no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [revision, total, items]
+                properties:
+                  revision: { $ref: '#/components/schemas/Revision' }
+                  total: { type: integer, minimum: 0 }
+                  items:
+                    type: array
+                    maxItems: 200
+                    items:
+                      oneOf:
+                        - $ref: '#/components/schemas/User'
+                        - $ref: '#/components/schemas/Group'
+        default: { $ref: '#/components/responses/Error' }
+  /identity/v1/directories/{directory}/provision:
+    parameters:
+      - $ref: '#/components/parameters/Directory'
+    post:
+      operationId: applyIdentityChange
+      description: >-
+        Commit one command, revisions, credential invalidations, deduplication
+        result and audit entry together. The caller supplies the observed
+        directory revision and a unique operation ID. Exact retries by the
+        same writer return the original result even after revision advances.
+        A conflicting reuse or stale revision returns 409. Require identity.provision
+        for users and groups, identity.assign for roles and identity.revoke for
+        credential revocation. Source authority comes from the verified writer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, expected_revision, change]
+              properties:
+                operation_id: { $ref: '#/components/schemas/Id' }
+                expected_revision: { $ref: '#/components/schemas/Revision' }
+                change:
+                  oneOf:
+                    - $ref: '#/components/schemas/PutUser'
+                    - $ref: '#/components/schemas/PutGroup'
+                    - $ref: '#/components/schemas/Lifecycle'
+                    - $ref: '#/components/schemas/ReplaceRoles'
+      responses:
+        '200':
+          description: Committed resource ID and resulting directory revision
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, revision]
+                properties:
+                  id: { $ref: '#/components/schemas/Id' }
+                  revision: { $ref: '#/components/schemas/Revision' }
+        '409': { description: "Stale revision, replay conflict or immutable binding conflict" }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    serviceCredential:
+      type: http
+      scheme: bearer
+      description: Directory-scoped service identity with an explicit action allowlist
+  parameters:
+    Directory:
+      in: path
+      name: directory
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+  responses:
+    Error:
+      description: >-
+        HTTP 400 for invalid input, 401 for missing or expired authentication,
+        403 for scope denial, 404 for a missing target and 503 for an
+        unavailable authoritative snapshot or uncertain write. Deny on error.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: { type: string, enum: [invalid, unauthorized, forbidden, not_found, unavailable] }
+  schemas:
+    Id:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+      description: Opaque 16-byte identifier in lowercase hexadecimal
+    Revision:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})$'
+      description: Unsigned 64-bit decimal integer, never wrapping or rounded by a JSON client
+    ExternalIdentity:
+      type: object
+      additionalProperties: false
+      required: [issuer, subject]
+      properties:
+        issuer: { type: string, minLength: 1 }
+        subject: { type: string, minLength: 1 }
+    IdSet:
+      type: array
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/Id' }
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, identity, user_name, active]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        identity: { $ref: '#/components/schemas/ExternalIdentity' }
+        user_name: { type: string, minLength: 1 }
+        display_name: { type: string }
+        region: { type: string }
+        active: { type: boolean }
+    Group:
+      type: object
+      additionalProperties: false
+      required: [id, external_id, display_name, members]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        external_id: { type: string, minLength: 1 }
+        display_name: { type: string, minLength: 1 }
+        members: { $ref: '#/components/schemas/IdSet' }
+    Resolved:
+      type: object
+      additionalProperties: false
+      required: [user, groups, roles, authorization_revision, credential_generation]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        groups: { $ref: '#/components/schemas/IdSet' }
+        roles: { $ref: '#/components/schemas/IdSet' }
+        authorization_revision: { $ref: '#/components/schemas/Revision' }
+        credential_generation: { $ref: '#/components/schemas/Revision' }
+        expires_at: { type: string, format: date-time }
+    PutUser:
+      description: Omit id on creation. Updating the identity pair is forbidden.
+      type: object
+      additionalProperties: false
+      required: [op, identity, user_name, active]
+      properties:
+        op: { const: put_user }
+        id: { $ref: '#/components/schemas/Id' }
+        identity: { $ref: '#/components/schemas/ExternalIdentity' }
+        user_name: { type: string, minLength: 1 }
+        display_name: { type: string }
+        region: { type: string }
+        active: { type: boolean }
+    PutGroup:
+      description: >-
+        Omit id on creation. Replace only this writer's membership edges.
+        Require active users in the same directory. The external ID is immutable.
+      type: object
+      additionalProperties: false
+      required: [op, external_id, display_name, members]
+      properties:
+        op: { const: put_group }
+        id: { $ref: '#/components/schemas/Id' }
+        external_id: { type: string, minLength: 1 }
+        display_name: { type: string, minLength: 1 }
+        members: { $ref: '#/components/schemas/IdSet' }
+    Lifecycle:
+      type: object
+      additionalProperties: false
+      required: [op, id]
+      properties:
+        op: { enum: [deactivate_user, activate_user, revoke_credentials, remove_group] }
+        id: { $ref: '#/components/schemas/Id' }
+    ReplaceRoles:
+      type: object
+      additionalProperties: false
+      required: [op, subject_kind, id, source, roles]
+      properties:
+        op: { const: replace_roles }
+        subject_kind: { enum: [user, group] }
+        id: { $ref: '#/components/schemas/Id' }
+        source: { enum: [manual, scim, sso] }
+        roles: { $ref: '#/components/schemas/IdSet' }
+        expires_at: { type: string, format: date-time }

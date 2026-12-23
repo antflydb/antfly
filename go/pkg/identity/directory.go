@@ -36,6 +36,7 @@ type Resource struct {
 	Region   string   `json:"region,omitempty"`
 }
 type records struct {
+	Revision      uint64
 	Realm         string
 	Versions      map[string]uint64
 	Users, Groups map[string]Resource
@@ -86,10 +87,10 @@ func (d *Directory) commit(next records) error {
 	d.data = next
 	return nil
 }
-func (d *Directory) Lookup(_ context.Context, subject string) (Identity, uint64, bool) {
+func (d *Directory) Lookup(ctx context.Context, subject string) (Identity, uint64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.broken {
+	if d.broken || ctx.Err() != nil || subject == "" {
 		return Identity{}, 0, false
 	}
 	for _, u := range d.data.Users {
@@ -119,7 +120,31 @@ func send(w http.ResponseWriter, status int, data any) {
 func scimError(w http.ResponseWriter, status int) {
 	send(w, status, map[string]any{"schemas": []string{message + "Error"}, "status": strconv.Itoa(status), "detail": http.StatusText(status)})
 }
+
+type scimHandler struct {
+	store DirectoryStore
+	token [32]byte
+	audit *slog.Logger
+}
+
 func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	scimHandler{d, d.token, d.audit}.ServeHTTP(w, r)
+}
+
+func scimFailure(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		scimError(w, 404)
+	case errors.Is(err, ErrConflict):
+		scimError(w, 409)
+	case errors.Is(err, ErrInvalid):
+		scimError(w, 400)
+	default:
+		scimError(w, 503)
+	}
+}
+
+func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/scim+json")
 	w.Header().Set("Cache-Control", "no-store")
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -133,45 +158,35 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && discovery(w, kind, id) {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.broken {
-		scimError(w, 503)
-		return
-	}
 	if kind != "Users" && kind != "Groups" {
 		scimError(w, 404)
 		return
 	}
-	group := kind == "Groups"
-	entries := d.data.Users
-	if group {
-		entries = d.data.Groups
+	ctx := r.Context()
+	change := DirectoryChange{Kind: ResourceKind(kind), ID: id}
+	schemas := []string{schema + strings.TrimSuffix(kind, "s")}
+	var err error
+	if id != "" {
+		change.Resource, change.Revision, err = d.store.Read(ctx, change.Kind, id)
+		if err != nil {
+			scimFailure(w, err)
+			return
+		}
 	}
-	item, exists := entries[id]
-	if id != "" && !exists {
-		scimError(w, 404)
-		return
-	}
-	if r.Method == "GET" {
-		if exists {
-			send(w, 200, item)
+	status := 200
+	switch r.Method {
+	case "GET":
+		if id != "" {
+			change.Resource.Schemas = schemas
+			send(w, 200, change.Resource)
 			return
 		}
 		query := r.URL.Query()
-		var list []Resource
-		field, wanted, filtered, err := EqualityFilter(query.Get("filter"))
-		field = strings.ToLower(field)
-		if err != nil || (filtered && field != "username" && field != "displayname" && field != "externalid" && field != "id") {
+		field, wanted, _, err := EqualityFilter(query.Get("filter"))
+		if err != nil {
 			scimError(w, 400)
 			return
 		}
-		for _, e := range entries {
-			if !filtered || map[string]string{"username": e.Name, "displayname": e.Display, "externalid": e.External, "id": e.ID}[field] == wanted {
-				list = append(list, e)
-			}
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 		start, count := 1, 100
 		if query.Has("startIndex") {
 			start, err = strconv.Atoi(query.Get("startIndex"))
@@ -187,117 +202,215 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		sendList(w, list, start, min(count, 200))
+		page, total, err := d.store.List(ctx, DirectoryQuery{Kind: change.Kind, Field: strings.ToLower(field), Value: wanted, Offset: start - 1, Limit: min(count, 200)})
+		if err != nil {
+			scimFailure(w, err)
+			return
+		}
+		for i := range page {
+			page[i].Schemas = schemas
+		}
+		if page == nil {
+			page = []Resource{}
+		}
+		send(w, 200, map[string]any{"schemas": []string{message + "ListResponse"}, "Resources": page, "totalResults": total, "startIndex": start, "itemsPerPage": len(page)})
 		return
-	}
-	// Stage the full mutation before publishing either the file or the snapshot.
-	var next records
-	data, err := json.Marshal(d.data)
-	if err != nil || json.Unmarshal(data, &next) != nil {
-		scimError(w, 500)
-		return
-	}
-	entries = next.Users
-	if group {
-		entries = next.Groups
-	}
-	item = entries[id]
-	code := 200
-	switch r.Method {
 	case "POST", "PUT":
-		if (r.Method == "POST") != (!exists) {
-			scimError(w, 400)
-			return
-		}
 		var in Resource
-		if json.NewDecoder(r.Body).Decode(&in) != nil {
+		if (r.Method == "POST") != (id == "") || json.NewDecoder(r.Body).Decode(&in) != nil {
 			scimError(w, 400)
 			return
 		}
-		if exists {
+		if id == "" {
+			status = 201
+		} else {
 			if in.External == "" {
-				in.External = item.External
-			}
-			if in.External != item.External {
-				scimError(w, 409)
-				return
+				in.External = change.Resource.External
 			}
 			if in.Active == nil {
-				in.Active = item.Active
+				in.Active = change.Resource.Active
 			}
-		} else {
-			id = RandomID()
-			code = 201
 		}
-		in.ID = id
-		in.Schemas = []string{schema + strings.TrimSuffix(kind, "s")}
-		if !group && in.Active == nil {
-			v := true
-			in.Active = &v
-		}
-		item = in
+		change.Resource = in
 	case "PATCH":
-		if !exists || !patch(r, &item, group) {
+		if id == "" || !patch(r, &change.Resource, kind == "Groups") {
 			scimError(w, 400)
 			return
 		}
 	case "DELETE":
-		if !exists {
+		if id == "" {
 			scimError(w, 404)
 			return
 		}
-		code = 204
-		if !group {
-			inactive := false
-			item.Active = &inactive
-		}
+		status = 204
+		change.Remove = true
 	default:
 		scimError(w, 405)
 		return
 	}
-	if item.External == "" || (group && reservedGroup(item.External)) || (!group && (item.Name == "" || len(item.Members) > 0)) || (group && (item.Display == "" || item.Active != nil)) {
-		scimError(w, 400)
+	change.Resource.Schemas = nil
+	change.Resource.ID = change.ID
+	item, err := d.store.Apply(ctx, change)
+	if err != nil {
+		scimFailure(w, err)
 		return
+	}
+	item.Schemas = schemas
+	d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", item.ID)
+	send(w, status, item)
+}
+
+func (r records) entries(kind ResourceKind) (map[string]Resource, error) {
+	switch kind {
+	case Users:
+		return r.Users, nil
+	case Groups:
+		return r.Groups, nil
+	default:
+		return nil, ErrInvalid
+	}
+}
+func (r Resource) clone() Resource {
+	r.Schemas = slices.Clone(r.Schemas)
+	r.Members = slices.Clone(r.Members)
+	if r.Active != nil {
+		v := *r.Active
+		r.Active = &v
+	}
+	return r
+}
+
+func (d *Directory) Read(ctx context.Context, kind ResourceKind, id string) (Resource, uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.broken || ctx.Err() != nil {
+		return Resource{}, 0, ErrUnavailable
+	}
+	entries, err := d.data.entries(kind)
+	if err != nil {
+		return Resource{}, 0, err
+	}
+	item, found := entries[id]
+	if !found {
+		return Resource{}, 0, ErrNotFound
+	}
+	return item.clone(), d.data.Revision, nil
+}
+
+func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.broken || ctx.Err() != nil {
+		return nil, 0, ErrUnavailable
+	}
+	entries, err := d.data.entries(q.Kind)
+	if err != nil || q.Offset < 0 || q.Limit < 0 || q.Limit > 200 {
+		return nil, 0, ErrInvalid
+	}
+	switch q.Field {
+	case "", "username", "displayname", "externalid", "id":
+	default:
+		return nil, 0, ErrInvalid
+	}
+	var list []Resource
+	for _, e := range entries {
+		if q.Field == "" || map[string]string{"username": e.Name, "displayname": e.Display, "externalid": e.External, "id": e.ID}[q.Field] == q.Value {
+			list = append(list, e)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	offset := min(q.Offset, len(list))
+	page := slices.Clip(list[offset:min(offset+q.Limit, len(list))])
+	for i := range page {
+		page[i] = page[i].clone()
+	}
+	return page, len(list), nil
+}
+
+func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.broken || ctx.Err() != nil || d.data.Revision == ^uint64(0) {
+		return Resource{}, ErrUnavailable
+	}
+	var next records
+	data, err := json.Marshal(d.data)
+	if err != nil || json.Unmarshal(data, &next) != nil {
+		return Resource{}, ErrUnavailable
+	}
+	entries, err := next.entries(change.Kind)
+	if err != nil {
+		return Resource{}, err
+	}
+	id, item, group := change.ID, change.Resource.clone(), change.Kind == Groups
+	if id == "" {
+		if change.Remove || change.Revision != 0 {
+			return Resource{}, ErrInvalid
+		}
+		id = RandomID()
+	} else {
+		prior, exists := entries[id]
+		if !exists {
+			return Resource{}, ErrNotFound
+		}
+		if change.Revision != next.Revision {
+			return Resource{}, ErrConflict
+		}
+		if change.Remove {
+			item = prior
+		}
+		if item.External != prior.External {
+			return Resource{}, ErrConflict
+		}
+		if item.Active == nil {
+			item.Active = prior.Active
+		}
+	}
+	item.ID = id
+	item.Schemas = nil
+	if !group && (change.Remove || item.Active == nil) {
+		active := !change.Remove
+		item.Active = &active
+	}
+	if item.External == "" || (group && (reservedGroup(item.External) || item.Display == "" || item.Active != nil)) || (!group && (item.Name == "" || len(item.Members) > 0)) {
+		return Resource{}, ErrInvalid
 	}
 	for _, other := range entries {
 		if other.ID != id && (other.External == item.External || (!group && other.Name == item.Name)) {
-			scimError(w, 409)
-			return
+			return Resource{}, ErrConflict
 		}
 	}
-	if group {
-		for _, m := range item.Members {
-			u, ok := next.Users[m.Value]
-			if !ok || u.Active == nil || !*u.Active {
-				scimError(w, 400)
-				return
-			}
-		}
-		if code == 204 {
-			delete(entries, id)
-		} else {
-			entries[id] = item
-		}
+	if group && change.Remove {
+		delete(entries, id)
 	} else {
-		entries[id] = item
-		if !*item.Active {
-			if next.Versions == nil {
-				next.Versions = map[string]uint64{}
-			}
-			next.Versions[id]++
-			for k, g := range next.Groups {
-				g.Members = slices.DeleteFunc(g.Members, func(m Member) bool { return m.Value == id })
-				next.Groups[k] = g
+		for _, member := range item.Members {
+			u, ok := next.Users[member.Value]
+			if !ok || u.Active == nil || !*u.Active {
+				return Resource{}, ErrInvalid
 			}
 		}
+		entries[id] = item
 	}
+	if !group && !*item.Active {
+		if next.Versions == nil {
+			next.Versions = map[string]uint64{}
+		}
+		if next.Versions[id] == ^uint64(0) {
+			return Resource{}, ErrUnavailable
+		}
+		next.Versions[id]++
+		for key, g := range next.Groups {
+			g.Members = slices.DeleteFunc(g.Members, func(m Member) bool { return m.Value == id })
+			next.Groups[key] = g
+		}
+	}
+	next.Revision++
 	if err := d.commit(next); err != nil {
-		scimError(w, 500)
-		return
+		return Resource{}, ErrUnavailable
 	}
-	d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
-	send(w, code, item)
+	return item.clone(), nil
 }
+
 func sendList[T any](w http.ResponseWriter, list []T, start, count int) {
 	offset := min(start-1, len(list))
 	page := list[offset:min(offset+count, len(list))]

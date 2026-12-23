@@ -65,7 +65,8 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := Service{issuer: Issuer{URL: "https://id", Audience: "db", Key: key}, dir: dir, sessions: &memorySessions{items: map[string]*Device{}}, audit: dir.audit}
+	local := &localCredentials{sessions: &memorySessions{items: map[string]*Device{}}}
+	s := Service{issuer: Issuer{URL: "https://id", Audience: "db", Key: key}, dir: dir, credentials: local, audit: dir.audit}
 	poll := func(code string, want int) string {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/token", strings.NewReader(url.Values{"device_code": {code}, "client_id": {client}, "grant_type": {deviceGrant}}.Encode()))
@@ -83,7 +84,7 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 		}
 		return result.Access
 	}
-	s.sessions.(*memorySessions).items["test"] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
+	local.sessions.(*memorySessions).items[digest("test")] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
 	raw := poll("test", 200)
 	poll("test", 400)
 	signed, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
@@ -94,14 +95,15 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	if err = signed.Claims(&key.PublicKey, &claims); err != nil || claims.Subject != user.ID || !claims.Audience.Contains("db") {
 		t.Fatal("unexpected claims", err)
 	}
-	s.sessions.(*memorySessions).items["pending"] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
+	local.sessions.(*memorySessions).items[digest("pending")] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
 	store, err := openGrants(file+".grants", "one")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.close()
-	s.grants = store
-	refresh, err := store.issue(*s.sessions.(*memorySessions).items["pending"], time.Now())
+	local.grantStore = store
+	refresh := RandomID()
+	err = store.issue(*local.sessions.(*memorySessions).items[digest("pending")], digest(refresh), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -73,7 +73,7 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 		UserCode string `json:"user_code"`
 	}
 	post("/device", url.Values{"client_id": {client}}, &device)
-	d := s.sessions.(*memorySessions).items[device.Code]
+	d := s.credentials.(*FileStorage).sessions.(*memorySessions).items[digest(device.Code)]
 	r := httptest.NewRequest("POST", "/activate", strings.NewReader("code="+device.UserCode))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Origin", s.url)

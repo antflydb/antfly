@@ -301,8 +301,10 @@ jobs:
         run: |
           GOWORK=off go vet ./...
           GOWORK=off go test -race ./...
+          uvx openapi-spec-validator@0.9.0 ../../../docs/design/enterprise-identity.openapi.yaml
           cd ../../../zig
           zig test pkg/antfly/src/api/oauth.zig
+          zig test pkg/antfly/src/usermgr/identity_catalog.zig
 
       - name: Check memory
         if: steps.scopes.outputs.memory == 'true' && steps.scopes.outputs.sdk != 'true'

@@ -2671,6 +2671,8 @@ Minimum tests:
 
 ## Direct OAuth access tokens
 
+See the [enterprise identity design](../design/enterprise-identity.md) for the provider boundaries, revocation guarantees and planned protected provisioning API.
+
 Standalone can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. The example uses an absolute path to a public key set.
 
 ```json
@@ -2730,6 +2732,10 @@ Track `antfly_oauth_admissions_total`, `antfly_oauth_denials_total`, `antfly_oau
 
 Existing pgwire sessions recheck token expiry and local authorization revision at credential checkpoints. Key removal alone does not kill an open session. After the issuer stops issuing an old grant, the remaining stale window is at most the configured token lifetime at the next credential checkpoint. In-flight work can finish later. The optional identity service checks SCIM membership on redemption and each refresh. Deactivation invalidates refresh grants even after reactivation. Refreshes omit login-time SSO groups. SSO attributes are captured during login and can remain in a pending device approval for up to ten minutes before the five-minute access token starts. Provider propagation delays are additional. For immediate containment, withdraw the role locally and close affected sessions.
 
-The standalone OAuth integration test in `zig/e2e/antfly/test_auth.py` provisions SCIM records, signs a SAML assertion with an ephemeral test IdP, redeems a device code and checks HTTP and MCP access. With stock psql and libpq 18 development headers installed it also exercises SQL reads, prepared statements, held cursors and denial of explicit transactions for the table-only test role. It uses loopback for the database and a test auth hook to supply the device token to libpq.
+Federated SQL clients can use ordinary transactions, including the implicit transactions that drivers such as Psycopg start by default. Use `BEGIN READ ONLY` for a read-only block or `BEGIN` for a block that can write. Table grants and row filters still apply. The server checks authorization again at commit. After expiry or a local authorization revision change, reconnect with a current token. A disconnected client should check the outcome of an interrupted commit before retrying writes.
+
+A federated login does not create a local catalog user. A prepared statement belongs to its connection. Two-phase commit with `PREPARE TRANSACTION` still requires a local catalog identity.
+
+The standalone OAuth tests in `zig/e2e/antfly/test_auth.py` provision SCIM records, sign a SAML assertion with an ephemeral test IdP, redeem a device code and check HTTP and MCP access. Psycopg exercises commit, rollback, isolation across connections and rejection of stale writes. With stock psql and libpq 18 development headers installed the suite also exercises SQL reads, read-only transactions, prepared statements and held cursors. It uses loopback for the database and a test auth hook to supply the device token to libpq.
 
 To roll back, remove the OAuth configuration and restart. Local Basic, API keys and trusted gateway configuration remain independent.

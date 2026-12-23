@@ -52,6 +52,9 @@ SDK_PREFIXES = (
     "zig/pkg/antfly-embedded/capi-conformance/",
 )
 SDK_FILES = {
+    "docs/design/enterprise-identity.openapi.yaml",
+    "zig/pkg/antfly/src/api/oauth.zig",
+    "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
     "scripts/ci/disposable_cargo_target.sh",
     "scripts/ci/test_disposable_cargo_target.py",
     "openapi.yaml",

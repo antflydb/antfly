@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,9 +20,14 @@ import (
 const RefreshLifetime = 8 * time.Hour
 const maxRecords = 65536
 
-var errGrant = errors.New("invalid or expired grant")
-var errReplay = errors.New("replayed authorization")
-var errStore = errors.New("authorization state unavailable")
+// ErrInvalidGrant denotes an absent, expired or invalid credential.
+var ErrInvalidGrant = errors.New("invalid or expired grant")
+
+// ErrReplay denotes a repeated assertion or a spent refresh credential.
+var ErrReplay = errors.New("replayed authorization")
+
+// ErrUnavailable indicates that durable authorization cannot be established.
+var ErrUnavailable = errors.New("authorization state unavailable")
 
 // Only digests are persisted. All rotations share a revocation family and
 // an absolute deadline. The stored subject never carries cached permissions.
@@ -46,6 +52,18 @@ type grantStore struct {
 	broken bool
 }
 
+func validDigest(key string) bool {
+	if len(key) != sha256.Size*2 {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func digest(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
@@ -64,7 +82,7 @@ func writePrivate(path string, value any) error {
 		var info os.FileInfo
 		if info, err = f.Stat(); err == nil {
 			if info.Size() > 64<<20 {
-				err = errStore
+				err = ErrUnavailable
 			} else {
 				err = f.Sync()
 			}
@@ -97,7 +115,7 @@ func readPrivate(path string, value any) error {
 		return err
 	}
 	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) || info.Size() > 64<<20 {
-		return errStore
+		return ErrUnavailable
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -107,21 +125,21 @@ func readPrivate(path string, value any) error {
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(value); err != nil {
-		return errStore
+		return ErrUnavailable
 	}
 	if dec.Decode(&struct{}{}) != io.EOF {
-		return errStore
+		return ErrUnavailable
 	}
 	return nil
 }
 
 func openGrants(path, binding string) (*grantStore, error) {
 	if path == "" {
-		return nil, errStore
+		return nil, ErrUnavailable
 	}
 	s := &grantStore{path: path, lock: flock.New(path + ".lock"), data: ledger{binding, map[string]time.Time{}, map[string]refreshRecord{}}}
 	if ok, err := s.lock.TryLock(); err != nil || !ok {
-		return nil, errStore
+		return nil, ErrUnavailable
 	}
 	var data ledger
 	err := readPrivate(path, &data)
@@ -129,13 +147,13 @@ func openGrants(path, binding string) (*grantStore, error) {
 		err = writePrivate(path, s.data)
 	} else if err == nil {
 		if data.Binding != binding || data.Replays == nil || data.Refresh == nil || len(data.Refresh)+len(data.Replays) > maxRecords {
-			err = errStore
+			err = ErrUnavailable
 		}
 		s.data = data
 	}
 	if err != nil {
 		_ = s.lock.Unlock()
-		return nil, errStore
+		return nil, ErrUnavailable
 	}
 	return s, nil
 }
@@ -147,7 +165,7 @@ func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.broken {
-		return errStore
+		return ErrUnavailable
 	}
 	next := ledger{s.data.Binding, maps.Clone(s.data.Replays), maps.Clone(s.data.Refresh)}
 	maps.DeleteFunc(next.Replays, func(_ string, t time.Time) bool { return !now.Before(t) })
@@ -157,71 +175,89 @@ func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) e
 		return err
 	}
 	if len(next.Refresh)+len(next.Replays) > maxRecords {
-		return errStore
+		return ErrUnavailable
 	}
 	if writePrivate(s.path, next) != nil {
 		s.broken = true
-		return errStore
+		return ErrUnavailable
 	}
 	s.data = next
 	return err
 }
-func (s *grantStore) consume(kind, id string, until time.Time) error {
-	now := time.Now()
-	if id == "" || !until.After(now) || until.After(now.Add(24*time.Hour)) {
-		return errGrant
+func (s *grantStore) ConsumeAssertion(ctx context.Context, key string, until time.Time) error {
+	if ctx.Err() != nil {
+		return ErrUnavailable
 	}
-	key := digest(kind + "\x00" + id)
+	now := time.Now()
+	if !validDigest(key) || !until.After(now) || until.After(now.Add(24*time.Hour)) {
+		return ErrInvalidGrant
+	}
 	return s.update(now, func(l *ledger) (bool, error) {
 		if _, found := l.Replays[key]; found {
-			return false, errReplay
+			return false, ErrReplay
 		}
 		l.Replays[key] = until
 		return true, nil
 	})
 }
-func (s *grantStore) issue(d Device, now time.Time) (string, error) {
-	raw := RandomID()
-	err := s.update(now, func(l *ledger) (bool, error) {
+func (s *grantStore) issue(d Device, key string, now time.Time) error {
+	return s.update(now, func(l *ledger) (bool, error) {
 		if d.UserID == "" || d.Subject == "" || !d.Expires.After(now) {
-			return false, errGrant
+			return false, ErrInvalidGrant
 		}
-		l.Refresh[digest(raw)] = refreshRecord{Family: RandomID(), Subject: d.Subject, UserID: d.UserID, Version: d.Version, Until: now.Add(RefreshLifetime)}
+		if _, exists := l.Refresh[key]; exists || !validDigest(key) {
+			return false, ErrInvalidGrant
+		}
+		l.Refresh[key] = refreshRecord{Family: RandomID(), Subject: d.Subject, UserID: d.UserID, Version: d.Version, Until: now.Add(RefreshLifetime)}
 		return true, nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return raw, nil
 }
-func (s *grantStore) exchange(raw string, revoke bool, now time.Time) (Device, string, error) {
-	var device Device
-	if len(raw) != 43 {
-		return device, "", errGrant
+
+func (s *grantStore) RevokeRefresh(ctx context.Context, key string, now time.Time) error {
+	_, err := s.exchange(ctx, key, "", now)
+	return err
+}
+
+func (s *grantStore) RotateRefresh(ctx context.Context, key, replacement string, now time.Time) (Device, error) {
+	if !validDigest(replacement) {
+		return Device{}, ErrInvalidGrant
 	}
-	replacement := RandomID()
+	return s.exchange(ctx, key, replacement, now)
+}
+
+func (s *grantStore) exchange(ctx context.Context, key, replacement string, now time.Time) (Device, error) {
+	if ctx.Err() != nil {
+		return Device{}, ErrUnavailable
+	}
+	if !validDigest(key) {
+		return Device{}, ErrInvalidGrant
+	}
+	revoke := replacement == ""
+	var device Device
 	err := s.update(now, func(l *ledger) (bool, error) {
-		key := digest(raw)
 		g, ok := l.Refresh[key]
 		if !ok {
-			return false, errGrant
+			return false, ErrInvalidGrant
 		}
 		if g.Used || revoke {
 			maps.DeleteFunc(l.Refresh, func(_ string, r refreshRecord) bool { return r.Family == g.Family })
 			if revoke {
 				return true, nil
 			}
-			return true, errReplay
+			return true, ErrReplay
 		}
 		device = Device{Subject: g.Subject, UserID: g.UserID, Version: g.Version, Expires: g.Until}
-		l.Refresh[digest(replacement)] = g
+		if _, exists := l.Refresh[replacement]; exists {
+			return false, ErrInvalidGrant
+		}
+		l.Refresh[replacement] = g
 		g.Used = true
 		g.UserID, g.Subject = "", ""
 		l.Refresh[key] = g
 		return true, nil
 	})
 	if err != nil || revoke {
-		return Device{}, "", err
+		return Device{}, err
 	}
-	return device, replacement, nil
+	return device, nil
 }

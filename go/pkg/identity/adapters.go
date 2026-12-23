@@ -16,7 +16,7 @@ import (
 // must return only active accounts and a version that changes on offboarding.
 type DirectoryBackend interface {
 	http.Handler
-	Lookup(ctx context.Context, subject string) (Identity, uint64, bool)
+	DirectoryLookup
 	Close() error
 }
 
@@ -34,7 +34,10 @@ func (i Issuer) Keys() jose.JSONWebKeySet {
 // Adapters are scoped to a single issuer and directory. Nil optional fields
 // select the local file directory, in-memory device sessions and default log.
 type Adapters struct {
-	Tokens        TokenIssuer
+	Tokens TokenIssuer
+	// OpenStorage supplies all persistence. It is mutually exclusive with
+	// OpenDirectory, Sessions, DirectoryFile and GrantFile.
+	OpenStorage   func(context.Context, StorageScope) (Storage, error)
 	OpenDirectory func(realm string) (DirectoryBackend, error)
 	Sessions      Sessions
 	Audit         *slog.Logger

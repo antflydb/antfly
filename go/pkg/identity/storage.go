@@ -1,0 +1,99 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// StorageScope is fixed when opening a backend. Realm is the exact OIDC
+// issuer or SAML entity ID prefixed by the protocol. Subject identifiers
+// are opaque, case-sensitive values within that realm.
+type StorageScope struct {
+	Issuer, Audience, Realm, ClientID string
+}
+
+// Storage is a single realm-scoped handle. Close releases only this handle.
+// A shared implementation must serialize each method across all replicas.
+// Never fall back to local files on a backend error.
+type Storage interface {
+	DirectoryStore
+	CredentialStore
+	Close() error
+}
+
+type DirectoryLookup interface {
+	// Lookup returns the active immutable user and credential generation.
+	// Deactivation advances the generation even if the user is reactivated.
+	Lookup(ctx context.Context, subject string) (Identity, uint64, bool)
+}
+
+type ResourceKind string
+
+const (
+	Users  ResourceKind = "Users"
+	Groups ResourceKind = "Groups"
+)
+
+type DirectoryQuery struct {
+	Kind          ResourceKind
+	Field, Value  string
+	Offset, Limit int
+}
+
+// DirectoryChange is a full replacement after protocol validation. An empty
+// ID creates a resource. Updates and removals compare the revision returned
+// by Read. Never use a profile field as an account linking key.
+type DirectoryChange struct {
+	Kind     ResourceKind
+	ID       string
+	Revision uint64
+	Remove   bool
+	Resource Resource
+}
+
+// DirectoryStore contains no protocol handlers or provider credentials.
+// Return detached snapshots. Apply must validate IDs, active membership,
+// uniqueness and the precondition in the same commit as the mutation.
+type DirectoryStore interface {
+	DirectoryLookup
+	Read(context.Context, ResourceKind, string) (Resource, uint64, error)
+	List(context.Context, DirectoryQuery) (page []Resource, total int, err error)
+	Apply(context.Context, DirectoryChange) (Resource, error)
+}
+
+var (
+	ErrNotFound = errors.New("identity record not found")
+	ErrConflict = errors.New("identity conflict or stale revision")
+	ErrInvalid  = errors.New("invalid identity record")
+	ErrPending  = errors.New("device authorization pending")
+	ErrSlowDown = errors.New("device polling too fast")
+)
+
+// BrowserChallenge contains the proof material for a single authorization.
+// Browser binds the redirect state to the HttpOnly browser cookie.
+type BrowserChallenge struct{ Browser, Nonce, PKCE, RequestID string }
+
+// DeviceStore consumes one-time codes and verifies deadline and prior state
+// inside each transition. Device keys, user codes and refresh keys are
+// lowercase hex SHA-256 digests. ClaimBrowser returns the device key for approval. Redeem
+// atomically consumes an approved device and, only for offline access,
+// establishes the first refresh grant. Polling backoff is itself a write.
+type DeviceStore interface {
+	CreateDevice(ctx context.Context, key, userCode string, offline bool, expires time.Time) error
+	BindBrowser(ctx context.Context, userCode string, challenge BrowserChallenge) error
+	ClaimBrowser(ctx context.Context, binding string) (key string, device Device, err error)
+	ApproveDevice(ctx context.Context, key string, approval Device) error
+	RedeemDevice(ctx context.Context, key, initialRefresh string, now time.Time) (Device, error)
+}
+
+// CredentialStore never receives a raw assertion or bearer token. A replay
+// must revoke the entire refresh family before returning ErrReplay. Limit
+// every successor to its original family deadline and credential generation.
+// Errors with uncertain commit status must fail closed with ErrUnavailable.
+type CredentialStore interface {
+	DeviceStore
+	ConsumeAssertion(ctx context.Context, key string, expires time.Time) error
+	RotateRefresh(ctx context.Context, oldKey, newKey string, now time.Time) (Device, error)
+	RevokeRefresh(ctx context.Context, key string, now time.Time) error
+}
