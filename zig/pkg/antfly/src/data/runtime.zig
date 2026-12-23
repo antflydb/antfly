@@ -35353,6 +35353,13 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime !linked_storage)
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
 
+    // Isolate speculative warmup from the independent startup scan. A cold
+    // inspection can legitimately keep an owner when storage reports busy.
+    // Start with no outstanding scan, then request one after the first read.
+    if (comptime linked_storage) server.provisioned_startup_catch_up_completed_full_scan_epoch.store(
+        server.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
+        .release,
+    );
     try server.requestProvisionedCacheWarmup();
     server.drainDataServerBackgroundJobs();
 
@@ -35362,9 +35369,9 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        // Startup catch-up inspects this cold group once. The
-        // speculative warmup must never open its writable owner.
-        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_completed.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
     } else {
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
@@ -35383,9 +35390,6 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
     }
 
-    // Closing the transient catch-up owner can invalidate the first status.
-    // Observe the next refresh after that lifecycle change.
-    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
     var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
     defer snapshot_statuses.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
@@ -35411,7 +35415,14 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+
+        try server.requestProvisionedStartupCatchUpNow();
+        server.drainDataServerBackgroundJobs();
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_failed.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        try std.testing.expectEqual(owner_cache.miss_count, owner_source.cacheStats().miss_count);
     } else {
         const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
@@ -35427,7 +35438,7 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime linked_storage) {
         const owner_cache = server.kernel_owner_source.?.cacheStats();
         try std.testing.expect(owner_cache.hit_count > hits_before_batch);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
     } else {
         const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
