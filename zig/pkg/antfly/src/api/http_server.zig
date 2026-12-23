@@ -43060,8 +43060,6 @@ test "distributed txn public commit preparation signs physical participants and 
     const secret = "0123456789abcdef0123456789abcdef";
     const issuer = "test";
     var fixture = Fixture{};
-    var server = ApiHttpServer.init(a, .{ .trusted_principal_secret = secret, .trusted_principal_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .system_catalog = Fixture.catalog } }, null, null);
-    defer server.deinit();
     var auth = try initTestAuthManager(a);
     try bindTestAuthManager(a, &auth);
     defer auth.manager.deinit();
@@ -43071,8 +43069,12 @@ test "distributed txn public commit preparation signs physical participants and 
     defer grant.deinit(a);
     var user = try auth.manager.createUser("writer", "secret", &.{grant});
     defer user.deinit(a);
-    var permissions = [_]usermgr.Permission{grant};
-    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .live_user_manager = &auth.manager };
+    var server = ApiHttpServer.init(a, .{ .user_manager = &auth.manager, .auth_enabled = true, .trusted_principal_secret = secret, .trusted_principal_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    const authorization = try encodeBasicAuthorization(a, user.username, "secret");
+    defer a.free(authorization);
+    var identity: ?AuthenticatedIdentity = try server.authenticateRequest(.{ .authorization = authorization });
+    defer identity.?.deinit(a);
     const context: api_operation.RequestContext = .{ .row_policy_credential = &identity };
     const tables = [_]distributed_txn.TableCommitRequest{
         .{ .table_name = "docs", .writes = &.{.{ .key = "row", .value = "{}" }} },
