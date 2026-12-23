@@ -107,6 +107,22 @@ def _control_prefix(path, generations, length=32):
         return stream.read(length)
 
 
+def _require_store_scope(parts, scope, name):
+    if (
+        not parts
+        or parts[0] != name
+        or not (
+            (len(parts) == 1 and scope in ("sparse", "hbc_compatibility"))
+            or (
+                len(parts) == 2
+                and parts[1] in LSM_SUBDIRECTORIES
+                and LSM_SUBDIRECTORIES[parts[1]] == scope
+            )
+        )
+    ):
+        raise ValueError("wrong active index store scope")
+
+
 def _lsm_identity(store, parts, generations):
     if len(parts) == 2:
         scope = LSM_SUBDIRECTORIES.get(parts[1])
@@ -579,16 +595,8 @@ class PublishedRoots:
                 if item["format"] == "directory_index_checkpoint"
                 else relative[:-1]
             )
-            if not store:
-                scope = item.get("lsm_scope")
-                if scope not in ("sparse", "hbc_compatibility"):
-                    raise ValueError("unexpected active index store")
-            elif len(store) == 1 and store[0] in LSM_SUBDIRECTORIES:
-                scope = LSM_SUBDIRECTORIES[store[0]]
-                if scope != item.get("lsm_scope"):
-                    raise ValueError("wrong active index store scope")
-            else:
-                raise ValueError("unexpected active index store")
+            scope = item.get("lsm_scope")
+            _require_store_scope((name, *store), scope, name)
             lanes.add(scope)
 
     def verify(self):
@@ -647,6 +655,7 @@ def secondary_commitment(root, base, copies, results):
     # auditor's working directory must not affect the commitment.
     entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
     members = {}
+    wals = defaultdict(SecondaryWal)
     required_controls = set()
     controls = set()
     published = PublishedRoots()
@@ -680,6 +689,19 @@ def secondary_commitment(root, base, copies, results):
                     and "authority_sha256" not in item
                 ):
                     raise ValueError("missing sealed posting authority")
+        result = results[item["ref"]]
+        receipt = result.get("manifest_cipher_counts")
+        if (
+            "indexes" in relative
+            and item["format"]
+            in (
+                "directory_wal_segment",
+                "directory_manifest_artifact",
+                "directory_index_checkpoint",
+            )
+            and "lsm_scope" not in item
+        ):
+            raise ValueError("missing secondary index store scope")
         if "indexes" in relative and "lsm_scope" in item:
             scope = (item["lsm_scope"], item["index_name"])
             if item["format"] == "directory_manifest_artifact":
@@ -687,6 +709,12 @@ def secondary_commitment(root, base, copies, results):
                 if kind in WAL_RECEIPTS:
                     store = wal_store(path, kind)
                     controls.add((store, scope, kind))
+                    if kind != "wal_protection":
+                        encoded = result.get("wal_control_hex")
+                        wals[store, scope].restore_control(
+                            kind, encoded, item.get("sha256")
+                        )
+                        receipt = (receipt, encoded)
                 else:
                     store = path.parent
             elif item["format"] == "directory_wal_segment":
@@ -695,8 +723,22 @@ def secondary_commitment(root, base, copies, results):
                 expected = store / "wal"
                 if changefeed:
                     expected /= "replay"
-                if path.parent != expected:
+                number = item["segment"]
+                if (
+                    not valid_cipher_count(number)
+                    or not number
+                    or path.parent != expected
+                    or path.name != f"{number:020d}.log"
+                ):
                     raise ValueError("misplaced secondary index WAL segment")
+                size = result.get("size_bytes")
+                counts = result.get("wal_cipher_counts")
+                if not isinstance(counts, dict) or counts.keys() != set(
+                    ARCHIVE_CIPHERS
+                ):
+                    raise ValueError("invalid secondary index WAL counts")
+                wals[store, scope].segment(item, size, counts["aes256-gcm"])
+                receipt = (counts, size)
                 required_controls.add(
                     (store, scope, "wal_replay" if changefeed else "wal_current")
                 )
@@ -704,22 +746,24 @@ def secondary_commitment(root, base, copies, results):
                 store = path.parent.parent
             else:
                 store = None
+            physical = path if item["format"] == "directory_index_checkpoint" else store
+            if physical is not None:
+                parts = physical.relative_to(primary).parts
+                _require_store_scope(parts[relative.index("indexes") + 1 :], *scope)
             if store is not None:
                 required_controls.add((store, scope, "wal_protection"))
         name = str(path.relative_to(root))
         if name in members:
             raise ValueError("duplicate physical index member")
-        result = results[item["ref"]]
         published.record(primary, path, item, result)
-        receipt = (
-            (result.get("target_sha256"), result.get("native_v2"))
-            if item.get("kind") in ("active_index_root", "index_generation")
-            else result.get("manifest_cipher_counts")
-        )
+        if item.get("kind") in ("active_index_root", "index_generation"):
+            receipt = (result.get("target_sha256"), result.get("native_v2"))
         members[name] = (item, receipt)
     published.verify()
     if required_controls - controls:
         raise ValueError("missing secondary index protection marker or WAL control")
+    for wal in wals.values():
+        wal.verify()
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
@@ -810,23 +854,59 @@ class SecondaryWal:
         self.changefeed = {}
 
     def control(self, kind, path, generations):
-        # These controls have already passed native MAC and digest verification.
-        # Read the same pinned generation, never an unbounded segment list.
-        prefix = _control_prefix(path, generations, 48)
-        if len(prefix) != 48:
+        # The mounted audit has already authenticated the control. Retain its
+        # fixed-size public framing and tag so the offline verifier can bind
+        # the cut to the inventory digest without access to the volume or key.
+        length = WAL_RECEIPTS[kind][1]
+        raw = _control_prefix(path, generations, length)
+        if len(raw) != length:
             raise ValueError("truncated secondary index WAL control")
+        self._decode(kind, raw)
+        return raw.hex()
+
+    def restore_control(self, kind, encoded, digest):
+        length = WAL_RECEIPTS[kind][1]
+        if (
+            not isinstance(encoded, str)
+            or len(encoded) != length * 2
+            or not re.fullmatch("[0-9a-f]+", encoded)
+        ):
+            raise ValueError("missing secondary index WAL control evidence")
+        raw = bytes.fromhex(encoded)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("secondary index WAL control digest mismatch")
+        self._decode(kind, raw)
+
+    def _decode(self, kind, raw):
+        first, second = struct.unpack_from("<QQ", raw, 16)
+        if not first:
+            raise ValueError("invalid secondary index WAL control")
         if kind == "wal_current":
-            self.current = struct.unpack_from("<Q", prefix, 16)[0]
+            self.current = first
         elif kind == "wal_checkpoint":
-            self.oldest = struct.unpack_from("<Q", prefix, 16)[0]
+            if second < first - 1:
+                raise ValueError("invalid secondary index WAL checkpoint")
+            self.oldest = first
         elif kind == "wal_replay":
-            self.replay = struct.unpack_from("<QQQQ", prefix, 16)
+            truncated, committed = struct.unpack_from("<QQ", raw, 32)
+            if (
+                truncated >= second
+                or first > second
+                or (committed == 0) != (second == 1)
+            ):
+                raise ValueError("invalid secondary index WAL replay position")
+            self.replay = first, second, truncated, committed
 
     def segment(self, identity, size, count):
         number = identity["segment"]
+        if (
+            not valid_cipher_count(size)
+            or not valid_cipher_count(count)
+            or bool(size) != bool(count)
+            or count > size
+        ):
+            raise ValueError("invalid secondary index WAL segment evidence")
         if identity["lane"] == "changefeed":
-            if not valid_cipher_count(count):
-                raise ValueError("missing secondary index changefeed count")
             self.changefeed[number] = (size, count)
         else:
             self.main.add(number)
@@ -894,7 +974,15 @@ class SecondaryInventory:
                 item = dict(item, envelope=base / item["envelope"])
             self.declared.setdefault(path, []).append((source, item, result))
 
-    def verify(self, generations):
+    def verify(self, generations, *, collect_wal=False):
+        def observe(receipt, field, value):
+            # A fresh local audit produces evidence. A remount must match
+            # the pinned report and must never repair its observations.
+            if collect_wal:
+                receipt[field] = value
+            elif type(receipt.get(field)) is not type(value) or receipt[field] != value:
+                raise ValueError("mounted secondary index WAL differs from audit")
+
         if not self.primaries:
             return
         primaries, declared = self.primaries, self.declared
@@ -958,9 +1046,14 @@ class SecondaryInventory:
             kind = identity.get("kind")
             if kind in WAL_RECEIPTS and kind != "wal_protection":
                 store = wal_store(path, kind)
-                wals[store].control(kind, path, generations)
+                observe(
+                    result,
+                    "wal_control_hex",
+                    wals[store].control(kind, path, generations),
+                )
             elif identity["format"] == "directory_wal_segment":
                 store = path.parents[2 if identity["lane"] == "changefeed" else 1]
+                observe(result, "size_bytes", generations[path][2])
                 wals[store].segment(
                     identity,
                     generations[path][2],

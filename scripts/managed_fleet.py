@@ -61,7 +61,6 @@ class Member:
             "phase"
         ] != expected or not current_generations([receipt]):
             raise ValueError("managed fleet verification failed")
-        return receipt
 
     def step(
         self,
@@ -242,6 +241,62 @@ def _check_pending(progress, member):
         raise ValueError("in-progress member checkpoint regressed")
 
 
+def _admit_members(members, progress, *, cancel):
+    """Authenticate the whole checkpoint cut before opening any store."""
+    phase = progress["phase"]
+    cursor = progress["cursor"]
+    retiring = members[0].plan["operation"] == "retire"
+    # Pin all receipts before reading the first one. Opening the earlier
+    # stores for cold verification can take minutes.
+    pins = [lifecycle.CheckpointPin(member.checkpoint) for member in members]
+    for index, (member, pin) in enumerate(zip(members, pins, strict=True)):
+        present = pin.generation is not None
+        if phase in {"planned", "running"}:
+            if index > cursor:
+                if present:
+                    if cancel:
+                        raise ValueError("unexpected cancelled fleet member")
+                    raise ValueError("unexpected future fleet member checkpoint")
+                continue
+            if index == cursor:
+                if progress.get("pending"):
+                    if not present:
+                        raise ValueError("missing in-progress member checkpoint")
+                    _check_pending(progress, member)
+                elif present:
+                    # The active member alone can be ahead after a lost reply.
+                    # Reclaim cannot have begun before fleet verification.
+                    receipt = member.progress()
+                    if retiring and receipt["phase"] not in {"planned", "verified"}:
+                        raise ValueError("unexpected fleet member checkpoint")
+                continue
+            if not present and not cancel:
+                raise ValueError("missing published fleet member checkpoint")
+            expected = "verified" if retiring else "complete"
+        elif phase == "cancelled":
+            if index >= cursor + int(progress["cancelled_member"]):
+                if present:
+                    raise ValueError("unexpected cancelled fleet member")
+                continue
+            expected = "complete" if index < cursor else "cancelled"
+        elif retiring and (phase == "verifying" or index >= cursor):
+            expected = "verified"
+        else:
+            expected = "complete"
+        if not present:
+            raise ValueError("unexpected fleet member checkpoint")
+        actual = member.progress()["phase"]
+        if (
+            phase == "reclaiming"
+            and index == cursor
+            and actual in {"reclaiming", "complete"}
+        ):
+            continue
+        if actual != expected:
+            raise ValueError("published fleet member checkpoint regressed")
+    return pins
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
@@ -332,9 +387,48 @@ def run(argv=None):
         }:
             raise ValueError("verify all fleet members before reclaim")
         child = state / "members"
-        if args.dry_run:
+        if not args.dry_run and progress is initial:
+            checkpoint.save(progress, before_publish=check_initial)
+        if not child.exists() and progress["phase"] == "planned" and not args.dry_run:
+            child.mkdir(mode=0o700)
+            os.fsync(fd)
+        info = None
+        try:
+            info = child.lstat()
+        except FileNotFoundError:
+            if not args.dry_run or progress["phase"] != "planned":
+                raise ValueError("missing fleet checkpoint directory") from None
+        if info is not None and (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("invalid fleet checkpoint directory")
+
+        cursor = progress["cursor"]
+        phase = progress["phase"]
+        peers = _admit_members(members, progress, cancel=args.cancel)
+        # Only a successful locked publication may advance the active pin.
+        active = peers[cursor] if cursor < len(members) else None
+
+        def check_inputs():
+            if info is None:
+                if child.exists() or child.is_symlink():
+                    raise ValueError("fleet member directory changed")
+            elif not os.path.samestat(info, child.lstat()):
+                raise ValueError("fleet member directory changed")
             check()
+            for peer in peers:
+                peer.check()
+
+        def check_roster():
             checkpoint.check()
+            check_inputs()
+            checkpoint.check()
+
+        check_roster()
+
+        if args.dry_run:
             return dict(
                 progress,
                 kind=kind,
@@ -349,62 +443,6 @@ def run(argv=None):
                     for m in members
                 ],
             )
-        if progress is initial:
-            checkpoint.save(progress, before_publish=check_initial)
-        if not child.exists() and progress["phase"] == "planned":
-            child.mkdir(mode=0o700)
-            os.fsync(fd)
-        info = child.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077
-        ):
-            raise ValueError("invalid fleet checkpoint directory")
-
-        cursor = progress["cursor"]
-        phase = progress["phase"]
-        # Hold the active receipt (including its absence) from admission
-        # through fleet publication. Reclaim intentionally rewrites this one
-        # member, so a fixed observation like those for peers is insufficient.
-        active = None
-        if cursor < len(members) and (phase in {"planned", "running"} or args.reclaim):
-            active = lifecycle.CheckpointPin(members[cursor].checkpoint)
-
-        # A lost reply can leave only the current member ahead of the fleet
-        # cursor. Keep prior receipts present and future receipts absent, even
-        # on resumed pages that skip reopening the previous member's store.
-        peers = []
-        if phase in {"planned", "running"} and not args.cancel:
-            for index, member in enumerate(members):
-                if index == cursor:
-                    continue
-                peer = lifecycle.CheckpointPin(member.checkpoint)
-                if index < cursor:
-                    if peer.generation is None:
-                        raise ValueError("missing published fleet member checkpoint")
-                    terminal = "verified" if kind == "retire" else "complete"
-                    if member.progress()["phase"] != terminal:
-                        raise ValueError("published fleet member checkpoint regressed")
-                if index > cursor and peer.generation is not None:
-                    raise ValueError("unexpected future fleet member checkpoint")
-                peers.append(peer)
-
-        def check_inputs():
-            if not os.path.samestat(info, child.lstat()):
-                raise ValueError("fleet member directory changed")
-            check()
-            if active is not None:
-                active.check()
-            for peer in peers:
-                peer.check()
-
-        def check_roster():
-            checkpoint.check()
-            check_inputs()
-            checkpoint.check()
-
-        check_roster()
 
         def publish(phase, cursor, step=None):
             check_roster()
@@ -421,33 +459,22 @@ def run(argv=None):
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
 
-        def check_cancelled_roster(has_candidate):
-            # A stopped rollout may already have published a prefix. Verify it
-            # and any abandoned successor without repeating a cancellation.
+        def verify_published_prefix():
+            # Admission already pinned the absence of future receipts.
             for member in members[:cursor]:
-                observed.append(member.verify("complete", check_roster))
-            # A cancelled rollout never starts any later members.
-            for member in members[cursor + int(has_candidate) :]:
-                if member.checkpoint.exists() or member.checkpoint.is_symlink():
-                    raise ValueError("unexpected cancelled fleet member")
-                observed.append((member.checkpoint, None))
+                member.verify("complete", check_roster)
             check_roster()
 
         if phase == "cancelled":
-            check_cancelled_roster(progress["cancelled_member"])
+            verify_published_prefix()
             if progress["cancelled_member"]:
-                observed.append(members[cursor].verify("cancelled", check_roster))
+                members[cursor].verify("cancelled", check_roster)
             check_roster()
             return dict(progress, count=len(members), kind=kind)
-        if progress.get("pending"):
-            if active is None or active.generation is None:
-                raise ValueError("missing in-progress member checkpoint")
-            _check_pending(progress, members[cursor])
-            check_roster()
         if args.cancel:
             if cursor == len(members):
                 raise ValueError("cannot cancel published fleet")
-            check_cancelled_roster(active.generation is not None)
+            verify_published_prefix()
             target = members[cursor]
             if active.generation is None:
                 return publish("cancelled", cursor)
@@ -464,13 +491,13 @@ def run(argv=None):
             # Reopen the previous member before admitting its successor,
             # without rechecking it for every page of a long copy.
             if cursor and not progress.get("pending"):
-                observed.append(members[cursor - 1].verify(terminal, check_roster))
+                members[cursor - 1].verify(terminal, check_roster)
                 check_roster()
             receipt = members[cursor].step(
                 check_current=check_roster, checkpoint_pin=active
             )
             if receipt["phase"] == "cancelled":
-                check_cancelled_roster(True)
+                verify_published_prefix()
                 return publish("cancelled", cursor, receipt)
             if receipt["phase"] == terminal:
                 cursor += 1
@@ -490,15 +517,7 @@ def run(argv=None):
                 and member.progress()["phase"] in {"reclaiming", "complete"}
             ):
                 continue
-            verified_receipt = member.verify(expected, check_roster)
-            # Reclaim rewrites only the current member. Keep every other cold
-            # verification pinned until the fleet publishes the next cursor.
-            if (
-                not args.reclaim
-                or phase in {"confirming", "complete"}
-                or index != cursor
-            ):
-                observed.append(verified_receipt)
+            member.verify(expected, check_roster)
         if kind != "retire" or phase == "complete" or phase == "confirming":
             return publish("complete", len(members))
         if not args.reclaim:

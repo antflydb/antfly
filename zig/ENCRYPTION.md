@@ -5261,9 +5261,19 @@ name, storage role and file digest.
 | `wal/checkpoint.index` | `wal_checkpoint` | Retained segment floor and checkpoint |
 | `wal/replay.index` | `wal_replay` | Changefeed position, truncation floor and committed bytes |
 
-The mounted audit checks the closed main segments above the retention
-floor and reconciles changefeed files with the authenticated record count
-and active extent. Main WAL byte counts are advisory. Fleet replay requires
+The mounted audit and offline fleet verifier both check closed main
+segments above the retention floor and reconcile changefeed files with
+the authenticated record count and active extent. Main WAL byte counts
+in the current control are advisory. Each segment receipt records the
+physical size and authenticated record count. The audit includes the
+68 or 84 bytes of each authenticated position control as `wal_control_hex`.
+This contains the public framing, counters, tag and checksum. The
+offline verifier checks these bytes against the inventory digest and
+relies on the pinned native audit for authentication. A remount compares
+these receipts with the physical files. Regenerate earlier audit reports
+and pins before reconciling a detached volume.
+
+Fleet replay requires
 the correct lane's control for every listed segment and a marker in the
 same generation for each live manifest, control, run and WAL. Sealed
 checkpoint directories use checkpoint verification. Supply a
@@ -9294,6 +9304,14 @@ The same package passed eight [encrypted Raft cases](e2e/antfly/test_context_sou
 covering graph targets and ranked index source grants on one and three
 shards, revocation and regrant during generation, retry and fallback
 checks, and a lineage wait that lost its original admission.
+
+Stripped CLI `a91a4a46f54d` passed the remote target grant checks on
+one and three shards with directory storage, encrypted Raft and encrypted
+APFS volumes. After the owner lost read access to the producer input, an
+inherited API key could still read the public target body. Artifact
+projection and optional MATCH both returned 403 through restart. Restoring
+the grant restored both reads. Revoking the key itself then denied access
+while the owner's grant remained valid.
 
 A vector retrieval list or internal graph predicate can consult a text
 index even when the response projects no text. Authorization includes
@@ -13530,6 +13548,13 @@ python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
 
 Dry run reads the roster, member plans and authority files and returns
 their binding and checkpoint locations without opening a database.
+On resume the preview also authenticates each member checkpoint and
+checks its phase against the fleet cursor. Cold verification pins all
+member receipts before opening the first store. A preview alone cannot
+verify recovery. During retirement the native reclaim result must agree
+with the observed presence of the predecessor. A retry after unlink still
+requires the native directory sync to confirm absence.
+
 For migration, the preview and first execution stream every plaintext
 source to verify its planned digest before staging the first store.
 Each store verifies its own source again during migration.
@@ -17679,8 +17704,11 @@ retained S3 version. The verifier compares the recovery role, provider
 metadata, stream, ciphers and managed table generations with the separate
 inventory audit. Pinned S3 reports replace generic observations for those
 versions. The audit pins configured key mounts and resolved keyrings
-before listing versions and checks them again after download. Each
-download must be a regular file of the pinned length with one link.
+before listing versions and checks them again after download. After
+recovery the audit repeats a version-specific HEAD for each retained
+object, including versions behind delete markers. The length, ETag, KMS
+key and encryption algorithm must still match before the final listing.
+Each download must be a regular file of the pinned length with one link.
 Local Lite recovery pins the source length and resolves the file keyring
 before copying. Truncation, growth and changes to the key mount invalidate
 the drill. Local tests used simulated AWS responses and real encrypted
@@ -17831,7 +17859,10 @@ For dedicated portable AFE prefixes, version 3 through 9 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
 archive key against the fleet targets. Missing reports and soft-deleted
-generations block clearance in this mode. Stripped Debug CLI `ac6659a51c14`
+generations block clearance in this mode. A media read requests the
+pinned generation with both generation and metageneration preconditions.
+Partial responses and conflicting revision headers invalidate the drill.
+Stripped Debug CLI `ac6659a51c14`
 restored a retained archive to encrypted Lite on encrypted APFS using
 simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery

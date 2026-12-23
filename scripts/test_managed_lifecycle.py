@@ -1180,7 +1180,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
 
         with monkeypatch.context() as patch:
             patch.setattr(lifecycle, "_save", replace_peer)
-            with pytest.raises(ValueError, match="fleet authority changed"):
+            with pytest.raises(ValueError, match="fleet member checkpoint changed"):
                 retire("--reclaim")
         assert recover()["phase"] == "complete"
 
@@ -1840,4 +1840,170 @@ def test_predecessor_stays_bound_across_lifecycle_steps(tmp_path, boundary, chan
         table.reclaim_retired_file.assert_not_called()
     assert json.loads(path.read_text())["phase"] == (
         "planned" if boundary == "authenticate" else "reclaiming"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,phase,cursor,receipts",
+    [
+        ("recover", "complete", 2, ["complete", None]),
+        ("recover", "verifying", 2, ["complete", "planned"]),
+        ("retire", "verified", 0, ["verified", "reclaiming"]),
+        ("retire", "reclaiming", 1, ["verified", "verified"]),
+        ("retire", "reclaiming", 0, ["reclaiming", "complete"]),
+        ("retire", "confirming", 2, ["complete", "verified"]),
+        ("retire", "complete", 2, ["reclaiming", "complete"]),
+        ("retire", "running", 1, ["verified", "complete"]),
+    ],
+)
+def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
+    tmp_path, monkeypatch, kind, phase, cursor, receipts
+):
+    import managed_fleet
+    from recovery import lifecycle, managed
+
+    call, members, state = mock_fleet(tmp_path)
+    plan = dict(
+        operation=kind,
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=None,
+        envelope_sha256="cd" * 32,
+    )
+    (tmp_path / kind).write_text(json.dumps(plan))
+    for row in members:
+        row["plan"] = kind
+    preview = call("--dry-run")
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=preview["plan_sha256"],
+        phase=phase,
+        cursor=cursor,
+        pending=False,
+    )
+    secret = (tmp_path / "secret").read_bytes()
+
+    def save(path, value):
+        path.write_bytes(lifecycle._checkpoint_bytes(value, secret))
+        path.chmod(0o600)
+
+    save(state / "fleet.json", control)
+    (state / "members").mkdir(mode=0o700)
+    for index, status in enumerate(receipts):
+        if status:
+            store = managed.store_identity(tmp_path / members[index]["directory"], None)
+            receipt = lifecycle._initial(plan, kind, store)
+            save(state / "members" / f"{index}.json", dict(receipt, phase=status))
+
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    flags = ["--reclaim"] if phase in ("verified", "reclaiming") else []
+    for opts in (["--dry-run", *flags], flags):
+        with pytest.raises(ValueError, match="fleet member checkpoint"):
+            call(*opts)
+    step.assert_not_called()
+
+
+def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
+    tmp_path, monkeypatch
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="verifying",
+        cursor=2,
+        pending=False,
+    )
+    path = state / "fleet.json"
+    path.write_bytes(
+        lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
+    )
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    later = state / "members/1.json"
+    for i, store in enumerate(("left", "right")):
+        fleet_receipt(
+            tmp_path,
+            store,
+            state / f"members/{i}.json",
+            phase="complete",
+            rows=4,
+            file_id="cd" * 16,
+        )
+    original = path.read_bytes()
+
+    def swap(member, **kwargs):
+        if member.checkpoint != later:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(later.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(later)
+        kwargs["check_current"]()
+        return {"phase": "complete"}
+
+    monkeypatch.setattr(managed_fleet.Member, "step", swap)
+    with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+        call()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("removed", [False, True, 1, None])
+def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    db = Mock()
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    # Only a retry with durable removal intent may already be absent.
+    missing = removed is True
+    retired = dict(
+        role="retired", version=None, presence="missing" if missing else "file"
+    )
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+
+    state = lifecycle._initial(plan, "retire", None)
+    state["phase"] = "reclaiming" if missing else "verified"
+    path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
+    path.chmod(0o600)
+
+    def remove(*args, **kwargs):
+        retired["presence"] = "missing"
+        return removed
+
+    table.reclaim_retired_file.side_effect = remove
+    with pytest.raises(ValueError, match="reclaim outcome"):
+        advance(db, plan, path, operator_secret=secret, reclaim=True)
+    assert json.loads(path.read_text())["phase"] == "reclaiming"
+
+    # A retry confirms durable absence through the native directory sync.
+    table.reclaim_retired_file.side_effect = None
+    table.reclaim_retired_file.return_value = False
+    assert (
+        advance(db, plan, path, operator_secret=secret, reclaim=True)["phase"]
+        == "complete"
     )

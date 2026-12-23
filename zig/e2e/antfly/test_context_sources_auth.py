@@ -3699,6 +3699,36 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         }
         return api.request_raw("POST", "/tables/links/query", json=query)
 
+    def optional_target(allowed):
+        # Reverse the roles. The required match is local, and only the
+        # optional branch requests the protected remote publication.
+        query = _manual_match(mode="return", target_table=None)
+        matches = query["graph_queries"]["matches"]
+        matches["match"]["edges"][0]["types"] = ["notes"]
+        matches["match"]["optional"] = [
+            {
+                "nodes": {"remote": {"table": "targets"}},
+                "edges": [{"from": "a", "to": "remote", "types": ["records"]}],
+            },
+            {
+                "nodes": {"absent": {"table": "targets"}},
+                "edges": [{"from": "a", "to": "absent", "types": ["blocks"]}],
+            },
+        ]
+        matches["return"]["bindings"].extend(["remote", "absent"])
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        if allowed:
+            assert result.status_code == 200, result.text
+            (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
+            assert row["b"]["key"] == row["remote"]["key"] == "destination"
+            assert row["b"]["document"] == {"body": "wrong table"}
+            assert row["absent"] is None
+            assert marker in str(row["remote"]["document"]["_artifacts"]["brief"])
+        else:
+            assert result.status_code == 403, result.text
+            assert marker not in result.text
+            assert '"graph_results"' not in result.text
+
     def check(allowed):
         _as(api, reader, reader)
         public = walk(["body"])
@@ -3768,33 +3798,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         else:
             assert result.status_code == 403, result.text
             assert marker not in result.text
-        # Reverse the roles. The required match is local, and only the
-        # optional branch requests the protected remote publication.
-        query = _manual_match(mode="return", target_table=None)
-        matches = query["graph_queries"]["matches"]
-        matches["match"]["edges"][0]["types"] = ["notes"]
-        matches["match"]["optional"] = [
-            {
-                "nodes": {"remote": {"table": "targets"}},
-                "edges": [{"from": "a", "to": "remote", "types": ["records"]}],
-            },
-            {
-                "nodes": {"absent": {"table": "targets"}},
-                "edges": [{"from": "a", "to": "absent", "types": ["blocks"]}],
-            },
-        ]
-        matches["return"]["bindings"].extend(["remote", "absent"])
-        result = api.request_raw("POST", "/tables/links/query", json=query)
-        if allowed:
-            assert result.status_code == 200, result.text
-            (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
-            assert row["b"]["key"] == row["remote"]["key"] == "destination"
-            assert row["b"]["document"] == {"body": "wrong table"}
-            assert row["absent"] is None
-            assert marker in str(row["remote"]["document"]["_artifacts"]["brief"])
-        else:
-            assert result.status_code == 403, result.text
-            assert marker not in result.text
+        optional_target(allowed)
         for projection in ("_artifacts.brief", "_artifacts"):
             response = walk(["body", projection])
             if allowed:
@@ -3811,7 +3815,28 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 assert response.status_code == 403, response.text
                 assert marker not in response.text
 
+    # An inherited key remains valid when its owner loses permission on
+    # the producer input. Only the remote artifact projection must close.
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    inherited = api.post(keys, {"name": "remote-target"})
+
+    def check_key(allowed):
+        api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        public = walk(["body"])
+        assert public.status_code == 200, public.text
+        assert "public destination" in public.text and marker not in public.text
+        protected = walk(["body", "_artifacts.brief"])
+        if allowed:
+            assert protected.status_code == 200 and marker in protected.text
+        else:
+            assert protected.status_code == 403, protected.text
+            assert (
+                marker not in protected.text and '"graph_results"' not in protected.text
+            )
+        optional_target(allowed)
+
     check(True)
+    check_key(True)
     permissions = f"/auth/v1/users/{reader}/permissions"
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert (
@@ -3821,13 +3846,26 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         == 204
     )
     check(False)
+    check_key(False)
     api._server.restart()
     check(False)
+    check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
         permissions, {"resource": "inputs", "resource_type": "table", "type": "read"}
     )
     check(True)
+    check_key(True)
+    # Revoke the key itself while leaving the owner's restored grants in place.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.delete(f"{keys}/{inherited['key_id']}")
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    revoked = walk(["body", "_artifacts.brief"])
+    assert revoked.status_code == 401, revoked.text
+    assert marker not in revoked.text and '"graph_results"' not in revoked.text
+    _as(api, reader, reader)
+    optional_target(True)
+
     # A matching row filter is insufficient for a retained publication.
     policy = f"/auth/v1/users/{reader}/row-filters/inputs"
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)

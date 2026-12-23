@@ -596,6 +596,9 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         }
         for item in copies
     ]
+    for item, receipt in zip(copies, results, strict=True):
+        if item["format"] == "directory_wal_segment":
+            receipt["wal_cipher_counts"] = {"aes256-gcm": 1}
     args = primary, snapshot[2], copies, results, voter.root
     if fault:
         with pytest.raises(ValueError, match="index member"):

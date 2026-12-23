@@ -546,7 +546,7 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         if before_reclaim is not None:
             before_reclaim(presence)
         # The SDK checks the exact envelope digest, even for retry.
-        table.reclaim_retired_file(
+        removed = table.reclaim_retired_file(
             version,
             envelope_sha256=bytes.fromhex(plan["envelope_sha256"]),
             operator_secret=secret,
@@ -554,6 +554,12 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         _require(
             _predecessor_presence(table, plan, secret) == "missing",
             "reclaim not confirmed",
+        )
+        # Only an interrupted unlink may resume with no file. A native
+        # result contradicting preflight means the generation changed.
+        _require(
+            removed is (presence == "file"),
+            "reclaim outcome changed after approval",
         )
         return dict(state, phase="complete")
     return dict(

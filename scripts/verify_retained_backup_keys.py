@@ -1629,7 +1629,7 @@ def check_secondary_coverage(root, generations, copies, results, inventory_dir):
         source = inventory_dir / item["path"]
         if Path(os.path.abspath(source)).is_relative_to(root):
             inventory.register(inventory_dir, item, result)
-    inventory.verify(generations)
+    inventory.verify(generations, collect_wal=True)
 
 
 def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):

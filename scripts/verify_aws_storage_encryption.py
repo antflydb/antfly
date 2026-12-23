@@ -66,6 +66,7 @@ from recovery.generations import current_generations
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     descriptor_fields,
+    valid_cipher_count,
 )
 from recovery.key_dependency import (
     archive_ciphers as authenticated_suites,
@@ -649,6 +650,17 @@ def verify_object(
     ) | {"bucket": bucket, "bucket_owner": owner, "bucket_key_arn": bucket_key}
 
 
+def valid_s3_object(row):
+    return (
+        isinstance(row, dict)
+        and row.get("DeleteMarker", False) is False
+        and valid_cipher_count(row.get("ContentLength"))
+        and row["ContentLength"] > 0
+        and isinstance(row.get("ETag"), str)
+        and bool(row["ETag"].strip())
+    )
+
+
 def read_s3_version(
     recover, scope, key, version, object_key, *, download=None, listing_etag=None
 ):
@@ -658,8 +670,8 @@ def read_s3_version(
     head = recover("s3api", "head-object", *obj)
     if listing_etag is not None and head["ETag"] != listing_etag:
         raise VerificationError("S3 object ETag differs from the version listing")
-    if head["ContentLength"] < 1:
-        raise VerificationError("select a nonempty object to verify decrypt access")
+    if not valid_s3_object(head):
+        raise VerificationError("expected a nonempty S3 object with an ETag")
     if (
         head.get("ServerSideEncryption") not in S3_KMS_ALGORITHMS
         or head.get("SSEKMSKeyId") != object_key
@@ -691,7 +703,8 @@ def read_s3_version(
         str(output_path),
     )
     if (
-        result["ContentLength"] != size
+        not valid_s3_object(result)
+        or result["ContentLength"] != size
         or result.get("ContentRange") != content_range
         or result.get("VersionId") != pinned
         or result["ETag"] != head["ETag"]
@@ -777,26 +790,34 @@ def verify_s3_recovery(
     return report
 
 
+def confirm_s3_version(recover, scope, key, version, size, etag, kms_key, algorithm):
+    head = recover(
+        "s3api", "head-object", *scope, "--key", key, "--version-id", version
+    )
+    if (
+        not valid_s3_object(head)
+        or head["VersionId"] != version
+        or head["ContentLength"] != size
+        or head["ETag"] != etag
+        or head.get("SSEKMSKeyId") != kms_key
+        or head.get("ServerSideEncryption") != algorithm
+    ):
+        raise VerificationError("S3 object changed during recovery")
+
+
 def confirm_s3_restore(audit, recover, args, report):
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
     verify_bucket_key(audit, scope, args.bucket_key_arn)
-    head = recover(
-        "s3api",
-        "head-object",
-        *scope,
-        "--key",
+    confirm_s3_version(
+        recover,
+        scope,
         args.object_key,
-        "--version-id",
         args.version_id,
+        args.archive_size,
+        report["etag"],
+        args.object_key_arn,
+        report["object_encryption"],
     )
-    if (
-        head["VersionId"] != args.version_id
-        or head["ContentLength"] != args.archive_size
-        or head["ETag"] != report["etag"]
-        or head.get("SSEKMSKeyId") != args.object_key_arn
-        or head.get("ServerSideEncryption") != report["object_encryption"]
-    ):
-        raise VerificationError("S3 object changed during recovery")
 
 
 def verify_s3_lite_restore(audit, recover, args):
@@ -1086,6 +1107,25 @@ def verify_s3_retirement(audit, recover, args):
                     "uses_retiring_archive_cipher": uses_cipher,
                 }
             )
+
+    # The version listing does not include KMS keys or algorithms. Recheck
+    # every version after recovery of the entire set, including those hidden
+    # by delete markers. Keep the final listing after these calls so changes
+    # to the set during confirmation also block retirement.
+    for copy in results:
+        remaining_seconds(args.deadline)
+        key, version = copy["object_key"], copy["version_id"]
+        _, size, etag = versions[key, version]
+        confirm_s3_version(
+            recover,
+            scope,
+            key,
+            version,
+            size,
+            etag,
+            copy["kms_key_arn"],
+            copy["object_encryption"],
+        )
 
     if snapshot() != (versions, markers):
         raise VerificationError("S3 version listing changed during verification")

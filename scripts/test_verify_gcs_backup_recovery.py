@@ -22,6 +22,7 @@ import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from recovery import gcp
@@ -152,6 +153,69 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
     return [arg for name, value in fields.items() for arg in ("--" + name, str(value))]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ifGenerationMatch": "999"},
+        {"ifMetagenerationMatch": "0"},
+        {"generation": "", "ifGenerationMatch": ""},
+    ],
+)
+def test_gcs_media_requires_complete_revision_preconditions(monkeypatch, change):
+    monkeypatch.setattr(gcp, "access_token", lambda **_: "fixture")
+    reader = gcp.GoogleReader(gcp.time.monotonic() + 30)
+    selector = {
+        "alt": "media",
+        "generation": GENERATION,
+        "ifGenerationMatch": GENERATION,
+        "ifMetagenerationMatch": "2",
+        **change,
+    }
+    with pytest.raises(gcs.VerificationError, match="pinned generation"):
+        reader.media(BUCKET, selector)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {},
+        {"x-goog-generation": "23"},
+        {"x-goog-metageneration": "3"},
+        {"x-goog-generation": f"{GENERATION}, {GENERATION}"},
+        {"Content-Range": "bytes 0-4/9"},
+    ],
+)
+def test_pinned_gcs_media_checks_returned_revision_before_streaming(
+    monkeypatch, tmp_path, changed
+):
+    monkeypatch.setattr(gcp, "access_token", lambda **_: "fixture")
+    connection = Mock()
+    monkeypatch.setattr(gcp.http.client, "HTTPSConnection", lambda *a, **kw: connection)
+    headers = {"x-goog-generation": GENERATION, "x-goog-metageneration": "2", **changed}
+    stream = io.BytesIO(b"proof")
+    stream.status = 200
+    stream.getheader = headers.get
+    connection.getresponse.return_value = stream
+    deadline = gcp.time.monotonic() + 30
+    reader = gcp.GoogleReader(deadline)
+    selector = {
+        "alt": "media",
+        "generation": GENERATION,
+        "ifGenerationMatch": GENERATION,
+        "ifMetagenerationMatch": "2",
+    }
+    archive = tmp_path / "archive"
+    if changed:
+        with pytest.raises(gcs.VerificationError, match="GCS media"):
+            gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+        assert not archive.exists()
+        assert stream.tell() == 0
+    else:
+        gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+        assert archive.read_bytes() == b"proof"
+    connection.close.assert_called_once()
+
+
 def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     tmp_path, capsys, monkeypatch, provider
 ):
@@ -256,6 +320,8 @@ def test_gcs_staged_download_must_survive_provider_recheck(
         "project",
         "key",
         "soft-deleted",
+        "restore-token",
+        "invalid-deleted",
         "overlong",
         "truncated",
         "changed",
@@ -270,6 +336,10 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         provider.project_number = "56789"
     elif fault == "soft-deleted":
         provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
+    elif fault == "restore-token":
+        provider.changes = {"restoreToken": "soft-deleted"}
+    elif fault == "invalid-deleted":
+        provider.changes = {"softDeleteTime": False}
     elif fault == "key":
         provider.key = KEY.replace("/storage", "/other")
     else:

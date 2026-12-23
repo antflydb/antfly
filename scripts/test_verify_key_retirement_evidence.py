@@ -1804,6 +1804,14 @@ def test_identical_directory_artifacts_across_rewraps(
             evidence.match_report(legacy, reports["after"], start, now, now, None)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
 
+    if fmt == "directory_wal_segment":
+        original["size_bytes"] = 1024
+        row["size_bytes"] = 1025
+        assert evidence.reconcile(write(), lambda: now)["fleet"][
+            "unverified_scopes"
+        ] == ["before", "after"]
+        del original["size_bytes"], row["size_bytes"]
+
     # Identical envelope bytes must report the same wrapping key.
     item["envelope_sha256"] = row["envelope_sha256"] = original["envelope_sha256"]
     pin()

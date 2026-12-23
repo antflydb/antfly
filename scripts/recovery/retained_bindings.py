@@ -391,6 +391,7 @@ def local_copy_bindings(copy):
         yield digest, (fmt, copy["object_id"], {k: copy[k] for k in fields})
         for field in (
             "wal_cipher_counts",
+            "size_bytes",
             "manifest_cipher_counts",
             "index_cipher",
             "target_sha256",

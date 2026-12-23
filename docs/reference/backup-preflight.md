@@ -1034,6 +1034,12 @@ and `wal_replay`. These controls authenticate without data frames, so
 `aes256_gcm_frames` is zero. For `descriptor`, supply the checkpoint ID
 and sequence. For `next`, supply the source and successor segment IDs.
 
+Before detaching the volume, retain the full audit with each segment's
+size and cipher counts and each WAL position control's `wal_control_hex`.
+Pin the report digest. Fleet reconciliation uses the control bytes to
+repeat the segment coverage checks without opening the volume. Re-run
+the mounted audit if an earlier report lacks these fields.
+
 Use `journal` or `checkpoint` for the corresponding manifest data.
 A journal's sequence is the first edit sequence from its retained segment
 header. A checkpoint's sequence comes from the descriptor recorded when

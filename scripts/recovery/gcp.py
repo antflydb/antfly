@@ -24,6 +24,7 @@ from urllib.parse import urlencode
 
 from .evidence import VerificationError, remaining_seconds, unique_fields
 from .generations import current_generations
+from .retirement_targets import NUMBER
 
 
 def pages(get, path, **params):
@@ -73,6 +74,18 @@ def response(token, path, params, *, media=False, compute=False, timeout):
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"{host} request failed with HTTP {response.status}")
+        if media:
+            # All recovery readers request the complete pinned generation.
+            # Some endpoints omit revision headers. When supplied, they must
+            # agree with the preconditions before any bytes reach staging.
+            if (
+                response.getheader("Content-Range") is not None
+                or response.getheader("x-goog-generation")
+                not in (None, params["ifGenerationMatch"])
+                or response.getheader("x-goog-metageneration")
+                not in (None, params["ifMetagenerationMatch"])
+            ):
+                raise VerificationError("GCS media differs from the pinned revision")
         yield response
     finally:
         connection.close()
@@ -124,4 +137,13 @@ class GoogleReader:
     def media(self, path, params):
         if self.compute:
             raise VerificationError("object downloads require a storage reader")
+        if (
+            params.get("alt") != "media"
+            or not NUMBER.fullmatch(params.get("generation", ""))
+            or params["generation"] != params.get("ifGenerationMatch")
+            or not NUMBER.fullmatch(params.get("ifMetagenerationMatch", ""))
+        ):
+            raise VerificationError(
+                "GCS media requires a pinned generation and metageneration"
+            )
         return response(self._token, path, params, media=True, timeout=self.remaining())

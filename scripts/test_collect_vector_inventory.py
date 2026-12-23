@@ -560,6 +560,14 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
         assert len(bytes.fromhex(pin)) == 32
         report["copies"].reverse()
         fleet.match_local_inventory(raw, report, inventory_dir=root)
+        control = next(c for c in report["copies"] if c.get("kind") == "wal_replay")
+        encoded = control.pop("wal_control_hex")
+        with pytest.raises(ValueError, match="WAL control evidence"):
+            fleet.match_local_inventory(raw, report, inventory_dir=root)
+        control["wal_control_hex"] = "00" * 84
+        with pytest.raises(ValueError, match="WAL control digest"):
+            fleet.match_local_inventory(raw, report, inventory_dir=root)
+        control["wal_control_hex"] = encoded
         for replacement in (None, "00" * 32):
             if replacement is None:
                 del coverage["secondary_index_sha256"]
@@ -769,8 +777,8 @@ def test_secondary_wal_requires_its_own_control(tmp_path, lane, store_path):
     marker.write_bytes(bytes(64))
     current = wal / "index"
     replay = wal / "replay.index"
-    current.write_bytes(bytes(68))
-    replay.write_bytes(bytes(84))
+    current.write_bytes(bytes(16) + bytes([1]) + bytes(51))
+    replay.write_bytes(bytes(16) + (1).to_bytes(8, "little") * 2 + bytes(52))
     segment = directory / "00000000000000000001.log"
     segment.touch()
 
@@ -802,8 +810,19 @@ def test_secondary_wal_requires_its_own_control(tmp_path, lane, store_path):
                 envelope_sha256="aa" * 32,
             )
         )
-        results[str(path)] = dict(status="requires_key")
+        copies[-1]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        receipt = results[str(path)] = dict(status="requires_key")
+        if path in (current, replay):
+            receipt["wal_control_hex"] = path.read_bytes().hex()
+        if path == segment:
+            receipt.update(size_bytes=0, wal_cipher_counts={"aes256-gcm": 0})
     assert secondary_commitment(root, root, copies, results)
+    for field, value in (("index_name", "other"), ("lsm_scope", "graph_reverse")):
+        changed = [
+            dict(row, **{field: value}) if "lsm_scope" in row else row for row in copies
+        ]
+        with pytest.raises(ValueError, match="store scope"):
+            secondary_commitment(root, root, changed, results)
     control = current if lane == "main" else replay
     without = [item for item in copies if item["path"] != str(control)]
     with pytest.raises(ValueError, match="WAL control"):
@@ -820,7 +839,7 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
     tmp_path, fault
 ):
     import struct
-    from recovery.index_controls import SecondaryInventory
+    from recovery.index_controls import SecondaryInventory, secondary_commitment
 
     root = tmp_path.resolve()
     primary = root / "table-db"
@@ -830,8 +849,22 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
     key = primary / "directory.key"
     key.touch()
     audit = SecondaryInventory()
-    audit.register(
-        root,
+    copies = []
+    receipts = {}
+
+    def declare(item, receipt):
+        ref = item["path"]
+        item.update(
+            ref=ref,
+            sha256=hashlib.sha256(Path(ref).read_bytes()).hexdigest()
+            if ref != str(key)
+            else item["sha256"],
+        )
+        receipts[ref] = receipt
+        copies.append(item)
+        audit.register(root, item, receipt)
+
+    declare(
         dict(
             format="directory_key",
             path=str(key),
@@ -845,8 +878,7 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
     def register(path, data, **identity):
         path.write_bytes(data)
         receipt = dict(status="requires_key", wal_cipher_counts={"aes256-gcm": 1})
-        audit.register(
-            root,
+        declare(
             dict(
                 path=str(path),
                 owner="table",
@@ -906,10 +938,43 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
             )
     generations = retention.directory_envelope_members(root)[2]
     if fault in (None, "retired"):
+        audit.verify(generations, collect_wal=True)
         audit.verify(generations)
+        for path, field, wrong in (
+            (wal / "index", "wal_control_hex", "00" * 68),
+            (wal / f"{2:020d}.log", "size_bytes", 7),
+        ):
+            row = receipts[str(path)]
+            original = row[field]
+            row[field] = wrong
+            with pytest.raises(ValueError, match="differs from audit"):
+                audit.verify(generations)
+            assert row[field] == wrong
+            row[field] = original
+        primary.rename(root / "detached")
+        pin = secondary_commitment(root, root, copies, receipts)
+        for filename in (wal / f"{2:020d}.log", wal / "replay" / f"{1:020d}.log"):
+            trimmed = [row for row in copies if row["path"] != str(filename)]
+            with pytest.raises(ValueError, match="incomplete secondary index"):
+                secondary_commitment(root, root, trimmed, receipts)
+        active = receipts[str(wal / "replay" / f"{2:020d}.log")]
+        for field, value in (
+            ("size_bytes", 7),
+            ("size_bytes", True),
+            ("wal_cipher_counts", {"aes256-gcm": 2}),
+            ("wal_cipher_counts", {"aes256-gcm": True}),
+        ):
+            previous = active[field]
+            active[field] = value
+            with pytest.raises(ValueError, match="secondary index"):
+                secondary_commitment(root, root, copies, receipts)
+            active[field] = previous
+        closed = receipts[str(wal / f"{2:020d}.log")]
+        closed["wal_cipher_counts"] = {"aes256-gcm": 2}
+        assert secondary_commitment(root, root, copies, receipts) != pin
     else:
         with pytest.raises(ValueError, match="incomplete secondary index"):
-            audit.verify(generations)
+            audit.verify(generations, collect_wal=True)
 
 
 @pytest.mark.parametrize("shadow", ["", ".repair-shadow-fresh-11-1"])
@@ -1213,7 +1278,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
             segment.parent.mkdir()
             segment.touch()
             current = segment.parent / "index"
-            current.write_bytes(bytes(68))
+            current.write_bytes(bytes(16) + bytes([1]) + bytes(51))
             register(
                 current,
                 "directory_manifest_artifact",
@@ -1222,6 +1287,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
                 sequence=0,
                 lsm_scope=scope,
             )
+            copies[-1]["sha256"] = hashlib.sha256(current.read_bytes()).hexdigest()
             register(
                 segment,
                 "directory_wal_segment",
@@ -1229,6 +1295,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
                 segment=1,
                 lsm_scope=scope,
             )
+            results[str(segment)]["wal_cipher_counts"] = {"aes256-gcm": 0}
             continue
         descriptor = target / "manifest.bin"
         descriptor.write_bytes(b"AFDMCK04" + bytes(80))
@@ -1246,11 +1313,11 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
     generations = retention.directory_envelope_members(root)[2]
     if fault:
         with pytest.raises(ValueError, match="active index"):
-            mounted.verify(generations)
+            mounted.verify(generations, collect_wal=True)
         with pytest.raises(ValueError, match="active index"):
             secondary_commitment(root, root, copies, results)
     else:
-        mounted.verify(generations)
+        mounted.verify(generations, collect_wal=True)
         assert secondary_commitment(root, root, copies, results)
         if mode == "live":
             missing = [item for item in copies if item["path"] != str(marker)]

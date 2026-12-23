@@ -1550,13 +1550,22 @@ class AwsEncryptionTest(unittest.TestCase):
         for invalid in (
             {**head, "SSEKMSKeyId": "current"},
             {**head, "ContentLength": 0},
+            {**head, "ContentLength": True},
+            {**head, "ContentLength": 52.0},
+            {**head, "ETag": ""},
+            {**head, "DeleteMarker": True},
         ):
             with self.assertRaises(VerificationError):
                 check(Mock(side_effect=[invalid]))
         with self.assertRaises(VerificationError):
             check(Mock(side_effect=[head, VerificationError("get denied")]))
-        with self.assertRaises(VerificationError):
-            check(Mock(side_effect=[head, {**read, "VersionId": "v3"}]))
+        for invalid in (
+            {**read, "VersionId": "v3"},
+            {**read, "ContentLength": True},
+            {**read, "DeleteMarker": True},
+        ):
+            with self.assertRaises(VerificationError):
+                check(Mock(side_effect=[head, invalid]))
 
         role_id = "AROAEXAMPLERECOVERY"
         identity = {
@@ -2100,6 +2109,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 payload_override=None,
                 omit_stream=False,
                 verification_seconds=0,
+                changed_head=None,
             ):
                 inventory.write_text(
                     json.dumps(
@@ -2175,6 +2185,8 @@ class AwsEncryptionTest(unittest.TestCase):
                         downloads.append(version)
                     else:
                         self.assertEqual(operation, "head-object")
+                        if changed_head and version == "v/1+" and "v2" in downloads:
+                            transfer.update(changed_head)
                     return transfer
 
                 now = 100
@@ -2295,7 +2307,14 @@ class AwsEncryptionTest(unittest.TestCase):
                 )
                 self.assertEqual((status, report), (2, {"status": "unverified"}))
 
+            retiring_key = "arn:aws:kms:us-west-2:123456789012:key/retiring"
             for options in (
+                # No change to the listing, version or ETag. The first
+                # version is hidden by a delete marker, and its KMS metadata
+                # changes while the second download is being verified.
+                {"changed_head": {"SSEKMSKeyId": retiring_key}},
+                {"changed_head": {"ServerSideEncryption": "aws:kms:dsse"}},
+                {"changed_head": {"DeleteMarker": True}},
                 {"copies": (entries["v2"],)},
                 {"final": {**listing, "DeleteMarkers": []}},
                 {"initial": {**listing, "NextToken": "truncated"}},
@@ -2307,5 +2326,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 {"final_identity": {**identity, "UserId": f"{role_id}:other-session"}},
             ):
                 with self.subTest(options=tuple(options)):
-                    status, report, _ = retire("--retiring-key", "unused", **options)
+                    status, report, _ = retire(
+                        "--retiring-key", retiring_key, **options
+                    )
                     self.assertEqual((status, report), (2, {"status": "unverified"}))

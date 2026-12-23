@@ -84,14 +84,15 @@ def verify(args):
     selector = {"generation": args.generation, "ifGenerationMatch": args.generation}
     metadata_query = {
         **selector,
-        "fields": "bucket,name,generation,metageneration,size,kmsKeyName,timeDeleted,softDeleteTime",
+        "fields": "bucket,name,generation,metageneration,size,kmsKeyName,timeDeleted,softDeleteTime,restoreToken",
     }
     obj = meta(path, metadata_query)
     key = obj.get("kmsKeyName")
     if (
         obj["bucket"] != args.bucket
         or obj["name"] != args.object
-        or obj.get("softDeleteTime")
+        or obj.get("softDeleteTime") is not None
+        or obj.get("restoreToken") is not None
         or obj["generation"] != args.generation
         or obj["size"] != str(args.archive_size)
         or not NUMBER.fullmatch(obj["metageneration"])
