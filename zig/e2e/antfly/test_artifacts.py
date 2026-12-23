@@ -3295,7 +3295,18 @@ def _assert_artifact_chunk_embeddings(
     def write_rows():
         # Ordinary asynchronous ingestion is essential: full_index or an idle
         # drain can perform the final publication that the background path owes.
-        written = stateful_api.batch_write(table_name, inserts=rows, sync_level="write")
+        if cluster is None:
+            written = stateful_api.batch_write(
+                table_name, inserts=rows, sync_level="write"
+            )
+        else:
+            from test_backup_restore import _batch_cluster_docs_when_writable
+
+            written = _batch_cluster_docs_when_writable(
+                cluster, stateful_api.s, table_name, inserts=rows, sync_level="write"
+            )
+            # This test requires a write receipt, even if the rows later appear.
+            assert written is not None, "embedding input batch outcome was unknown"
         assert written["inserted"] == len(rows)
 
     observed_counts = {}
