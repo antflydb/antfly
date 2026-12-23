@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
     ContendedCounter,
+    catalog_sequence_identities,
     check_counter_history,
     measure_public_voter_crash,
     placement_intents_complete,
@@ -120,7 +121,13 @@ class ComparisonTests(unittest.TestCase):
             "read_concurrency_limit": 8,
             "updates": {"count": 2400},
             "strong_reads": {"count": 2400},
-            "catalog_creates": {"count": 16, "verified_exact_receipt": True},
+            "catalog_creates": {
+                "count": 16,
+                "concurrency": 1,
+                "kind": "sequence",
+                "committed_during_data": 16,
+                "verified_exact_receipt": True,
+            },
             "writers_per_key": 16,
             "counter_history_verified": True,
         }
@@ -134,6 +141,7 @@ class ComparisonTests(unittest.TestCase):
             "phase": "cold_metadata_majority",
             "verified_catalog_creates": 17,
             "verified_catalog_receipts": 17,
+            "verified_expired_receipts": 0,
             "verified_receipt_endpoints": 2,
         }
         verify([measured, data, catalog], "raft", "contended", 150)
@@ -145,6 +153,86 @@ class ComparisonTests(unittest.TestCase):
         ):
             with patch.dict(record, {field: short}), self.assertRaises(ValueError):
                 verify([measured, data, catalog], "raft", "contended", 150)
+
+    def test_sequence_lookup_preserves_unique_ids_across_setup_and_full_batch(self):
+        names = [f"s{i}" for i in range(65)]
+        ids = dict(zip(names, range(1, 66)))
+        sizes = []
+
+        def snapshot(cluster, voter, request):
+            targets = request["sql_sequence_snapshot"]["targets"]
+            sizes.append(len(targets))
+            return {
+                "entries": [
+                    {
+                        "target": target,
+                        "value": {"sequence": {"id": ids[target["table"]]}},
+                    }
+                    for target in reversed(targets)
+                ]
+            }
+
+        with patch("hosted_catalog_recovery.catalog_call", side_effect=snapshot):
+            self.assertEqual(catalog_sequence_identities(None, 1, names), ids)
+            self.assertEqual(sizes, [64, 1])
+            ids["s64"] = ids["s0"]
+            with self.assertRaises(AssertionError):
+                catalog_sequence_identities(None, 1, names)
+
+    def test_concurrent_catalog_requires_overlap_and_every_cold_receipt(self):
+        profile = "catalog_concurrent"
+        command = arguments("antfly", "quepaxa", profile)
+        self.assertEqual(command[command.index("--mixed-catalog-creates") + 1], "64")
+        self.assertEqual(command[command.index("--mixed-catalog-concurrency") + 1], "4")
+        creates = {
+            "count": 64,
+            "concurrency": 4,
+            "kind": "sequence",
+            "committed_during_data": 20,
+            "verified_exact_receipt": True,
+        }
+        measured = {
+            "phase": "steady",
+            "data_backend": "quepaxa",
+            "metadata_backend": "quepaxa",
+            "default_full_text": True,
+            "full_text_indexes": ["full_text_index_v0"],
+            "clients": 16,
+            "pairs_per_client": 25,
+            "voter_resources": {"samples": 2},
+            "write_admission_limit_override": 32,
+            "read_voters": 2,
+            "read_concurrency_limit": 8,
+            "updates": {"count": 400},
+            "strong_reads": {"count": 400},
+            "catalog_creates": creates,
+            "writers_per_key": 1,
+            "counter_history_verified": False,
+        }
+        data = {
+            "phase": "cold_majority",
+            "recovered_counters": 16,
+            "verified_increments": 400,
+            "verified_voters": 2,
+        }
+        catalog = {
+            "phase": "cold_metadata_majority",
+            "verified_catalog_creates": 65,
+            "verified_catalog_receipts": 64,
+            "verified_expired_receipts": 1,
+            "verified_receipt_endpoints": 2,
+        }
+        verify([measured, data, catalog], "quepaxa", profile)
+        for record, field, invalid in (
+            (creates, "concurrency", 1),
+            (creates, "committed_during_data", 0),
+            (creates, "count", 63),
+            (catalog, "verified_catalog_receipts", 63),
+            (catalog, "verified_expired_receipts", 0),
+            (catalog, "verified_catalog_creates", 64),
+        ):
+            with patch.dict(record, {field: invalid}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "quepaxa", profile)
 
     def test_contended_updates_require_per_writer_progress_and_atomic_labels(self):
         self.assertIn("--mixed-contended", arguments("antfly", "raft", "contended"))

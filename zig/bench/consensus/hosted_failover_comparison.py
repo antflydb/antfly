@@ -10,12 +10,23 @@ import tempfile
 from pathlib import Path
 
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
-PROFILES = ("steady", "contended", "metadata_crash", "public_voter_crash")
+PROFILES = (
+    "steady",
+    "contended",
+    "catalog_concurrent",
+    "metadata_crash",
+    "public_voter_crash",
+)
 
 
 def digest(binary):
     with binary.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def catalog_workload(profile):
+    # Distinct names keep the conflict on catalog publication, not object identity.
+    return (64, 4) if profile == "catalog_concurrent" else (16, 1)
 
 
 def arguments(binary, engine, profile, pairs=25):
@@ -41,9 +52,12 @@ def arguments(binary, engine, profile, pairs=25):
     if profile == "public_voter_crash":
         # The fault driver selects both survivors and manages its own readers.
         return args + ["--mixed-voter-crash"]
+    creates, workers = catalog_workload(profile)
     args += [
         "--mixed-catalog-creates",
-        "16",
+        str(creates),
+        "--mixed-catalog-concurrency",
+        str(workers),
         "--mixed-read-voters",
         "2",
         "--mixed-read-concurrency",
@@ -66,7 +80,9 @@ def verify(rows, engine, profile, pairs=25):
                 raise ValueError(f"{name} used the wrong {role}")
         return row
 
-    measured = phase("steady" if profile == "contended" else profile)
+    measured = phase(
+        "steady" if profile in ("contended", "catalog_concurrent") else profile
+    )
     if not (
         measured["data_backend"] == measured["metadata_backend"] == engine
         and measured["default_full_text"]
@@ -101,6 +117,7 @@ def verify(rows, engine, profile, pairs=25):
         raise ValueError("Metadata fault did not interrupt an active workload")
     data = phase("cold_majority")
     catalog = phase("cold_metadata_majority")
+    creates, workers = catalog_workload(profile)
     # Setup creates one additional sequence before the timed workload.
     if not (
         measured["pairs_per_client"] == pairs
@@ -110,16 +127,19 @@ def verify(rows, engine, profile, pairs=25):
         and measured["updates"]["count"]
         == measured["strong_reads"]["count"]
         == expected_operations
-        and measured["catalog_creates"]["count"] == 16
+        and measured["catalog_creates"]["count"] == creates
+        and measured["catalog_creates"]["concurrency"] == workers
+        and measured["catalog_creates"]["kind"] == "sequence"
+        and measured["catalog_creates"]["committed_during_data"] > 0
         and measured["catalog_creates"]["verified_exact_receipt"]
         and measured["writers_per_key"] == (16 if profile == "contended" else 1)
         and measured["counter_history_verified"] == (profile == "contended")
         and data["recovered_counters"] == (1 if profile == "contended" else 16)
         and data["verified_increments"] == expected_operations
         and data["verified_voters"] == 2
-        and catalog["verified_catalog_creates"]
-        == catalog["verified_catalog_receipts"]
-        == 17
+        and catalog["verified_catalog_creates"] == creates + 1
+        and catalog["verified_catalog_receipts"] == min(64, creates + 1)
+        and catalog["verified_expired_receipts"] == int(creates == 64)
         and catalog["verified_receipt_endpoints"] == 2
     ):
         raise ValueError("Incomplete cold data or catalog verification")

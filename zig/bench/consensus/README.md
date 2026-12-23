@@ -689,8 +689,8 @@ Run from `zig/` on an otherwise idle host. Supply a new output directory.
 The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
-fresh cluster for independent writes, contended writes, metadata voter loss
-and data voter loss.
+fresh cluster for independent writes, contended writes, concurrent catalog
+changes, metadata voter loss and data voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true
@@ -705,8 +705,14 @@ per trial. The driver alternates engine order and verifies the requested
 counts after restart. The sampler reports host CPU utilization over the
 same interval as voter sampling. This includes the clients and unrelated
 processes. Failed workloads emit resource diagnostics to the trial log.
-The two steady workloads and the metadata fault trial also create
-16 sequences and verify all 17 catalog receipts including setup.
+The independent and contended workloads and the metadata fault trial also
+create 16 sequences serially and verify all 17 catalog receipts including
+setup. The `catalog_concurrent` profile runs four SQL clients creating
+16 distinct sequences each alongside the independent data clients. At least
+one create must commit during data traffic. Cold recovery checks all 65 sequence
+identities in pages of up to 64. Both endpoints must return every timed
+receipt exactly and report the setup token as unknown after it leaves the
+[64-outcome window](../../pkg/antfly/src/system_catalog/sequence_outcomes.zig).
 
 The contended profile adds `--mixed-contended` to the steady command. All
 16 clients increment the same document. Each transform increments the total

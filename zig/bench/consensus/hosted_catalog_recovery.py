@@ -11214,24 +11214,28 @@ def await_quepaxa_catalog_worker(cluster):
 
 
 def catalog_sequence_identities(cluster, voter, names):
-    snapshot = catalog_call(
-        cluster,
-        voter,
-        {
-            "sql_sequence_snapshot": {
-                "targets": [{"table": name} for name in names],
-                "include_counters": False,
-            }
-        },
-    )
-    entries = snapshot["entries"]
-    assert len(entries) == len(names), snapshot
-    identities = {
-        entry["target"]["table"]: entry["value"]["sequence"]["id"] for entry in entries
-    }
-    assert set(identities) == set(names), snapshot
+    # sequence_catalog.max_lookup_targets applies to each request. The setup
+    # sequence is additional to the maximum 64 timed creates.
+    identities = {}
+    for offset in range(0, len(names), 64):
+        page = names[offset : offset + 64]
+        snapshot = catalog_call(
+            cluster,
+            voter,
+            {
+                "sql_sequence_snapshot": {
+                    "targets": [{"table": name} for name in page],
+                    "include_counters": False,
+                }
+            },
+        )
+        entries = snapshot["entries"]
+        assert len(entries) == len(page), snapshot
+        assert {entry["target"]["table"] for entry in entries} == set(page), snapshot
+        for entry in entries:
+            identities[entry["target"]["table"]] = entry["value"]["sequence"]["id"]
     assert len(set(identities.values())) == len(names) and all(identities.values()), (
-        snapshot
+        identities
     )
     return identities
 
@@ -11279,13 +11283,23 @@ def verify_cold_catalog_objects(
     )
     assert read_identities(cluster, voter, names) == identities
     catalog_verified = time.monotonic_ns()
+    # sequence_outcomes.retained is 64. Only the setup create precedes
+    # every timed admission. Worker completion order cannot identify expiry.
+    expired = kind == "sequence" and len(receipts) == 65
+    retained = receipts[1:] if expired else receipts
     for api_url in api_urls:
         endpoint = api_url + "/db/v1/sql"
-        for original in receipts:
+        if expired:
+            assert receipts[0]["name"] == "mixed_catalog_warmup"
+            prior = observe_sql_catalog_operation(endpoint, receipts[0])
+            assert (
+                prior["name"] == receipts[0]["name"] and prior["state"] == "unknown"
+            ), prior
+        for original in retained:
             recovered = observe_sql_catalog_operation(endpoint, original)
             assert recovered == original, (api_url, original["name"], recovered)
         # A new nonce for an existing object must still yield an unknown outcome.
-        assert_exact_sql_catalog_receipt(api_url, receipts[0])
+        assert_exact_sql_catalog_receipt(api_url, retained[0])
     print(
         json.dumps(
             {
@@ -11293,7 +11307,8 @@ def verify_cold_catalog_objects(
                 "metadata_backend": metadata_backend,
                 "catalog_kind": kind,
                 "verified_catalog_creates": len(identities),
-                "verified_catalog_receipts": len(receipts),
+                "verified_catalog_receipts": len(retained),
+                "verified_expired_receipts": int(expired),
                 "verified_receipt_endpoints": len(api_urls),
                 "catalog_verified_ms": round(
                     (catalog_verified - cold_started) / 1e6, 3
