@@ -74,6 +74,8 @@ const image_pipeline = @import("../pipelines/image.zig");
 const sparse_embedding_mod = @import("../pipelines/sparse_embedding.zig");
 const decoder_prefill = @import("../execution/decoder_prefill.zig");
 const generation = @import("../pipelines/generation.zig");
+const memory_generation = @import("memory_generation.zig");
+const memorilla_qualification = @import("../models/memorilla_qualification.zig");
 const decoder_checkpoint = @import("../execution/decoder_checkpoint.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const context_management = @import("context_management.zig");
@@ -1570,6 +1572,9 @@ pub const NodeConfig = struct {
     pjrt_gemm: @import("../execution/precision.zig").Gemm = .provider_default,
     audio_readers: []const transcribing_api.NamedConfig = &.{},
     image_readers: []const NamedImageReader = &.{},
+    /// Borrowed for the node lifetime. Standalone workers can instead set
+    /// ANTFLY_INFERENCE_MEMORY_READERS to the JSON profile array.
+    memory_readers: []const memory_generation.Profile = &.{},
     generated_extractors: []const NamedGeneratedExtractor = &.{},
     chunking_limits: @import("../pipelines/media_chunk_limits.zig").Limits = .{},
     models_dir: []const u8 = "./models",
@@ -4855,6 +4860,7 @@ const HostCaches = struct {
 pub const Node = struct {
     /// Every executable/host/engine path acquires this before model loading.
     cuda_device_budget_owner: ?*@import("../ops/cuda/device_budget_owner.zig").Owner = null,
+    memory_readers: memory_generation.Registry = .{},
     native_checkpoint_active: std.atomic.Value(bool) = .init(false),
     config: NodeConfig,
     document_artifacts: @import("../documents/artifacts.zig").Store = .{},
@@ -4998,6 +5004,8 @@ pub const Node = struct {
     pub fn init(allocator: std.mem.Allocator, supplied_config: NodeConfig) !Node {
         var config = supplied_config;
         config.chunking_limits = try config.chunking_limits.environment(allocator);
+        var readers = try memory_generation.Registry.init(allocator, config.memory_readers, platform.env.getenv("ANTFLY_INFERENCE_MEMORY_READERS"));
+        errdefer readers.deinit(allocator);
         try config.request_limits.validate();
         for (config.image_readers) |reader| {
             if (reader.config.provider == .antfly) try validateRemoteDocumentImageReader(reader.config);
@@ -5068,6 +5076,7 @@ pub const Node = struct {
         host_caches.* = .{ .allocator = allocator };
         errdefer allocator.destroy(host_caches);
         var node: Node = .{
+            .memory_readers = readers,
             .host_caches = host_caches,
             .cuda_device_budget_owner = cuda_owner,
             .config = config,
@@ -5189,6 +5198,7 @@ pub const Node = struct {
     }
 
     pub fn deinit(self: *Node) void {
+        self.memory_readers.deinit(self.allocator);
         self.document_artifacts.deinit(self.allocator);
         self.listing_manifests.deinit(self.allocator);
         if (self.provider_credentials) |credentials| {
@@ -6961,6 +6971,17 @@ pub const Node = struct {
         defer if (owned_io) |*io_impl| io_impl.deinit();
         const io = self.inferenceIo(allocator, null, &owned_io);
 
+        if (self.memory_readers.lookup(model_name)) |reader| {
+            if (stream != null or prompt_cache_key != null or a4b_request != null) return error.UnsupportedMemoryReaderOptions;
+            if (preferred_backends) |choices| if (std.mem.indexOfScalar(backends_mod.BackendType, choices, reader.profile.placement()) == null)
+                return error.UnsupportedMemorillaBackend;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const result = try self.generateMemory(reader, arena.allocator(), io, messages, @intCast(max_tokens), execution_control);
+            return .{ .text = try caller_allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .truncated = std.mem.eql(u8, result.finish_reason, "length"), .naturally_completed = std.mem.eql(u8, result.finish_reason, "stop") };
+        }
+        if (std.mem.startsWith(u8, model_name, "memory:")) return error.ModelNotFound;
+
         const model_path_selection = self.resolveModelSelection(io, if (model_name.len > 0) model_name else null, "generators") catch |err| {
             std.log.err("direct generator resolve failed model={s}: {s}", .{ model_name, @errorName(err) });
             return err;
@@ -7111,6 +7132,7 @@ pub const Node = struct {
         defer direct_generation_slot.release();
         const prompt_cache_requested = prompt_cache_key != null and
             self.config.prompt_cache.enabled and
+            model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         const use_metal_whole_model = build_options.enable_metal and
             model.session.backend() == .metal and
@@ -17027,7 +17049,7 @@ pub const Node = struct {
         const identity = loaded.embedding_identity orelse std.fmt.bytesToHex(revision, .lower);
         try validateMediaOutputGeneration(resolved.identity, resolved.revision, identity, std.fmt.bytesToHex(revision, .lower));
         if (target.model_identity) |expected| if (!std.mem.eql(u8, expected, &identity)) return error.EmbeddingIdentityMismatch;
-        var config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = if (manifest.isLastTokenDecoderEmbedder() and manifest.embedding_style != .embedding_gemma2 and tokenizer.specialTokens().sep_id >= 0) tokenizer.specialTokens().sep_id else null };
+        var config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = manifest.embeddingTrailingEosId(tokenizer.specialTokens().sep_id) };
         const prefix = try applyDenseEmbeddingConfigRequestOptions(a, &config, manifest, .{ .model = target.model, .input = .null, .encoding_format = null, .dimensions = if (target.dimensions) |d| @intCast(d) else null, .task_type = task });
         defer if (prefix) |value| a.free(value);
         var adapter = ChunkEmbeddingAdapter{ .model = loaded, .manifest = manifest, .tokenizer = tokenizer, .revision = revision, .name = target.model, .identity = identity, .a = a, .control = control, .task = task, .dimensions = target.dimensions orelse if (manifest.embedding_style == .embedding_gemma2) @as(usize, 768) else manifest.hidden_size, .requested_dimensions = target.dimensions, .capacity = capacity, .prefix = config.text_prefix, .trailing_eos = config.ensure_trailing_eos_id, .cache = null, .contract = contract, .prepared_frames = prepared_frames };
@@ -17176,7 +17198,7 @@ pub const Node = struct {
         const tokenizer = if (loaded) |model| model.getTokenizer() else planning_assets.?.tokenizer();
         // Request option resolution only touches config, so planning need not
         // construct a pipeline or inspect backend session input/output shapes.
-        var embedding_config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = if (manifest.isLastTokenDecoderEmbedder() and manifest.embedding_style != .embedding_gemma2 and tokenizer.specialTokens().sep_id >= 0) tokenizer.specialTokens().sep_id else null };
+        var embedding_config: embedding_mod.EmbeddingConfig = .{ .text_prefix = manifest.embedding_profile.document.prefix, .ensure_trailing_eos_id = manifest.embeddingTrailingEosId(tokenizer.specialTokens().sep_id) };
         const owned_prefix = try applyDenseEmbeddingConfigRequestOptions(a, &embedding_config, manifest, .{ .model = target.model, .input = .null, .encoding_format = null, .dimensions = if (target.dimensions) |d| @intCast(d) else null, .task_type = task });
         defer if (owned_prefix) |prefix| a.free(prefix);
         const planning_digest = std.fmt.bytesToHex(if (loaded) |model| try model.chunkPlanningIdentityWithControl(control) else planning_assets.?.planning.digest, .lower);
@@ -17912,6 +17934,7 @@ pub const Node = struct {
 
     fn contextRequestFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         return switch (err) {
+            error.MemorillaCompositionRequired => ctx.status(400).json(.{ .@"error" = "MEMORILLA_COMPOSITION_REQUIRED", .message = "select a configured memory reader instead of the underlying decoder", .retryable = false }),
             error.StaleCheckpoint => ctx.status(409).json(.{ .@"error" = "CONTEXT_CHECKPOINT_STALE_REVISION", .message = @errorName(err), .retryable = false }),
             error.CheckpointHistoryMismatch,
             error.CheckpointMemoryMismatch,
@@ -18283,6 +18306,50 @@ pub const Node = struct {
         return ctx.response.build();
     }
 
+    fn generateMemory(self: *Node, reader: *memory_generation.Entry, arena: std.mem.Allocator, io: std.Io, messages: []const generation.Message, max_tokens: usize, control: InferenceExecutionControl) !memory_generation.Answer {
+        const backend = reader.profile.placement();
+        const defaults = backends_mod.defaultMemoryLimits(backend, self.config.process_memory_limit_bytes);
+        const limits = self.config.generation_budget_overrides.apply(defaults);
+        return reader.generate(arena, io, &self.model_manager, messages, max_tokens, limits, self.config.request_limits, control);
+    }
+
+    fn generateMemoryResponse(self: *Node, ctx: *httpx.Context, reader: *memory_generation.Entry, body: api.GenerateRequest, max_tokens: usize, control: InferenceExecutionControl) !httpx.Response {
+        // Only scalar greedy text generation is supported. Reject unsupported
+        // options before media decoding, model loading or request-side I/O.
+        const unsupported = .{ .@"error" = "UNSUPPORTED_FEATURE", .message = "Memory readers support non-streaming greedy text generation" };
+        if ((body.stream orelse false) or (body.temperature orelse 0) != 0 or (body.logprobs orelse false) or
+            (body.ignore_eos orelse false) or (body.prompt_cache orelse false) or generateRequestHasNonTextContentParts(body))
+            return ctx.status(400).json(unsupported);
+        if (body.backend) |backend| if (backend != .auto and !std.mem.eql(u8, @tagName(backend), @tagName(reader.profile.backend)))
+            return ctx.status(400).json(unsupported);
+        inline for (comptime std.meta.fieldNames(api.GenerateRequest)) |field| {
+            if (comptime !memoryReaderOption(field)) {
+                if (@field(body, field) != null) return ctx.status(400).json(unsupported);
+            }
+        }
+        for (body.messages) |msg| if (msg.extra_content != null) return ctx.status(400).json(unsupported);
+        var owned = self.parseGenerateMessages(ctx.allocator, body) catch |err| return switch (err) {
+            error.OutOfMemory => err,
+            else => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Expected one user message with text parts" }),
+        };
+        defer owned.deinit();
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const result = self.generateMemory(reader, arena.allocator(), ctx.io, owned.messages, max_tokens, control) catch |err| switch (err) {
+            error.InferenceBatchTooLarge, error.InferenceOutputTokensExceeded, error.InferenceInputTokensExceeded, error.MemorillaTextLimitExceeded, error.MemorillaSourceTextLimitExceeded, error.MemorillaCollectionBudgetExceeded, error.EmbeddingInputTooLong, error.MemorillaEncoderBoundExceeded, error.SpanQuestionTooLong, error.InvalidSpanDocumentLength, error.PromptTooLong => return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Memory reader input or output exceeds the configured limit" }),
+            error.InvalidMemorillaQuestion, error.EmptyMemorillaQuestion, error.NonFiniteMemorillaFeature, error.InvalidMemoryReaderInput, error.MissingDocumentEmbeddings, error.MissingEncoderIdentity, error.UnexpectedDocumentText, error.UnexpectedMemorillaEmbeddings, error.InvalidQuestion, error.MissingDocument, error.InvalidMemorillaInput, error.InvalidMemorillaSourceCount, error.InvalidMemorillaSourceText, error.IncompatibleMemorillaProducer, error.InvalidMemorillaFeatureWidth, error.UnnormalizedMemorillaFeature, error.UnsupportedMemorillaReadMode, error.EmptyMemorillaCollection, error.InvalidMaxTokens, error.MemorillaGenerationLimitExceeded => return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Expected a question and matching evidence for the selected memory reader" }),
+            else => return inferenceFailureResponse(ctx, err),
+        };
+        return self.buildGenerateResponse(ctx, body.model, result.text, null, result.finish_reason, result.prompt_tokens, result.tokens_used, 0, null, null, null, null);
+    }
+
+    fn memoryReaderOption(comptime name: []const u8) bool {
+        inline for (.{ "model", "messages", "max_tokens", "stream", "temperature", "backend", "logprobs", "ignore_eos", "prompt_cache" }) |allowed| {
+            if (std.mem.eql(u8, name, allowed)) return true;
+        }
+        return false;
+    }
+
     pub fn generateContent(self: *Node, ctx: *httpx.Context) !httpx.Response {
         return self.completeNativeOrOrdinaryGeneration(ctx, null);
     }
@@ -18430,6 +18497,15 @@ pub const Node = struct {
         var reserved_units = admission_units;
         defer self.releaseSlotUnits(reserved_units);
         var media_budget = RequestMediaBudget.init(media_admission.byte_cap);
+
+        if (std.mem.startsWith(u8, body.model, "memory:")) {
+            if (native_transfer != null or uses_attachment_envelope)
+                return ctx.status(400).json(.{ .@"error" = "UNSUPPORTED_FEATURE", .message = "Memory readers require plain text requests" });
+            const reader = self.memory_readers.lookup(body.model) orelse
+                return ctx.status(404).json(.{ .@"error" = "MODEL_NOT_FOUND", .message = "Unknown memory reader" });
+            const requested: usize = if (body.max_tokens != null) @intCast(numeric.max_tokens) else 64;
+            return self.generateMemoryResponse(ctx, reader, body, requested, execution_control);
+        }
 
         const model_name: ?[]const u8 = if (body.model.len > 0) body.model else null;
         const model_path_selection = self.resolveRequestModelSelection(ctx.allocator, ctx.io, model_name, "generators") catch |err|
@@ -20036,6 +20112,7 @@ pub const Node = struct {
         var active_kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null;
         var pool_id: runtime.kv.block.KvPoolId = undefined;
         if (config.prompt_cache_enabled and promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind) and
+            model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             effective_compiled_partition_backend == null and
             effective_draft_model_name == null and
             config.cache_compaction_ratio == null)
@@ -20933,6 +21010,8 @@ pub const Node = struct {
     }
 
     fn generateBatchUnsupportedReasonPreflight(body: api.GenerateRequest) ?api.GenerateBatchError {
+        if (std.mem.startsWith(u8, body.model, "memory:"))
+            return .{ .code = "UNSUPPORTED_FEATURE", .message = "Memory readers require scalar generation", .retryable = false };
         if (body.context_management != null or body.kv_cache != null)
             return .{ .code = "UNSUPPORTED_CONTEXT_POLICY", .message = "prepare context explicitly before batch generation; batch KV policies are not supported", .retryable = false };
         if (body.logprobs orelse false) return .{ .code = "UNSUPPORTED_TOKEN_LOGPROBS", .message = "token evidence is available on the scalar native grammar route", .retryable = false };
@@ -36082,6 +36161,10 @@ fn validateInferenceExecutorInvocation(
 }
 
 fn resolvedGenerateExecutorContract(node: *Node, manifest: *const manifest_mod.ModelManifest) !ResolvedInferenceExecutorContract {
+    // This profile owns fresh F32 KV and exact transient retirement through
+    // its composition service. Ordinary generation/cache/checkpoint paths
+    // cannot borrow its qualification or residency credit.
+    if (manifest.memorilla_profile == .qwen3_decoder_f32_kv_f32_v1) return error.MemorillaCompositionRequired;
     return resolvedInferenceExecutorContract(node, "generate", manifest);
 }
 
@@ -36164,6 +36247,10 @@ const GenerateExecutorContractFailure = struct {
 };
 
 fn generateExecutorContractError(err: anyerror) GenerateExecutorContractFailure {
+    if (err == error.MemorillaCompositionRequired) return .{
+        .status = 400,
+        .batch = .{ .code = "MEMORILLA_COMPOSITION_REQUIRED", .message = "select a configured memory reader instead of the underlying decoder", .retryable = false },
+    };
     const invalid_input = err == error.UnsupportedInferenceMimeType or
         err == error.UnsupportedInferenceModality or
         err == error.InvalidInferenceMedia;
@@ -37861,6 +37948,77 @@ test "generate batch validates sampling and speculative options before execution
     const speculation_reason = Node.generateBatchUnsupportedReasonPreflight(invalid_speculation.value) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("INVALID_REQUEST", speculation_reason.code);
     try std.testing.expectEqualStrings("speculative_k, speculation_policy, and speculation_calibration require draft_model", speculation_reason.message);
+}
+
+test "Memorilla decoder profile requires composition before ordinary generation execution" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator, .memorilla_profile = .qwen3_decoder_f32_kv_f32_v1 };
+    try std.testing.expectError(error.MemorillaCompositionRequired, resolvedGenerateExecutorContract(undefined, &manifest));
+    const failure = generateExecutorContractError(error.MemorillaCompositionRequired);
+    try std.testing.expectEqual(@as(u16, 400), failure.status);
+    try std.testing.expectEqualStrings("MEMORILLA_COMPOSITION_REQUIRED", failure.batch.code);
+}
+
+test "Gemmarilla and Memorilla profiles require unique configured names and complete paths" {
+    const Reader = memory_generation.Registry;
+    const a = std.testing.allocator;
+    const json =
+        \\[{"kind":"gemmarilla","name":"facts","encoder":"enc","decoder":"dec","reader":"reader","prompts":"tasks","task":"triviaqa"}]
+    ;
+    var readers = try Reader.init(a, &.{}, json);
+    defer readers.deinit(a);
+    try std.testing.expect(readers.lookup("facts") == null);
+    const entry = readers.lookup("memory:facts").?;
+    try std.testing.expect(readers.lookup("memory:facts/other") == null);
+    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{ entry.profile, entry.profile }, null));
+    var invalid = entry.profile;
+    invalid.prompts = null;
+    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{invalid}, null));
+    invalid = entry.profile;
+    invalid.backend = .metal;
+    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{invalid}, null));
+}
+
+test "Gemmarilla and Memorilla share direct and HTTP admission and reject incompatible requests before loading" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{
+        .native_call_policy = .in_process,
+        .request_limits = .{ .max_items_per_request = 1 },
+        .memory_readers = &.{
+            .{ .kind = .gemmarilla, .name = "gem", .encoder = "enc", .decoder = "dec", .reader = "reader", .prompts = "tasks", .task = "triviaqa" },
+            .{ .kind = .memorilla, .name = "mem", .encoder = "enc", .decoder = "dec", .reader = "reader" },
+        },
+    });
+    defer node.deinit();
+    const parts =
+        \\[{"role":"user","content":[{"type":"text","text":"Where?"},{"type":"text","text":"Berlin"},{"type":"text","text":"Paris"}]}]
+    ;
+    const cases = [_]struct { body: []const u8, status: u16, code: []const u8 }{
+        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ "}", .status = 413, .code = "InferenceBatchTooLarge" },
+        .{ .body = "{\"model\":\"memory:mem\",\"messages\":" ++ parts ++ "}", .status = 400, .code = "MissingDocumentEmbeddings" },
+        .{ .body = "{\"model\":\"memory:missing\",\"messages\":" ++ parts ++ "}", .status = 404, .code = "MODEL_NOT_FOUND" },
+        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"stream\":true}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
+        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"backend\":\"metal\"}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
+        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"temperature\":0.7}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
+        .{ .body = "{\"model\":\"memory:gem\",\"messages\":[{\"role\":\"user\",\"content\":\"missing sources\"}]}", .status = 400, .code = "InvalidMemoryReaderInput" },
+    };
+    for (cases) |case| {
+        var req = try httpx.Request.init(a, .POST, "/ai/v1/generate");
+        defer req.deinit();
+        req.body = case.body;
+        var ctx = httpx.Context.init(a, std.testing.io, &req);
+        defer ctx.deinit();
+        var response = try node.generateContent(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(case.status, response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, case.code) != null);
+        try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+    }
+    const messages = [_]generation.Message{.{ .role = "user", .content = "Where?BerlinParis", .content_parts = &.{ .{ .text = "Where?" }, .{ .text = "Berlin" }, .{ .text = "Paris" } } }};
+    try std.testing.expectError(error.InferenceBatchTooLarge, node.generateMessagesDirect(a, "memory:gem", &messages));
+    try std.testing.expectError(error.MissingDocumentEmbeddings, node.generateMessagesDirect(a, "memory:mem", &messages));
+    try std.testing.expectError(error.Timeout, node.generateMessagesDirectWithControl(a, "memory:gem", &messages, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+    try std.testing.expect(node.memory_readers.lookup("memory:gem").?.resident == null);
 }
 
 test "context policy preflight fails closed before model resolution" {
@@ -44234,7 +44392,18 @@ fn parseRequestedEmbeddingDimensions(dimensions: ?i64) !?usize {
     return @intCast(value);
 }
 
+/// Both the qualified encoder tag and the research encoder-LoRA tag pin the
+/// full-width, no-prefix recipe; the check is role based.
+fn isMemorillaEncoderManifest(manifest: *const manifest_mod.ModelManifest) bool {
+    const profile = manifest.memorilla_profile orelse return false;
+    return memorilla_qualification.role(profile) == .encoder;
+}
+
 fn validateQwen3EmbeddingDimensions(manifest: *const manifest_mod.ModelManifest, dimensions: ?usize) !void {
+    if (isMemorillaEncoderManifest(manifest)) {
+        if (dimensions) |requested| if (requested != 2560) return error.InvalidMemorillaEmbeddingDimensions;
+        return;
+    }
     if (manifest.embedding_style != .qwen3_embedding) return;
     const requested = dimensions orelse return;
     if (requested < 32 or requested > manifest.hidden_size)
@@ -45178,6 +45347,14 @@ fn applyDenseEmbeddingConfigRequestOptions(
     manifest: *const manifest_mod.ModelManifest,
     request: ParsedEmbedRequest,
 ) !?[]u8 {
+    if (isMemorillaEncoderManifest(manifest)) {
+        if (request.instruction != null) return error.InstructionNotSupportedForModel;
+        const task = request.task_type orelse .RETRIEVAL_DOCUMENT;
+        if (task != .RETRIEVAL_DOCUMENT and task != .RETRIEVAL_QUERY) return error.UnsupportedEmbeddingTaskType;
+        if (request.dimensions) |width| if (width != 2560) return error.InvalidMemorillaEmbeddingDimensions;
+        config.text_prefix = "";
+        return null;
+    }
     if (!manifest.hasEmbeddingTaskProfile()) {
         if (request.instruction != null) return error.InstructionNotSupportedForModel;
         return null;
@@ -45251,6 +45428,7 @@ fn isEmbedRequestOptionError(err: anyerror) bool {
         error.InstructionRequiredForEmbeddingTask,
         error.InstructionRequiresQueryTask,
         error.InvalidEmbeddingDimensions,
+        error.InvalidMemorillaEmbeddingDimensions,
         error.EmbeddingInputTooLong,
         error.InvalidEmbeddingGroup,
         error.InvalidEmbeddingTitle,
@@ -45268,6 +45446,7 @@ fn embedRequestOptionErrorMessage(err: anyerror) []const u8 {
         error.InstructionRequiredForEmbeddingTask => "instruction is required for this embedding task_type because the model has no task-specific default",
         error.InstructionRequiresQueryTask => "instruction requires a query-side task_type (documents are embedded without instructions)",
         error.InvalidQwen3EmbeddingDimensions => "Qwen3-Embedding dimensions must be between 32 and the model embedding size",
+        error.InvalidMemorillaEmbeddingDimensions => "the qualified Memorilla encoder requires its full 2560-dimensional output",
         error.InvalidEmbeddingDimensions => "EmbeddingGemma 2 dimensions must be between 1 and 768",
         error.EmbeddingInputTooLong => "EmbeddingGemma 2 inputs must fit in 8192 tokens including task prompts and special tokens",
         error.InvalidEmbeddingGroup => "embedding groups require 1 to 64 supported, ordered content parts",
@@ -47174,6 +47353,34 @@ fn applyDenseEmbeddingRequestOptionsForTest(
 ) !void {
     const owned = try applyDenseEmbeddingRequestOptions(std.testing.allocator, pipeline, manifest, request);
     try std.testing.expectEqual(@as(?[]u8, null), owned);
+}
+
+test "Memorilla embedding producer rejects request recipe and width overrides" {
+    var manifest = manifest_mod.ModelManifest{
+        .allocator = std.testing.allocator,
+        .embedding_style = .qwen3_embedding,
+        .memorilla_profile = .qwen3_encoder_f32_v1,
+        .hidden_size = 2560,
+    };
+    var config = embedding_mod.EmbeddingConfig{};
+    var request = ParsedEmbedRequest{ .model = "encoder", .input = .null, .encoding_format = null, .dimensions = null, .task_type = .RETRIEVAL_DOCUMENT };
+    for ([_]EmbeddingTaskType{ .RETRIEVAL_DOCUMENT, .RETRIEVAL_QUERY }) |task| {
+        request.task_type = task;
+        config.text_prefix = "unqualified-prefix";
+        try std.testing.expectEqual(@as(?[]u8, null), try applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+        try std.testing.expectEqualStrings("", config.text_prefix);
+        request.instruction = "custom instruction";
+        try std.testing.expectError(error.InstructionNotSupportedForModel, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+        request.instruction = null;
+    }
+    request.task_type = .CLUSTERING;
+    try std.testing.expectError(error.UnsupportedEmbeddingTaskType, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+    request.task_type = .RETRIEVAL_DOCUMENT;
+    request.dimensions = 128;
+    try std.testing.expectError(error.InvalidMemorillaEmbeddingDimensions, applyDenseEmbeddingConfigRequestOptions(std.testing.allocator, &config, &manifest, request));
+    try validateQwen3EmbeddingDimensions(&manifest, null);
+    try validateQwen3EmbeddingDimensions(&manifest, 2560);
+    try std.testing.expectError(error.InvalidMemorillaEmbeddingDimensions, validateQwen3EmbeddingDimensions(&manifest, 128));
 }
 
 test "qwen3 embedding request options wrap queries with instructions" {

@@ -33,6 +33,7 @@ const gliner_decide_qualification = @import("gliner_decide_qualification.zig");
 const gliner_specialty = @import("gliner_specialty_qualification.zig");
 const kernel_jit = @import("../graph/kernel_jit.zig");
 const manifest_mod = @import("manifest.zig");
+const memorilla_qualification = @import("../models/memorilla_qualification.zig");
 const weight_source_mod = @import("weight_source.zig");
 const tensor_store_mod = @import("tensor_store.zig");
 const gguf_mod = @import("../gguf/root.zig");
@@ -1132,6 +1133,9 @@ const LazyWeightEntry = native_mod.LazyWeightEntry;
 const GpuHostedData = if (false or build_options.enable_metal) gpu_hosted_store_mod.WeightStore else void;
 
 pub const PreparedDeviceWeights = struct {
+    memorilla_profile: ?memorilla_qualification.Profile = null,
+    memorilla_metal_bf16: bool = false,
+    memorilla_metal_q4: bool = false,
     glide_head: ?*@import("glide.zig").Head = null,
     architecture: ArchConfig,
     task: SessionTask,
@@ -1178,6 +1182,7 @@ pub fn prepare(
     kernel_jit_load_context: kernel_jit.LoadContext,
     a4b_request: ?backend_contracts.A4bInferenceRequest,
     selected_manifest: ?*const manifest_mod.ModelManifest,
+    control: @import("../execution_control.zig").InferenceExecutionControl,
 ) !PreparedDeviceWeights {
     try kernel_jit_config.validate();
     try metal_runtime.validateMetalJitLoadContext(kernel_jit_config, kernel_jit_load_context);
@@ -1208,7 +1213,21 @@ pub fn prepare(
     // which was fast but measurably changed the normalized embedding. Keep
     // this exception exact-geometry qualified; all other BERT checkpoints
     // retain the existing direct-quant policy.
-    const session_direct_quant_enabled = sessionDirectQuantEnabled(direct_quant_enabled, mf, arch_config);
+    const memorilla_metal_q4 = if (mf.memorilla_profile) |profile| memorilla_qualification.metalQ4Decoder(profile) else false;
+    const memorilla_generation = if (mf.memorilla_profile) |profile| blk: {
+        if (backend_type != .metal or override != null or a4b_request != null or arch_config != .gpt or arch_config.gpt.family != .qwen3)
+            return error.UnsupportedMemorillaArtifact;
+        if (memorilla_qualification.researchFastPrefill()) return error.UnsupportedMemorillaPrecision;
+        if ((memorilla_metal_q4 or memorilla_qualification.researchBf16Matrices()) and
+            (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)) return error.UnsupportedMemorillaDevice;
+        const before = try memorilla_qualification.artifactGeneration(allocator, std.Options.debug_io, model_path, profile, control);
+        try memorilla_qualification.requireRecipe(profile, mf);
+        try memorilla_qualification.verifyArtifacts(allocator, model_path, profile, control);
+        try memorilla_qualification.verifySelectedPaths(allocator, std.Options.debug_io, model_path, mf);
+        break :blk before;
+    } else null;
+    const session_direct_quant_enabled = memorilla_metal_q4 or
+        (mf.memorilla_profile == null and sessionDirectQuantEnabled(direct_quant_enabled, mf, arch_config));
     const quant_mode = gpuHostedQuantExecutionMode(session_direct_quant_enabled);
     var metal_jit_scope: MetalJitRouteScope = if (build_options.enable_metal)
         metal_runtime.MetalJitRouteScope.none()
@@ -1273,9 +1292,11 @@ pub fn prepare(
         gpuHostedBudgetPolicy(backend_type, model_weight_bytes, mf, arch_config, quant_mode);
     // Boundary artifacts have an exact per-tensor precision contract. Keep
     // original F16 matrix bytes available to the strict resident operations.
-    const prefer_f32_dense_tensors = if (arch_config == .gliner_boundary) false else budget_policy.prefer_f32_dense_tensors;
+    const prefer_f32_dense_tensors = mf.memorilla_profile != null or (arch_config != .gliner_boundary and budget_policy.prefer_f32_dense_tensors);
     const budget_floor = budget_policy.budget_floor;
-    const shared_cache_floor = budget_policy.shared_cache_floor;
+    var shared_cache_floor = budget_policy.shared_cache_floor;
+    if (mf.memorilla_profile != null)
+        shared_cache_floor.host_limit_bytes = @max(shared_cache_floor.host_limit_bytes, model_weight_bytes);
     const plan_context = budget_policy.plan_context;
 
     const resident_prefix: []const u8 = if (mf.safetensors_path != null or mf.safetensors_index_path != null or mf.gguf_path != null) blk: {
@@ -1345,7 +1366,7 @@ pub fn prepare(
             }
             break :detected detected_prefix;
         };
-        eager_dense = shouldUseGpuHostedEagerDenseLoad(backend_type, allocator, mf, arch_config);
+        eager_dense = mf.memorilla_profile == null and shouldUseGpuHostedEagerDenseLoad(backend_type, allocator, mf, arch_config);
         if (eager_dense) {
             if (comptime !false) {
                 std.log.err("metal backend no longer supports eager dense resident loading", .{});
@@ -1430,6 +1451,12 @@ pub fn prepare(
         .gpt => |cfg| cfg.num_local_experts,
         else => 0,
     };
+    if (mf.memorilla_profile) |profile| {
+        const expected: usize = if (memorilla_qualification.role(profile) == .encoder) 398 else 399;
+        if (lazy_weights.count() != expected) return error.UnsupportedMemorillaArtifact;
+        const after = try memorilla_qualification.artifactGeneration(allocator, std.Options.debug_io, model_path, profile, control);
+        if (!std.mem.eql(u8, &after, &memorilla_generation.?)) return error.ModelArtifactsChanging;
+    }
     const residency = if (lazy_weights.count() > 0 and moe_num_experts > 0)
         runtime.moe.residency.SharedResidency.init(
             allocator,
@@ -1505,6 +1532,9 @@ pub fn prepare(
     gpu_jina_lora_adapter = null;
     return .{
         .architecture = arch_config,
+        .memorilla_profile = mf.memorilla_profile,
+        .memorilla_metal_q4 = memorilla_metal_q4,
+        .memorilla_metal_bf16 = mf.memorilla_profile != null and !memorilla_metal_q4 and memorilla_qualification.researchBf16Matrices(),
         .glide_head = glide_head,
         .task = task,
         .span_family = mf.gliner_span_encoder_family,

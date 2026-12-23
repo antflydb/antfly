@@ -1,0 +1,422 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Resident Gemmarilla reader shared by the local CLI and generation server.
+//! The owner serializes requests and keeps the device backends at stable addresses.
+const std = @import("std");
+const a = std.heap.c_allocator;
+const copy = @import("../pipelines/gemmarilla_span.zig");
+const module = @import("../pipelines/gemmarilla.zig");
+const native = @import("../ops/native_compute.zig");
+const file = @import("../util/c_file.zig");
+const ops = @import("../ops/ops.zig");
+const tokenizer = @import("inference_tokenizer");
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
+const Limits = @import("antfly_platform").resource_policy.InferenceRequestLimits;
+const run_memory = @import("../runtime/root.zig").tier.memory;
+const plan = @import("../models/load_plan.zig");
+const common = @import("memorilla_service.zig");
+const Cuda = if (@import("build_options").enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void;
+pub const Policy = copy.Policy;
+
+pub const Weights = struct {
+    store: native.WeightStore,
+    reader: module.Reader,
+    compute: native.NativeCompute,
+    gpu: Cuda = undefined,
+    cuda: bool,
+    cb: ops.ComputeBackend,
+
+    pub fn create(io: std.Io, path: []const u8, cuda: bool) !*Weights {
+        const self = try a.create(Weights);
+        errdefer a.destroy(self);
+        self.cuda = cuda;
+        self.store = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+        errdefer self.store.deinitOwned();
+        self.reader = blk: {
+            const bytes = try file.readFileMax(a, path, 400 * 1024 * 1024);
+            defer a.free(bytes);
+            break :blk try module.load(a, bytes, module.NativeSink{ .store = &self.store });
+        };
+        self.compute = native.NativeCompute.initWithIo(a, &self.store, null, io);
+        errdefer self.compute.deinit();
+        if (cuda) {
+            if (comptime Cuda == void) return error.CudaNotEnabled;
+            self.gpu = try Cuda.init(a);
+            errdefer self.gpu.deinit();
+            self.gpu.strict_f32_weights = true;
+            try self.gpu.resident_weights.ensureUnusedCapacity(a, self.store.resident_weights.count());
+            var it = self.store.resident_weights.iterator();
+            while (it.next()) |entry| {
+                const key = try a.dupe(u8, entry.key_ptr.*);
+                errdefer a.free(key);
+                try self.gpu.insertWeightFromLoaded(key, entry.value_ptr);
+            }
+            self.cb = self.gpu.computeBackend();
+        } else self.cb = self.compute.computeBackend();
+        return self;
+    }
+
+    pub fn destroy(self: *Weights) void {
+        if (self.cuda) if (comptime Cuda != void) self.gpu.deinit();
+        self.compute.deinit();
+        self.store.deinitOwned();
+        a.destroy(self);
+    }
+
+    pub fn decodeRows(self: *Weights, decoder: []const u8, ids: []const i64, memory: []const f32, limit: usize) ![]i64 {
+        var dec = try Backend.init(decoder, self.cuda);
+        defer dec.deinit();
+        return decode(&dec, ids, memory, limit, .{ .native_call_policy = .in_process });
+    }
+};
+
+const factory = @import("../architectures/session_factory.zig");
+const Backend = struct {
+    session: @import("../backends/backends.zig").Session,
+    cb: ops.ComputeBackend,
+
+    fn init(path: []const u8, cuda: bool) !Backend {
+        var session = if (cuda) try factory.createCudaSession(a, path) else try factory.createNativeSession(a, path);
+        errdefer session.close();
+        const cb = try factory.getComputeBackend(session, a);
+        errdefer cb.deinit();
+        if (cuda and cb.kind() != .cuda) return error.ExpectedCudaBackend;
+        return .{ .session = session, .cb = cb };
+    }
+
+    fn deinit(self: *Backend) void {
+        self.cb.deinit();
+        self.session.close();
+    }
+};
+
+fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, control: Control) ![]i64 {
+    const gen = @import("../pipelines/generation.zig");
+    const kv = @import("../runtime/root.zig").kv;
+    const gpt = @import("../architectures/gpt.zig");
+    const cfg = factory.getGptConfig(dec.session) orelse return error.NotGptModel;
+    if (ids.len + limit > cfg.max_position_embeddings) return error.PromptTooLong;
+    const cb = dec.cb;
+    var manager = kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const kind: kv.pool.BackendKind = if (cb.kind() == .cuda) .cuda else .native;
+    const spec = @import("../execution/decoder_storage.zig").requestMetadataPool(@import("../execution/decoder_storage.zig").poolPlan(kind, factory.recommendedKvDTypeForSession(dec.session, kind), &cfg, .{}));
+    const pool = try manager.addPool(spec);
+    var storage = try kv.storage_runtime.KvStorageRuntime.init(a, spec);
+    defer storage.deinit();
+    if (kind == .cuda) try cb.provisionKvDeviceWriteHook(&storage);
+    var state = gen.NativeDecodeState.initPaged(a, &manager, pool, null);
+    state.kv_storage = &storage;
+    state.configureForGptConfig(cfg);
+    defer state.deinit();
+    try state.notePrefill(ids.len);
+    const ctx = state.gptDecodeContext(ids.len, ids.len);
+    var logits = try module.prefill(&cb, a, cfg, ids, memory, &ctx);
+    defer a.free(logits);
+    var tokens = std.ArrayList(i64).empty;
+    errdefer tokens.deinit(a);
+    while (true) {
+        try control.check();
+        for (logits) |value| if (!std.math.isFinite(value)) return error.InvalidLogits;
+        const id: i64 = @intCast(std.mem.findMax(f32, logits));
+        try tokens.append(a, id);
+        if (id == 1 or id == 50 or id == 106 or tokens.items.len == limit) break;
+        try state.appendGeneratedToken();
+        const total = ids.len + tokens.items.len;
+        const context = state.gptDecodeContext(total, 1);
+        const next = try gpt.forward(&cb, a, cfg, &.{id}, 1, total, &context);
+        a.free(logits);
+        logits = next;
+    }
+    return tokens.toOwnedSlice(a);
+}
+
+const Prompt = struct { system: []const u8, suffix: []const u8, max_new_tokens: usize, max_length: usize };
+pub const Request = struct { question: []const u8, documents: []const []const u8 };
+pub const Result = struct {
+    answer: []const u8,
+    reader: ?[]const u8 = null,
+    prompt_ids: ?[]const i64 = null,
+    generated_ids: ?[]const i64 = null,
+    evidence: ?copy.Evidence,
+};
+const Processor = tokenizer.sentencepiece.Processor;
+
+fn encode(sp: *Processor, enc: *Backend, texts: []const []const u8, limits: Limits, control: Control, admission: ?Admission) ![]f32 {
+    const cfg = factory.getEmbeddingGemma2Config(enc.session).?;
+    const cb = enc.cb;
+    const rows = try a.alloc(f32, 768 * texts.len);
+    errdefer a.free(rows);
+    for (texts, 0..) |text, index| {
+        try control.check();
+        const prefix = if (index == 0) "task: search result | query: " else "title: none | text: ";
+        const rendered = try std.mem.concat(a, u8, &.{ prefix, text });
+        defer a.free(rendered);
+        var tokens = try sp.tokenizer().encodeForModel(a, rendered, 8193);
+        defer tokens.deinit();
+        const n = std.mem.indexOfScalar(i32, tokens.attention_mask, 0) orelse return error.EmbeddingInputTooLong;
+        try common.validateInputTokenLimit(limits, n);
+        var lease = if (admission) |owner| try owner.scratch(cb.kind() == .cuda, try text_admission.textEncoderWorkspace(n), 0) else null;
+        defer if (lease) |*held| held.release();
+        const ids = try a.alloc(i64, n);
+        defer a.free(ids);
+        for (ids, tokens.ids[0..n]) |*dst, id| dst.* = id;
+        const mask = try a.alloc(i64, n);
+        defer a.free(mask);
+        @memset(mask, 1);
+        const vector = if (cb.kind() == .cuda) blk: {
+            if (comptime Cuda == void) return error.CudaNotEnabled;
+            const gpu: *Cuda = @ptrCast(@alignCast(cb.ptr));
+            break :blk try gpu.runEmbeddingGemma2(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, .{ .token_ids = ids }, mask, 1, ids.len, 768, cb.execution_control);
+        } else try @import("../pipelines/embedding_gemma2.zig").preparedText(&cb, a, cfg, ids, mask, 768);
+        defer a.free(vector);
+        for (rows[index * 768 ..][0..768], vector) |*dst, v| dst.* = @floatCast(@as(f16, @floatCast(v)));
+    }
+    return rows;
+}
+
+pub const Config = struct {
+    encoder: []const u8,
+    cuda: bool,
+    head: ?[]const u8 = null,
+    policy: Policy = .learned,
+    generation: ?struct {
+        weights: []const u8,
+        decoder: []const u8,
+        prompts: []const u8,
+        task: []const u8,
+    } = null,
+};
+
+/// Include both tokenizers and the reader's expanded F32 weights in the
+/// same admission as the native encoder/decoder. The host retains the reader
+/// tensors after uploading them. Free staging space once loading succeeds.
+pub fn loadPlan(config: Config) !plan.ModelLoadAdmissionPlan {
+    const generation = config.generation orelse return error.MissingDecoder;
+    const backend: @import("../backends/backends.zig").BackendRuntime = .{ .backend = if (config.cuda) .cuda else .native };
+    var total = plan.ModelLoadAdmissionPlan{ .peak = .{}, .resident = .{} };
+    for ([_][]const u8{ config.encoder, generation.decoder }, 0..) |dir, i| {
+        var man = try @import("../models/manifest.zig").loadFromDir(a, dir);
+        defer man.deinit();
+        const model = try plan.estimateModelLoadAdmission(dir, man, backend, null, false);
+        const tok = try plan.tokenizerLoadAdmissionPlan(a, dir, &man, if (i == 0) .sentencepiece else .huggingface);
+        total.peak = try (try total.peak.merge(model.peak)).merge(tok.peak);
+        total.resident = try (try total.resident.merge(model.resident)).merge(tok.resident);
+    }
+    const bytes = try file.fileSize(a, generation.weights);
+    if (bytes > 400 * 1024 * 1024) return error.ResourceLimitExceeded;
+    const head_bytes = if (config.head) |dir| blk: {
+        const path = try std.fs.path.join(a, &.{ dir, "span-head.safetensors" });
+        defer a.free(path);
+        break :blk try file.fileSize(a, path);
+    } else 0;
+    if (head_bytes > 40 * 1024 * 1024) return error.ResourceLimitExceeded;
+    const expanded: usize = @intCast(2 * (bytes + head_bytes));
+    const retained = run_memory.AdmissionAmounts{ .host_weight_bytes = expanded, .backend_weight_bytes = if (config.cuda) expanded else 0 };
+    total.resident = try total.resident.merge(retained);
+    total.peak = try (try total.peak.merge(retained)).merge(.{ .host_scratch_bytes = @intCast(bytes + head_bytes) });
+    return total;
+}
+
+const text_admission = @import("../execution/embedding_gemma2_admission.zig");
+
+pub const Admission = struct {
+    manager: *@import("model_manager.zig").ModelManager,
+    limits: run_memory.Limits,
+
+    fn scratch(self: Admission, cuda: bool, work: usize, host: usize) !run_memory.AdmissionLease {
+        return self.manager.acquireRunResourceAmounts(if (cuda) .gpu else .cpu, self.limits, if (cuda)
+            .{ .host_scratch_bytes = host, .backend_scratch_bytes = work }
+        else
+            .{ .host_scratch_bytes = try std.math.add(usize, host, work) });
+    }
+
+    fn acquire(self: Admission, dec: *Backend, tokens: usize, limit: usize) !run_memory.AdmissionLease {
+        const config = factory.getGptConfig(dec.session) orelse return error.NotGptModel;
+        const cuda = dec.cb.kind() == .cuda;
+        const kind: @import("../runtime/root.zig").kv.pool.BackendKind = if (cuda) .cuda else .native;
+        const estimate = try run_memory.estimateGptGeneration(kind, factory.recommendedKvDTypeForSession(dec.session, kind), config, tokens, limit, tokens);
+        return self.manager.acquireRunResourceAmounts(if (cuda) .gpu else .cpu, self.limits, try run_memory.AdmissionAmounts.fromEstimate(estimate));
+    }
+};
+
+pub const Service = struct {
+    arena: std.heap.ArenaAllocator,
+    enc: Backend,
+    sp: Processor,
+    loaded: ?copy.Loaded = null,
+    policy: Policy,
+    qa: ?struct { weights: *Weights, tok: tokenizer.Tokenizer, prompt: Prompt, dec: Backend } = null,
+
+    pub fn create(io: std.Io, config: Config) !*Service {
+        const self = try a.create(Service);
+        errdefer a.destroy(self);
+        self.arena = std.heap.ArenaAllocator.init(a);
+        errdefer self.arena.deinit();
+        const alloc = self.arena.allocator();
+        self.policy = config.policy;
+        self.qa = null;
+        self.loaded = null;
+        if (config.generation) |opts| {
+            const json = try file.readFileMax(a, opts.prompts, 64 * 1024);
+            defer a.free(json);
+            const tasks = try std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{ .allocate = .alloc_always });
+            if (tasks != .object) return error.InvalidPrompts;
+            const prompt = try std.json.parseFromValueLeaky(Prompt, alloc, tasks.object.get(opts.task) orelse return error.UnknownTask, .{});
+            if (prompt.max_new_tokens == 0 or prompt.max_new_tokens > 512 or prompt.max_length > 8192) return error.InvalidPrompts;
+            const weights = try Weights.create(io, opts.weights, config.cuda);
+            errdefer weights.destroy();
+            if (weights.reader == .qwen) return error.ExpectedGemmarilla;
+            if (config.policy == .gain and weights.reader != .general) return error.GainRequiresGeneralReader;
+            const hf = try @import("model_manager.zig").loadHuggingFaceTokenizerFromDir(a, opts.decoder);
+            const tok = hf.tokenizer();
+            errdefer tok.deinitTokenizer();
+            self.qa = .{ .weights = weights, .tok = tok, .prompt = prompt, .dec = try Backend.init(opts.decoder, config.cuda) };
+        } else if (config.head == null or config.policy != .verified) return error.MissingSpanHead;
+        errdefer self.releaseDecoder();
+        const sp_path = try std.fs.path.join(a, &.{ config.encoder, "tokenizer.model" });
+        defer a.free(sp_path);
+        self.sp = try Processor.initFromPath(a, sp_path);
+        errdefer self.sp.deinit();
+        const info = self.sp.modelInfo();
+        if (info.bos_id != 2 or info.eos_id != 1 or info.vocabulary_size != 262144) return error.WrongEncoderTokenizer;
+        self.enc = try Backend.init(config.encoder, config.cuda);
+        errdefer self.enc.deinit();
+        if (factory.getEmbeddingGemma2Config(self.enc.session) == null) return error.ExpectedEmbeddingGemma2;
+        if (config.head) |path| {
+            self.loaded = try copy.Loaded.load(alloc, path, config.policy);
+            errdefer self.loaded.?.deinit();
+            try self.loaded.?.prepare(a, &self.enc.cb);
+        }
+        return self;
+    }
+
+    fn releaseDecoder(self: *Service) void {
+        if (self.qa) |*qa| {
+            qa.dec.deinit();
+            qa.tok.deinitTokenizer();
+            qa.weights.destroy();
+        }
+    }
+
+    pub fn destroy(self: *Service) void {
+        if (self.loaded) |*head| head.deinit();
+        self.enc.deinit();
+        self.sp.deinit();
+        self.releaseDecoder();
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    /// Result slices borrow the request arena. Detach all cancellation state before reuse.
+    pub fn infer(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission) !Result {
+        try control.check();
+        const limit = if (self.qa) |qa| @min(max_tokens orelse qa.prompt.max_new_tokens, qa.prompt.max_new_tokens) else 1;
+        if (limit == 0) return error.InvalidMaxTokens;
+        try common.validateRequestLimits(limits, request.documents.len, limit);
+        self.enc.cb.execution_control = control;
+        defer self.enc.cb.execution_control = null;
+        const policy = self.policy;
+        const question = std.mem.trim(u8, request.question, " \r\n\t");
+        if (question.len == 0 or std.mem.indexOf(u8, question, "<|") != null or std.mem.indexOf(u8, question, "|>") != null) return error.InvalidQuestion;
+        if (request.documents.len == 0) return error.MissingDocument;
+        if (request.documents.len > 4096) return error.InvalidMemorillaInput;
+        for (request.documents) |doc| if (doc.len == 0) return error.InvalidMemorillaInput;
+        const texts = try std.mem.concat(tmp, []const u8, &.{ &.{question}, request.documents });
+        // Keep the vectors, source maps and decoded response admitted while
+        // encoder, span head, pooled reader and decoder take turns using scratch.
+        const cuda = self.enc.cb.kind() == .cuda;
+        const vector_bytes = texts.len * 768 * @sizeOf(f32);
+        var retained = if (admission) |owner| try owner.scratch(cuda, 0, 16 * 1024 * 1024 + vector_bytes) else null;
+        defer if (retained) |*held| held.release();
+        const vectors = try encode(&self.sp, &self.enc, texts, limits, control, admission);
+        defer a.free(vectors);
+        const evidence = if (self.loaded) |*h| blk: {
+            // Selection sees at most two 512-token passages. Re-encoding
+            // adds up to 256 question tokens and the two framing tokens.
+            const rows = @as(usize, 512) * @min(2, request.documents.len);
+            const features = rows * h.spec.width * @sizeOf(f32);
+            const head = @import("../pipelines/memorilla_span.zig").Head.forwardBytes(h.spec, rows);
+            var span_lease = if (admission) |owner| try owner.scratch(cuda, @max(head, try text_admission.textEncoderWorkspace(770)), features) else null;
+            defer if (span_lease) |*held| held.release();
+            const cfg = factory.getEmbeddingGemma2Config(self.enc.session).?;
+            break :blk try copy.select(tmp, io, h, &self.sp, &self.enc.cb, cfg, texts, vectors);
+        } else null;
+        const qa = if (self.qa) |*q| q else {
+            const ev = evidence.?;
+            return .{ .answer = if (ev.open) ev.span_text else "UNKNOWN", .evidence = ev };
+        };
+        const reader = @tagName(qa.weights.reader);
+        const tok = qa.tok;
+        const prompt = qa.prompt;
+        if (policy == .required and !evidence.?.open) {
+            return .{ .reader = reader, .prompt_ids = &.{}, .generated_ids = &.{}, .answer = "UNKNOWN", .evidence = evidence };
+        }
+        const markers: [16][9]u8 = @splat("<|image|>".*);
+        const system = try std.mem.concat(tmp, u8, &.{
+            "<bos><|turn>system\n", prompt.system, "\nMemory", std.mem.asBytes(&markers), "Memory<turn|>\n<|turn>user\n",
+        });
+        const user = try std.mem.concat(tmp, u8, &.{ question, prompt.suffix, "<turn|>\n<|turn>model\n" });
+        // Keep the sampled IDs verbatim, including their per-layer identities.
+        // A closed gate follows precisely the original soft prompt path.
+        const encoded = if (evidence != null and evidence.?.open) blk: {
+            const record = evidence.?;
+            // An excerpt is a continuation inside the user turn. Whole-string
+            // decoding strips the first metaspace, which would reject an exact
+            // match whenever the window starts with a word boundary.
+            var literal: std.ArrayList(u8) = .empty;
+            for (record.window_ids) |id| try literal.appendSlice(tmp, try tok.decodeToken(tmp, id, false));
+            if (!std.mem.eql(u8, literal.items, record.window_text)) return error.EvidenceTokenizerMismatch;
+            const left = try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ system, "Source excerpt:\n" }));
+            const right = try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ "\n\n", user }));
+            break :blk try std.mem.concat(tmp, i32, &.{ left, record.window_ids, right });
+        } else try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ system, user }));
+        if (encoded.len > prompt.max_length) return error.PromptTooLong;
+        try common.validateInputTokenLimit(limits, encoded.len);
+        qa.weights.compute.io = io;
+        defer qa.weights.compute.io = null;
+        qa.weights.cb.execution_control = control;
+        defer qa.weights.cb.execution_control = null;
+        qa.dec.cb.execution_control = control;
+        defer qa.dec.cb.execution_control = null;
+        const ids = try tmp.alloc(i64, encoded.len);
+        for (ids, encoded) |*dst, id| dst.* = id;
+        const memory = blk: {
+            // Same attention workspace bound as the released Qwen reader,
+            // with the Gemmarilla embedding width and actual passage count.
+            const workspace = 128 * 1024 * 1024 + request.documents.len * 768 * 16 * @sizeOf(f32);
+            var pooled = if (admission) |owner| try owner.scratch(cuda, workspace, 0) else null;
+            defer if (pooled) |*held| held.release();
+            break :blk try qa.weights.reader.read(&qa.weights.cb, a, vectors[768..], vectors[0..768]);
+        };
+        defer a.free(memory);
+        var lease = if (admission) |owner| try owner.acquire(&qa.dec, encoded.len, limit) else null;
+        defer if (lease) |*held| held.release();
+        const generated = try decode(&qa.dec, ids, memory, limit, control);
+        defer a.free(generated);
+        var answer_ids: [512]i32 = undefined;
+        var n: usize = 0;
+        for (generated) |id| {
+            if (id == 1 or id == 50 or id == 106) break;
+            answer_ids[n] = @intCast(id);
+            n += 1;
+        }
+        const result = try tok.decodeText(tmp, answer_ids[0..n]);
+        const trimmed = std.mem.trim(u8, result, " \t\r\n");
+        const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
+        return .{ .reader = reader, .prompt_ids = ids, .generated_ids = try tmp.dupe(i64, generated), .answer = if (reject) "UNKNOWN" else trimmed, .evidence = evidence };
+    }
+};

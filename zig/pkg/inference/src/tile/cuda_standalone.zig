@@ -455,4 +455,13 @@ pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n
 pub const dense_bf16_projection_k16_entries = .{ .m16n32 = "antfly_dense_q4_0_bf16_projection_k16_m16n32", .m48n32 = "antfly_dense_q4_0_bf16_projection_k16_m48n32" };
 pub const dense_bf16_projection_k16 = nativeProfile("dense_bf16_projection_k16", "dense_bf16_projection_k16.ptx", "dense_bf16_projection_k16.cu", 80, dense_bf16_projection_k16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, paged_causal_tiles_f16, dense_bf16_projection_k16 };
+// Preserve the existing standalone image name and three driver symbols for
+// the Memorilla runner. The attention and adapter schedules are independent.
+pub const memorilla_entries = .{
+    .tiled = "memorilla_gqa_prefill_tiled_f32",
+    .flash = "memorilla_gqa_prefill_flash_bf16",
+    .lora = "memorilla_lora_up_add_f32",
+};
+pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
+
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, paged_causal_tiles_f16, dense_bf16_projection_k16, memorilla };

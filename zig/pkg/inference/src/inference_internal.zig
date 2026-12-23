@@ -54,6 +54,9 @@ pub const native_backend_choice = @import("native_backend_choice.zig");
 pub const metal_generated_quant_stats = @import("metal_generated_quant_stats.zig");
 pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const server = struct {
+    pub const gemmarilla = @import("server/gemmarilla_service.zig");
+    pub const memorilla = @import("server/memorilla_service.zig");
+    pub const memorilla_dispatch = @import("server/memorilla_dispatch.zig");
     pub const model_manager = @import("server/model_manager.zig");
 };
 pub const pipelines = struct {

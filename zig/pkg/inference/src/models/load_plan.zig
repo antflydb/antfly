@@ -958,6 +958,22 @@ pub fn estimateBaseModelLoadAdmission(
     a4b_request: ?backend_contracts.A4bInferenceRequest,
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
+    if (man.memorilla_profile) |profile| {
+        if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedMemorillaBackend;
+        const qualified = @import("../models/memorilla_qualification.zig");
+        try qualified.requireRecipe(profile, man);
+        var amounts = try qualified.residencyPlan(man.allocator, profile, model_path);
+        if (qualified.metalQ4Decoder(profile) and backend_runtime.backend != .metal)
+            return error.UnsupportedMemorillaBackend;
+        if (backend_runtime.backend == .metal and (qualified.metalQ4Decoder(profile) or qualified.researchBf16Matrices())) {
+            amounts = qualified.metalSharedWeightResidencyPlan(amounts.resident.host_weight_bytes);
+        } else if (backend_runtime.backend == .metal) {
+            // The Metal store keeps widened host weights for lazy device upload.
+            amounts.peak.host_weight_bytes = try std.math.add(usize, amounts.peak.host_weight_bytes, amounts.peak.backend_weight_bytes);
+            amounts.resident.host_weight_bytes = amounts.peak.host_weight_bytes;
+        }
+        return .{ .peak = amounts.peak, .resident = amounts.resident };
+    }
     if (man.isDiffusionGemmaGguf()) {
         if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedBackend;
         const gguf = try @import("tensor_store.zig").GgufStore.initAbsolute(man.allocator, man.gguf_path.?);

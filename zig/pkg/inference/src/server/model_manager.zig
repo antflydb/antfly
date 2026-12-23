@@ -484,6 +484,42 @@ test "embedding asset gate admits concurrent readers and excludes writers" {
     gate.unlockExclusive();
 }
 
+test "embedding asset controlled acquisition unwinds cancellation at every lock" {
+    const Probe = struct {
+        checks: usize = 0,
+        fail_at: usize,
+
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checks += 1;
+            if (self.checks == self.fail_at) return error.Cancelled;
+        }
+    };
+    for (1..4) |fail_at| {
+        var gate = EmbeddingAssetGate{};
+        var probe = Probe{ .fail_at = fail_at };
+        try std.testing.expectError(error.Cancelled, gate.lockSharedWithControl(.{ .ptr = &probe, .check_fn = Probe.check }));
+        try std.testing.expectEqual(@as(usize, 0), gate.reader_count);
+        try std.testing.expect(gate.tryLockExclusive());
+        gate.unlockExclusive();
+    }
+    for (1..3) |fail_at| {
+        var gate = EmbeddingAssetGate{};
+        var probe = Probe{ .fail_at = fail_at };
+        try std.testing.expectError(error.Cancelled, gate.lockExclusiveWithControl(.{ .ptr = &probe, .check_fn = Probe.check }));
+        try std.testing.expect(gate.tryLockShared());
+        gate.unlockShared();
+    }
+    var gate = EmbeddingAssetGate{};
+    gate.lockExclusive();
+    var queued = Probe{ .fail_at = 2 };
+    try std.testing.expectError(error.Cancelled, gate.lockSharedWithControl(.{ .ptr = &queued, .check_fn = Probe.check }));
+    try std.testing.expect(!gate.tryLockShared());
+    gate.unlockExclusive();
+    try std.testing.expect(gate.tryLockExclusive());
+    gate.unlockExclusive();
+}
+
 test "embedding asset lease downgrades exclusive access without an ownership gap" {
     var gate = EmbeddingAssetGate{};
     gate.lockExclusive();
@@ -1578,12 +1614,16 @@ pub const ModelManager = struct {
                 const manager: *ModelManager = @ptrCast(@alignCast(context));
                 manager.retireLoadedModel(model);
             }
+            fn tryReserve(context: *anyopaque, limits: runtime.tier.memory.Limits, amounts: runtime.tier.memory.AdmissionAmounts) !runtime.tier.memory.AdmissionLease {
+                const manager: *ModelManager = @ptrCast(@alignCast(context));
+                return manager.admissionController().tryAcquire(.cpu, manager.physicalRunLimits(.cpu, limits), amounts, true);
+            }
             fn reserve(context: *anyopaque, backend: runtime.tier.memory.BackendClass, limits: runtime.tier.memory.Limits, amounts: runtime.tier.memory.AdmissionAmounts) !runtime.tier.memory.AdmissionLease {
                 const manager: *ModelManager = @ptrCast(@alignCast(context));
                 return manager.acquireRunResourceAmounts(backend, limits, amounts);
             }
         };
-        return .{ .context = self, .session_loading = SessionLoadHost.services(self), .retire = Services.retire, .reserve = Services.reserve };
+        return .{ .context = self, .session_loading = SessionLoadHost.services(self), .retire = Services.retire, .reserve = Services.reserve, .try_reserve = Services.tryReserve };
     }
 
     pub const HostCacheReclaimer = struct {
@@ -7561,6 +7601,27 @@ const SessionLoadHost = struct {
     }
 };
 
+const memorillaBackendOrder = session_loader.memorillaBackendOrder;
+
+pub fn memorillaServingBackend(manager: *const ModelManager, control: InferenceExecutionControl) !backends.BackendType {
+    const sessions = &manager.session_manager;
+    var available_scratch: backends.BackendOrderBuffer = undefined;
+    const available = try sessions.executionBackendOrder(&available_scratch, sessions.preferred_backends, control);
+    var required_scratch: [1]backends.BackendType = undefined;
+    const candidates = try sessions.requiredBackendCandidates(available, &required_scratch);
+    var scratch: [1]backends.BackendType = undefined;
+    return (try memorillaBackendOrder(.qwen3_encoder_f32_v1, candidates, &scratch))[0];
+}
+
+test "Memorilla managed models allow Metal without changing ordinary fallback order" {
+    var scratch: [1]backends.BackendType = undefined;
+    const ordinary: []const backends.BackendType = &.{ .native, .cuda, .metal };
+    try std.testing.expectEqualSlices(backends.BackendType, ordinary, try memorillaBackendOrder(null, ordinary, &scratch));
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, try memorillaBackendOrder(.qwen3_encoder_f32_v1, ordinary, &scratch));
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.metal}, try memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{ .native, .metal }, &scratch));
+    try std.testing.expectError(error.UnsupportedMemorillaBackend, memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{.native}, &scratch));
+}
+
 fn loadSessionForPreferredBackends(
     manager: *ModelManager,
     preferred_backends: []const backends.BackendType,
@@ -12062,6 +12123,75 @@ test "embeddinggemma2 planning precision follows required backend before prefere
     try std.testing.expectEqual(backends.BackendType.metal, embeddingPlanningBackend(manager));
     manager.required_backend = .native;
     try std.testing.expectEqual(backends.BackendType.native, embeddingPlanningBackend(manager));
+}
+
+test "memory encoder recipe identity fences EOS policy and manifest changes in chunk planning" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "same tokenizer bytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = "{\"embedding_trailing_eos_id\":151643}" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const tokenizer = try std.fs.path.join(a, &.{ root, "tokenizer.json" });
+    defer a.free(tokenizer);
+    const declaration = try std.fs.path.join(a, &.{ root, "model_manifest.json" });
+    defer a.free(declaration);
+    var manifest: manifest_mod.ModelManifest = .{ .allocator = a, .tokenizer_json_path = tokenizer, .model_manifest_path = declaration, .model_type = .embedder, .embedding_style = .qwen3_embedding };
+    const legacy = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    manifest.embedding_trailing_eos_id = 151643;
+    const original = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &legacy.digest, &original.digest));
+    manifest.embedding_trailing_eos_id = 151645;
+    const other = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &original.digest, &other.digest));
+    manifest.embedding_trailing_eos_id = 151643;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = "{\"embedding_trailing_eos_id\":151645,\"changed\":true}" });
+    const changed_file = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &original.signature, &changed_file.signature));
+    try std.testing.expect(!std.mem.eql(u8, &original.digest, &changed_file.digest));
+    manifest.embedding_trailing_eos_id = null;
+    const same_legacy = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expectEqual(legacy.digest, same_legacy.digest);
+    try std.testing.expectEqual(legacy.signature, same_legacy.signature);
+}
+
+test "memory encoder recipe identity includes managed manifest prefix and EOS bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const weights = "identical fake BF16 weights";
+    const memory = @import("../registry/memorilla_catalog.zig").encoder_manifest;
+    const other_eos = try std.mem.replaceOwned(u8, a, memory, "151643", "151645");
+    defer a.free(other_eos);
+    const retrieval = try std.mem.replaceOwned(u8, a, memory, "\"prefix\":\"\"", "\"prefix\":\"Query: \"");
+    defer a.free(retrieval);
+    var identities: [3][32]u8 = undefined;
+    for ([_][]const u8{ memory, other_eos, retrieval }, 0..) |body, index| {
+        const leaf = try std.fmt.allocPrint(a, "recipe-{d}", .{index});
+        defer a.free(leaf);
+        try tmp.dir.createDirPath(io, leaf);
+        var dir = try tmp.dir.openDir(io, leaf, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = weights });
+        try dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = body });
+        var weight_digest: [32]u8 = undefined;
+        var manifest_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(weights, &weight_digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(body, &manifest_digest, .{});
+        const weight_hex = std.fmt.bytesToHex(weight_digest, .lower);
+        const manifest_hex = std.fmt.bytesToHex(manifest_digest, .lower);
+        const receipt = try std.json.Stringify.valueAlloc(a, managed_receipt.DownloadReceipt{ .version = 2, .artifacts = &.{ .{ .path = "model.safetensors", .size = weights.len, .sha256 = &weight_hex }, .{ .path = "model_manifest.json", .size = body.len, .sha256 = &manifest_hex } } }, .{});
+        defer a.free(receipt);
+        try dir.writeFile(io, .{ .sub_path = managed_receipt.complete_filename, .data = receipt });
+        const path = try dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        identities[index] = try modelIdentity(a, io, path, .{ .allocator = a });
+    }
+    try std.testing.expect(!std.mem.eql(u8, &identities[0], &identities[1]));
+    try std.testing.expect(!std.mem.eql(u8, &identities[0], &identities[2]));
 }
 
 test "chunk planning survives metadata-only re-pulls and rejects changed tokenizer bytes" {

@@ -52,6 +52,7 @@ pub const Host = struct {
     context: *anyopaque,
     session_loading: session_loader.Host,
     retire: *const fn (*anyopaque, *LoadedModel) void,
+    try_reserve: ?*const fn (*anyopaque, runtime.tier.memory.Limits, runtime.tier.memory.AdmissionAmounts) anyerror!runtime.tier.memory.AdmissionLease = null,
     reserve: *const fn (*anyopaque, @import("../runtime/tier/memory.zig").BackendClass, @import("../runtime/tier/memory.zig").Limits, @import("../runtime/tier/memory.zig").AdmissionAmounts) anyerror!@import("../runtime/tier/memory.zig").AdmissionLease,
 };
 
@@ -153,6 +154,21 @@ pub const EmbeddingAssetGate = struct {
     reader_mutex: std.atomic.Mutex = .unlocked,
     resource_mutex: std.atomic.Mutex = .unlocked,
     reader_count: usize = 0,
+
+    pub fn lockSharedWithControl(self: *EmbeddingAssetGate, control: InferenceExecutionControl) !void {
+        try control.lock(&self.reader_gate);
+        defer self.reader_gate.unlock();
+        try control.lock(&self.reader_mutex);
+        defer self.reader_mutex.unlock();
+        if (self.reader_count == 0) try control.lock(&self.resource_mutex);
+        self.reader_count += 1;
+    }
+
+    pub fn lockExclusiveWithControl(self: *EmbeddingAssetGate, control: InferenceExecutionControl) !void {
+        try control.lock(&self.reader_gate);
+        errdefer self.reader_gate.unlock();
+        try control.lock(&self.resource_mutex);
+    }
 
     pub fn lockShared(self: *EmbeddingAssetGate) void {
         spinLock(&self.reader_gate);
@@ -428,6 +444,13 @@ pub fn chunkPlanningPaths(manifest: manifest_mod.ModelManifest, out: *[9][]const
         out[count] = path;
         count += 1;
     };
+    // Explicit wrap policy lives in model_manifest.json rather than tokenizer
+    // bytes. Its changes must fence warm chunk planning just like a tokenizer
+    // replacement. Legacy recipes keep their existing dependency set.
+    if (manifest.embedding_trailing_eos_id != null) if (manifest.model_manifest_path) |path| {
+        out[count] = path;
+        count += 1;
+    };
     return out[0..count];
 }
 
@@ -444,6 +467,12 @@ pub fn chunkPlanningSnapshotWithControl(a: std.mem.Allocator, io: std.Io, manife
     const recipe = try std.json.Stringify.valueAlloc(a, .{ .style = manifest.embedding_style, .tokenizer = manifest.tokenizer_type, .context = manifest.maxTextSequenceLength() }, .{});
     defer a.free(recipe);
     hash.update(recipe);
+    if (manifest.embedding_trailing_eos_id) |token_id| {
+        hash.update("explicit-embedding-trailing-eos-v1");
+        var encoded: [4]u8 = undefined;
+        std.mem.writeInt(i32, &encoded, token_id, .little);
+        hash.update(&encoded);
+    }
     if (manifest.tokenizer_json_path == null and manifest.vocab_txt_path == null) hash.update(&fallback);
     var embedded_tokenizer_digest: ?[32]u8 = null;
     for (paths) |path| {
@@ -614,6 +643,13 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, &before, &snapshot.signature)) return error.ModelArtifactsChanging;
             break :blk snapshot;
         } else null;
+        const memorilla_artifact_generation = assets.memorilla_artifact_generation;
+        if (man.memorilla_profile) |profile| {
+            const qualified = @import("../models/memorilla_qualification.zig");
+            const current = try qualified.artifactGeneration(allocator, assets.preparation_io orelse std.Options.debug_io, model_dir, profile, control orelse .{});
+            if (memorilla_artifact_generation == null or !std.mem.eql(u8, &memorilla_artifact_generation.?, &current)) return error.ModelArtifactsChanging;
+            try session_factory.requireMemorillaProfile(session, profile);
+        }
         const owned_model_dir = try allocator.dupe(u8, model_dir);
         var owned_model_dir_owned = true;
         errdefer if (owned_model_dir_owned) allocator.free(owned_model_dir);
@@ -626,6 +662,7 @@ pub const Runtime = struct {
         var resolved_session = session;
         resolved_session.model_contract = @import("../models/session_contract.zig").resolve(session.model_contract, &man, session.backend());
         model.* = .{
+            .memorilla_artifact_generation = memorilla_artifact_generation,
             .chunk_planning = chunk_planning,
             .resolution_revision = resolution_revision,
             .native_kv_asset_generation = native_kv_asset_generation,
@@ -636,7 +673,7 @@ pub const Runtime = struct {
                 },
                 .preserve_inline_specials = if (sp_tok) |sp| sp.preserve_inline_specials_after_literal_bos else false,
             } else null,
-            .embedding_identity = if (embedding_snapshot) |snapshot| embeddingIdentityForSession(snapshot.digest, session) else null,
+            .embedding_identity = if (man.memorilla_profile) |profile| @import("memorilla_qualification.zig").executionIdentityForBackend(profile, session.backend()) else if (embedding_snapshot) |snapshot| embeddingIdentityForSession(snapshot.digest, session) else null,
             .embedding_validation = if (embedding_snapshot) |snapshot| .{ .value = snapshot } else null,
             .manifest = man,
             .hf_tok = hf_tok,
@@ -688,6 +725,10 @@ pub const Runtime = struct {
     }
 
     pub fn prewarmWithControl(self: *Runtime, control: ?InferenceExecutionControl) !void {
+        const qualification = @import("memorilla_qualification.zig");
+        if (self.manifest.memorilla_profile) |profile| {
+            if (qualification.researchBf16Matrices() or qualification.metalQ4Decoder(profile)) return;
+        }
         if (comptime !@import("build_options").enable_metal) return;
         const session = self.session;
         if (@import("../execution/model_candidate.zig").prefersSpecializedSession(session)) {
@@ -825,6 +866,17 @@ pub const Runtime = struct {
     audio_projection_resource_lease: ?runtime.tier.memory.AdmissionLease = null,
     embedding_prototype_cache: ?*@import("../extractors/embedding_prototypes.zig").Cache = null,
     embedding_prototype_cache_lease: ?runtime.tier.memory.AdmissionLease = null,
+    memorilla_artifact_generation: ?[32]u8 = null,
+    memorilla_pooled_cache: ?*@import("../pipelines/memorilla_encoder.zig").PooledCache = null,
+    memorilla_pooled_cache_lease: ?runtime.tier.memory.AdmissionLease = null,
+    memorilla_reader_cache: @import("../server/memorilla_reader_cache.zig").Cache = .{},
+    /// Research (encoder-LoRA) reader for the same decoder; the two caches
+    /// are independent so a research profile never evicts the released reader.
+    memorilla_research_reader_cache: @import("../server/memorilla_reader_cache.zig").ResearchCache = .{},
+    /// Device-resident span head (the hybrid service's default head path).
+    memorilla_span_head_device_cache: @import("../server/memorilla_reader_cache.zig").SpanHeadCache = .{},
+    /// Run-time encoder LoRA of the hybrid span-window bundle (encoder models).
+    memorilla_adapter_cache: @import("../server/memorilla_reader_cache.zig").AdapterCache = .{},
     embedding_prototype_cache_mutex: std.atomic.Mutex = .unlocked,
     /// Last complete optional-session JIT snapshot. Metrics use it when a
     /// cold sidecar load owns embedding_session_lock, keeping scrapes bounded
@@ -934,11 +986,35 @@ pub const Runtime = struct {
         return current.digest;
     }
 
+    pub fn verifyMemorillaIdentityWithControl(self: *const LoadedModel, control: InferenceExecutionControl) !void {
+        const qualified = @import("../models/memorilla_qualification.zig");
+        const profile = self.manifest.memorilla_profile orelse return error.UnsupportedMemorillaArtifact;
+        try self.verifyOwnerPublication(control);
+        try session_factory.requireMemorillaProfile(self.session, profile);
+        const expected = self.memorilla_artifact_generation orelse return error.InvalidEmbeddingIdentity;
+        const actual = qualified.artifactGeneration(self.allocator, self.publicationIo(control), self.model_dir, profile, control) catch |err| switch (err) {
+            error.Cancelled, error.Canceled, error.Timeout => return err,
+            else => {
+                self.host.retire(self.host.context, @constCast(self));
+                return err;
+            },
+        };
+        const identity = qualified.executionIdentityForBackend(profile, self.session.backend());
+        if (!std.mem.eql(u8, &expected, &actual) or self.embedding_identity == null or
+            !std.mem.eql(u8, &identity, &self.embedding_identity.?))
+        {
+            self.host.retire(self.host.context, @constCast(self));
+            return error.ModelArtifactsChanging;
+        }
+        try control.check();
+    }
+
     pub fn verifyEmbeddingIdentity(self: *const LoadedModel) !void {
         return self.verifyEmbeddingIdentityWithControl(.{});
     }
 
     pub fn verifyEmbeddingIdentityWithControl(self: *const LoadedModel, control: InferenceExecutionControl) !void {
+        if (self.manifest.memorilla_profile != null) return self.verifyMemorillaIdentityWithControl(control);
         const mutable = @constCast(self);
         try control.check();
         const validation = if (mutable.embedding_validation) |*value| value else return;
@@ -971,6 +1047,33 @@ pub const Runtime = struct {
         // A pinned handle keeps both tokenizer and backend provider alive.
         tokenizer.cache_identity = if (self.embedding_identity) |signature| std.hash.Wyhash.hash(0, &signature) else null;
         return tokenizer;
+    }
+
+    pub fn getMemorillaPooledCache(self: *LoadedModel, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !*@import("../pipelines/memorilla_encoder.zig").PooledCache {
+        const Cache = @import("../pipelines/memorilla_encoder.zig").PooledCache;
+        try control.lock(&self.embedding_prototype_cache_mutex);
+        const existing = self.memorilla_pooled_cache;
+        self.embedding_prototype_cache_mutex.unlock();
+        if (existing) |cache| return cache;
+        // This optional cache should never evict another model to get space.
+        const reserve = self.host.try_reserve orelse return error.ResourceLimitExceeded;
+        var lease = try reserve(self.host.context, limits, .{ .host_weight_bytes = @sizeOf(Cache) });
+        errdefer lease.release();
+        const cache = try self.allocator.create(Cache);
+        errdefer self.allocator.destroy(cache);
+        cache.key = null;
+        cache.question_tokens = 0;
+        try control.lock(&self.embedding_prototype_cache_mutex);
+        if (self.memorilla_pooled_cache) |published| {
+            self.embedding_prototype_cache_mutex.unlock();
+            self.allocator.destroy(cache);
+            lease.release();
+            return published;
+        }
+        self.memorilla_pooled_cache = cache;
+        self.memorilla_pooled_cache_lease = lease;
+        self.embedding_prototype_cache_mutex.unlock();
+        return cache;
     }
 
     pub fn getEmbeddingPrototypeCache(self: *LoadedModel, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !*@import("../extractors/embedding_prototypes.zig").Cache {
@@ -1184,6 +1287,15 @@ pub const Runtime = struct {
 
     pub fn unlockEmbeddingAssets(self: *LoadedModel) void {
         self.embedding_session_lock.unlock();
+    }
+
+    pub fn acquireEmbeddingAssetLeaseWithControl(self: *LoadedModel, include_audio: bool, control: InferenceExecutionControl) !EmbeddingAssetLease {
+        if (include_audio) {
+            try self.embedding_asset_gate.lockExclusiveWithControl(control);
+            return .{ .gate = &self.embedding_asset_gate, .access = .exclusive };
+        }
+        try self.embedding_asset_gate.lockSharedWithControl(control);
+        return .{ .gate = &self.embedding_asset_gate, .access = .shared };
     }
 
     pub fn acquireEmbeddingAssetLease(self: *LoadedModel, include_audio: bool) EmbeddingAssetLease {
@@ -1499,6 +1611,7 @@ pub const Runtime = struct {
         const contract = if (self.session.model_contract.resolved) self.session.model_contract else @import("../models/session_contract.zig").resolve(self.session.model_contract, &self.manifest, self.session.backend());
         const semantics = contract.embedding.?;
         var pipeline = EmbeddingPipeline.init(allocator, self.session, tok, .{
+            .batch_size = if (self.manifest.memorilla_profile != null) 4 else 32,
             .max_length = semantics.max_length,
             .reject_truncation = semantics.reject_truncation,
             .normalize = semantics.normalize,
@@ -1520,10 +1633,7 @@ pub const Runtime = struct {
             .preprocess_io = self.executor_io,
             // Last-token pooling reads the EOS position; guarantee exactly
             // one trailing EOS regardless of tokenizer.json snapshot age.
-            .ensure_trailing_eos_id = if (semantics.family == .last_token_decoder and tok.specialTokens().sep_id >= 0)
-                tok.specialTokens().sep_id
-            else
-                null,
+            .ensure_trailing_eos_id = self.manifest.embeddingTrailingEosId(tok.specialTokens().sep_id),
         });
         if (usesClipImagePreprocessProfile(&self.manifest)) {
             pipeline.config.image_preprocess_profile = .clip;
@@ -1764,6 +1874,12 @@ pub const Runtime = struct {
                 if (component.model_lifetime) |lifetime| aggregate_lifetimes[index] = lifetime.retain();
             }
         }
+        if (self.memorilla_pooled_cache) |cache| self.allocator.destroy(cache);
+        if (self.memorilla_pooled_cache_lease) |*lease| lease.release();
+        self.memorilla_reader_cache.deinit();
+        self.memorilla_research_reader_cache.deinit();
+        self.memorilla_span_head_device_cache.deinit();
+        self.memorilla_adapter_cache.deinit();
         self.native_generation_graph_cache.deinit();
         self.prompt_prefix_cache.deinit();
         for (sessions, session_leases) |session, lease| {
@@ -1874,6 +1990,12 @@ pub fn resolutionModelRevisionWithControl(a: std.mem.Allocator, io: std.Io, mani
             if (@field(manifest, field)) |path| try paths.append(alloc, path);
         }
     }
+    if (manifest.memorilla_profile) |profile| if (@import("../models/memorilla_qualification.zig").isResearch(profile)) {
+        // The research encoder's source lock lives next to its shards; the
+        // identity must move with it like with any other dependency.
+        const root = manifest.source_root orelse return error.UnsupportedMemorillaArtifact;
+        try paths.append(alloc, try std.fs.path.join(alloc, &.{ root, @import("../models/memorilla_qualification.zig").research_lock_file }));
+    };
     if (manifest.safetensors_index_path) |path| {
         const raw = try @import("../util/c_file.zig").readFileWithControl(alloc, io, path, control);
         const index = try std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
@@ -1903,7 +2025,34 @@ pub fn resolutionModelRevisionWithControl(a: std.mem.Allocator, io: std.Io, mani
         for (artifacts.external_paths) |tensor_path| try external.append(alloc, try alloc.dupe(u8, tensor_path));
     }
     try paths.appendSlice(alloc, external.items);
-    return componentDependencySignatureWithControl(io, paths.items, control);
+    return memorillaModelIdentity(try componentDependencySignatureWithControl(io, paths.items, control), manifest.memorilla_profile);
+}
+
+fn memorillaModelIdentity(base: [32]u8, profile: ?@import("../models/memorilla_qualification.zig").Profile) [32]u8 {
+    const selected = profile orelse return base;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly.memorilla.model-identity.v1\x00");
+    hash.update(&base);
+    hash.update(@tagName(selected));
+    hash.update("\x00");
+    const qualified = @import("../models/memorilla_qualification.zig");
+    // The research lock is a directory artifact: resolutionModelRevision adds
+    // it to the hashed dependency paths, so `base` already carries its bytes.
+    if (qualified.isResearch(selected)) hash.update("research-lock-in-directory") else hash.update(qualified.lock_bytes);
+    return hash.finalResult();
+}
+
+test "Memorilla model identity binds execution profile while preserving legacy identities" {
+    const base: [32]u8 = @splat(42);
+    try std.testing.expectEqualSlices(u8, &base, &memorillaModelIdentity(base, null));
+    const encoder = memorillaModelIdentity(base, .qwen3_encoder_f32_v1);
+    const decoder = memorillaModelIdentity(base, .qwen3_decoder_f32_kv_f32_v1);
+    const research = memorillaModelIdentity(base, .qwen3_encoder_lora_research_f32_v1);
+    try std.testing.expect(!std.mem.eql(u8, &base, &encoder));
+    try std.testing.expect(!std.mem.eql(u8, &encoder, &decoder));
+    try std.testing.expect(!std.mem.eql(u8, &encoder, &research));
+    try std.testing.expect(!std.mem.eql(u8, &decoder, &research));
+    try std.testing.expectEqualSlices(u8, &encoder, &memorillaModelIdentity(base, .qwen3_encoder_f32_v1));
 }
 
 const eg2_identity = @import("embedding_gemma2_identity.zig");
@@ -1930,6 +2079,7 @@ pub const Assets = struct {
     native_kv_asset_generation: ?[32]u8,
     tokenizer_type: manifest_mod.TokenizerType,
     gliner_span_tokenizer_digest: ?@import("gliner_decide_qualification.zig").Digest = null,
+    memorilla_artifact_generation: ?[32]u8 = null,
     embedding_signature: ?[32]u8,
     tokenizer_resource_lease: ?runtime.tier.memory.AdmissionLease,
     kernel_jit_profile_bundle: ?kernel_jit_profile_output.LoadedProfileBundle,
@@ -2132,6 +2282,10 @@ pub fn preparePrimary(allocator: std.mem.Allocator, model_dir: []const u8, sourc
     defer if (artifacts_owned) tokenizer_artifacts.deinit();
     const resolution_file_revision = try resolutionModelRevisionWithControl(allocator, sm.io orelse std.Options.debug_io, man, control orelse .{});
     const resolution_revision = try modelIdentityWithArtifacts(allocator, io, model_dir, man, &tokenizer_artifacts, control orelse .{});
+    const memorilla_artifact_generation: ?[32]u8 = if (man.memorilla_profile) |profile|
+        try @import("../models/memorilla_qualification.zig").artifactGeneration(allocator, io, model_dir, profile, control orelse .{})
+    else
+        null;
     const embedding_signature: ?[32]u8 = if (man.embedding_style == .embedding_gemma2)
         try eg2_identity.signature(allocator, sm.io orelse std.Options.debug_io, model_dir, man.safetensors_path orelse return error.UnsupportedEmbeddingGemma2Weights)
     else
@@ -2231,6 +2385,7 @@ pub fn preparePrimary(allocator: std.mem.Allocator, model_dir: []const u8, sourc
         .native_kv_asset_generation = native_kv_asset_generation,
         .tokenizer_type = tokenizer_type,
         .gliner_span_tokenizer_digest = gliner_span_tokenizer_digest,
+        .memorilla_artifact_generation = memorilla_artifact_generation,
         .embedding_signature = embedding_signature,
         .tokenizer_resource_lease = tokenizer_resource_lease,
         .kernel_jit_profile_bundle = qualified_profile_bundle,
@@ -2619,7 +2774,7 @@ pub fn modelIdentityWithArtifacts(a: std.mem.Allocator, io: std.Io, model_dir: [
         }
         var result: [32]u8 = undefined;
         hash.final(&result);
-        return imagePreprocessingRevision(manifest, result);
+        return memorillaModelIdentity(imagePreprocessingRevision(manifest, result), manifest.memorilla_profile);
     }
     return imagePreprocessingRevision(manifest, try resolutionModelRevisionWithControl(a, io, manifest, control));
 }

@@ -1017,5 +1017,25 @@
     "hidden": 0,
     "wide": 0,
     "bf16": false
+  },
+  {
+    "family": "memorilla",
+    "file": "memorilla_tiled_prefill.ptx",
+    "entry": "memorilla_gqa_prefill_tiled_f32",
+    "producer": "memorilla_tiled_prefill.cu",
+    "exports": [
+      "memorilla_gqa_prefill_tiled_f32",
+      "memorilla_gqa_prefill_flash_bf16",
+      "memorilla_lora_up_add_f32"
+    ],
+    "nvcc_flags": [
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
   }
 ]

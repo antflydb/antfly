@@ -2863,7 +2863,18 @@ pub fn decoderRuntimeNativeBf16EmbeddingLookup(
     dim: usize,
     rows: usize,
 ) !?MetalTensor {
-    return decoderRuntimeNative16EmbeddingLookupImpl(true, self, bytes, .{ .mapped = mmap_source_bytes }, ids, total, dim, rows, null, null);
+    return decoderRuntimeNative16EmbeddingLookupImpl(true, self, bytes, .{ .mapped = mmap_source_bytes }, ids, total, dim, rows, null, null, false);
+}
+
+pub fn decoderRuntimeStagedBf16EmbeddingLookup(
+    self: anytype,
+    bytes: []const u8,
+    ids: []const i64,
+    total: usize,
+    dim: usize,
+    rows: usize,
+) !?MetalTensor {
+    return decoderRuntimeNative16EmbeddingLookupImpl(true, self, bytes, .{ .mapped = null }, ids, total, dim, rows, null, null, true);
 }
 
 /// F16 and BF16 embedding tables share the provider-owned raw `ushort` table;
@@ -2880,12 +2891,12 @@ pub fn decoderRuntimeNativeF16EmbeddingLookupWithAllocator(
     rows: usize,
 ) !?MetalTensor {
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
-    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, null);
+    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, null, false);
 }
 
 pub fn decoderRuntimeNativeF16EmbeddingValueWithAllocator(self: anytype, allocator: std.mem.Allocator, bytes: []const u8, identity: EmbeddingTableIdentity, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
-    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, identity);
+    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, identity, false);
 }
 
 pub const Native16EmbeddingSource = union(enum) {
@@ -2894,7 +2905,7 @@ pub const Native16EmbeddingSource = union(enum) {
 };
 
 pub fn decoderRuntimeModelNative16EmbeddingLookup(comptime bf16: bool, self: anytype, bytes: []const u8, source: Native16EmbeddingSource, identity: EmbeddingTableIdentity, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
-    return decoderRuntimeNative16EmbeddingLookupImpl(bf16, self, bytes, source, ids, total, dim, rows, null, identity);
+    return decoderRuntimeNative16EmbeddingLookupImpl(bf16, self, bytes, source, ids, total, dim, rows, null, identity, false);
 }
 
 /// A copied compact table and a no-copy mapping use the same immutable
@@ -2929,6 +2940,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     rows: usize,
     allocator: ?std.mem.Allocator,
     identity: ?EmbeddingTableIdentity,
+    stage_rows_only: bool,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
@@ -2958,9 +2970,9 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
         try MetalTensor.deviceAllocate(runtime, output_bytes, .private, &shape);
     errdefer output.deinit();
 
-    const row_staging_candidate = bf16 and source == .mapped and source.mapped != null and
+    const row_staging_candidate = stage_rows_only or (bf16 and source == .mapped and source.mapped != null and
         !nativeBf16EmbeddingRowStagingDisabled() and
-        expected_bytes >= nativeBf16EmbeddingRowStagingMinBytes();
+        expected_bytes >= nativeBf16EmbeddingRowStagingMinBytes());
     if (row_staging_candidate) {
         const staged_rc = antfly_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
             runtime,
@@ -2974,6 +2986,10 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
             output.deviceByteOffset(),
         );
         if (staged_rc == 0) return output;
+        if (stage_rows_only) {
+            output.deinit();
+            return null;
+        }
     }
 
     switch (source) {
@@ -12520,6 +12536,8 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             )
         else
             -1;
+        if (rc != 0 and @hasField(@TypeOf(request), "require_shared_bf16") and request.require_shared_bf16)
+            return error.UnsupportedSharedBf16Linear;
         if (rc != 0 and shared == null) {
             rc = antfly_metal_decode_runtime_prepare_linear_bf16(
                 runtime,
