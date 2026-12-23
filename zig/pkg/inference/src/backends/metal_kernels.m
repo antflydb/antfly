@@ -64452,9 +64452,21 @@ int antfly_metal_grouped_q4_routed_ffn(antfly_metal_decode_runtime *runtime, siz
         }
     }
     const size_t tail_scratch_bytes = 5120;
+    // An expert's run of routed rows ends in a partial 32-row tile, and with
+    // eight routes a token over 128 experts most tiles are partial: the last
+    // tile of a run that holds 16 rows or fewer goes to the 16-row kernels
+    // (same weights, same row order). Measured on the resident A4B schedule
+    // from 57 prompt tokens up (0.7 ms of 106 at 57, 7.6 of 225 at 195, 35 of
+    // 2,579 at 2,999, same ids); below one tile of rows the second pass costs
+    // 0.4 ms and gains nothing. `routed_tail16` in ANTFLY_A4B_SCHEDULE_OFF
+    // turns it off; ANTFLY_INFERENCE_METAL_ROUTED_Q4_TAIL16 sets it either way.
+    const char *tail16_setting = getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_TAIL16");
     bool split_tails = !wide && !paired_matrix && !packed_rows &&
         runtime->device.maxThreadgroupMemoryLength >= tail_scratch_bytes &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_TAIL16"));
+        (tail16_setting != NULL && tail16_setting[0] != 0
+            ? antfly_metal_env_flag_enabled(tail16_setting)
+            : (rows >= 32 && antfly_metal_resident_experts_for(runtime) &&
+               !antfly_metal_a4b_schedule_off("routed_tail16")));
     if (split_tails) {
         for (unsigned i = TailRouted; i <= TailPublish; ++i) {
             if (!runtime->routed_prefill_pipelines[i])
@@ -64467,7 +64479,7 @@ int antfly_metal_grouped_q4_routed_ffn(antfly_metal_decode_runtime *runtime, siz
                    candidate.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - tail_scratch_bytes);
         }
     }
-    if (split_tails && !runtime->routed_prefill_tail16_reported) {
+    if (split_tails && tail16_setting != NULL && !runtime->routed_prefill_tail16_reported) {
         fprintf(stderr, "metal_prefill_routed_tail16: rows=%zu scratch_bytes=%zu\n", rows, tail_scratch_bytes);
         runtime->routed_prefill_tail16_reported = YES;
     }
