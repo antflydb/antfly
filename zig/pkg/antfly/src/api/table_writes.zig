@@ -24729,6 +24729,10 @@ pub const ProvisionedTableWriteSource = struct {
             if (topology_epoch != 0) {
                 var budget = self.catalog.budget(null);
                 budget.deadline_ns = budget.nowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
+                // Translate the recovery clock before handing off to Raft.
+                // Routing and peer observations must share the retry budget.
+                if (budget.deadlineFrom(.{ .deadline_ns = request.admission_deadline_ns })) |limit|
+                    budget.deadline_ns = @min(budget.deadline_ns.?, limit);
                 budget.cancellation = cancellation;
                 var fence = table_catalog.raftDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, budget) catch |err| switch (err) {
                     error.TopologyChanged, error.TableNotFound => return error.DecisionNotProposed,

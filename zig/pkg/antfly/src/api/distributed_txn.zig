@@ -787,7 +787,9 @@ pub const ParticipantWorker = struct {
         // honors this deadline. Fail closed instead of turning a bounded
         // recovery operation back into an unbounded request.
         const resolve = self.vtable.resolve_group_until orelse return error.CommitDecisionUnknown;
-        try resolve(self.ptr, alloc, group_id, table_name, req, deadline_ns, cancellation);
+        var bounded = req;
+        bounded.admission_deadline_ns = @min(req.admission_deadline_ns orelse deadline_ns, deadline_ns);
+        try resolve(self.ptr, alloc, group_id, table_name, bounded, bounded.admission_deadline_ns.?, cancellation);
     }
 
     pub fn statusGroupUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: db_mod.types.TxnId, deadline_ns: u64) !db_mod.types.TxnStatus {
@@ -9177,6 +9179,10 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.resolve_until_calls += 1;
                     self.retry_deadline_ns = deadline_ns;
+                    try std.testing.expectEqual(deadline_ns, req.admission_deadline_ns.?);
+                    const encoded = try encodeTxnResolveRequest(std.testing.allocator, req);
+                    defer std.testing.allocator.free(encoded);
+                    try std.testing.expect(std.mem.indexOf(u8, encoded, "deadline") == null);
                     try std.testing.expect(deadline_ns < self.expected_deadline_ns);
                     try std.testing.expectEqual(@as(u64, 42), req.topology_epoch);
                     try std.testing.expectEqual(db_mod.types.TxnStatus.committed, req.status);

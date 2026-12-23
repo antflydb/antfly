@@ -373,6 +373,19 @@ never replay an unconfirmed mutation to collect more samples.
   budget. Frozen apply captures still fail immediately on contention.
   Reproduce 1401 under sustained load before attributing its cause.
 
+- [x] Run 1407 executed 15/15 integration cases on the recovery candidate
+  before merging upstream compiler memory settings. Medium #2164 completed
+  118 reads during 32 replacements and retired 35 decisions. Both parked
+  worker tests and Raft and QuePaxa activation passed. After the prepare
+  crash, 61 reads succeeded before abort and retirement. All three crash
+  cuts (prepare, commit, seal) recovered without resubmission.
+- [x] Run 1408 on merged main built 128/128 steps and passed all 11
+  admission tests. The retry passes its child deadline to local routed
+  writes in the catalog clock domain. The wire encoding omits it.
+- [ ] Repeat on merged main `2412cbd841` with local admission deadline
+  propagation and the full 120,000-row workload. Separate timed release
+  comparisons still require an idle host.
+
 #### Native reader boundary
 
 - [x] Runs 1362 and 1363 reproduced a document-write failure with and

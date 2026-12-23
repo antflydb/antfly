@@ -80,6 +80,9 @@ pub const DagOwnerPrepare = struct {
 
 /// Resolution retains its exact authority through routing and native callbacks.
 pub const TxnResolveRequest = struct {
+    /// Process-local monotonic admission limit. Never encode on the wire
+    /// or include in the replicated decision.
+    admission_deadline_ns: ?u64 = null,
     /// Routing hint only. A missing follower re-reads the sealed roster
     /// and terminal abort from this group's authenticated leader.
     statement_abort_group: u64 = 0,
