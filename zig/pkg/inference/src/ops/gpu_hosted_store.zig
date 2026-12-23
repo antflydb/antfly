@@ -254,7 +254,7 @@ pub const WeightStore = struct {
     reader_page_published_bytes: std.atomic.Value(usize) = .init(0),
     prefix: []const u8,
     lazy_weights: std.StringHashMapUnmanaged(LazyWeightEntry),
-    prefetch: PrefetchQueue = undefined,
+    prefetch: PrefetchQueue = .uninstalled,
     prefetch_initialized: bool = false,
     tensor_store: ?tensor_store_mod.TensorStore = null,
     moe_num_experts: usize = 0,

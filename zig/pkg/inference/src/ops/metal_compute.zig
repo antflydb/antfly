@@ -42799,6 +42799,22 @@ pub fn testMetalWeightStoreInit(allocator: std.mem.Allocator) WeightStore {
     };
 }
 
+test "metal_compute: a weight store without a prefetch queue takes the queue lock without waiting" {
+    // A lookup locks the store's prefetch queue whether or not one was
+    // installed. Poison the storage first: a queue left undefined keeps
+    // these bytes, its mutex reads as held, and `tryLock` fails here where
+    // `lock` would park the test run.
+    var store: WeightStore = undefined;
+    @memset(std.mem.asBytes(&store), 0xff);
+    store = testMetalWeightStoreInit(std.testing.allocator);
+    try std.testing.expect(!store.prefetch_initialized);
+    const handle = store.prefetch.lockHandle();
+    try std.testing.expect(handle.mutex.tryLock());
+    try std.testing.expect(!handle.mutex.tryLock());
+    store.prefetch.unlock();
+    try std.testing.expect(store.prefetch.lifecycle_mutex.tryLock());
+}
+
 test "metal_compute: embedding weight lookup keeps the Metal context" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const allocator = std.testing.allocator;
