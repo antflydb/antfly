@@ -1214,8 +1214,19 @@ pub fn decodeChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, expected
 pub fn decodeChunksAlloc(alloc: Allocator, items: []const std.json.Value, source_len: ?usize) ![]ChunkFields {
     const out = try alloc.alloc(ChunkFields, items.len);
     errdefer alloc.free(out);
+    try readChunks(items, source_len, out);
+    return out;
+}
+
+/// Deferred collections retain their encoded record. Check the same
+/// constraints without materializing a second copy of every chunk.
+pub fn validateChunks(items: []const std.json.Value, source_len: usize) !void {
+    try readChunks(items, source_len, null);
+}
+
+fn readChunks(items: []const std.json.Value, source_len: ?usize, out: ?[]ChunkFields) !void {
     var previous: ?u32 = null;
-    for (items, out) |item, *slot| {
+    for (items, 0..) |item, i| {
         const fields = try parseChunkObject(item);
         // Unit-scoped and diarized chunks belong to a document extraction
         // consumer; a plain chunk producer cannot accept them.
@@ -1223,9 +1234,8 @@ pub fn decodeChunksAlloc(alloc: Allocator, items: []const std.json.Value, source
         if (previous) |prior| if (fields.chunk_id <= prior) return error.InvalidArtifactSeed;
         previous = fields.chunk_id;
         if (source_len) |len| if (fields.end_char) |end| if (end > len) return error.InvalidArtifactSeed;
-        slot.* = fields;
+        if (out) |slots| slots[i] = fields;
     }
-    return out;
 }
 
 /// The seeded chunks of one extraction unit, in order. Every item of a

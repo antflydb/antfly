@@ -8015,32 +8015,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Seeded chunks bind to this revision's source text; with none the
             // chunk producer would publish an empty set instead.
             const text = source_text orelse return error.ArtifactSeedNotAccepted;
-            const fields = try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
-            defer alloc.free(fields);
-            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, fields);
-            errdefer chunker_mod.freeChunks(alloc, chunks);
+            const fields = if (artifact_seeds.stagedChunkCollection(items.len)) blk: {
+                try artifact_seeds.validateChunks(items, text.len);
+                break :blk null;
+            } else try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
+            defer if (fields) |owned| alloc.free(owned);
             // The chunk producer records no input identity of its own: keep
             // the accepted set with the input it was accepted for, so later
             // preparations and replays of this same input reuse it.
             {
                 const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                defer alloc.free(record_key);
+                errdefer alloc.free(record_key);
                 const record = try artifact_seed_chunks.encodeAlloc(alloc, artifact_seed_chunks.inputDigest(text, request), items);
-                defer alloc.free(record);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
+                errdefer alloc.free(record);
+                try artifact_writes.append(alloc, .{ .key = record_key, .value = record });
             }
             // Too large for this write's atomic mutation: the producer reads
             // the accepted record on replay and publishes it in stages.
-            if (artifact_seeds.stagedChunkCollection(chunks.len)) {
+            const inline_fields = fields orelse {
                 if (artifact_seed_chunks.needsRenderReceipt(request)) {
                     const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, requestArtifactName(request));
                     defer alloc.free(key);
                     const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
                 }
-                chunker_mod.freeChunks(alloc, chunks);
                 return .staged;
-            }
+            };
+            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, inline_fields);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
             const cache_key = try makeChunkCacheKey(alloc, request);
             errdefer alloc.free(cache_key);
             for (cache.items) |*entry| {

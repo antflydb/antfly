@@ -48,6 +48,8 @@ const artifact_seeds = @import("artifact_seeds.zig");
 const seed_records = @import("artifact_seed_chunks.zig");
 const types = @import("types.zig");
 
+pub threadlocal var test_fail_staged_chunk_schedule: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
     return struct {
         const Implementation = S;
@@ -1883,23 +1885,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             }
                             // Chunks of an upstream output bind to the output
                             // prepared earlier in this write.
-                            const upstream_document: ?[]u8 = if (seed != null and request.upstream_artifact_name.len != 0) upstream: {
+                            var upstream_document: ?[]u8 = null;
+                            defer if (upstream_document) |document| alloc.free(document);
+                            if (seed != null and request.upstream_artifact_name.len != 0) {
                                 const items = switch (seed.?) {
                                     .chunks => |items| items,
                                     .delete, .artifact => return error.ArtifactSeedNotAccepted,
                                 };
                                 const document = try upstreamChunkDocumentAlloc(alloc, seed_catalog, request, &artifact_writes);
-                                errdefer alloc.free(document);
+                                upstream_document = document;
                                 if (try installSeededChunks(alloc, self, document, request, items, &chunk_cache, &artifact_writes) == .staged) {
-                                    alloc.free(document);
+                                    if (builtin.is_test and test_fail_staged_chunk_schedule) return error.OutOfMemory;
                                     try staged_chunk_names.append(alloc, requestArtifactName(request));
-                                    try seed_outcomes.add(request, .{ .outcome = .accepted });
                                     try appendGeneratedEnrichmentRef(alloc, &planned, request);
                                     continue;
                                 }
-                                break :upstream document;
-                            } else null;
-                            defer if (upstream_document) |document| alloc.free(document);
+                            }
                             const writes_before = artifact_writes.items.len;
                             const docs_before = documents.items.len;
                             const deletes_before = artifact_delete_keys.items.len;

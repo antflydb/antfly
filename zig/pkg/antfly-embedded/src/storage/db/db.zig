@@ -116806,6 +116806,55 @@ test "db artifact seeded chunk collections survive unrelated edits and replays o
     }
 }
 
+test "db artifact seed preparation releases an upstream document once on staged replay failure" {
+    const a = std.testing.allocator;
+    const preparation = @import("mutation_preparation.zig");
+    var dir = try TestDirectory.init("staged-seed-failure");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .source_artifact_name = "summary", .field = "text", .chunk_size = 8 });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"chunk_name\":\"parts\"}" });
+
+    const count = @import("artifact_seeds.zig").max_seed_chunks + 1;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"body\":\"memo\",\"_artifacts\":{\"summary\":{\"value\":\"");
+    const text_start = json.items.len;
+    try json.appendNTimes(a, 'a', count - 1);
+    try json.appendSlice(a, "\"}},\"_chunks\":{\"parts\":[");
+    for (0..count) |i| {
+        if (i != 0) try json.append(a, ',');
+        try json.print(a, "{{\"_chunk_id\":{d},\"_content\":\"a\",\"_start_char\":{d},\"_end_char\":{d}}}", .{ i, i, i + 1 });
+    }
+    try json.appendSlice(a, "]}}");
+    // Deferred validation must still catch the last chunk ending past the source.
+    try std.testing.expectError(error.InvalidArtifactSeed, db.prepareSeedEnrichments(a, .{
+        .writes = &.{.{ .key = "doc", .value = json.items }},
+        .sync_level = .write,
+    }));
+    try json.insert(a, text_start, 'a');
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = json.items }}, .sync_level = .write };
+    {
+        preparation.test_fail_staged_chunk_schedule = true;
+        defer preparation.test_fail_staged_chunk_schedule = false;
+        try std.testing.expectError(error.OutOfMemory, db.prepareSeedEnrichments(a, req));
+    }
+    try std.testing.expect(try db.get(a, "doc") == null);
+    const record = try @import("artifact_seed_chunks.zig").keyAlloc(a, "doc", "parts");
+    defer a.free(record);
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, record));
+    const packet = try db.prepareSeedEnrichments(a, req);
+    defer a.free(packet);
+    var apply = req;
+    apply.prepared_enrichments_json = packet;
+    try db.batch(apply);
+    const stored = try db.core.store.get(a, record);
+    defer a.free(stored);
+    try std.testing.expectEqual(count, std.mem.count(u8, stored, "\"_chunk_id\""));
+}
+
 test "db artifact seeds chain an upstream asset, its chunks and their vectors in one write" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
