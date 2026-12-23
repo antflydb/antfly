@@ -1,0 +1,81 @@
+\* All TLC check configs for QuePaxaMembership.tla, one section per check (converted
+\* from the upstream QuePaxaMembership.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {n1, n2, n3}
+    Successors = {a, b}
+    PrefixGate = TRUE
+    CheckSuccessor = TRUE
+    CheckImport = TRUE
+    FenceRead = TRUE
+
+INVARIANTS
+    OnlyOneWriter
+    HistoricalPrefix
+    OldSuffix
+    NoStaleRead
+
+==== BadNoPrefixGate expect=OldSuffix
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {n1, n2, n3}
+    Successors = {a, b}
+    PrefixGate = FALSE
+    CheckSuccessor = TRUE
+    CheckImport = TRUE
+    FenceRead = TRUE
+
+INVARIANTS
+    OldSuffix
+
+==== BadNoCheckSuccessor expect=HistoricalPrefix
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {n1, n2, n3}
+    Successors = {a, b}
+    PrefixGate = TRUE
+    CheckSuccessor = FALSE
+    CheckImport = TRUE
+    FenceRead = TRUE
+
+INVARIANTS
+    HistoricalPrefix
+
+==== BadNoCheckImport expect=HistoricalPrefix
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {n1, n2, n3}
+    Successors = {a, b}
+    PrefixGate = TRUE
+    CheckSuccessor = TRUE
+    CheckImport = FALSE
+    FenceRead = TRUE
+
+INVARIANTS
+    HistoricalPrefix
+
+==== BadNoFenceRead expect=NoStaleRead
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Voters = {n1, n2, n3}
+    Successors = {a, b}
+    PrefixGate = TRUE
+    CheckSuccessor = TRUE
+    CheckImport = TRUE
+    FenceRead = FALSE
+
+INVARIANTS
+    NoStaleRead

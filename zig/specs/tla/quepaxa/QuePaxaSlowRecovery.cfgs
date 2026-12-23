@@ -1,0 +1,23 @@
+\* All TLC check configs for QuePaxaSlowRecovery.tla, one section per check (converted
+\* from the upstream QuePaxaSlowRecovery.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=heavy
+
+SPECIFICATION Spec
+
+CONSTANTS
+    CarryPrevious = TRUE
+
+INVARIANTS
+    Agreement
+
+==== BadNoCarryPrevious expect=Agreement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    CarryPrevious = FALSE
+
+INVARIANTS
+    Agreement

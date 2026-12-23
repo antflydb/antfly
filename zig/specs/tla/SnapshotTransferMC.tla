@@ -33,11 +33,13 @@
       while another node is trying to fetch the old one)
 
   Checking guidance:
-    Safety invariants (27M distinct states, ~90s):
-      Use AntflySnapshotTransfer-safety.cfg (invariants only, no temporal).
+    Safety invariants (about 4.6M distinct states with SYMMETRY):
+      Check id AntflySnapshotTransfer-safety, the `safety` section of
+      AntflySnapshotTransfer.cfgs (invariants only, no temporal).
 
     Liveness properties (temporal checking with SF is expensive):
-      Use AntflySnapshotTransfer.cfg with reduced constants below.
+      Check id AntflySnapshotTransfer-liveness (manual tier), with the
+      reduced constants below.
       MaxRetries=1, MaxSnapshots=1 completes in ~25s (19K states).
       MaxRetries=2, MaxSnapshots=2 takes ~30+ min (2.5M states).
 *)

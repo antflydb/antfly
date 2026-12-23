@@ -162,6 +162,89 @@ fn writeByteString(w: *std.Io.Writer, bytes: []const u8) !void {
     try w.writeByte('"');
 }
 
+/// Protocol events for TLA+ trace conformance of derived-index replay, index
+/// repair and enrichment leases (zig/specs/tla/storage/db/Trace*.tla). Only
+/// the VOPR exporter (`vopr tla --domain derived`) sets `protocol_sink`, for
+/// the duration of one single-threaded replay; production never sets it, so
+/// `protocolEvent` is one load and branch. Emission never feeds back into the
+/// emitting code.
+pub var protocol_sink: ?*std.Io.Writer = null;
+
+pub const ProtocolValue = union(enum) {
+    int: u64,
+    text: []const u8,
+    flag: bool,
+    /// A hint mask, written as the sorted list of set bit positions.
+    bits: u8,
+};
+
+pub const ProtocolField = struct {
+    key: []const u8,
+    value: ProtocolValue,
+
+    pub fn int(key: []const u8, value: u64) ProtocolField {
+        return .{ .key = key, .value = .{ .int = value } };
+    }
+    pub fn text(key: []const u8, value: []const u8) ProtocolField {
+        return .{ .key = key, .value = .{ .text = value } };
+    }
+    pub fn flag(key: []const u8, value: bool) ProtocolField {
+        return .{ .key = key, .value = .{ .flag = value } };
+    }
+    pub fn bits(key: []const u8, value: u8) ProtocolField {
+        return .{ .key = key, .value = .{ .bits = value } };
+    }
+};
+
+pub inline fn protocolTracing() bool {
+    return protocol_sink != null;
+}
+
+pub fn protocolEvent(name: []const u8, fields: []const ProtocolField) void {
+    const w = protocol_sink orelse return;
+    writeProtocolEvent(w, name, fields) catch {};
+}
+
+fn writeProtocolEvent(w: *std.Io.Writer, name: []const u8, fields: []const ProtocolField) !void {
+    try w.writeAll("{\"tag\":\"antfly-trace\",\"event\":{\"name\":");
+    try writeByteString(w, name);
+    for (fields) |field| {
+        try w.writeAll(",");
+        try writeByteString(w, field.key);
+        try w.writeAll(":");
+        switch (field.value) {
+            .int => |value| try w.print("{d}", .{value}),
+            .text => |value| try writeByteString(w, value),
+            .flag => |value| try w.writeAll(if (value) "true" else "false"),
+            .bits => |value| {
+                try w.writeAll("[");
+                var first = true;
+                for (0..8) |bit| {
+                    if ((value >> @intCast(bit)) & 1 == 0) continue;
+                    if (!first) try w.writeAll(",");
+                    try w.print("{d}", .{bit});
+                    first = false;
+                }
+                try w.writeAll("]");
+            },
+        }
+    }
+    try w.writeAll("}}\n");
+}
+
+test "antfly protocol events are single-line JSON and silent without a sink" {
+    protocolEvent("replay.append", &.{ProtocolField.int("seq", 1)});
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    protocol_sink = &out.writer;
+    defer protocol_sink = null;
+    protocolEvent("replay.append", &.{ ProtocolField.int("seq", 7), ProtocolField.bits("hints", 0b101), ProtocolField.text("index", "a\"b"), ProtocolField.flag("ok", true) });
+    try std.testing.expectEqualStrings(
+        "{\"tag\":\"antfly-trace\",\"event\":{\"name\":\"replay.append\",\"seq\":7,\"hints\":[0,2],\"index\":\"a\\\"b\",\"ok\":true}}\n",
+        out.written(),
+    );
+}
+
 test "antfly trace writer emits valid ndjson" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();

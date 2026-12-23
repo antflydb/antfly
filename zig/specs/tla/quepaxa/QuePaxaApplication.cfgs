@@ -1,0 +1,41 @@
+\* All TLC check configs for QuePaxaApplication.tla, one section per check (converted
+\* from the upstream QuePaxaApplication.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    LastSlot = 4
+    Deduplicate = TRUE
+    FinishLocal = TRUE
+
+INVARIANTS
+    DurablePrefix
+    ExactlyOnce
+    ConsistentView
+
+==== BadNoDeduplicate expect=ExactlyOnce
+
+SPECIFICATION Spec
+
+CONSTANTS
+    LastSlot = 4
+    Deduplicate = FALSE
+    FinishLocal = TRUE
+
+INVARIANTS
+    ExactlyOnce
+
+==== BadNoFinishLocal expect=ConsistentView
+
+SPECIFICATION Spec
+
+CONSTANTS
+    LastSlot = 4
+    Deduplicate = TRUE
+    FinishLocal = FALSE
+
+INVARIANTS
+    ConsistentView

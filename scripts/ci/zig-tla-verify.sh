@@ -47,8 +47,14 @@ run_group() {
   return "$status"
 }
 
+# The full gate: audit, SANY parse, core, fast and heavy checks, and every
+# Bad* mutant.
+# Per-check results land beside the trace evidence, which CI uploads.
 run_tlc() {
-  make -C zig tla-check
+  mkdir -p "$trace_root/model-check"
+  local results
+  results="$(cd "$trace_root/model-check" && pwd)/results.jsonl"
+  make -C zig tla-check JSON="$results"
 }
 
 download_tla_tools() {

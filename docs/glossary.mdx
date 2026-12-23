@@ -258,7 +258,7 @@ See: [SPLADE Paper](https://arxiv.org/abs/2107.05720)
 
 A distributed transaction protocol that ensures all participants in a transaction either commit or abort together. Antfly runs coordinator-driven 2PC over write intents with optimistic concurrency control (OCC): read versions are validated at commit, and a conflict returns 409. Clients use stateless `POST /transactions/commit` or server-managed sessions (`/transactions/begin`) with savepoints, and the protocol is model-checked in [TLA+](#tla).
 
-See: [Transaction TLA+ spec](https://github.com/antflydb/antfly/blob/main/zig/specs/tla/AntflyTransaction.tla) | [Two-Phase Commit (Wikipedia)](https://en.wikipedia.org/wiki/Two-phase_commit_protocol)
+See: [Transaction TLA+ spec](https://github.com/antflydb/antfly/blob/main/zig/specs/tla/storage/db/AntflyTransaction.tla) | [Two-Phase Commit (Wikipedia)](https://en.wikipedia.org/wiki/Two-phase_commit_protocol)
 
 ### Autoscaling
 

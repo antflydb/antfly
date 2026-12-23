@@ -429,6 +429,16 @@ LoglineIsBecomeFollowerInUpdateTermOrReturnToFollower ==
                   /\ TraceLog[k].event.state.term = TraceLog[k].event.msg.term
                   /\ TraceLog[k].event.msg.term = logline.event.state.term
                   /\ TraceLog[k].event.role \in {Candidate, Follower}
+               \* zig raft logs a higher-term MsgApp/heartbeat twice: step()'s
+               \* term bump, then the handler's becomeFollower(term, from).
+               \/ /\ TraceLog[k].event.name = "BecomeFollower"
+                  /\ TraceLog[k].event.state.term = logline.event.state.term
+                  /\ LET k2 == SelectLastInSubSeq(TraceLog, 1, k-1,
+                                   LAMBDA x: x.event.nid = logline.event.nid)
+                     IN /\ k2 > 0
+                        /\ TraceLog[k2].event.name \in ReceiveMessageTraceNames
+                        /\ TraceLog[k2].event.state.term < TraceLog[k2].event.msg.term
+                        /\ TraceLog[k2].event.msg.term = logline.event.state.term
 
 StepDownToFollowerIfLogged(i) ==
     /\ LoglineIsNodeEvent("BecomeFollower", i)

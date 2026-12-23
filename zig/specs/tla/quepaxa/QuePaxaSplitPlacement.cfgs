@@ -1,0 +1,56 @@
+\* All TLC check configs for QuePaxaSplitPlacement.tla, one section per check (converted
+\* from the upstream QuePaxaSplitPlacement.cfg). Each Bad* section turns off one of the
+\* model's correctness switches and must violate the named property.
+
+==== positive tier=fast
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxEpoch = 3
+    CheckCatalogCut = TRUE
+    CheckTransitionFence = TRUE
+    CheckDataDecoders = TRUE
+
+INVARIANTS
+    SplitRetainsPlacement
+    FinalizationHasRequiredDecoders
+
+==== BadNoCheckCatalogCut expect=SplitRetainsPlacement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxEpoch = 3
+    CheckCatalogCut = FALSE
+    CheckTransitionFence = TRUE
+    CheckDataDecoders = TRUE
+
+INVARIANTS
+    SplitRetainsPlacement
+
+==== BadNoCheckTransitionFence expect=SplitRetainsPlacement
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxEpoch = 3
+    CheckCatalogCut = TRUE
+    CheckTransitionFence = FALSE
+    CheckDataDecoders = TRUE
+
+INVARIANTS
+    SplitRetainsPlacement
+
+==== BadNoCheckDataDecoders expect=FinalizationHasRequiredDecoders
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxEpoch = 3
+    CheckCatalogCut = TRUE
+    CheckTransitionFence = TRUE
+    CheckDataDecoders = FALSE
+
+INVARIANTS
+    FinalizationHasRequiredDecoders
