@@ -1616,6 +1616,24 @@ the leader.
 
 #### Rolling restarts of the distributed servers
 
+The [December 23 recovery report](results/hosted-recovery-2026-12-23-macos-arm64.json)
+records 34 passing cases each for stripped Debug and ReleaseFast builds
+at `09e9e2c6f9` on macOS arm64. Each run used the combined server for both
+roles. The four upgrade cases started on the stripped ReleaseFast binary
+from `2ea7c2abc7` and replaced voters one at a time with the target build.
+The test recorded distinct source and target digests and six interruption
+measurements per case. These are development builds in the first QuePaxa
+release series. Each cluster kept its original replication mode.
+
+The remaining 30 cases per build started directly on the target binary.
+All 13 [replication recovery cases](../../e2e/antfly/test_replication_recovery.py)
+passed, including the rolling scenarios on a single binary. The 17 selected
+[backup and restore cases](../../e2e/antfly/test_backup_restore.py)
+covered cold catalog restart, partial native and portable backup retries,
+restore cancellation, coordinator loss, damaged backups, five-voter
+QuePaxa overwrite, and mixed relational and document restore after
+coordinator and owner crashes. The report lists the exact test names.
+
 Build both server roles from the release source and run the shared recovery
 suite from `zig/`. Use the Antfly CLI from the e2e setup.
 
