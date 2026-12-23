@@ -160,6 +160,44 @@ def test_text_audit_covers_direct_and_repaired_generations(
     assert sorted(segments) == seen
 
 
+@pytest.mark.parametrize(
+    "fault", ["missing", "duplicate", "owner", "index", "identity", "format"]
+)
+def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
+    primaries = [tmp_path / node / "table-db" for node in ("a", "b")]
+    copies = []
+    for primary in primaries:
+        for root in (primary, primary / ".repair-shadow-123-0"):
+            path = root / "indexes/full_text_index_v0/segments/1.seg"
+            path.parent.mkdir(parents=True)
+            path.touch()
+            copies.append(
+                dict(
+                    path=str(path),
+                    envelope=str(primary / "directory.key"),
+                    index_name="full_text_index_v0",
+                    format="directory_index_artifact",
+                    kind="text_segment",
+                    artifact_id=1,
+                )
+            )
+    encrypted_indexes.verify_text_inventory(primaries, copies)
+    if fault == "missing":
+        copies.pop()
+    elif fault == "duplicate":
+        copies.append(copies[-1])
+    elif fault == "owner":
+        copies[-1]["envelope"] = copies[0]["envelope"]
+    elif fault == "index":
+        copies[-1]["index_name"] = "other"
+    elif fault == "identity":
+        copies[-1]["artifact_id"] = True
+    else:
+        copies[-1]["format"] = "directory_index_control"
+    with pytest.raises(ValueError):
+        encrypted_indexes.verify_text_inventory(primaries, copies)
+
+
 def test_replacement_graph_rejects_stale_reverse_entries():
     edge = encrypted_indexes.GraphEdge("source", "new", ("first", "second"))
     queries = edge.query()["graph_queries"]

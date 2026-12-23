@@ -374,6 +374,32 @@ def text_segments(primary, name="full_text_index_v0"):
     return sorted(primary.rglob(f"indexes/{name}/segments/*.seg"))
 
 
+def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
+    """Match every physical text generation to exactly one inventory entry."""
+    expected = {}
+    for primary in primaries:
+        segments = text_segments(primary, name)
+        if not segments:
+            raise ValueError(f"missing text segments: {primary}")
+        for path in segments:
+            expected[path] = primary / "directory.key"
+    for row in copies:
+        if row.get("kind") != "text_segment" or row.get("index_name") != name:
+            continue
+        path = Path(row["path"])
+        envelope = expected.pop(path, None)
+        if envelope is None or Path(row["envelope"]) != envelope:
+            raise ValueError(f"unexpected text segment or envelope: {path}")
+        _require_fields(
+            row,
+            path,
+            format="directory_index_artifact",
+            artifact_id=int(path.stem),
+        )
+    if expected:
+        raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
+
+
 @_stable_index_scan
 def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"):
     segments = text_segments(primary, name)

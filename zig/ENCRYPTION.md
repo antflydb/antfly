@@ -13901,6 +13901,17 @@ both directions and required both stores in the outgoing inventory and
 each rotated successor inventory. The inaccessible disk continued to
 block retirement.
 
+Stripped Debug CLI `4f817abe02fd` passed the expanded chunked cases
+on Raft and QuePaxa with full-text search, generated vectors and graph
+edges on the same rows. Each successor endpoint served the majority-only
+insert and both replacement titles after cold restart. Searches for the
+two superseded titles returned zero hits. The stopped-voter audit
+authenticated the AES-256-GCM text segments and matched each segment
+path and numeric ID to its primary envelope in the outgoing and rotated
+inventories. The QuePaxa document restore with data-key rotation also
+passed the exact segment inventory check on its source replicas.
+These drills used disposable encrypted APFS volumes on one host.
+
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
 [journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves

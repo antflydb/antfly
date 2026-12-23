@@ -84,6 +84,7 @@ with pytest.MonkeyPatch.context() as patch:
         verify_dense_postings,
         verify_graph_files,
         verify_index_lsm,
+        verify_text_inventory,
         verify_text_segments,
     )
 
@@ -6655,6 +6656,11 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
     }
     graph = bool(disks and chunked)
     if graph:
+        # Track the original postings, a majority-only insert and two
+        # replacements independently of vector ranking and graph traversal.
+        terms = [secrets.token_hex(24) for _ in range(5)]
+        for key, term in zip(keys, terms[:2], strict=True):
+            docs[key]["title"] = term
         _create_graph_index(session, writer, table, with_field=True)
         docs[keys[0]]["parent_id"] = keys[1]
     probes = [
@@ -6673,6 +6679,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         )
         _check_vector_probes(cluster, session, table, probes, apis=apis)
         if graph:
+            _assert_document_terms(
+                cluster, session, table, [n - 4 for n in voters], terms, expected
+            )
             target = expected[keys[0]]["parent_id"]
             previous = () if target == keys[1] else (keys[1],)
             _check_graph_edge(
@@ -6705,12 +6714,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             replica, group, identity, cluster.backend
         )[0]
         if graph:
-            verify_graph_files(
-                cluster.cli_binary,
-                primary,
-                owner,
-                cluster.voter_primary_keyrings.get(node, ring),
-            )
+            node_ring = cluster.voter_primary_keyrings.get(node, ring)
+            verify_graph_files(cluster.cli_binary, primary, owner, node_ring)
+            verify_text_segments(cluster.cli_binary, primary, owner, node_ring)
         pending = verify_dense_postings(
             cluster.cli_binary,
             primary,
@@ -6868,6 +6874,8 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
     offline = tuple(n - 4 for n in cluster.data_node_ids if n not in majority)
     new_target = secrets.token_hex(24)
     fresh = {new_target: {"body": secrets.token_hex(24)}}
+    if graph:
+        fresh[new_target]["title"] = terms[2]
     markers.extend(_retained_row_markers({"destination": new_target}))
     _batch_cluster_docs_when_writable(
         cluster,
@@ -6892,6 +6900,8 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             # Keep the old target readable to distinguish removal of its
             # reverse edge from disappearance of the destination row.
             docs[keys[0]]["parent_id"] = new_target
+            for key, term in zip(keys, terms[3:], strict=True):
+                docs[key]["title"] = term
         probes = [
             ("generated", [1.0, 0.0, 0.0], keys[1]),
             ("generated", [0.0, 1.0, 0.0], keys[0]),
@@ -7040,7 +7050,15 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
     return final["stores"], invoke
 
 
-def _assert_graph_inventory(copies):
+def _assert_graph_and_text_inventory(copies):
+    primaries = {
+        Path(row["path"]).parent
+        for row in copies
+        if row["format"] == "directory_key"
+        and Path(row["path"]).parent.name == "table-db"
+    }
+    assert primaries
+    verify_text_inventory(primaries, copies)
     assert {
         row["lsm_scope"]
         for row in copies
@@ -7069,7 +7087,7 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
     } == {root for root in roots if root.name == "table-db"}
     if graph:
         for inventory in inventories:
-            _assert_graph_inventory(inventory["copies"])
+            _assert_graph_and_text_inventory(inventory["copies"])
     manifest = cluster.root / "rotated-primaries.json"
     manifest.write_text(json.dumps(dict(version=1, copies=copies)))
     profiles = cluster.root / "rotated-primary-profiles.json"
@@ -10174,11 +10192,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             assert len(envelopes) == len(receipts) == 18
             _assert_independent_journals(manifest["copies"])
             if storage_mode == "document":
-                assert {
-                    Path(row["envelope"])
-                    for row in manifest["copies"]
-                    if row.get("kind") == "text_segment"
-                } == {stores[0][0] / "directory.key" for stores in primary_stores}
+                verify_text_inventory(
+                    [stores[0][0] for stores in primary_stores], manifest["copies"]
+                )
             for copy_row in envelopes:
                 profile, receipt = receipts.pop(Path(copy_row["path"]))
                 assert copy_row["recovery_profile"] == profile
@@ -13954,7 +13970,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
     indexes.extend(copies, before[2], primaries)
     indexes.finish()
     if graph:
-        _assert_graph_inventory(copies)
+        _assert_graph_and_text_inventory(copies)
     assert directory_envelope_members(replica, track_payloads=True) == before
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 
