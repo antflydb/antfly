@@ -1464,6 +1464,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             write.index("ranges.writePointRowsWithOperation("),
         )
 
+    def test_managed_raft_wal_uses_shared_admission_for_open_and_staging(self):
+        src = ROOT / "antfly/src"
+        replica = (src / "data/managed_replica.zig").read_text()
+        options = function_flow(replica, "walOptions")
+        self.assertIn("Journal.bindPolicy(", options)
+        self.assertIn("self.wal.keyring_path,access,wrapping_key_id", options)
+        for method in ("openOwners", "seedCohortWal"):
+            with self.subTest(method=method):
+                flow = function_flow(replica, method)
+                self.assertIn("keys.walOptions(", flow)
+                self.assertNotIn(".directory_keyring=", flow)
+        for method in (
+            "openBoundPlacement",
+            "publishCohortCandidate",
+            "openCohortFor",
+            "verifyReclaimableNative",
+        ):
+            with self.subTest(method=method):
+                self.assertIn("ReplicaKeys.resolve(", function_flow(replica, method))
+        policy = (src / "storage/replica_protection.zig").read_text()
+        journal = policy[policy.index("pub const Journal =") :]
+        for method in ("bind", "bindPolicy"):
+            flow = function_flow(journal, method)
+            self.assertLess(flow.index("validateUnbound("), flow.index("install("))
+
     def test_journal_enrollment_precedes_recovery_and_plaintext_selection(self):
         src = ROOT / "antfly/src"
         for path, function, admission, use in (

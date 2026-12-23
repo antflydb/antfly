@@ -376,18 +376,40 @@ pub const Journal = union(enum) {
         try validateOptions(options, keys.keyring_path, if (keys.create_if_missing) .provision else .recover);
     }
 
+    /// A catalog-controlled replica uses the resolved consensus owner digest
+    /// instead of a path label. Keep its wrapping pin through checkpoint seeding
+    /// and cold recovery. Both flows borrow the resolved identity until open.
+    pub fn bindPolicy(options: anytype, owner: *const [64]u8, keyring: []const u8, access: Access, wrapping_key_id: ?[]const u8) !void {
+        for (owner) |digit| switch (digit) {
+            '0'...'9', 'a'...'f' => {},
+            else => return error.InvalidReplicaEnrollment,
+        };
+        try validateUnbound(options, keyring, access);
+        install(options, owner, keyring, access);
+        options.directory_keyring.?.wrapping_key_id = wrapping_key_id;
+    }
+
+    fn validateUnbound(options: anytype, keyring: []const u8, access: Access) !void {
+        if (options.directory_keyring != null) return error.InvalidConfiguration;
+        try validateOptions(options, keyring, access);
+    }
+
+    fn install(options: anytype, owner: []const u8, keyring: []const u8, access: Access) void {
+        options.read_only = access == .retained;
+        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = access == .provision };
+    }
+
     /// The caller retains the owner buffer until open returns. Both the
     /// native and opaque WAL implementations copy key options at open.
     pub fn bind(self: Journal, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, access: Access) !void {
-        if (options.directory_keyring != null) return error.InvalidConfiguration;
-        try validateOptions(options, keyring, access);
+        // A failed rebind must not overwrite the borrowed owner in buffer.
+        try validateUnbound(options, keyring, access);
         const owner = switch (self) {
             .raft => |identity| try identity.encode(buffer),
             .quepaxa => |identity| try identity.encode(buffer, .wal),
             .history => |identity| try identity.encode(buffer, .history),
         };
-        options.read_only = access == .retained;
-        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = access == .provision };
+        install(options, owner, keyring, access);
     }
 };
 
@@ -491,6 +513,38 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&invalid, &buffer, "keys", .provision));
         try std.testing.expect(invalid.directory_keyring == null);
     }
+}
+
+test "replica protection policy owners share WAL admission and preserve the rotation pin" {
+    const Options = struct {
+        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool, wrapping_key_id: ?[]const u8 = null } = null,
+        no_sync: bool = false,
+        read_only: bool = false,
+        fn resolvedBackend(_: @This()) enum { lsm } {
+            return .lsm;
+        }
+    };
+    const owner: [64]u8 = @splat('b');
+    for ([_]Access{ .provision, .recover, .retained }) |access| {
+        var options = Options{};
+        try Journal.bindPolicy(&options, &owner, "keys", access, "rotated");
+        const keys = options.directory_keyring.?;
+        try std.testing.expectEqualStrings(&owner, keys.owner);
+        try std.testing.expectEqualStrings("rotated", keys.wrapping_key_id.?);
+        try std.testing.expectEqual(access == .provision, keys.create_if_missing);
+        try std.testing.expectEqual(access == .retained, options.read_only);
+        if (access != .retained) try Journal.validateRaftWriter(&options, "staging");
+        try std.testing.expectError(error.InvalidConfiguration, Journal.bindPolicy(&options, &owner, "other", .provision, null));
+        try std.testing.expectEqualStrings("rotated", options.directory_keyring.?.wrapping_key_id.?);
+    }
+    var invalid: [64]u8 = owner;
+    invalid[63] = 'A';
+    var options = Options{};
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.bindPolicy(&options, &invalid, "keys", .retained, null));
+    try std.testing.expectError(error.InvalidConfiguration, Journal.bindPolicy(&options, &owner, "", .recover, null));
+    options.no_sync = true;
+    try std.testing.expectError(error.InvalidConfiguration, Journal.bindPolicy(&options, &owner, "keys", .provision, null));
+    try std.testing.expect(options.directory_keyring == null and !options.read_only);
 }
 
 test "replica protection reserved WAL owners cannot move between backends or voter roots" {

@@ -20,6 +20,8 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
 const storage = @import("../raft/storage/mod.zig");
+const protection = @import("../storage/replica_protection.zig");
+const wal_mod = @import("../storage/wal_runtime.zig");
 const linked = @import("storage_source_options").control_only;
 const apply = if (linked) @import("../storage/data_raft_apply_client.zig") else @import("storage/apply_store.zig");
 const native_readiness = @import("../metadata/native_primary_readiness.zig");
@@ -2260,7 +2262,7 @@ pub const Replica = struct {
         var iter = root.iterateAssumeFirstIteration();
         while (try iter.next(io)) |entry| {
             if (entry.kind != .directory) continue;
-            const group = @import("../storage/replica_protection.zig").TablePath.groupId(entry.name) orelse continue;
+            const group = protection.TablePath.groupId(entry.name) orelse continue;
             if (!local.common_group_ids.isDataGroupId(group)) continue;
             var group_dir = root.openDir(io, entry.name, .{ .follow_symlinks = false, .iterate = true }) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
@@ -2356,21 +2358,11 @@ pub const Replica = struct {
             .namespace = .{ .table_id = cut.publication.table_id, .shard_id = group, .range_id = cut.range_id },
             .policy_id = .{ .bytes = cut.policy_id },
         };
-        var binding: policy.Binding = .{
-            .metadata_incarnation = cut.authority.metadata_incarnation,
-            .replica_root_incarnation = placement.root_incarnation,
-            .group_id = group,
-            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
-        };
-        var keys = try node.registry.resolve(a, io, placement.policy_id, binding);
+        var keys = try ReplicaKeys.resolve(a, io, node, placement);
         defer keys.deinit(a);
-        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
-        const apply_owner = try binding.owner(placement.policy_id);
-        var scope: [16]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&scope, apply_owner[0..32]);
         const apply_root = try std.fs.path.join(a, &.{ layout.root_dir, "managed-apply" });
         defer a.free(apply_root);
-        var opened = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, null, .{ .managed_row_log = false });
+        var opened = try openOwners(a, io, node, placement, layout, apply_root, &keys, null, .{ .managed_row_log = false });
         defer opened.deinit();
         const receipt = (try opened.recoverNativeRetirement(a, group, cut.record.plan)) orelse return error.StorageOwnerAdmissionPending;
         if (!std.meta.eql(receipt, NativeRetirement{ .term = cut.record.fence.term, .index = cut.record.fence.index, .intent = cut.record.fence.intent }) or
@@ -2624,6 +2616,40 @@ pub const Replica = struct {
         };
     }
 
+    /// Resolve the physical journal owner and apply scope as a pair. Provision,
+    /// checkpoint installation, reopen and retirement all use the same mapping.
+    /// Checkpoint staging reuses the registry lookup when seeding its WAL.
+    const ReplicaKeys = struct {
+        wal: policy.Resolved,
+        apply_scope: [16]u8,
+
+        fn resolve(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !ReplicaKeys {
+            var binding: policy.Binding = .{
+                .metadata_incarnation = placement.authority.metadata_incarnation,
+                .replica_root_incarnation = placement.root_incarnation,
+                .group_id = placement.record.group_id,
+                .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
+            };
+            var wal = try node.registry.resolve(a, io, placement.policy_id, binding);
+            errdefer wal.deinit(a);
+            binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
+            const owner = try binding.owner(placement.policy_id);
+            var scope: [16]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&scope, owner[0..32]);
+            return .{ .wal = wal, .apply_scope = scope };
+        }
+
+        fn deinit(self: *ReplicaKeys, a: std.mem.Allocator) void {
+            self.wal.deinit(a);
+        }
+
+        fn walOptions(self: *const ReplicaKeys, access: protection.Access, wrapping_key_id: ?[]const u8) !wal_mod.WalOptions {
+            var options: wal_mod.WalOptions = .{ .backend = .lsm };
+            try protection.Journal.bindPolicy(&options, &self.wal.owner, self.wal.keyring_path, access, wrapping_key_id);
+            return options;
+        }
+    };
+
     fn openBoundPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, voters: ?[]const u64, native: ?NativePrimary) !Replica {
         const policy_id = placement.policy_id;
         const record = placement.record;
@@ -2631,18 +2657,8 @@ pub const Replica = struct {
         if (record.local_node_id != node.node_id or placement.store_id != node.store_id) return error.InvalidPrimaryKeyPolicyBinding;
         const root = try local.storage_db_root_identity.load(a, io, node.replica_root_dir);
         if (root.incarnation != placement.root_incarnation) return error.InvalidPrimaryKeyPolicyBinding;
-        var binding: policy.Binding = .{
-            .metadata_incarnation = placement.authority.metadata_incarnation,
-            .replica_root_incarnation = root.incarnation,
-            .group_id = group,
-            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
-        };
-        var keys = try node.registry.resolve(a, io, policy_id, binding);
+        var keys = try ReplicaKeys.resolve(a, io, node, placement);
         defer keys.deinit(a);
-        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
-        const apply_owner = try binding.owner(policy_id);
-        var scope: [16]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&scope, apply_owner[0..32]);
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
         defer layout.deinit(a);
         const group_dir = try std.fmt.allocPrint(a, "data-apply-groups/group-{d}", .{group});
@@ -2688,14 +2704,14 @@ pub const Replica = struct {
 
         if (!sentinel) {
             if (native != null and native.?.require_existing) return error.InvalidReplicaState;
-            try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys, voters, native);
+            try publishFreshReplica(a, io, node, placement, layout, &keys, snapshot_keys, voters, native);
         } else if (native) |primary| {
-            try prepareNativePrimary(a, io, node, layout.root_dir, placement, keys.keyring_path, primary, false);
+            try prepareNativePrimary(a, io, node, layout.root_dir, placement, keys.wal.keyring_path, primary, false);
         }
         // Retry the directory barrier on reopen if the previous initializer
         // published the name but could not confirm its durability.
         if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
-        var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, .{ .managed_row_log = voters != null });
+        var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, snapshot_keys, .{ .managed_row_log = voters != null });
         errdefer replica.deinit();
         if (voters) |expected| {
             const conf = replica.wal.store.conf_state;
@@ -2706,19 +2722,20 @@ pub const Replica = struct {
         return replica;
     }
 
-    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, options: struct { create: bool = false, managed_row_log: bool, wrapping_key_id: ?[]const u8 = null }) !Replica {
+    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const ReplicaKeys, snapshot_keys: ?policy.SnapshotKeyring, options: struct { create: bool = false, managed_row_log: bool, wrapping_key_id: ?[]const u8 = null }) !Replica {
         const group = placement.record.group_id;
+        const wal_options = try keys.walOptions(if (options.create) .provision else .recover, options.wrapping_key_id);
         const cfg: apply.RaftApplyStoreConfig = if (linked)
             .{ .root_dir = apply_root, .create_if_missing = options.create, .context = node.storage_context, .wrapping_key_id = options.wrapping_key_id }
         else
             .{ .root_dir = apply_root, .create_if_missing = options.create, .io = io, .wrapping_key_id = options.wrapping_key_id };
         var projection = if (snapshot_keys) |transfer|
-            try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, transfer)
+            try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, keys.apply_scope, keys.wal.keyring_path, transfer)
         else
-            try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
+            try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, keys.apply_scope, keys.wal.keyring_path);
         errdefer projection.deinit();
         const wal = try storage.WalReplicaState.init(a, layout, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = options.create, .wrapping_key_id = options.wrapping_key_id } },
+            .wal = wal_options,
             .managed_row_log = options.managed_row_log,
         });
         return .{ .placement = placement, .wal = wal, .projection = projection };
@@ -2758,7 +2775,7 @@ pub const Replica = struct {
         }
     }
 
-    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, voters: ?[]const u64, native: ?NativePrimary) !void {
+    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const ReplicaKeys, snapshot_keys: ?policy.SnapshotKeyring, voters: ?[]const u64, native: ?NativePrimary) !void {
         const parent = std.fs.path.dirname(layout.root_dir).?;
         const final_name = std.fs.path.basename(layout.root_dir);
         try fs_paths.createDirPathPortable(io, parent);
@@ -2799,14 +2816,14 @@ pub const Replica = struct {
                 .root_dir = staging,
                 .log_dir = stage_log,
                 .snapshot_dir = stage_snapshots,
-            }, stage_apply, keys, scope, snapshot_keys, .{ .create = true, .managed_row_log = voters != null });
+            }, stage_apply, keys, snapshot_keys, .{ .create = true, .managed_row_log = voters != null });
             // No owner may retain a handle whose paths point into staging.
             defer prepared.deinit();
             if (voters) |expected| try prepared.wal.seedConfStateIfEmpty(expected);
         }
         if (native) |primary| {
-            try prepareNativePrimary(a, io, node, staging, placement, keys.keyring_path, primary, true);
-            try prepareNativePrimary(a, io, node, staging, placement, keys.keyring_path, primary, false);
+            try prepareNativePrimary(a, io, node, staging, placement, keys.wal.keyring_path, primary, true);
+            try prepareNativePrimary(a, io, node, staging, placement, keys.wal.keyring_path, primary, false);
         }
         try local.storage_db_generation_lifecycle.syncTreePortable(a, io, staging, .files_and_directories);
         try cwd.renamePreserve(staging, cwd, layout.root_dir, io);
@@ -3216,18 +3233,8 @@ pub const Replica = struct {
             .rotation => |rotation| rotation.file_key_id,
         };
 
-        const binding: policy.Binding = .{
-            .metadata_incarnation = self.placement.authority.metadata_incarnation,
-            .replica_root_incarnation = self.placement.root_incarnation,
-            .group_id = group,
-            .role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = self.placement.namespace } },
-        };
-        var keys = try node.registry.resolve(a, io, self.placement.policy_id, binding);
+        var keys = try ReplicaKeys.resolve(a, io, node, self.placement);
         defer keys.deinit(a);
-        const apply_owner = try binding.owner(self.placement.policy_id);
-        var apply_scope: [16]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&apply_scope, apply_owner[0..32]);
-
         const parent = std.fs.path.dirname(destination) orelse return error.InvalidManagedApplyIdentity;
         try fs_paths.createDirPathPortable(io, parent);
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(parent) orelse ".");
@@ -3261,7 +3268,7 @@ pub const Replica = struct {
                 .{ .root_dir = apply_root, .context = node.storage_context, .wrapping_key_id = wrapping_key_id }
             else
                 .{ .root_dir = apply_root, .io = io, .wrapping_key_id = wrapping_key_id };
-            var candidate = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, apply_scope, keys.keyring_path, transfer);
+            var candidate = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, keys.apply_scope, keys.wal.keyring_path, transfer);
             defer candidate.deinit();
             const cut: OrderedApplyReceipt = .{ .term = expected.term, .index = expected.index };
             try candidate.stageCohortProjection(a, group, cut, input.projection_path, admitted.projection.bytes, admitted.projection.sha256);
@@ -3276,32 +3283,24 @@ pub const Replica = struct {
         }
         var inputs = try authority.openCohortFiles(a, io, expected, input.sealed_manifest, input.projection_path, input.primary_path);
         defer inputs.deinit(io);
-        try self.seedCohortWal(a, io, node, stage.path(), expected, input.hard_state, .{ .io = io, .files = inputs, .sealed_manifest = input.sealed_manifest }, wrapping_key_id);
+        try seedCohortWal(a, &keys, cohort.voters, stage.path(), expected, input.hard_state, .{ .io = io, .files = inputs, .sealed_manifest = input.sealed_manifest }, wrapping_key_id);
         if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
     }
 
-    fn seedCohortWal(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.types.HardState, payload: checkpoint_wire.CohortPayload, wrapping_key_id: ?[]const u8) !void {
-        const binding: policy.Binding = .{
-            .metadata_incarnation = self.placement.authority.metadata_incarnation,
-            .replica_root_incarnation = self.placement.root_incarnation,
-            .group_id = expected.group,
-            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = self.placement.namespace } },
-        };
-        var keys = try node.registry.resolve(a, io, self.placement.policy_id, binding);
-        defer keys.deinit(a);
+    fn seedCohortWal(a: std.mem.Allocator, keys: *const ReplicaKeys, voters: []u64, root: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.types.HardState, payload: checkpoint_wire.CohortPayload, wrapping_key_id: ?[]const u8) !void {
         const log = try std.fs.path.join(a, &.{ root, "raft-log" });
         defer a.free(log);
         const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
         defer a.free(snapshots);
         var wal = try storage.WalReplicaState.init(a, .{ .root_dir = root, .log_dir = log, .snapshot_dir = snapshots }, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = true, .wrapping_key_id = wrapping_key_id } },
+            .wal = try keys.walOptions(.provision, wrapping_key_id),
             .managed_row_log = true,
         });
         defer wal.deinit();
         try wal.seedCohortCheckpoint(.{
             .term = expected.term,
             .index = expected.index,
-            .conf_state = .{ .voters = self.cohort.?.voters },
+            .conf_state = .{ .voters = voters },
         }, hard_state, payload);
     }
 
@@ -3729,25 +3728,15 @@ pub const Replica = struct {
         const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = transfer_keys.provider() };
         const manifest = try authority.openCohortManifest(a, expected, sealed);
 
-        var binding: policy.Binding = .{
-            .metadata_incarnation = placement.authority.metadata_incarnation,
-            .replica_root_incarnation = placement.root_incarnation,
-            .group_id = group,
-            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
-        };
-        var wal_keys = try node.registry.resolve(a, io, placement.policy_id, binding);
-        defer wal_keys.deinit(a);
-        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
-        const projection_owner = try binding.owner(placement.policy_id);
-        var projection_scope: [16]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&projection_scope, projection_owner[0..32]);
+        var keys = try ReplicaKeys.resolve(a, io, node, placement);
+        defer keys.deinit(a);
         const log_dir = try std.fs.path.join(a, &.{ root, "raft-log" });
         defer a.free(log_dir);
         const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
         defer a.free(snapshots);
         const apply_root = try std.fs.path.join(a, &.{ root, "managed-apply" });
         defer a.free(apply_root);
-        var candidate = try openOwners(a, io, node, placement, .{ .root_dir = root, .log_dir = log_dir, .snapshot_dir = snapshots }, apply_root, &wal_keys, projection_scope, transfer, .{ .managed_row_log = true, .wrapping_key_id = wrapping_key_id });
+        var candidate = try openOwners(a, io, node, placement, .{ .root_dir = root, .log_dir = log_dir, .snapshot_dir = snapshots }, apply_root, &keys, transfer, .{ .managed_row_log = true, .wrapping_key_id = wrapping_key_id });
         errdefer candidate.deinit();
         const snapshot = candidate.wal.store.snapshot_state.metadata;
         const conf = snapshot.conf_state;
@@ -5062,7 +5051,6 @@ test "controlled data replica requires catalog and physical authority for both d
     defer a.free(wal_abs);
     try tmp.dir.rename(wal_path, tmp.dir, "preserved-wal", io);
     try tmp.dir.createDirPath(io, wal_path);
-    const wal_mod = @import("../storage/wal_runtime.zig");
     try std.testing.expectError(error.LsmDirectoryKeyMissing, wal_mod.WAL.open(wal_abs.ptr, wal_mod.WalOptions{
         .backend = .lsm,
         .directory_keyring = .{ .owner = &resolved.owner, .keyring_path = resolved.keyring_path, .create_if_missing = false },
