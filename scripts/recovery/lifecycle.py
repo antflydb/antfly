@@ -657,10 +657,11 @@ def _require_verifiable_phase(kind, phase):
     )
 
 
-def pin_for_verification(plan, checkpoint, *, phase, operator_secret, store):
-    """Authenticate the requested receipt before opening a store for live checks."""
+def pin_for_open(plan, checkpoint, *, operator_secret, store, phase=None):
+    """Authenticate existing progress before opening a store for resume or verification."""
     kind = _validate(plan)
-    _require_verifiable_phase(kind, phase)
+    if phase is not None:
+        _require_verifiable_phase(kind, phase)
     _require(store, "missing lifecycle store binding")
     _require(
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
@@ -674,9 +675,10 @@ def pin_for_verification(plan, checkpoint, *, phase, operator_secret, store):
         cursor = LockedCheckpoint(
             path, directory, operator_secret, _initial(plan, kind, store)
         )
-        _require(
-            cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
-        )
+        if phase is not None:
+            _require(
+                cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
+            )
         pin.check()
         return pin
     finally:

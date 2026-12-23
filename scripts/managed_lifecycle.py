@@ -153,17 +153,14 @@ def run(argv=None):
 
     if args.checkpoint.resolve().is_relative_to(directory):
         raise ValueError("keep lifecycle checkpoints outside the store")
-    if args.command == "verify":
-        pin = lifecycle.pin_for_verification(
-            plan,
-            args.checkpoint,
-            phase=args.phase,
-            operator_secret=secret,
-            store=flags["store"],
-        )
-        check()
-    else:
-        pin = lifecycle.CheckpointPin(args.checkpoint)
+    pin = lifecycle.pin_for_open(
+        plan,
+        args.checkpoint,
+        phase=flags.get("verify_phase"),
+        operator_secret=secret,
+        store=flags["store"],
+    )
+    check()
     with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         check()

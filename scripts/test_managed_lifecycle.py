@@ -2219,9 +2219,15 @@ def test_managed_verify_rechecks_receipt_without_progress(
     write(initial)
     with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
         managed_lifecycle.run(args)
+    resume = [*args[:6], "advance", *args[9:]]
     checkpoint.write_text("{}")
-    with pytest.raises(ValueError, match="unauthenticated"):
-        managed_lifecycle.run(args)
+    for command in (args, resume):
+        with pytest.raises(ValueError, match="unauthenticated"):
+            managed_lifecycle.run(command)
+    for field in ("store", "plan_sha256"):
+        write(dict(initial, **{field: "00" * 32}))
+        with pytest.raises(ValueError, match="lifecycle (store|plan) changed"):
+            managed_lifecycle.run(resume)
     af.open.assert_not_called()
     state = dict(initial, phase=phase, **progress)
     write(state)

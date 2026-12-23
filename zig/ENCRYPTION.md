@@ -13456,8 +13456,12 @@ inventory. Reconciliation matches those envelope bytes to the audit before
 counting the named table generations.
 
 The managed lifecycle runner snapshots the plan, including the migration
-schema, before opening a table. It validates the plan digest, store,
-operation and phase before replacing a checkpoint and again on resume.
+schema, before opening a table. Both `advance` and `verify` authenticate
+existing progress and check the plan digest, store, operation and phase
+before opening the database. They pin the checkpoint generation across
+open and recheck it under the lifecycle lock. A new operation can start
+with no checkpoint. The offline `advance --dry-run` only validates the
+plan and does not authenticate existing progress.
 A staged migration must preserve the file identity and row count. A rotation
 cannot move its copy cursor backwards. Invalid progress leaves the previous
 checkpoint available for retry.
