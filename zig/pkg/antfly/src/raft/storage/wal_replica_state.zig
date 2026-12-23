@@ -683,6 +683,9 @@ pub const WalReplicaState = struct {
     }
 
     const AppendTask = struct {
+        const trace = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+        group_id: u64,
+        wal_phases: if (trace) storage_iface.ReadyPersistenceDiagnostics else void = if (trace) .{} else {},
         owner: *WalReplicaState,
         encoded: []u8,
         has_conf_state: bool = false,
@@ -729,7 +732,11 @@ pub const WalReplicaState = struct {
             if (task.encoded.len != 0) {
                 const lsn = blk: {
                     const started = nowNs();
-                    defer task.append_ns = elapsedSince(started);
+                    const before = if (trace) owner.wal.statsSnapshot() else {};
+                    defer {
+                        task.append_ns = elapsedSince(started);
+                        if (trace) addWalStatsDelta(&task.wal_phases, before, owner.wal.statsSnapshot());
+                    }
                     break :blk try owner.wal.append(task.encoded);
                 };
                 // A checkpoint supersedes only the prefix captured before its
@@ -810,7 +817,15 @@ pub const WalReplicaState = struct {
             }
             owner.stats.persist_ns += task.elapsed_ns;
             if (task.elapsed_ns >= 500 * std.time.ns_per_ms) {
-                std.log.warn("raft persistence slow async=true checkpoint={} snapshot={} elapsed_ms={d} snapshot_ms={d} append_ms={d} truncate_ms={d} watermark_ms={d} encoded_bytes={d}", .{ task.checkpoint, task.snapshot != null, task.elapsed_ns / std.time.ns_per_ms, task.snapshot_ns / std.time.ns_per_ms, task.append_ns / std.time.ns_per_ms, task.truncate_ns / std.time.ns_per_ms, task.watermark_ns / std.time.ns_per_ms, task.encoded.len });
+                std.log.warn("raft persistence slow async=true checkpoint={} snapshot={} elapsed_ms={d} snapshot_ms={d} append_ms={d} truncate_ms={d} watermark_ms={d} encoded_bytes={d} group_id={d} durable_index={d}", .{
+                    task.checkpoint, task.snapshot != null, task.elapsed_ns / std.time.ns_per_ms, task.snapshot_ns / std.time.ns_per_ms, task.append_ns / std.time.ns_per_ms, task.truncate_ns / std.time.ns_per_ms, task.watermark_ns / std.time.ns_per_ms, task.encoded.len, task.group_id, owner.durable_last_index,
+                });
+                if (trace) {
+                    const diag = &task.wal_phases;
+                    std.log.warn("raft append phases group_id={d} durable_index={d} wait_us={d} coalesce_us={d} open_us={d} put_us={d} commit_us={d} commits={d}", .{
+                        task.group_id, owner.durable_last_index, diag.wal_wait_elapsed_ns / std.time.ns_per_us, diag.wal_coalesce_elapsed_ns / std.time.ns_per_us, diag.wal_txn_open_elapsed_ns / std.time.ns_per_us, diag.wal_put_elapsed_ns / std.time.ns_per_us, diag.wal_commit_elapsed_ns / std.time.ns_per_us, diag.wal_physical_commits,
+                    });
+                }
             }
             if (task.has_conf_state) {
                 owner.stats.conf_state_updates += 1;
@@ -843,7 +858,6 @@ pub const WalReplicaState = struct {
     };
 
     fn beginReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
-        _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
@@ -853,7 +867,7 @@ pub const WalReplicaState = struct {
             if (hard_state.current_term == self.durable_hard_state.current_term and hard_state.voted_for == self.durable_hard_state.voted_for) return null;
         }
         const task = try self.alloc.create(AppendTask);
-        task.* = .{ .owner = self, .encoded = &.{}, .has_conf_state = ready.conf_state != null, .cleanup = self.cleanup_snapshot, .wake = wake };
+        task.* = .{ .group_id = group_id, .owner = self, .encoded = &.{}, .has_conf_state = ready.conf_state != null, .cleanup = self.cleanup_snapshot, .wake = wake };
         errdefer AppendTask.deinit(task);
         task.encoded = try self.encodeReadyDelta(ready);
         if (ready.snapshot) |snapshot| task.snapshot = try snapshot.clone(self.alloc);
@@ -861,7 +875,6 @@ pub const WalReplicaState = struct {
     }
 
     fn beginMaintenance(ptr: *anyopaque, group_id: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
-        _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
@@ -870,7 +883,7 @@ pub const WalReplicaState = struct {
         const watermark = self.shouldPersistAppliedWatermark(self.completed_applied_index);
         if (!checkpoint and !watermark and self.cleanup_snapshot == null) return null;
         const task = try self.alloc.create(AppendTask);
-        task.* = .{ .owner = self, .encoded = &.{}, .checkpoint = checkpoint, .watermark = watermark, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
+        task.* = .{ .group_id = group_id, .owner = self, .encoded = &.{}, .checkpoint = checkpoint, .watermark = watermark, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
         errdefer AppendTask.deinit(task);
         if (checkpoint) {
             if (try self.encodeCheckpoint(null, null, admission)) |encoded| {
@@ -896,7 +909,6 @@ pub const WalReplicaState = struct {
     }
 
     fn beginCompactSnapshot(ptr: *anyopaque, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, payload: storage_iface.SnapshotMaterialization, compact_index: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
-        _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
         if (!self.async_enabled) return null;
         if (self.asynchronous_failure) |err| return err;
@@ -905,7 +917,7 @@ pub const WalReplicaState = struct {
         if (compact_index > metadata.index or compact_index < self.store.compactedIndex()) return error.InvalidCompactionBoundary;
         if (try self.store.storage().term(metadata.index) != metadata.term) return error.SnapshotTermMismatch;
         const task = try self.alloc.create(AppendTask);
-        task.* = .{ .owner = self, .encoded = &.{}, .checkpoint = true, .borrowed_snapshot = true, .compact_index = compact_index, .snapshot = .{ .metadata = metadata, .data = switch (payload) {
+        task.* = .{ .group_id = group_id, .owner = self, .encoded = &.{}, .checkpoint = true, .borrowed_snapshot = true, .compact_index = compact_index, .snapshot = .{ .metadata = metadata, .data = switch (payload) {
             .bytes => |bytes| bytes,
             .artifact => &.{},
         } }, .artifact = switch (payload) {

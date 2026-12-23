@@ -439,6 +439,7 @@ pub const WAL = struct {
         }
         var cur = try read_txn.cursor();
         defer cur.close();
+        cur.setKeysOnly();
 
         const last = try cur.last();
 
@@ -760,6 +761,9 @@ pub const WAL = struct {
         {
             var cur = try txn.cursor();
             defer cur.close();
+            // A superseded checkpoint can span many blocks. Tombstones
+            // require only LSN keys, never the payload or its backing pages.
+            cur.setKeysOnly();
 
             var maybe_entry = try cur.first();
             while (maybe_entry) |entry| {
@@ -809,6 +813,9 @@ pub const WAL = struct {
         {
             var cur = try txn.cursor();
             defer cur.close();
+            // A superseded checkpoint can span many blocks. Tombstones
+            // require only LSN keys, never the payload or its backing pages.
+            cur.setKeysOnly();
 
             const start_key = std.mem.toBytes(std.mem.nativeToBig(u64, next_lsn));
             var maybe_entry = try cur.seekAtOrAfter(&start_key);
@@ -3458,6 +3465,40 @@ test "wal truncate" {
 
     // After truncation, only LSN 3 should remain
     try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
+}
+
+test "wal key-only truncation preserves the retained checkpoint and rewind cursor" {
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(payload);
+    @memset(payload, 0xa5);
+    {
+        var wal = try WAL.open(path, .{ .backend = .lsm });
+        defer wal.close();
+        _ = try wal.appendBatch(&.{ payload, "old", payload, "new", payload });
+        try wal.sync(true);
+    }
+    {
+        var wal = try WAL.open(path, .{ .backend = .lsm });
+        defer wal.close();
+        try wal.truncate(2);
+        try wal.truncateAfter(3);
+    }
+    var wal = try WAL.open(path, .{ .backend = .lsm });
+    defer wal.close();
+    try std.testing.expectEqual(3, wal.lastLsn());
+    const entries = try wal.iterateFrom(a, 1);
+    defer {
+        for (entries) |entry| a.free(entry.data);
+        a.free(entries);
+    }
+    try std.testing.expectEqual(1, entries.len);
+    try std.testing.expectEqual(3, entries[0].lsn);
+    try std.testing.expectEqualSlices(u8, payload, entries[0].data);
+    try std.testing.expectEqual(4, try wal.append("replacement"));
 }
 
 test "wal reopen preserves state" {

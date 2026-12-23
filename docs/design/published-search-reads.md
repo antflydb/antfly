@@ -14,10 +14,10 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1455 passed 2,193 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1461 recorded 17 statement expirations and a participant BEGIN timeout. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| No avoidable search failures | 1464 logged 10 statement expirations and ended with HTTP 409 during a checkpoint. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
 | Bounded readers with writer progress | 1455 retired all 1,224 decisions but exceeded 3 GiB peak RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Runs 1455, 1458 and 1461 failed qualification. Require an isolated
+- [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
   intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
@@ -722,6 +722,34 @@ never replay an unconfirmed mutation to collect more samples.
 - [ ] Measure coalescing under concurrent ingestion. Verify that
   independent admission deadlines remain effective while a WAL append
   stalls and that an already usable statement view remains available.
+
+- [ ] Run 1463 passed 54 Raft publication tests and rebuilt the
+  instrumented binary at 7a146b563a plus WAL phase tracing. Run 1464
+  repeated 1461's settings and stopped after replacement 1,135 on
+  HTTP 409 transaction_outcome_unknown, with ten statement expirations
+  and ten internal read-index timeouts. Descriptor p99 measured 28 ms
+  vs 41 ms on 1461, with different host loads and run lengths. This
+  is diagnostic evidence only. Peak sampled RSS was 1,682,976 KiB.
+  Group 182156480395880499 had durable 5946, applied 5945 and a wait
+  for 5946. The matching checkpoint took 5,447 ms including 5,155 ms
+  in truncate. An earlier read-index wait at group 8588297007082436959
+  position 5945 overlapped a 3,594 ms checkpoint (3,437 ms truncate).
+  Separate slow appends also spent seconds in commit. The WAL wait
+  counter includes commit and should not be added to commit time.
+- [x] 1465 passed 191 tests across `wal-test antfly-api-ranked-cohort-test`
+  including a five-owner sparse alignment, replaced publication,
+  partial failure cleanup and large WAL prefix/suffix truncation
+  across reopen. Logical alignment retains compatible readers and
+  acquires at most one additional bounded wave. Validate all new
+  proofs before swapping that wave. Key-only cursors keep checkpoint
+  payloads out of the truncation scan.
+- [x] 1466 passed all 436 `lib-raft-test` cases. A due checkpoint now
+  yields to an already durable committed prefix with no new unstable
+  append or snapshot. The scheduler revisits maintenance after apply.
+  Both component runs used `-Dstatement-timeline=migrate -Dstrip=true -j1`.
+- [ ] Repeat the combined workload. Check WAL maintenance progress,
+  durable-to-applied lag, write uncertainty and all statement outcomes.
+  A green component run does not clear 1461 or 1464.
 
 #### Native reader boundary
 

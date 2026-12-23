@@ -1680,7 +1680,15 @@ pub const MultiRaft = struct {
             self.scheduler.deferReady(group_id);
             return heartbeats.len != 0 or reads_progressed;
         }
-        if (grp.asyncStorageWrites() and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
+        // A completed append can make a committed prefix ready for apply
+        // on the very turn a checkpoint becomes due. Drain that already
+        // durable prefix first. A new append or snapshot cannot extend this
+        // preference, so a steady stream of proposals cannot starve upkeep.
+        const apply_before_maintenance = grp.asyncStorageWrites() and persist_batch == null and
+            grp.raw_node.raft.pending_snapshot == null and !grp.raw_node.raft.log.hasNextUnstableEntries() and
+            grp.raw_node.raft.log.hasNextCommittedEntriesAllow(false) and
+            self.hooks.group_storage != null and self.hooks.group_storage.?.vtable.begin_maintenance != null;
+        if (!apply_before_maintenance and grp.asyncStorageWrites() and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
             if (self.hooks.group_storage) |storage| if (storage.vtable.begin_maintenance) |begin| {
                 var admission = self.persistenceAdmission(group_id);
                 if (try begin(storage.ptr, group_id, &admission, self.persistence_wake)) |operation| {
@@ -2011,7 +2019,8 @@ pub const MultiRaft = struct {
             try self.flushPendingTransport();
             if (diagnostics) |diag| diag.inline_transport_flush_elapsed_ns = clock.elapsedSinceNs(inline_transport_flush_start_ns);
         }
-        const has_more_ready = grp.hasReady();
+        // Revisit deferred maintenance even when application emptied Ready.
+        const has_more_ready = apply_before_maintenance or grp.hasReady();
         if (diagnostics) |diag| diag.has_more_ready = has_more_ready;
         self.scheduler.completeReady(group_id, has_more_ready);
         return true;

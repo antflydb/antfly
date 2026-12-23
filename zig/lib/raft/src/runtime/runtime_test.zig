@@ -3691,6 +3691,40 @@ test "multi raft completed append keeps heartbeats live while apply admission is
     try std.testing.expectEqual(@as(u64, 2), try store.storage().lastIndex());
 }
 
+test "multi raft drains the durable commit before admitting checkpoint maintenance" {
+    const a = std.testing.allocator;
+    var store = core.MemoryStorage.init(a);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = a, .async_begin = true };
+    defer storage.deinit();
+    try storage.registerStore(22, &store);
+    var apply = ApplyRecorder{ .alloc = a };
+    var host = runtime.MultiRaft.init(a, .{}, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 22, &store, true);
+    try host.campaignGroup(22);
+    _ = try drainGroup(&host, 22);
+    const before = apply.applied_entries;
+    try host.propose(22, "commit-before-checkpoint");
+    try std.testing.expect(try host.processReady(22));
+    try std.testing.expect(host.pending_persistence.contains(22));
+    storage.maintenance_due = true;
+    try std.testing.expect(try host.processReady(22));
+    try std.testing.expectEqual(before, apply.applied_entries);
+    // Some stores also persist the commit-only HardState. Let those
+    // completions through, stopping exactly when the checkpoint starts.
+    for (0..8) |_| {
+        if (!storage.maintenance_due) break;
+        _ = try host.processReady(22);
+    }
+    try std.testing.expect(!storage.maintenance_due);
+    try std.testing.expect(host.pending_persistence.contains(22));
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
+    _ = try drainGroup(&host, 22);
+    try std.testing.expectEqual(0, host.pending_persistence.count());
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
+}
+
 test "multi raft idle checkpoint admission is bounded and durable-prefix reads complete while I/O is held" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
