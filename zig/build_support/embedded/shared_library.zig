@@ -29,12 +29,20 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
+// The server's symbol link is built separately from the stripped C ABI.
+fn nativeLinuxX86Symbols(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool) bool {
+    return !strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
+        target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu;
+}
+
 pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
     optimize: std.lang.Optimize,
     inference_optimize: std.lang.Optimize,
     strip: bool,
     sanitize_thread: bool = false,
 }, fallback: u64) u64 {
+    if (nativeLinuxX86Symbols(host, target, profile.optimize, profile.strip))
+        return @max(fallback, 14 * 1024 * 1024 * 1024);
     // Apple Silicon to ARM64 Linux musl peaked at 14,183,366,656 bytes.
     if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
@@ -76,6 +84,8 @@ pub fn storageCompileMaxRss(os: std.Target.Os.Tag, measured_sdk27: bool, measure
 /// Physical storage has a separate compiler owner from the runtime adapter.
 /// Apply native measurements only to their qualified host/target/profile.
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    if (nativeLinuxX86Symbols(host, target, optimize, strip))
+        return @max(fallback, 19 * 1024 * 1024 * 1024);
     // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.
     if (strip and optimize == .fast and host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl)
@@ -99,7 +109,8 @@ test "native Debug storage covers its peak and retains small compiler overlap" {
     const claim = nativeStorageCompileMaxRss(linux, linux, .debug, false, 16 * gib);
     try std.testing.expect(claim >= peak + peak / 10);
     try std.testing.expect(claim + 2 * gib <= 20 * gib);
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(19 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .safe, false, 16 * gib));
     try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 

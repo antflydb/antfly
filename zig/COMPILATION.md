@@ -378,6 +378,12 @@ in [run 51164809789](https://github.com/antflydb/antfly/actions/runs/51164809789
 It reserves 5 GiB, which fits alongside the 20 GiB storage kernel. The
 stripped CLI retains its 4 GiB reservation.
 
+The [Linux x86_64 symbol build](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974183)
+peaked at 19.51 GB for the API, 18.46 GB for storage and 12.96 GB for
+inference. Their 20, 19 and 14 GiB reservations keep each compiler at
+least 10% above its observed peak. Each can run alongside the 11 GiB
+distributed compiler within the 32 GiB scheduling budget.
+
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
 (`5eaa13cb68`). Its default macOS reservation is 28 GiB, providing over 10%
