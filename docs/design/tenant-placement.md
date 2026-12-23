@@ -356,7 +356,10 @@ Bind each serving replica to its live, healthy, non-draining store in the
 same snapshot. A foreign placement still naming a reserved peer
 or learner prevents cutover. Raft requires a known leader in the verified roster. QuePaxa
 requires three healthy serving voters with a matching voter fingerprint.
-Antfly checks a linearizable administrative snapshot at cutover.
+Each QuePaxa replica ID must equal its local node’s one-based position
+in the peer list on every voter. Raft IDs may be sparse after a relocation.
+Antfly also checks that the QuePaxa voters agree on initial or successor
+placement in a linearizable administrative snapshot at cutover.
 
 For monitoring, use `sdk.CheckTenantPartitions` for Raft or
 `sdk.CheckQuePaxaTenantPartitions` for a known QuePaxa deployment.

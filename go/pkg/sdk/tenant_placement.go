@@ -200,7 +200,7 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		}
 		nodes[n.DataId] = n
 	}
-	rosters := map[uint64]map[uint64]bool{}
+	rosters := map[uint64]map[uint64]uint64{}
 	replicaIDs := map[uint64]map[uint64]bool{}
 	leaders := map[uint64]bool{}
 	for _, replica := range data.Replicas {
@@ -232,18 +232,22 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		}
 		roster := rosters[r.GroupId]
 		if roster == nil {
-			roster = map[uint64]bool{}
+			roster = make(map[uint64]uint64)
 			rosters[r.GroupId] = roster
-			replicaIDs[r.GroupId] = map[uint64]bool{}
+			if !quepaxa {
+				replicaIDs[r.GroupId] = map[uint64]bool{}
+			}
 		}
 		// Each store maps to a single node above. A unique node therefore
 		// also proves a unique store, but two nodes in a relocation can
 		// still represent a single logical replica.
-		if replica.NodeId == 0 || replica.DataId == 0 || replica.ReplicaId == 0 || roster[replica.NodeId] || replicaIDs[r.GroupId][replica.ReplicaId] {
+		if replica.NodeId == 0 || replica.DataId == 0 || replica.ReplicaId == 0 || roster[replica.NodeId] != 0 || replicaIDs[r.GroupId][replica.ReplicaId] {
 			return fmt.Errorf("group %d has an invalid replica", r.GroupId)
 		}
-		roster[replica.NodeId] = true
-		replicaIDs[r.GroupId][replica.ReplicaId] = true
+		roster[replica.NodeId] = replica.ReplicaId
+		if !quepaxa {
+			replicaIDs[r.GroupId][replica.ReplicaId] = true
+		}
 		if replica.DataId == r.LeaderDataId {
 			leaders[r.GroupId] = true
 		}
@@ -258,15 +262,23 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		if roster == nil {
 			continue
 		}
+		if len(replica.PeerNodeIds) != len(roster) {
+			return fmt.Errorf("group %d has incomplete peer lists", replica.GroupId)
+		}
 		peers := map[uint64]bool{}
-		for _, id := range replica.PeerNodeIds {
-			if !roster[id] || peers[id] {
+		for i, id := range replica.PeerNodeIds {
+			if quepaxa {
+				// Each genesis ordinal must refer to its local node in
+				// every intent. This also proves the peers are distinct.
+				if roster[id] != uint64(i+1) {
+					return fmt.Errorf("group %d has inconsistent QuePaxa replica ordinals", replica.GroupId)
+				}
+				continue
+			}
+			if roster[id] == 0 || peers[id] {
 				return fmt.Errorf("group %d has inconsistent peer lists", replica.GroupId)
 			}
 			peers[id] = true
-		}
-		if len(peers) != len(roster) {
-			return fmt.Errorf("group %d has incomplete peer lists", replica.GroupId)
 		}
 	}
 	return nil

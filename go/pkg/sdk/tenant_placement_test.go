@@ -136,9 +136,32 @@ func TestCheckTenantPlacement(t *testing.T) {
 		if inspect() == nil {
 			t.Fatal("accepted a leaderless Raft roster")
 		}
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted a Raft replica ID outside the QuePaxa genesis")
+		}
+		// Each group can choose its own order. The ID in every intent
+		// must be the local node's one-based position in that order.
+		for i := range d.Replicas {
+			r := &d.Replicas[i]
+			r.ReplicaId = r.NodeId
+			if r.GroupId == 2 {
+				r.PeerNodeIds = []uint64{2, 3, 1}
+				r.ReplicaId = (r.NodeId+1)%3 + 1
+			}
+		}
 		if err := checkQuePaxa(); err != nil {
 			t.Fatal(err)
 		}
+		d.Replicas[0].PeerNodeIds = []uint64{3, 2, 1}
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted a divergent peer order with the same local ordinal")
+		}
+		d.Replicas[0].PeerNodeIds = []uint64{2, 3, 1}
+		d.Replicas[0].ReplicaId, d.Replicas[1].ReplicaId = d.Replicas[1].ReplicaId, d.Replicas[0].ReplicaId
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted swapped replica ordinals")
+		}
+		d.Replicas[0].ReplicaId, d.Replicas[1].ReplicaId = d.Replicas[1].ReplicaId, d.Replicas[0].ReplicaId
 		d.Groups[0].HealthyVoterReports--
 		if checkQuePaxa() == nil {
 			t.Fatal("accepted a missing QuePaxa voter")

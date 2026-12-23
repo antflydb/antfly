@@ -32,7 +32,8 @@ const Group = struct {
     leader: u64 = 0,
     leader_present: bool = false,
     observed: bool = false,
-    quepaxa: ?bool = null,
+    genesis: ?*const [3]u64 = null,
+    successor: bool = false,
     fingerprint: ?[32]u8 = null,
     members: std.StaticBitSet(256) = .empty,
     peers: std.StaticBitSet(256) = .empty,
@@ -125,18 +126,27 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
         const slot = index orelse return error.ReadUnavailable;
         const store = bound orelse return error.ReadUnavailable;
         if (!store.eligible or store.node != intent.record.local_node_id) return error.ReadUnavailable;
-        if (intent.record.replica_id == 0 or (try replicas.getOrPut(a, .{ group, intent.record.replica_id })).found_existing)
-            return error.ReadUnavailable;
-        const quepaxa = intent.record.bootstrap_mode == .quepaxa_genesis;
-        if (state.quepaxa != null and state.quepaxa.? != quepaxa) return error.ReadUnavailable;
-        state.quepaxa = quepaxa;
-        if (intent.serving_state != .serving or intent.learner_node_ids.len != 0) return error.ReadUnavailable;
-        // QuePaxa has no leader. Only a uniform serving roster with a
-        // matching, reported voter set can substitute for leader evidence.
-        if (quepaxa and (state.count != 3 or state.leader != 0 or intent.record.metadata_version == 0 or
-            state.fingerprint == null)) return error.ReadUnavailable;
-        if (intent.store_id == 0 or state.members.isSet(slot) or intent.peer_node_ids.len != state.count) return error.ReadUnavailable;
-        if (state.leader == intent.store_id) state.leader_present = true;
+        const replica = intent.record.replica_id;
+        if (intent.store_id == 0 or state.members.isSet(slot) or replica == 0 or intent.peer_node_ids.len != state.count or
+            intent.serving_state != .serving or intent.learner_node_ids.len != 0) return error.ReadUnavailable;
+        if (intent.record.bootstrap_mode == .quepaxa_genesis) {
+            // The fingerprint is order-independent. Mounting requires the
+            // same ordered peers and one-based local ordinal on every voter.
+            if (state.count != 3 or state.leader != 0 or state.fingerprint == null or
+                intent.record.metadata_version == 0 or intent.relocation_generation != 0 or
+                replica > 3 or intent.peer_node_ids[@intCast(replica - 1)] != store.node) return error.ReadUnavailable;
+            const successor = intent.record.metadata_version > 1;
+            if (state.genesis) |expected| {
+                if (state.successor != successor or !std.mem.eql(u64, expected, intent.peer_node_ids)) return error.ReadUnavailable;
+            } else {
+                state.genesis = intent.peer_node_ids[0..3];
+                state.successor = successor;
+            }
+        } else {
+            // Raft IDs can remain sparse after a relocation.
+            if (state.leader == 0 or (try replicas.getOrPut(a, .{ group, replica })).found_existing) return error.ReadUnavailable;
+            if (state.leader == intent.store_id) state.leader_present = true;
+        }
         var peers: std.StaticBitSet(256) = .empty;
         for (intent.peer_node_ids) |peer| peers.set(slots.get(peer) orelse return error.ReadUnavailable);
         if (peers.count() != state.count or (state.members.count() != 0 and !peers.eql(state.peers))) return error.ReadUnavailable;
@@ -150,7 +160,7 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
     while (it.next()) |entry| {
         const g = entry.value_ptr;
         if (!g.observed or g.members.count() != g.count or !g.members.eql(g.peers)) return error.ReadUnavailable;
-        if (g.quepaxa != true and !g.leader_present) return error.ReadUnavailable;
+        if (g.genesis == null and !g.leader_present) return error.ReadUnavailable;
     }
 }
 
@@ -178,6 +188,7 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
         store_id: u64,
         peer_node_ids: []const u64 = &.{ 1, 2, 3 },
         learner_node_ids: []const u64 = &.{},
+        relocation_generation: u64 = 0,
         serving_state: enum { serving, staging } = .serving,
     };
     const Store = struct {
@@ -253,7 +264,24 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
     intents[0].record.bootstrap_mode = .quepaxa_genesis;
     try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
     for (intents[0..3]) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
+    // The sparse Raft ID above is not a QuePaxa genesis ordinal.
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[1].record.replica_id = 2;
     try check(a, snapshot, &.{7}, pool, Test.digest);
+    intents[0].peer_node_ids = &.{ 1, 3, 2 };
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    for (intents[1..3]) |*intent| intent.peer_node_ids = intents[0].peer_node_ids;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[1].record.replica_id = 3;
+    intents[2].record.replica_id = 2;
+    try check(a, snapshot, &.{7}, pool, Test.digest);
+    intents[0].record.metadata_version = 2;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    for (intents[1..3]) |*intent| intent.record.metadata_version = 4;
+    try check(a, snapshot, &.{7}, pool, Test.digest);
+    intents[2].relocation_generation = 1;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[2].relocation_generation = 0;
     // Tables and ranges may arrive in different orders. One complete
     // member must never stand in for a second with a missing or shared range.
     var pair = [_]Range{ .{ .table_id = 8, .group_id = 3 }, .{} };
