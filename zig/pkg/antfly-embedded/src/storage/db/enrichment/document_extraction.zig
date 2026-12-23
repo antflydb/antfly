@@ -1728,6 +1728,12 @@ fn hasRejectedVisual(u: Unit) bool {
 }
 
 fn incompleteTranscript(u: Unit) bool {
+    if (u.grounded_page_json != null and u.ocr_attempted) {
+        if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
+            .footer_only, .garbled_text, .table_fragment => return true,
+            else => {},
+        };
+    }
     if (hasUncoveredDetection(u) or hasReviewCrop(u) or hasMissingContactLabels(u)) return true;
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return true;
     const quality = u.ocr_output_quality orelse return false;
@@ -3021,12 +3027,17 @@ pub fn recoveryReaderConfigAlloc(alloc: Allocator, config: Config) !?[]u8 {
 // A speculative detail is review evidence, not a second full transcription.
 // Keep the immutable producer recipe and smaller explicit limits intact.
 pub fn recoveryInvocationConfigAlloc(alloc: Allocator, config: Config, detail: bool) !?[]u8 {
+    return alternateReaderAlloc(alloc, config, detail, false);
+}
+
+pub fn alternateReaderAlloc(alloc: Allocator, config: Config, detail: bool, plain: bool) !?[]u8 {
     if (config.ocr_recovery_generator_json.len != 0) return try alloc.dupe(u8, config.ocr_recovery_generator_json);
     if (config.ocr_recovery_model.len == 0) return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, effectiveOcrConfigJson(config), .{});
     defer parsed.deinit();
     const model = parsed.value.object.getPtr("model") orelse return error.DocumentExtractionModelRequired;
     model.* = .{ .string = config.ocr_recovery_model };
+    if (plain) _ = parsed.value.object.orderedRemove("prompt");
     if (detail) {
         if (parsed.value.object.getPtr("max_tokens")) |limit| {
             if (limit.* != .integer or limit.integer <= 0) return error.InvalidDocumentExtractionConfig;
