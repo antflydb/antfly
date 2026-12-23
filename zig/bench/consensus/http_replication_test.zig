@@ -31,6 +31,19 @@ fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [
     try std.testing.expectEqual(status, reply.status);
 }
 
+test "QuePaxa HTTP peer startup unwinds each allocation failure" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var executor: transport.StdHttpExecutor = undefined;
+            try antfly.quepaxa.initPeerExecutor(&executor, alloc, 1 << 20);
+            defer executor.deinit();
+            try std.testing.expect(executor.cfg.resolve_before_connect);
+            try std.testing.expectEqual(1 << 20, executor.cfg.max_response_bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{});
+}
+
 test "QuePaxa HTTP decoder activation requires every protected voter" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);

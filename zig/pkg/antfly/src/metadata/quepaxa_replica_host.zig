@@ -104,10 +104,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer self.store.deinit();
             if (@hasDecl(Application, "restoreProjection")) try Application.restoreProjection(self, key, target);
             const peer_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20;
-            self.http = transport.StdHttpExecutor.init(a, .{
-                .resolve_before_connect = true,
-                .max_response_bytes = peer_frame_bytes,
-            });
+            try quepaxa.initPeerExecutor(&self.http, a, peer_frame_bytes);
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,

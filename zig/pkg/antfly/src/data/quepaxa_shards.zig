@@ -295,12 +295,10 @@ pub const Host = struct {
             .key = key,
             .router = .{ .alloc = a, .io = io },
             .endpoints = .init(a),
-            .executor = transport.StdHttpExecutor.init(a, .{
-                .resolve_before_connect = true,
-                .max_response_bytes = peer_frame_bytes,
-            }),
+            .executor = undefined,
             .followers = .{ .io = io },
         };
+        try @import("../quepaxa/mod.zig").initPeerExecutor(&host.executor, a, peer_frame_bytes);
         errdefer host.executor.deinit();
         try host.followers.start(follower_workers);
         return host;

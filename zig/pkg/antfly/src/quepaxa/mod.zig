@@ -14,6 +14,17 @@
 // limitations under the License.
 
 //! Antfly host adapters for the QuePaxa library.
+const std = @import("std");
+const transport = @import("../raft/transport/mod.zig");
+
+/// Replica startup must unwind its WAL and projection if transport setup fails.
+pub fn initPeerExecutor(executor: *transport.StdHttpExecutor, alloc: std.mem.Allocator, frame_limit: usize) !void {
+    try executor.initInPlaceFallible(alloc, .{
+        .resolve_before_connect = true,
+        .max_response_bytes = frame_limit,
+    });
+}
+
 pub const Peer = @import("peer.zig").Peer;
 pub const Router = @import("router.zig").Router;
 pub const Follower = @import("follower.zig").Follower;
