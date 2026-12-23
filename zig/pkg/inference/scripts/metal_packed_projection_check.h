@@ -13,12 +13,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-static bool verify_packed_projection_output(id<MTLBuffer> output, size_t rows, size_t columns, float expected) {
+// Every weight row, block and nibble differs, and so does every input row and
+// column, so a kernel that reads the wrong row, block or half of a block
+// cannot produce the expected sums. They are small integers, exact in F16
+// inputs and F32 accumulation.
+static void fill_projection_weights(uint8_t *blocks, size_t n, size_t k, size_t bank) {
+    for (size_t row = 0; row < n; ++row) {
+        for (size_t block = 0; block < k / 32; ++block) {
+            uint8_t *dst = blocks + (row * (k / 32) + block) * 18;
+            dst[0] = 0;
+            dst[1] = (row + block) % 2 ? 0x40 : 0x3c; // F16 2.0 or 1.0
+            for (size_t j = 0; j < 16; ++j) {
+                const uint8_t low = (uint8_t)((row + 3 * block + j + bank) % 16);
+                const uint8_t high = (uint8_t)((5 * row + block + 7 * j + 2 * bank) % 16);
+                dst[2 + j] = (uint8_t)(low | high << 4);
+            }
+        }
+    }
+}
+
+static float projection_input_value(size_t row, size_t column) {
+    return (float)((row + 2 * column) % 5) - 2.0f;
+}
+
+static bool verify_packed_projection_output(id<MTLBuffer> output, id<MTLBuffer> weights, size_t rows, size_t columns, size_t k) {
     const float *values = output.contents;
-    for (size_t i = 0; i < rows * columns; ++i) {
-        if (values[i] != expected) {
-            fprintf(stderr, "output[%zu]=%g expected=%g\n", i, values[i], expected);
-            return false;
+    const uint8_t *blocks = weights.contents;
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < columns; ++column) {
+            float expected = 0;
+            for (size_t i = 0; i < k; ++i) {
+                const uint8_t *src = blocks + (column * (k / 32) + i / 32) * 18;
+                const size_t j = i % 32;
+                const int q = j < 16 ? src[2 + j] & 15 : src[2 + j - 16] >> 4;
+                expected += projection_input_value(row, i) * (float)(q - 8) * (src[1] == 0x40 ? 2.0f : 1.0f);
+            }
+            if (values[row * columns + column] != expected) {
+                fprintf(stderr, "output[%zu][%zu]=%g expected=%g\n", row, column, values[row * columns + column], expected);
+                return false;
+            }
         }
     }
     return true;
@@ -28,13 +61,13 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
     @autoreleasepool {
         const size_t k = 1536, n = 256, bytes = n * k / 32 * 18;
         id<MTLDevice> device = runtime->device;
-        if (@available(macOS 26.1, *)) {
+        if (@available(macOS 26.2, *)) {
             if (!runtime->apple_simdgroup_device) {
                 fprintf(stderr, "Tiled Q4 projection check requires Apple GPU family 7 or later\n");
                 return 0;
             }
         } else {
-            fprintf(stderr, "Tiled Q4 projection check requires macOS 26.1\n");
+            fprintf(stderr, "Tiled Q4 projection check requires macOS 26.2\n");
             return 0;
         }
         runtime->workload_profile_active = 1;
@@ -42,18 +75,13 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
         for (size_t bank = 0; bank < 2; ++bank) {
             weights[bank] = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             if (weights[bank] == nil) return 1;
-            uint8_t *blocks = weights[bank].contents;
-            for (size_t i = 0; i < bytes; i += 18) {
-                blocks[i] = 0;
-                blocks[i + 1] = 0x3c;
-                memset(blocks + i + 2, bank == 0 ? 0x99 : 0xaa, 16);
-            }
+            fill_projection_weights(weights[bank].contents, n, k, bank);
         }
         const size_t rows[] = {128, 2003, 129};
         id<MTLBuffer> input = [device newBufferWithLength:rows[1] * k * sizeof(float) options:MTLResourceStorageModeShared];
         if (input == nil) return 1;
         float *x = input.contents;
-        for (size_t i = 0; i < rows[1] * k; ++i) x[i] = 1.0f;
+        for (size_t i = 0; i < rows[1] * k; ++i) x[i] = projection_input_value(i / k, i % k);
         id<MTLBuffer> output[3];
         for (size_t i = 0; i < 3; ++i) {
             output[i] = [device newBufferWithLength:rows[i] * n * sizeof(float) options:MTLResourceStorageModeShared];
@@ -110,7 +138,7 @@ static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
             return 7;
         }
         for (size_t i = 0; i < 3; ++i)
-            if (!verify_packed_projection_output(output[i], rows[i], n, (float)(k * (i == 2 ? 2 : 1)))) return 8;
+            if (!verify_packed_projection_output(output[i], weights[i == 2 ? 1 : 0], rows[i], n, k)) return 8;
         size_t profiled = 0;
         for (size_t i = 0; i < ANTFLY_METAL_WORKLOAD_PROFILE_CAPACITY; ++i) {
             const antfly_metal_workload_profile_entry *entry = &runtime->workload_profile_entries[i];

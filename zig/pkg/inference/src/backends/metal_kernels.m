@@ -8253,6 +8253,9 @@ static NSString *antfly_metal_mpp_bf16_gate_source(void) {
 
 static NSString *antfly_metal_tiled_f16_projection_source(void) {
     return @"#include <metal_stdlib>\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "#if __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ < ANTFLY_METAL_DEPLOYMENT_TARGET\n"
+        "#error cooperative matmul2d input operands need a macOS 26.2 deployment target\n"
+        "#endif\n"
         "using namespace metal; using namespace mpp::tensor_ops;\n"
            // tile-codegen:begin projection.q4_0_tiled_f16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_f32_pack_f16_zero_tail(device const packed_float4 *x [[buffer(0)]],\n"
@@ -30320,12 +30323,26 @@ static MTLCompileOptions *antfly_metal_fixed_math_options(void) {
     return options.mathMode == MTLMathModeSafe ? options : nil;
 }
 
+// MetalPerformancePrimitives implements cooperative tensors for matmul2d input
+// operands only from a macOS 26.2 deployment target. Below it the same calls
+// compile against the destination's layout and half the weight rows read as
+// zero, so the library that fills a right operand in registers names its
+// target: the source refuses to compile below it and the offline compiler is
+// given it.
+static MTLCompileOptions *antfly_metal_fixed_library_math_options(antfly_metal_fixed_library library) {
+    MTLCompileOptions *options = antfly_metal_fixed_math_options();
+    if (library == antfly_metal_fixed_library_tiled_f16_projection) {
+        options.preprocessorMacros = @{@"ANTFLY_METAL_DEPLOYMENT_TARGET": @"260200"};
+    }
+    return options;
+}
+
 static MTLCompileOptions *antfly_metal_fixed_library_options(antfly_metal_fixed_library library) {
     NSUInteger language = antfly_metal_fixed_language(library);
     if (language == antfly_metal_language_4_0) {
         if (@available(macOS 26.0, *)) {} else return nil;
     }
-    MTLCompileOptions *options = antfly_metal_fixed_math_options();
+    MTLCompileOptions *options = antfly_metal_fixed_library_math_options(library);
     options.languageVersion = (MTLLanguageVersion)language;
     return options;
 }
@@ -34160,7 +34177,7 @@ static antfly_metal_q6_k_mmv_variant antfly_metal_q6_k_mmv_select(
 static void antfly_metal_initialize_tiled_projection(antfly_metal_decode_runtime *runtime) {
     runtime->tiled_projection_initialized = YES;
     if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION"))) return;
-    if (@available(macOS 26.1, *)) {
+    if (@available(macOS 26.2, *)) {
         id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_tiled_f16_projection, NULL);
         if (library == nil) return;
         runtime->tiled_input_pack = antfly_metal_make_pipeline(runtime->device, library, @"antfly_f32_pack_f16_zero_tail");
@@ -88946,7 +88963,7 @@ static NSDictionary<NSString *, NSArray *> *antfly_metal_precompiled_inputs(BOOL
     }
     for (int i = 0; i < antfly_metal_fixed_library_count; ++i) {
         antfly_metal_fixed_library library = (antfly_metal_fixed_library)i;
-        MTLCompileOptions *options = offline ? antfly_metal_fixed_math_options() : antfly_metal_fixed_library_options(library);
+        MTLCompileOptions *options = offline ? antfly_metal_fixed_library_math_options(library) : antfly_metal_fixed_library_options(library);
         if (options == nil) continue;
         inputs[@(antfly_metal_fixed_library_names[i])] = @[antfly_metal_fixed_library_source(library), options, @(antfly_metal_fixed_language(library))];
     }

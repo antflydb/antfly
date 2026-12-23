@@ -26,6 +26,11 @@
 //! 4-bit value, rounded to F16) and `matmul2d` accumulates in F32, in input
 //! order. No unpacked copy of the matrix exists outside the kernel's
 //! registers.
+//!
+//! The library must be compiled for a macOS 26.2 deployment target or later.
+//! MetalPerformancePrimitives gives input operands their own cooperative
+//! layout only from 26.2; below it the calls compile, use the destination's
+//! layout and read every other weight row as zero.
 
 /// The Metal family (`projection.q4_0_tiled_f16`).
 pub const metal_source =

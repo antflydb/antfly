@@ -531,7 +531,8 @@ compiled under an earlier contract are retired.
 Kernel schedules do not depend on the device name. A schedule measured faster
 on one Apple GPU is the default on every Apple GPU, behind its environment
 rollback. Hardware requirements are expressed as capabilities: Apple GPU
-family 7 for SIMD-group kernels, macOS 26.1 for Metal 4 tensor operations,
+family 7 for SIMD-group kernels, macOS 26.1 for Metal 4 tensor operations
+(26.2 for the tiled Q4_0 projection, which fills a matmul input operand in registers),
 and pipeline width and threadgroup memory checks. The only device-name checks
 left reproduce Apple MPS arithmetic, which MPS chooses per chip
 (`metal_runtime.isM4Max` and `antfly_mps_bf16_matches_qualified_device`).
