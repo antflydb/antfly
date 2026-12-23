@@ -4552,6 +4552,53 @@ def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
     return reconcile
 
 
+def _assert_restored_grant(admin, url):
+    # The listener can be ready before the restored shard admits reads.
+    # Only retry a transient read. A missing or disabled grant is a failure.
+    def read():
+        response = admin.get(url, timeout=10)
+        response.raise_for_status()
+        assert response.status_code == 200, response.text[:200]
+        assert response.json()["enabled"] is True
+        return True
+
+    assert wait_until(read, timeout_s=30, interval_s=0.25), (
+        "restored grant not readable"
+    )
+
+
+def test_restored_grant_waits_for_readiness(monkeypatch):
+    from unittest.mock import Mock
+
+    def reply(status, **body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    admin = Mock()
+    url = "http://test/grant"
+    ready = reply(200, enabled=True)
+    admin.get.side_effect = [
+        reply(503, code="storage_read_temporarily_unavailable", retryable=True),
+        ready,
+    ]
+    _assert_restored_grant(admin, url)
+    assert admin.get.call_count == 2
+    for failure, error in (
+        (reply(404), requests.HTTPError),
+        (reply(403), requests.HTTPError),
+        (reply(503, retryable=False), requests.HTTPError),
+        (reply(200, enabled=False), AssertionError),
+    ):
+        admin.reset_mock()
+        admin.get.side_effect = [failure, ready]
+        with pytest.raises(error):
+            _assert_restored_grant(admin, url)
+        assert admin.get.call_count == 1
+
+
 @pytest.mark.parametrize("live", [False, True], ids=["offline", "live"])
 def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, live):
     """Restore the entire stopped deployment to the same node and path identities."""
@@ -4607,9 +4654,13 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
 
     def quiesce():
         c.assert_processes_alive()
-        for processes in (c.data_procs, c.metadata_procs):
+        for role, processes in (("data", c.data_procs), ("metadata", c.metadata_procs)):
+            started = time.monotonic()
             stop_processes(processes, grace_s=30)
-            assert all(proc.returncode in (0, -15) for proc in processes)
+            exits = [proc.returncode for proc in processes]
+            assert all(code in (0, -15) for code in exits), (
+                f"{role} shutdown after {time.monotonic() - started:.1f}s, exits {exits}"
+            )
             processes.clear()
 
     def boot():
@@ -4660,14 +4711,12 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
         c.process_env["ANTFLY_TRUSTED_PRINCIPAL_SECRET"] = secret
         boot()
-        stale = admin.get(
+        _assert_restored_grant(
+            admin,
             c.data_api_urls[0]
             + "/tables/tenant_grants/documents/"
             + revoked.replace("/", "%2F"),
-            timeout=10,
         )
-        assert stale.status_code == 200, stale.text[:200]
-        assert stale.json()["enabled"] is True
         for base in endpoints:
             denied = requests.post(
                 base + "/sql",

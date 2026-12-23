@@ -771,6 +771,13 @@ the next record limit toward a 25 ms target with a floor of 64. This is a
 local estimate of decode cost. It excludes storage latency and image load.
 Snapshot publication and clean shutdown retain explicit durability barriers.
 
+When stopping a metadata process, join the session scheduler before the
+SQL drain closes its worker queue. Keep Raft progress available while
+admitted SQL finishes. During teardown, cancel outstanding read barriers
+and reject new ones before joining the remaining maintenance workers.
+Otherwise a lost quorum can impose a fresh timeout on each cleanup scan.
+Cancellation never supplies a read result or changes a proposal outcome.
+
 Before copying any retained log payload, the owner measures the encoded
 header, entry descriptors, payload lengths and asynchronous task storage.
 A deferred checkpoint or compaction reports that full charge to the host

@@ -52,6 +52,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft ordered history",
         "data raft source plan",
         "data raft source scope",
+        "context maintenance catalog",
+        "restore progress synchronization",
         "data runtime commit requirements",
         "data runtime ordered artifact upload handoff",
         "data runtime schema reader",

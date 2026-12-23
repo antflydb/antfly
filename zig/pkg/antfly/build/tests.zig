@@ -2509,6 +2509,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HBC recall",
     } ++ hot_standby_test_filters;
     const lib_unit_default_filters = [_][]const u8{
+        "context host caches catalog declarations",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",
@@ -4841,6 +4842,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cypher_status_protocol_tests).step);
 
     const lib_metadata_logic_default_filters = [_][]const u8{
+        "linearizable metadata read tracker",
+        "restore progress synchronization",
+        "table provisioner reads restore progress through shard owner adapter",
         "metadata reconciler",
         "transition state",
         "metadata server ",

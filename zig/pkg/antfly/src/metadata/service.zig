@@ -5638,6 +5638,7 @@ const LinearizableMetadataReadTracker = struct {
     mutex: std.Io.Mutex = .init,
     next_request_id: std.atomic.Value(u64) = .init(1),
     requests: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    accepting: bool = true,
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
     pub fn deinit(self: *@This()) void {
@@ -5654,18 +5655,29 @@ const LinearizableMetadataReadTracker = struct {
         };
     }
 
+    // Cancel ReadIndex waiters at the same lock that admits them and
+    // publishes responses. A later start keeps the request counter, so
+    // neither an old waiter nor its delayed reply can enter the new run.
+    fn setAccepting(self: *@This(), accepting: bool) void {
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        self.accepting = accepting;
+        if (!accepting) self.requests.clearRetainingCapacity();
+    }
+
     fn registerRequest(self: *@This()) !u64 {
         const request_id = self.next_request_id.fetchAdd(1, .monotonic);
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
+        if (!self.accepting) return error.Canceled;
         try self.requests.put(self.alloc, request_id, false);
         return request_id;
     }
 
-    fn isComplete(self: *@This(), request_id: u64) bool {
+    fn isComplete(self: *@This(), request_id: u64) error{Canceled}!bool {
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
-        return if (self.requests.get(request_id)) |complete| complete else false;
+        return self.requests.get(request_id) orelse error.Canceled;
     }
 
     fn markComplete(self: *@This(), request_id: u64) void {
@@ -7702,7 +7714,7 @@ pub const MetadataService = struct {
         var next_request_ns: u64 = 0;
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (try self.linearizable_read_tracker.isComplete(request_id)) return;
             const now_ns = platform_time.monotonicNs();
             if (now_ns >= next_request_ns) {
                 self.lockRuntime();
@@ -7720,7 +7732,7 @@ pub const MetadataService = struct {
                 defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (try self.linearizable_read_tracker.isComplete(request_id)) return;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
@@ -10466,6 +10478,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn deinit(self: *MetadataHttpService) void {
+        self.stopLinearizableReads();
         closeRelationPublicationPreparation(self);
         if (self.online_merge_runtime) |*runtime| runtime.deinit();
         self.online_merge_runtime = null;
@@ -10763,9 +10776,17 @@ pub const MetadataHttpService = struct {
 
     pub fn start(self: *MetadataHttpService) !void {
         try self.raft.start();
+        self.linearizable_read_tracker.setAccepting(true);
+    }
+
+    /// Stop new read barriers and release pending ones before joining owners
+    /// that scan replicated state. Never signal success or cancel proposals.
+    pub fn stopLinearizableReads(self: *MetadataHttpService) void {
+        self.linearizable_read_tracker.setAccepting(false);
     }
 
     pub fn stop(self: *MetadataHttpService) void {
+        self.stopLinearizableReads();
         self.raft.stop();
     }
 
@@ -14471,7 +14492,7 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (try self.linearizable_read_tracker.isComplete(request_id)) return;
             const now_ns = platform_time.monotonicNs();
             if (now_ns >= next_request_ns) {
                 try self.lockRuntimeForRequest(request);
@@ -14512,11 +14533,11 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (try self.linearizable_read_tracker.isComplete(request_id)) return;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
-        if (self.linearizable_read_tracker.isComplete(request_id)) return;
+        if (try self.linearizable_read_tracker.isComplete(request_id)) return;
         try request.ensureActive();
         self.logLinearizableReadTimeout(request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
@@ -25292,19 +25313,37 @@ test "linearizable metadata read tracker completes only matching request" {
         .index = 1,
         .request_ctx = second_ctx,
     }});
-    try std.testing.expect(!tracker.isComplete(first_id));
-    try std.testing.expect(!tracker.isComplete(second_id));
+    try std.testing.expect(!try tracker.isComplete(first_id));
+    try std.testing.expect(!try tracker.isComplete(second_id));
 
     try tracker.observer().onReadStates(42, &.{.{
         .index = 1,
         .request_ctx = second_ctx,
     }});
 
-    try std.testing.expect(!tracker.isComplete(first_id));
-    try std.testing.expect(tracker.isComplete(second_id));
+    try std.testing.expect(!try tracker.isComplete(first_id));
+    try std.testing.expect(try tracker.isComplete(second_id));
 
     tracker.finishRequest(first_id);
     tracker.finishRequest(second_id);
+}
+
+test "metadata service cancels read barriers across stop and restart without accepting late replies" {
+    var tracker = LinearizableMetadataReadTracker{ .alloc = std.testing.allocator, .metadata_group_id = 42 };
+    defer tracker.deinit();
+    const old = try tracker.registerRequest();
+    defer tracker.finishRequest(old);
+    tracker.setAccepting(false);
+    try std.testing.expectError(error.Canceled, tracker.registerRequest());
+    try std.testing.expectError(error.Canceled, tracker.isComplete(old));
+    tracker.setAccepting(true);
+    const next = try tracker.registerRequest();
+    defer tracker.finishRequest(next);
+    tracker.markComplete(old);
+    try std.testing.expectError(error.Canceled, tracker.isComplete(old));
+    try std.testing.expect(!try tracker.isComplete(next));
+    tracker.markComplete(next);
+    try std.testing.expect(try tracker.isComplete(next));
 }
 
 test "metadata service clears restore intent once all placement replicas report restore progress" {
@@ -26029,9 +26068,11 @@ test "metadata http service linearizable reads leave elections to the cadence dr
 
     const WakeProbe = struct {
         calls: usize = 0,
+        stop_reads: ?*MetadataHttpService = null,
         fn notify(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            if (self.stop_reads) |service| service.stopLinearizableReads();
         }
     };
     var wake_probe = WakeProbe{};
@@ -26081,6 +26122,15 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try std.testing.expectEqual(retired_calls + 1, wake_probe.calls);
     try svc.runManagedRaftProgressOnly();
     try std.testing.expectEqual(before_read, host.runtime_host.virtualTimeMs());
+
+    // Trigger shutdown between session read admission and quorum delivery.
+    // Subsequent maintenance scans must not each wait out another timeout.
+    wake_probe.stop_reads = &svc;
+    try std.testing.expectError(error.Canceled, svc.ensureSessionLinearizableRead(.{
+        .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s,
+    }));
+    try std.testing.expectError(error.Canceled, svc.ensureSessionLinearizableRead(.{}));
+    try std.testing.expectEqual(0, svc.linearizable_read_tracker.requests.count());
 }
 
 test "metadata http projected clone helpers clean up on allocation failure" {

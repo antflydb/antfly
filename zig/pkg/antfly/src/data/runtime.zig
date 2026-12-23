@@ -8948,13 +8948,43 @@ pub const DataServer = struct {
         return selected.group_id;
     }
 
+    const ContextTableRead = struct {
+        catalog: antfly.public_api.table_catalog.CatalogSource,
+        deadline_ns: ?u64 = null,
+
+        fn read(self: @This(), arena: std.mem.Allocator) ![]const antfly.public_api.context_host.TableInfo {
+            const budget = self.catalog.budget(self.deadline_ns);
+            // A routing generation omits index definitions. Maintenance
+            // needs the catalog but must never fall back to a blocking read.
+            if (self.deadline_ns != null and self.catalog.vtable.admin_snapshot_with_budget == null)
+                return error.CatalogRoutingUnavailable;
+            var snapshot = if (self.deadline_ns != null)
+                try self.catalog.adminSnapshotWithBudget(budget)
+            else
+                try self.catalog.adminSnapshot();
+            defer self.catalog.freeAdminSnapshot(&snapshot);
+            const out = try arena.alloc(antfly.public_api.context_host.TableInfo, snapshot.tables.len);
+            for (snapshot.tables, out, 0..) |t, *o, index| {
+                try budget.checkpointIndex(index);
+                o.* = .{
+                    .table_id = t.table_id,
+                    .name = try arena.dupe(u8, t.name),
+                    .indexes_json = try arena.dupe(u8, t.indexes_json),
+                };
+            }
+            try budget.checkpoint();
+            return out;
+        }
+    };
+
     fn contextTables(ptr: *anyopaque, a: std.mem.Allocator) anyerror![]const antfly.public_api.context_host.TableInfo {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var snapshot = try self.write_source.catalog.adminSnapshot();
-        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
-        const out = try a.alloc(antfly.public_api.context_host.TableInfo, snapshot.tables.len);
-        for (snapshot.tables, out) |t, *o| o.* = .{ .table_id = t.table_id, .name = try a.dupe(u8, t.name), .indexes_json = try a.dupe(u8, t.indexes_json) };
-        return out;
+        return (ContextTableRead{ .catalog = self.write_source.catalog }).read(a);
+    }
+
+    fn contextSourcesForSweep(self: *DataServer, deadline_ns: u64) bool {
+        const source = ContextTableRead{ .catalog = self.write_source.catalog, .deadline_ns = deadline_ns };
+        return self.context_host.?.anyContextSourcesFrom(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s, source, ContextTableRead.read) catch true;
     }
 
     fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
@@ -8997,21 +9027,21 @@ pub const DataServer = struct {
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.context_host == null) return;
-        // Skip the per-group sweep while no table declares context sources
-        // (checked against a cached catalog digest at most once a second),
-        // but only after one full sweep without any: that sweep refreshes
-        // every group's topology (clearing dependents a removal or a restart
-        // left behind) and drains what they staged.
-        if (!self.context_sweep_needed) {
-            const any = self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true;
-            if (!any) return;
-            self.context_sweep_needed = true;
-        }
         if (self.context_maintenance_running.swap(true, .acq_rel)) return;
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
         const deadline = self.context_maintenance_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
+        // Skip the per-group sweep while no table declares context sources
+        // (checked against a cached catalog digest at most once a second),
+        // but only after one full sweep without any: that sweep refreshes
+        // every group's topology (clearing dependents a removal or a restart
+        // left behind) and drains what they staged.
+        const was_idle = !self.context_sweep_needed;
+        if (was_idle) {
+            if (!self.contextSourcesForSweep(deadline)) return;
+            self.context_sweep_needed = true;
+        }
         for (0..8) |_| {
             const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
@@ -9019,7 +9049,7 @@ pub const DataServer = struct {
                 return;
             };
             if (self.context_maintenance_sweep.cursor == 1) {
-                self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true);
+                self.context_idle_sweep = !was_idle and !self.contextSourcesForSweep(deadline);
             }
             if (self.data_raft) |raft| {
                 lockAtomic(&self.data_raft_mutex);
@@ -50040,6 +50070,41 @@ fn consumerTests() type {
             var topology = try PlacementTopologyIndex.init(std.testing.allocator, &partial);
             defer topology.deinit();
             try std.testing.expect(topology.initialVoters(704) == null);
+        }
+
+        test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {
+            const catalog = antfly.public_api.table_catalog;
+            const Probe = struct {
+                deadline: ?u64 = null,
+
+                fn admin(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    return error.UnexpectedUnboundedRead;
+                }
+                fn bounded(raw: *anyopaque, budget: catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.deadline = budget.deadline_ns;
+                    return error.Timeout;
+                }
+                fn free(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+            };
+            var probe = Probe{};
+            var source = catalog.CatalogSource{
+                .ptr = &probe,
+                .vtable = &.{ .admin_snapshot = Probe.admin, .free_admin_snapshot = Probe.free },
+            };
+            const deadline = source.budget(null).nowNs() +| 10 * std.time.ns_per_s;
+            var reader = DataServer.ContextTableRead{ .catalog = source, .deadline_ns = deadline };
+            try std.testing.expectError(error.CatalogRoutingUnavailable, reader.read(std.testing.allocator));
+            source.vtable = &.{
+                .admin_snapshot = Probe.admin,
+                .admin_snapshot_with_budget = Probe.bounded,
+                .free_admin_snapshot = Probe.free,
+            };
+            reader.catalog = source;
+            try std.testing.expectError(error.Timeout, reader.read(std.testing.allocator));
+            try std.testing.expectEqual(deadline, probe.deadline.?);
         }
 
         test "restore progress synchronization derives linear-time exact delta" {
