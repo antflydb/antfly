@@ -2641,16 +2641,41 @@ def _seed_context_standby(cluster, monkeypatch, api, projection):
     # Revoke after a successful read. Both the seed and subsequent replay
     # must respect this user's remaining output-only permission.
     _create_user(api, "revoked", [("inputs", "read"), ("outputs", "read")])
+    inherited = api.post("/auth/v1/users/revoked/api-keys", {"name": "inherited"})
+    keys = "/auth/v1/users/both_tables/api-keys"
+    retired = api.post(keys, {"name": "retired"})
     _as(api, "revoked", "revoked")
     assert _wait_until(lambda: "_artifacts" in projection(api, "seeded"))
+    for key in (inherited, retired):
+        api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
+        assert "_artifacts" in projection(api, "seeded")
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.delete(f"{keys}/{retired['key_id']}")
     revoked = api.request_raw(
         "DELETE",
         "/auth/v1/users/revoked/permissions?resource=inputs&resourceType=table",
     )
     assert revoked.status_code == 204, revoked.text
-    _as(api, "revoked", "revoked")
-    assert projection(api, "seeded") == {"body": "seeded"}
+
+    def check_revoked(client, denied):
+        # A deleted key cannot read even the public projection, although
+        # its owner still has both grants. The other key remains usable
+        # and inherits the loss of access to the remote producer input.
+        client.s.headers["Authorization"] = f"Bearer {retired['encoded']}"
+        response = client.request_raw(
+            "GET", "/tables/outputs/documents/seeded?fields=body,_artifacts"
+        )
+        assert response.status_code == 401, response.text
+        assert "protected" not in response.text and '"body"' not in response.text
+        client.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        denied(client)
+        _as(client, "revoked", "revoked")
+        denied(client)
+
+    def denied_seed(client):
+        assert projection(client, "seeded") == {"body": "seeded"}
+
+    check_revoked(api, denied_seed)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     cluster.primary.stop()
     monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
@@ -2673,7 +2698,7 @@ def _seed_context_standby(cluster, monkeypatch, api, projection):
     _assert_standby_verifier(api, identity)
     capture = _recover_captured_verifiers(cluster, capture)
     _start_captured_standby(cluster, capture, generation, binding)
-    return identity
+    return identity, check_revoked
 
 
 def _promote_context_standby(cluster, lsn, identity):
@@ -2690,10 +2715,9 @@ def _promote_context_standby(cluster, lsn, identity):
     return promoted
 
 
-def _check_promoted_source_revocation(client, verify, denied):
+def _check_promoted_source_revocation(client, verify, denied, check_revoked):
     verify(client)
-    _as(client, "revoked", "revoked")
-    denied(client)
+    check_revoked(client, denied)
     # An unreplicated auth mutation must leave the promoted policy intact.
     _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
     grant = client.request_raw(
@@ -2704,8 +2728,7 @@ def _check_promoted_source_revocation(client, verify, denied):
     assert grant.status_code == 503, grant.text
     assert grant.json()["code"] == "ha_mutation_not_replicated"
     assert grant.json()["surface"] == "auth_permission"
-    _as(client, "revoked", "revoked")
-    denied(client)
+    check_revoked(client, denied)
 
 
 def test_standby_promotion_preserves_context_vectors(
@@ -2803,7 +2826,9 @@ def test_standby_promotion_preserves_context_vectors(
 
     publish("seeded", False)
     assert _wait_until(lambda: ready(api, ["seeded"]))
-    identity = _seed_context_standby(cluster, monkeypatch, api, projection)
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection
+    )
     publish("streamed", True)
     keys = ("seeded", "streamed")
     assert _wait_until(lambda: ready(api, keys))
@@ -2855,12 +2880,11 @@ def test_standby_promotion_preserves_context_vectors(
             assert '"hits"' not in response.text
 
     verify(api)
-    _as(api, "revoked", "revoked")
-    denied(api)
+    check_revoked(api, denied)
     lsn = _primary_lsn(cluster)
     _wait_for_standby_applied(cluster, lsn)
     _check_promoted_source_revocation(
-        _promote_context_standby(cluster, lsn, identity), verify, denied
+        _promote_context_standby(cluster, lsn, identity), verify, denied, check_revoked
     )
 
 
@@ -3140,7 +3164,9 @@ def test_standby_promotion_preserves_artifact_source_access(
             assert projection(client, key) == {"body": key}
 
     publish(documents[:1], replicated=False)
-    identity = _seed_context_standby(cluster, monkeypatch, api, projection)
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection
+    )
     publish(documents[1:], replicated=True)
     accepted = {key: projection(api, key) for key in documents}
     _as(api, "filtered", "filtered")
@@ -3195,8 +3221,7 @@ def test_standby_promotion_preserves_artifact_source_access(
 
     lsn, _ = _wait_for_batch_durability(cluster, mutation)
     verify(api)
-    _as(api, "revoked", "revoked")
-    denied(api)
+    check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, lsn, identity)
     # Wait for failed regeneration to settle before checking retained
     # results. Replay must work without producing the missing data anew.
@@ -3217,7 +3242,7 @@ def test_standby_promotion_preserves_artifact_source_access(
         }
 
     assert _wait_until(recorded_failures, timeout=30)
-    _check_promoted_source_revocation(promoted, verify, denied)
+    _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
 
 
 def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(

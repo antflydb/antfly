@@ -4713,12 +4713,14 @@ def test_snapshot_restores_agree_on_immutable_envelopes(
     repin(local, "local_inventory_sha256", inventory)
     check(evidence.CLEAR)
 
-    # The same envelope can back a separate journal. Omitting the
-    # authenticated companion on just one mirror must prevent retirement.
+    # Even a distinct snapshot cannot prove an inherited journal with
+    # just a marker and no inventory of its manifest and WAL.
     marker = "inherited_journal_marker_sha256"
     item[marker] = row[marker] = "bc" * 32
     repin(local, "local_inventory_sha256", inventory)
-    check(evidence.UNVERIFIED if shared else evidence.CLEAR)
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert local in result["fleet"]["unverified_scopes"]
     del item[marker], row[marker]
 
     inventory["copies"].append(
@@ -4775,6 +4777,63 @@ def test_shared_snapshot_keeps_companion_digests_with_their_payload(field, fault
             evidence.check_shared_contents(mirrors)
     else:
         evidence.check_shared_contents(mirrors)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["scoped", "unscoped", "detached", "generic", "epoch", "catalog", "pending"],
+)
+def test_snapshot_requires_published_quepaxa_history_identity(
+    mixed_snapshots, tmp_path, layout
+):
+    from pathlib import Path
+
+    plan, reports, receipts, reconcile = mixed_snapshots
+    receipt = next(row for row in receipts if row["scope_id"] == "compute")
+    local = receipt["local_scope_id"]
+    scope = next(s for s in plan["scopes"] if s["id"] == local)
+    inventory = tmp_path / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    report = reports[local]
+    (item,) = documents["copies"]
+    (row,) = report["copies"]
+    catalog = "ce" * 32
+    folder = "42-7"
+    if layout == "epoch":
+        folder = "42-8"
+    elif layout == "pending":
+        folder = ".pending-42-7"
+    root = Path(local, "quepaxa-history-archives")
+    if layout != "unscoped":
+        root /= "cd" * 32 if layout == "catalog" else catalog
+    if layout == "detached":
+        root = Path(local, "archive")
+    item["path"] = str(root / folder / "wal/directory.key")
+    if layout != "generic":
+        item["owner"] = f"quepaxa-history-archive/{catalog}/2/42/7/1"
+        item["quepaxa_history"] = row["quepaxa_history"] = dict(
+            manifest_sha256="ab" * 32,
+            node=1,
+            voters=5,
+            compacted=False,
+            ready=dict(
+                group=42,
+                predecessor_epoch=7,
+                plan_digest=[17] * 32,
+                cut=dict(index=33, hash=[37] * 32),
+            ),
+        )
+    inventory.write_text(json.dumps(documents))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = report["inventory_sha256"] = digest
+    receipt["local_inventory_sha256"] = digest
+    result = reconcile()
+    expected = (
+        evidence.CLEAR
+        if layout in ("scoped", "unscoped", "detached")
+        else evidence.UNVERIFIED
+    )
+    assert result["status"] == expected
 
 
 @pytest.mark.parametrize("fault", [None, "changed", "missing", "conflict", "late"])
@@ -4837,6 +4896,7 @@ def test_mounted_quepaxa_history_rechecks_approved_manifest(tmp_path, fault):
         "missing",
         "changed",
         "unlisted",
+        "partial",
         "empty_pin",
         "invalid_pin",
         "absent_pin",
@@ -4879,6 +4939,8 @@ def test_mounted_quepaxa_history_package_requires_exact_file(tmp_path, fault):
         package.write_bytes(b"changed transfer")
     elif fault == "missing":
         package.unlink()
+    elif fault == "partial":
+        package.with_suffix(".v1.partial").write_bytes(b"older transfer")
     owners = dict.fromkeys(inventory.paths, "restored")
     args = (owners, {"restored"}, inventory.envelopes)
     if fault:
@@ -8116,6 +8178,42 @@ def test_local_only_rolling_mount_rechecks_pinned_copies(
     progress = reconcile(rotation_progress=True)
     assert progress["status"] == evidence.UNVERIFIED
     assert "clusters" not in progress
+
+
+@pytest.mark.parametrize("provider", ["local", "compute", "ebs", "vaults"])
+@pytest.mark.parametrize(
+    "member",
+    [
+        "12-3/archive.v1.json",
+        "12-3/quepaxa-handoff-archive.v1",
+        ".pending-12-3/quepaxa-handoff-archive.v1.partial",
+        ".pending-12-3/quepaxa-handoff-archive.v1",
+    ],
+)
+def test_snapshot_mount_requires_declared_quepaxa_archives(
+    mounted_plan, mixed_snapshots, tmp_path, provider, member
+):
+    _, _, receipts, reconcile = mixed_snapshots
+    scope = (
+        "replica"
+        if provider == "local"
+        else next(
+            row["local_scope_id"] for row in receipts if row["scope_id"] == provider
+        )
+    )
+    root = tmp_path / scope
+    assert reconcile()["status"] == evidence.CLEAR
+    # Native history publication can preserve a transfer before creating
+    # the archive journal. There need not be a directory.key to discover.
+    path = root / "quepaxa-history-archives" / ("ab" * 32) / member
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"retained predecessor")
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+    assert "QuePaxa history" in outcome["reason"]
+    assert "dependency_manifest" not in result
+    assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
 
 
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])

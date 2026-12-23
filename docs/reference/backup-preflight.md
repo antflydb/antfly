@@ -907,15 +907,22 @@ The resulting `directory_index_wal_frames` receipt includes
 `checkpoint_prefix` and conveys no commitment for later appends. It cannot
 satisfy the retirement inventory. Sealed extents require exact lengths.
 
-For one stopped table primary, generate a candidate inventory from
-authenticated vector checkpoints. Write the output outside the scanned
-tree and use its physical absolute path for `$PRIMARY`.
+For one stopped table primary, collect the vector checkpoints, secondary
+indexes and inherited change journal together. The collector also works
+when only the inherited journal is present. Use the physical absolute
+path for `$PRIMARY` and write the output outside the scanned tree.
 
 ```sh
 python3 scripts/collect_vector_inventory.py \
   --antfly "$ANTFLY_BIN" --primary "$PRIMARY" --owner "$OWNER" \
   --keyring "$DIRECTORY_KEYRING" --ref-prefix voter-4/ > vectors.json
 ```
+
+For each historical checkpoint in a segmented index or inherited
+journal, add `--retained-index-checkpoint FILE SHA256 SEQUENCE`.
+Use the digest and sequence recorded when that checkpoint was published.
+A missing, changed or unused pin stops collection. Verify the resulting
+inventory against the stopped primary before detaching it.
 
 For stopped consensus replicas, use `collect_quepaxa_data_inventory.py`
 or add `--table NODE_ROOT PRIMARY_PROFILE` per voter to
@@ -1092,7 +1099,10 @@ exact-vector transaction log have separate formats.
 For an embedded primary with an inherited journal, pin the SHA-256 of
 `change_journal/wal.protection` in the primary `directory_key` entry as
 `inherited_journal_marker_sha256`. The vector collector sets it when it
-finds this layout. The verifier compares the actual 64-byte marker
+finds this layout. Include the complete `change_journal` inventory, even
+if no vector indexes exist. Recollect any older marker-only inventory.
+Supply `--directory-envelope-root "$PRIMARY"` during verification. The
+verifier compares the actual 64-byte marker
 with the inventory and the expected digest derived from the authenticated
 primary key. Mounted recovery rechecks the same bytes. Independent journal
 envelopes and table enrollment markers preclude this substitution.

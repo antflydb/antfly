@@ -597,6 +597,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     or directory.name in INDEX_DIRECTORIES
                     or item.name.endswith(VECTOR_SUFFIXES)
                     or "indexes" in directory.parts
+                    or "change_journal" in directory.parts
                 ):
                     required.update(secondary_envelopes(member))
                     generations[member] = file_generation(

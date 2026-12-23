@@ -88,6 +88,180 @@ def test_source_checkpoint_collection(tmp_path, monkeypatch, fault):
         )
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "marker",
+        "manifest",
+        "current",
+        "unlisted",
+        "unknown",
+        "misplaced",
+        "pending",
+    ],
+)
+def test_standalone_inherited_journal_covers_every_lane_without_vectors(
+    tmp_path, fault
+):
+    import struct
+
+    root = tmp_path.resolve()
+    primary = root / "primary"
+    store = primary / "change_journal"
+    (store / "wal/replay").mkdir(parents=True)
+    (store / "runs").mkdir()
+    binary, ring = root / "cli", root / "ring"
+    binary.touch()
+    ring.touch()
+    (primary / "directory.key").write_bytes(b"envelope")
+    marker = store / "wal.protection"
+    marker.write_bytes(bytes(64))
+    manifest = store / "manifest.bin"
+    manifest.write_bytes(b"AFDMCK04" + bytes(80))
+    current = store / "wal/index"
+    current.write_bytes(struct.pack("<16xQQ36x", 1, 8))
+    (store / "wal/replay.index").write_bytes(struct.pack("<16xQQQQ36x", 1, 2, 0, 8))
+    main = store / "wal/00000000000000000001.log"
+    replay = store / "wal/replay/00000000000000000001.log"
+    for segment in (main, replay):
+        segment.write_bytes(bytes(8))
+    run = store / "runs/1.tbl"
+    run.write_bytes(b"protected")
+    if fault in ("marker", "manifest", "current"):
+        {"marker": marker, "manifest": manifest, "current": current}[fault].unlink()
+    elif fault in ("unknown", "misplaced", "pending"):
+        (
+            store
+            / {
+                "unknown": "new-format",
+                "misplaced": "runs/index",
+                "pending": "manifest.bin.tmp-1",
+            }[fault]
+        ).touch()
+
+    def collect():
+        return collector.collect(binary, primary, "primary", ring, ref_prefix="node/")[
+            "copies"
+        ]
+
+    if fault not in (None, "unlisted"):
+        with pytest.raises(ValueError, match="inherited journal|unfinished secondary"):
+            collect()
+        return
+    copies = collect()
+    assert {Path(row["path"]) for row in copies[1:]} == {
+        main,
+        replay,
+        current,
+        manifest,
+        store / "wal/replay.index",
+        run,
+    }
+    assert all(
+        row["index_name"] == row["lsm_scope"] == "change_journal" for row in copies[1:]
+    )
+    if fault == "unlisted":
+        copies = [item for item in copies if item.get("lane") != "changefeed"]
+    receipts = [
+        dict(status="requires_key", wal_cipher_counts={"aes256-gcm": 1})
+        for item in copies
+    ]
+    args = root, retention.directory_envelope_members(root)[2], copies, receipts, root
+    if fault:
+        with pytest.raises(ValueError, match="index member"):
+            retention.check_secondary_coverage(*args)
+    else:
+        retention.check_secondary_coverage(*args)
+
+
+def test_native_journal_only_inventory_rejects_primary_controls(tmp_path, capsys):
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+    import sys
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    primary = root / "documents"
+    ring = root / "ring"
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(dict(active="new", keys=[dict(id="new", key=secrets.token_hex(32))]))
+    )
+    sibling = root / "sibling"
+    for directory in (primary, sibling):
+        with af.open(
+            directory,
+            storage=af.Storage.DIRECTORY,
+            directory_owner="primary",
+            directory_keyring=ring,
+        ) as db:
+            db.batch(
+                [af.WriteIntent(key="one", value=b'{"title":"journal"}')], timestamp=1
+            )
+    inventory = root / "copies.json"
+
+    def audit():
+        raw = subprocess.check_output(
+            [
+                sys.executable,
+                collector.__file__,
+                "--antfly",
+                binary,
+                "--primary",
+                primary,
+                "--owner",
+                "primary",
+                "--keyring",
+                ring,
+                "--ref-prefix",
+                "documents/",
+            ],
+            timeout=60,
+        )
+        inventory.write_bytes(raw)
+        capsys.readouterr()
+        code = retention.main(
+            [
+                str(inventory),
+                "--antfly",
+                str(binary),
+                "--directory-keyring",
+                str(ring),
+                "--directory-envelope-root",
+                str(primary),
+                "--retiring-key",
+                "retired",
+                "--require-key-descriptors",
+            ]
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    code, report = audit()
+    assert code == 0, report
+    assert all(c["ref"].startswith("documents/") for c in report["copies"])
+    offline = root / "detached"
+    primary.rename(offline)
+    fleet.match_local_inventory(inventory.read_bytes(), report, inventory_dir=root)
+    offline.rename(primary)
+    # Regenerate every digest after substitution. The manifest must bind
+    # the specific primary, and the WAL must bind the journal role.
+    for source, relative in (
+        (sibling / "change_journal", "manifest.bin"),
+        (primary, "wal/index"),
+    ):
+        target = primary / "change_journal" / relative
+        original = target.read_bytes()
+        target.write_bytes((source / relative).read_bytes())
+        code, invalid = audit()
+        assert code == 2
+        rejected = [c["ref"] for c in invalid["copies"] if c["status"] == "unverified"]
+        assert rejected == ["documents/directory.key/change_journal/" + relative]
+        target.write_bytes(original)
+    assert audit()[0] == 0
+
+
 def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
@@ -146,6 +320,16 @@ def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
     finally:
         wal.unlink()
     pin = rows[0]
+    journal = primary / "change_journal"
+    journal_rows = [row for row in rows if row.get("lsm_scope") == "change_journal"]
+    assert {journal / "manifest.bin", journal / "wal/index"} <= {
+        Path(row["path"]) for row in journal_rows
+    }
+    assert all(
+        row["index_name"] == "change_journal"
+        and row["envelope_sha256"] == pin["sha256"]
+        for row in journal_rows
+    )
     marker = primary / "change_journal/wal.protection"
     assert (
         pin["inherited_journal_marker_sha256"]
@@ -178,6 +362,18 @@ def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
             {primary: "restored"}, {"restored"}, pins.envelopes, inventory=pins
         )
 
+    for member in journal_rows:
+        if member.get("kind") not in ("wal_current", "descriptor", "sealed"):
+            continue
+        trimmed = json.dumps(
+            dict(version=1, copies=[row for row in rows if row != member])
+        )
+        incomplete = dict(
+            report,
+            copies=[row for row in report["copies"] if row["ref"] != member["ref"]],
+        )
+        with pytest.raises(ValueError, match="journal manifest|WAL control"):
+            fleet.match_local_inventory(trimmed, incomplete, inventory_dir=root)
     (posting,) = [
         row
         for row in rows
@@ -246,8 +442,12 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
     envelope.write_bytes(b"primary")
     digest = hashlib.sha256(marker.read_bytes()).hexdigest()
     field = "inherited_journal_marker_sha256"
+    (journal / "wal").mkdir()
+    (journal / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
+    (journal / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(80))
     item = dict(
         ref="primary",
+        secondary_index_version=4,
         path=str(envelope.relative_to(root)),
         format="directory_key",
         owner="primary",
@@ -257,6 +457,7 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
     row = dict(status="verified_clear", inherited_journal_marker_sha256=digest)
     if fault in {"invalid_digest", "other_format"}:
         if fault == "other_format":
+            del item["secondary_index_version"]
             item["format"] = "afe"
         else:
             item[field] = True
@@ -270,6 +471,34 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
             pins.register(root, item, row)
         return
     pins.register(root, item, row)
+    items, results = [item], [row]
+    for member, kind in (
+        (journal / "manifest.bin", "sealed"),
+        (journal / "wal/index", "wal_current"),
+    ):
+        encoded = member.read_bytes()
+        entry = dict(
+            ref=kind,
+            format="directory_manifest_artifact",
+            path=str(member.relative_to(root)),
+            owner="primary",
+            envelope=item["path"],
+            envelope_sha256=item["sha256"],
+            sha256=hashlib.sha256(encoded).hexdigest(),
+            lsm_scope="change_journal",
+            index_name="change_journal",
+            kind=kind,
+            manifest_id=0,
+            sequence=0,
+        )
+        receipt = dict(
+            status="verified_other_key", manifest_cipher_counts={"aes256-gcm": 0}
+        )
+        if kind == "wal_current":
+            receipt["wal_control_hex"] = encoded.hex()
+        pins.register(root, entry, receipt)
+        items.append(entry)
+        results.append(receipt)
     if fault == "marker_changed":
         marker.write_bytes(b"X" * 64)
     if fault == "independent":
@@ -285,14 +514,15 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
         )
 
     if fault is None:
-        assert check()["verified_payloads"] == 1
+        assert check()["verified_payloads"] == 3
     else:
         with pytest.raises(ValueError, match="enrollment|differs from audit"):
             check()
     if fault in (None, "replica_enrollment"):
-        result = retention.reconcile_directory_envelopes(
-            {root: retention.directory_envelope_members(root)}, [item], [row], root
-        )
+        snapshot = {root: retention.directory_envelope_members(root)}
+        omitted = retention.reconcile_directory_envelopes(snapshot, [item], [row], root)
+        assert omitted[0]["status"] == "unverified"
+        result = retention.reconcile_directory_envelopes(snapshot, items, results, root)
         assert result[0]["status"] == ("verified" if fault is None else "unverified")
 
 
@@ -353,7 +583,7 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
         control = refs[row["control_ref"]]
         assert Path(control["path"]).parent == Path(row["path"]).parent
         assert row["recovery_profile"] == control["recovery_profile"] == "table"
-    original = collector.collect
+    original = collector._collect_vectors
 
     def change_after_probe(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -361,7 +591,7 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
             ring.write_bytes(b"changed")
         return result
 
-    monkeypatch.setattr(collector, "collect", change_after_probe)
+    monkeypatch.setattr(collector, "_collect_vectors", change_after_probe)
     with pytest.raises(ValueError, match="inputs changed"):
         run(antfly=binary, keyring_profiles=profiles)
 

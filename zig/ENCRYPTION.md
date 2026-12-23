@@ -5206,8 +5206,14 @@ the same verification report as the native reader for an inherited WAL
 segment. Six directory SDK tests passed with the rebuilt library and CLI.
 The [retained-copy inventory](../docs/reference/backup-preflight.md)
 uses the fixed `change_journal` scope and name for inherited journal WALs,
-manifests, runs and sealed checkpoints. These checks cover the supplied
-copies. Fleet-wide retirement also requires a complete inventory.
+manifests, runs and sealed checkpoints. The standalone collector walks the
+same secondary stores as the voter collectors, including a primary with
+an inherited journal and no vector checkpoint. The stopped audit checks
+every journal file, including retained manifest generations and both WAL
+lanes. The offline verifier requires the live manifest and current WAL
+control under the same primary. Regenerate standalone reports that pin
+only the inherited marker. Fleet retirement also needs every retained
+copy of the primary.
 The embedded C API test checked the journal protection markers against
 each root and named table's primary key before and after archive import.
 
@@ -5220,7 +5226,11 @@ A table enrollment requiring two envelopes still needs both. In the local
 [collector test](../scripts/test_collect_vector_inventory.py), replacing the
 marker and updating its inventory digest failed authentication against
 the primary. The candidate CLI and embedded library run this check together
-in the full recovery lane.
+in the full recovery lane. The fleet verifier also reconciled a detached
+journal-only inventory audited with stripped CLI `a91a4a46f54d`. With
+newly collected file digests, the mounted audit rejected a manifest
+from a sibling database and a primary WAL control substituted for the
+journal control.
 
 #### Secondary index dependencies on stopped replicas
 
@@ -5371,8 +5381,9 @@ envelope. CI checks the native manifest, index, WAL and LSM scope enums
 against the retirement verifier's accepted identities.
 
 Supply `--retained-index-checkpoint FILE SHA256 SEQUENCE` once per older
-checkpoint in a segmented set to the Raft or QuePaxa collector or
-stopped-voter export.
+checkpoint in a segmented set to the standalone, Raft or QuePaxa
+collector or the stopped-voter export. This also applies to a retained
+checkpoint in an inherited change journal.
 Use the digest and sequence recorded at the original checkpoint cut.
 Missing, changed, duplicate and unused pins block collection.
 
@@ -6619,6 +6630,12 @@ Debug build from `67b453295b`. An attempted regrant on the promoted
 server returned `ha_mutation_not_replicated` and the same reads stayed
 restricted. This verifies revocation carried in the seed. Replication
 of permission edits during active HA remains outside this coverage.
+
+Both tests also passed on stripped CLI `a91a4a46f54d` with an inherited
+API key and a deleted key. The inherited key could still read public
+bodies after its owner lost the producer grant. The deleted key returned
+401 even though its owner retained both grants. The tests repeated the
+checks after streaming, fenced promotion and the rejected regrant.
 
 The standby promotion test on stripped Debug CLI `790008af0fd5` carried
 users, policies and generated artifacts in a portable seed. The primary
@@ -12774,7 +12791,10 @@ Regenerate packaged history reports before fleet verification. When
 `snapshot_index` is present, the audit now requires
 `quepaxa_package_sha256` for `quepaxa-handoff-archive.v1`. Mounted
 verification rehashes the manifest and package and rejects an unlisted
-handoff. Identical packages must agree on their transfer dependencies
+handoff. The mount scan inspects the reserved archive tree even when a
+crash left a manifest, handoff package or partial package before creation
+of the journal envelope. Archive paths must agree with the enrolled
+catalog, group and epoch. Identical packages must agree on their transfer dependencies
 even across different voter manifests. When comparing two restores of
 the same immutable snapshot, the verifier also pairs each posting
 authority, inherited journal marker and history digest with its parent

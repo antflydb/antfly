@@ -57,6 +57,11 @@ GCP_DISK = "gcp-disk-retirement"
 EBS = "ebs-retirement"
 VAULTS = "backup-vault-retirement"
 
+HISTORY_ROOT = "quepaxa-history-archives"
+HISTORY_MANIFEST = "archive.v1.json"
+HISTORY_PACKAGE = "quepaxa-handoff-archive.v1"
+HISTORY_PARTIAL = HISTORY_PACKAGE + ".partial"
+
 
 def snapshot_identities(report, source):
     """Bind immutable provider identities across independent restore audits."""
@@ -482,6 +487,25 @@ class SnapshotPaths:
         ):
             raise ValueError("unlisted mounted Raft snapshot")
 
+    def check_history_member(self, path, directory):
+        # The publisher can leave a package in a pending archive before
+        # creating wal/directory.key. Inspect the reserved names on the
+        # mount, even if discovery found no envelope for this history.
+        if path.name not in (HISTORY_MANIFEST, HISTORY_PACKAGE, HISTORY_PARTIAL):
+            return
+        package = path.with_name(HISTORY_PACKAGE)
+        if package not in self.history_packages:
+            # Live peers keep their own handoffs outside the archive tree.
+            if HISTORY_ROOT in path.parts:
+                raise ValueError("unlisted mounted QuePaxa history member")
+            return
+        if (
+            directory
+            or path.name == HISTORY_PARTIAL
+            or (path == package and self.history_packages[package] is None)
+        ):
+            raise ValueError("unexpected mounted QuePaxa history member")
+
     def register(self, base, item, audit):
         path = base / item["path"]
         self.paths.add(path)
@@ -525,10 +549,20 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            if HISTORY_ROOT in path.parts:
+                # require_history_pin already bound the ready cut to the
+                # owner. The native archive layout must name the same cut.
+                if "quepaxa_history" not in item:
+                    raise ValueError("missing mounted QuePaxa history pin")
+                _, catalog, _, group, epoch, _ = item["owner"].split("/")
+                member = (f"{group}-{epoch}", "wal", "directory.key")
+                suffix = path.parts[path.parts.index(HISTORY_ROOT) + 1 :]
+                if suffix not in (member, (catalog, *member)):
+                    raise ValueError("mounted QuePaxa history path differs from owner")
             if "quepaxa_history" in item:
                 # A retained history cut has its own manifest alongside wal/.
                 # Include it in path ownership, hashing and the final recheck.
-                manifest = path.parent.parent / "archive.v1.json"
+                manifest = path.parent.parent / HISTORY_MANIFEST
                 digest = item["quepaxa_history"]["manifest_sha256"]
                 if (
                     audit.get("quepaxa_history") != item["quepaxa_history"]
@@ -538,7 +572,7 @@ class SnapshotPaths:
                 self.paths.update((manifest.parent, manifest))
                 # Scan the root even for full journals. A transfer introduced
                 # after replay can carry independent key dependencies.
-                package = manifest.with_name("quepaxa-handoff-archive.v1")
+                package = manifest.with_name(HISTORY_PACKAGE)
                 digest = quepaxa_package_digest(audit)
                 if self.history_packages.setdefault(package, digest) != digest:
                     raise ValueError("conflicting QuePaxa history package")
@@ -673,10 +707,7 @@ def verify_mounted_files(
             if digest and digest not in inventory.namespaces[parent]:
                 raise ValueError("unlisted mounted repository member")
         directory = stat.S_ISDIR(info.st_mode)
-        if path in inventory.history_packages and (
-            directory or inventory.history_packages[path] is None
-        ):
-            raise ValueError("unexpected mounted QuePaxa history package")
+        inventory.check_history_member(path, directory)
         if path in inventory.namespaces and not directory:
             raise ValueError("invalid mounted repository directory")
         if not directory and not stat.S_ISREG(info.st_mode):

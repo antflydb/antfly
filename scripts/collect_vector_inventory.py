@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect a candidate vector inventory for one stopped, enrolled table primary."""
+"""Inventory vectors, secondary indexes and inherited journals of a stopped primary."""
 
 import argparse
 import json
@@ -202,7 +202,7 @@ class ReplicaIndexes:
             envelope_root = Path(row["path"]).parent
             if envelope_root != primary and envelope_root != primary / "primary-lsm":
                 raise ValueError("vector primary differs from replica enrollment")
-            parent, *members = collect(
+            parent, *members = _collect_vectors(
                 self.binary,
                 primary,
                 row["owner"],
@@ -216,6 +216,9 @@ class ReplicaIndexes:
                 raise ValueError("vector primary differs from replica enrollment")
             copies.extend(members)
 
+        self.extend_secondary(copies, generations, primaries)
+
+    def extend_secondary(self, copies, generations, primaries):
         # Bind every secondary member to the same approved primary as its
         # vector siblings. The independent retention audit authenticates the
         # payloads and checks the complete mounted set against this export.
@@ -255,7 +258,11 @@ class ReplicaIndexes:
                     envelope=parent["path"],
                     envelope_sha256=parent["sha256"],
                     owner=parent["owner"],
-                    recovery_profile=parent["recovery_profile"],
+                    **(
+                        {"recovery_profile": parent["recovery_profile"]}
+                        if "recovery_profile" in parent
+                        else {}
+                    ),
                 )
             )
 
@@ -299,7 +306,7 @@ class ReplicaIndexes:
             return role
 
     def sealed_ring(self, parent):
-        profile = parent["recovery_profile"]
+        profile = parent.get("recovery_profile")
         if self.binary is None or profile not in self.profiles:
             raise ValueError("sealed index checkpoint needs CLI and recovery profile")
         ring = self.profiles[profile]["keyring"]
@@ -341,7 +348,6 @@ class ReplicaIndexes:
             raise ValueError("vector recovery inputs changed during replica collection")
 
 
-@_stable_index_scan
 def collect(
     binary,
     primary,
@@ -351,7 +357,36 @@ def collect(
     profile=None,
     ref_prefix="",
     retained=None,
+    retained_checkpoints=(),
+):
+    """A standalone vector audit carries the same secondary cut as a voter."""
+    indexes = ReplicaIndexes(None, None, retained_checkpoints=retained_checkpoints)
+    indexes.binary = binary
+    indexes.profiles = {profile: {"keyring": ring}}
+    return _collect_vectors(
+        binary,
+        primary,
+        owner,
+        ring,
+        profile=profile,
+        ref_prefix=ref_prefix,
+        retained=retained,
+        standalone=indexes,
+    )
+
+
+@_stable_index_scan
+def _collect_vectors(
+    binary,
+    primary,
+    owner,
+    ring,
+    *,
+    profile=None,
+    ref_prefix="",
+    retained=None,
     sealed=False,
+    standalone=None,
 ):
     if not primary.is_absolute() or primary.resolve(strict=True) != primary:
         raise ValueError("expected a physical absolute primary path")
@@ -419,7 +454,9 @@ def collect(
             if member not in files:
                 raise ValueError(f"missing vector checkpoint member: {member}")
             linked[member] = (item["ref"], descriptor)
-    if not any(row["format"] == "directory_index_control" for row in rows.values()):
+    if rows and not any(
+        row["format"] == "directory_index_control" for row in rows.values()
+    ):
         raise ValueError("missing vector checkpoint")
     for path, item in rows.items():
         if path in linked:
@@ -467,6 +504,12 @@ def collect(
         elif "sha256" not in item:
             item["sha256"] = file_sha256(path).hex()
         copies.append(item)
+    if standalone is not None:
+        generations = directory_envelope_members(primary)[2]
+        standalone.extend_secondary(copies, generations, {primary: copies[0]})
+        standalone.finish()
+    if len(copies) == 1:
+        raise ValueError("missing secondary index or inherited journal")
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
     return manifest
@@ -561,13 +604,17 @@ def main():
         action="store_true",
         help="collect native snapshot indexes beside primary-lsm",
     )
-    RetainedWals.add_arguments(parser)
+    ReplicaIndexes.add_retained_arguments(parser)
     args = parser.parse_args()
     try:
         if args.sealed_indexes:
-            if args.retained_vector_wal or not args.recovery_profile:
+            if (
+                args.retained_vector_wal
+                or args.retained_index_checkpoint
+                or not args.recovery_profile
+            ):
                 parser.error(
-                    "sealed indexes require a named profile and no vector WAL pins"
+                    "sealed indexes require a named profile and no live WAL or checkpoint pins"
                 )
             result = collect_sealed_indexes(
                 args.antfly,
@@ -588,6 +635,7 @@ def main():
             profile=args.recovery_profile,
             ref_prefix=args.ref_prefix,
             retained=retained,
+            retained_checkpoints=args.retained_index_checkpoint,
         )
         retained.finish()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
