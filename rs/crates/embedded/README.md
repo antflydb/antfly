@@ -14,6 +14,40 @@ with the Antfly server API and the other language bindings), and a
 default-on `serde` feature layers typed convenience wrappers (`Status`,
 `Capabilities`, `CheckReport`, ...) on top.
 
+## Protected directory tables
+
+After each directory open, install the trusted authority with
+`db.configure_protected_tables(options_json, signing_secret)`. Keep the
+issuer secret separate from requests. Call `set_protected_table_revisions`
+when the principal revision or SQL catalog epoch advances.
+
+```rust,no_run
+use antfly_embedded::{Database, Result};
+
+fn read_report(db: &Database, signed_grant: &[u8]) -> Result<usize> {
+    let table = db.protected_table("reports");
+    table.with_decrypted_selection(
+        signed_grant,
+        "SELECT notes FROM reports WHERE _id = $1",
+        br#"["item"]"#,
+        |json| json.len(),
+    )
+}
+```
+
+The table reference borrows its database and name. Pass a fresh signed
+grant for each operation. Use `select_json` for public SQL. Private
+projections and predicates require explicit decrypted selection and a
+grant covering the referenced fields. With the default `serde` feature,
+`put_columns` takes every enrolled bytea column and `get_columns` returns
+only the permitted subset. Prefer `with_row` and `with_decrypted_selection`
+for temporary access. They erase native buffers when the callback exits.
+Erase any plaintext copies you retain.
+
+The trusted host can stage and publish verified plaintext copies, rewrap
+keys, resume field rekeying and reclaim verified retired files. See
+[the integration tests](tests/protected.rs) for the request formats.
+
 ## Example
 
 ```rust,no_run

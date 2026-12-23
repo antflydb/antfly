@@ -48,16 +48,20 @@ version = "0.4.0"
 dependencies = [
  "antfly-embedded-sys",
  "async-stream",
+ "base64",
  "either",
  "futures-core",
  "futures-util",
+ "hmac",
  "log",
  "serde",
  "serde_json",
  "sha2",
  "sqlx-core",
+ "tempfile",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]

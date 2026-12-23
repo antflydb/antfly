@@ -52,6 +52,7 @@ def build(work, target, snapshot, version, lib):
     shutil.copyfile(Path(__file__).with_name("embedded_recovery.rs"), work / "main.rs")
     (work / "Cargo.toml").write_text(f"""
 [workspace]
+members = ["{binding.name}"]
 [package]
 name = "antfly-recovery-probe"
 version = "0.0.0"
@@ -78,6 +79,28 @@ antfly-embedded-sys = {{ path = "{sys_crate.name}" }}
         ]
         if matches != [(version, None)]:
             raise ValueError(f"consumer did not resolve the candidate crate: {name}")
+    # Run the shipped tests with the wheel's library and relocated plaintext
+    # fixture. A source-tree run cannot detect missing files in a crate.
+    env["DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"] = str(
+        lib
+    )
+    subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--offline",
+            "-j1",
+            "-p",
+            "antfly-embedded",
+            "--features",
+            "libantfly",
+            "--test",
+            "protected",
+        ],
+        cwd=work,
+        env=env,
+        check=True,
+    )
     return target / "debug/antfly-recovery-probe"
 
 

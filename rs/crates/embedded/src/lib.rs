@@ -41,6 +41,7 @@ mod ffi;
 mod files;
 mod inference;
 mod options;
+mod protected;
 mod transactions;
 
 #[cfg(feature = "serde")]
@@ -65,6 +66,9 @@ pub use options::{
     DirectoryKeyring, GraphDirection, OpenMode, OpenOptions, Profile, RestoreOptions, Storage,
     TtlCleanupOptions, WriteIntent, inference_mode,
 };
+#[cfg(feature = "serde")]
+pub use protected::ProtectedRow;
+pub use protected::ProtectedTable;
 pub use transactions::{TxnId, TxnStatus};
 
 #[cfg(feature = "serde")]

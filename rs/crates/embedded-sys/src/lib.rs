@@ -919,6 +919,153 @@ unsafe extern "C" {
         request_json: antfly_slice,
         out: *mut antfly_buffer,
     ) -> antfly_error_code;
+    pub fn antfly_db_set_protected_table_authority(
+        db: *mut antfly_db,
+        options_json: antfly_slice,
+        signing_secret: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_set_protected_table_revisions(
+        db: *mut antfly_db,
+        auth_revision: u64,
+        catalog_epoch: u64,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_table_policy(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        out_enrollment: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_put(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        row_key: antfly_slice,
+        json: antfly_slice,
+        private_bytes: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_document_batch(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        writes: *const antfly_write_intent,
+        write_count: usize,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_document_patch(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        row_key: antfly_slice,
+        operations_json: antfly_slice,
+        expected_version: *const u64,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_document_get_versioned(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        row_key: antfly_slice,
+        decrypt: bool,
+        out_version: *mut u64,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_get(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        row_key: antfly_slice,
+        decrypt: bool,
+        out_json: *mut antfly_buffer,
+        out_private_bytes: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_delete(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        row_key: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_select_json(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        sql: antfly_slice,
+        parameters_json: antfly_slice,
+        out_result: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_select_decrypted_json(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        proof: antfly_slice,
+        sql: antfly_slice,
+        parameters_json: antfly_slice,
+        out_result: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_key_dependencies(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_inventory_files(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_verify_retired_file(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        generation_suffix: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_reclaim_retired_file(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        generation_suffix: antfly_slice,
+        envelope_sha256: antfly_slice,
+        out_removed_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_rewrap_key(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        request_json: antfly_slice,
+        out_changed_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_rekey_field(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        request_json: antfly_slice,
+        out_progress_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_migrate_plaintext(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        schema_json: antfly_slice,
+        source_path: antfly_slice,
+        source_sha256: antfly_slice,
+        out_receipt_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_stage_plaintext(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        schema_json: antfly_slice,
+        source_path: antfly_slice,
+        source_sha256: antfly_slice,
+        out_receipt_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_pending_migrations(
+        db: *mut antfly_db,
+        operator_secret: antfly_slice,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_cancel_plaintext_copy(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        file_id: antfly_slice,
+    ) -> antfly_error_code;
     pub fn antfly_db_open_table(
         db: *mut antfly_db,
         name: antfly_slice,
