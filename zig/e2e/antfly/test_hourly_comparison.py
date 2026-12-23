@@ -18,6 +18,7 @@
 import json
 import os
 import shutil
+import subprocess
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -40,6 +41,21 @@ from test_hourly_statement import (
     percentile_99_ms,
     write_phase_bins,
 )
+
+
+def competing_zig_processes():
+    # Sample executable names only. Never capture command arguments in reports.
+    names = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True)
+    return sum(Path(name.strip()).name == "zig" for name in names.splitlines())
+
+
+def test_comparison_detects_competing_compilers(monkeypatch):
+    def processes(args, *, text):
+        assert args == ["ps", "-A", "-o", "comm="] and text
+        return "  zig\n/nix/store/a/bin/zig\nzig-out/bin/antfly\nziggy\n"
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    assert competing_zig_processes() == 2
 
 
 def require_disk_headroom(root):
@@ -351,7 +367,13 @@ def test_hourly_comparison(stateful_api):
                 outcomes[status] += 1
         return times, outcomes, routes
 
+    compiler_overlap = {}
+
     def sample(batch):
+        if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
+            count = competing_zig_processes()
+            if count:
+                compiler_overlap[batch] = count
         available.append(require_disk_headroom(api._server.root))
         usage = hourly_resources(api._server, batch)
         loads.append(os.getloadavg()[0])
@@ -418,6 +440,7 @@ def test_hourly_comparison(stateful_api):
         normal_p99_ms=percentile_99_ms(normal) if normal else None,
         scan_p99_ms=percentile_99_ms(scan) if scan else None,
         load1=loads,
+        competing_zig_by_batch=compiler_overlap,
         peak_rss_kib=max(rss),
         peak_disk_kib=max(disk),
         min_free_bytes=min(available),
@@ -444,3 +467,6 @@ def test_hourly_comparison(stateful_api):
     ), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
     assert not active or advanced(*cuts), report
+    assert not compiler_overlap, (
+        f"Zig overlap invalidates timing comparison {compiler_overlap}"
+    )

@@ -153,7 +153,10 @@ and load. A missing baseline, invalid activation, mixed bin or incomplete
 report cannot qualify a release. Run without competing builds on a quiet
 host. The initial screening limits are pre-run one-minute load at most
 half the logical CPUs and variation at most a quarter of that CPU count.
-Review load during the runs separately. Compare both orders, flag changes
+Release runs also check for Zig processes at batch zero and every ten
+batches. Any observed overlap invalidates timing, even if all reads pass.
+The report retains batch numbers and process counts. Sampling can miss
+short jobs. Review load during the runs separately. Compare both orders, flag changes
 in query plan or competing activity, and repeat on a dedicated host if
 conditions differ. The native proof and retirement checks in the release
 ladder remain independently required.
@@ -341,6 +344,22 @@ never replay an unconfirmed mutation to collect more samples.
   for delivery. A 4.64 s writer gate hold was observed. The trace does
   not prove which resource caused 1397's earlier failed admissions.
   Repeat sustained, failure and topology checks after the change.
+
+- [ ] Run 1401 at `c5f1f2af77` stopped after 838 successful replacements.
+  Replacement 839 returned HTTP 409 `transaction_outcome_unknown`.
+  Coordinator decision recovery exhausted its budget after two attempts
+  (resolve `ReadUnavailable`, status `CommitDecisionUnknown`). Preserve
+  ambiguity and never replay the stateless batch. Require a bounded
+  same-identity recovery regression and a clean 1,200-replacement run
+  before automatic activation. Separate host pressure from storage work
+  in the three-way comparison.
+
+- [x] Run 1403 passed nine statement timeline components, including
+  exclusive resolution bounds for trailing and all-0xff IDs. Six Python
+  comparison checks passed, including competing compiler detection.
+- [ ] Measure the effect of bounding participant and intent scans under
+  sustained retirement. Upper bounds skip unrelated later tombstones.
+  They do not remove earlier tombstones preceding the oldest live debt.
 
 #### Native reader boundary
 

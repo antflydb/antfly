@@ -5871,8 +5871,11 @@ pub const TxnManager = struct {
                 for (keys[0..initialized]) |key| alloc.free(key);
                 alloc.free(keys);
             }
+            const upper = try internal_keys.nextPrefixAlloc(alloc, prefix);
+            defer if (upper) |end| alloc.free(end);
             var cursor = try read.openCursor();
             defer cursor.close();
+            cursor.setUpperBound(upper);
             var entry = try cursor.seekAtOrAfter(prefix);
             while (entry) |item| {
                 if (!std.mem.startsWith(u8, item.key, prefix)) break;
@@ -7056,8 +7059,13 @@ fn resolvedParticipantsInRead(alloc: Allocator, read: anytype, txn_id: TxnId) ![
     };
     if (legacy) |bytes| for (try decodeParticipantList(scratch, bytes)) |name| try names.put(scratch, name, {});
     const prefix = makeSidecarKey(resolved_index_prefix, txn_id);
+    // Do not make a negative lookup advance through tombstones belonging
+    // to later transactions. Keep the explicit prefix check for engines
+    // whose cursors cannot enforce an upper bound.
+    const upper = try internal_keys.nextPrefixAlloc(scratch, &prefix);
     var cursor = try read.openCursor();
     defer cursor.close();
+    cursor.setUpperBound(upper);
     var entry = try cursor.seekAtOrAfter(&prefix);
     var count: u64 = 0;
     while (entry) |row| {
@@ -10367,6 +10375,44 @@ test "docstore statement timeline successors carry only drained logical time acr
     try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, .{ .retained = 0 }));
     parents[1].last = T.tick(18);
     try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, .{ .retained = 0 }));
+}
+
+test "docstore statement timeline bounds resolution scans to one transaction" {
+    // Model a deleted suffix followed by a live row for a different txn.
+    // A post-seek startsWith check alone cannot prevent crossing the gap.
+    const Read = struct {
+        expected: []const u8,
+        upper: ?[]const u8 = null,
+        fn openCursor(self: *@This()) !@This() {
+            return self.*;
+        }
+        fn close(_: *@This()) void {}
+        fn get(_: *@This(), _: []const u8) anyerror![]const u8 {
+            return error.NotFound;
+        }
+        fn setUpperBound(self: *@This(), end: ?[]const u8) void {
+            self.upper = end;
+        }
+        fn seekAtOrAfter(self: *@This(), _: []const u8) !?backend_erased.Entry {
+            try std.testing.expectEqualSlices(u8, self.expected, self.upper orelse return error.UnboundedScan);
+            return null;
+        }
+        fn next(_: *@This()) !?backend_erased.Entry {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var id: TxnId = @splat(0xff);
+    id[0] = 0x7f;
+    const expected = resolved_index_prefix ++ "\x80";
+    var read = Read{ .expected = expected };
+    const names = try resolvedParticipantsInRead(alloc, &read, id);
+    defer freeParticipantList(alloc, names);
+    try std.testing.expectEqual(0, names.len);
+    read = .{ .expected = resolved_index_prefix[0 .. resolved_index_prefix.len - 1] ++ ";" };
+    const last = try resolvedParticipantsInRead(alloc, &read, @splat(0xff));
+    defer freeParticipantList(alloc, last);
+    try std.testing.expectEqual(0, last.len);
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {
