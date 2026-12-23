@@ -55429,9 +55429,9 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         if (query.after != null or query.failures.len != 0) return error.InvalidSuccessorPlan;
-        var placement = try compileRepairPlacement(a, query);
-        defer placement.deinit(a);
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, query, placement);
+        var snapshot = try RepairSnapshot.init(a, query);
+        defer snapshot.placement.deinit(a);
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &snapshot);
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
@@ -55453,7 +55453,46 @@ pub const RaftApplyStore = struct {
         return TenantPlacement.Plan.init(a, policy);
     }
 
-    fn quepaxaReplacementCandidateTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, query: successor_plan.RepairQuery, placement: TenantPlacement.Plan) !?successor_plan.Plan {
+    // A repair page reads one catalog cut. A healthy page needs only
+    // voter point reads. Decode the store inventory lazily, once even if
+    // many pools cannot currently replace a voter. Keep all group-specific
+    // role, pool, historical-root and version checks below.
+    const RepairSnapshot = struct {
+        arena: std.mem.Allocator,
+        query: successor_plan.RepairQuery,
+        placement: TenantPlacement.Plan,
+        inventory: ?[]const metadata.StoreRecord = null,
+
+        fn init(a: std.mem.Allocator, query: successor_plan.RepairQuery) !RepairSnapshot {
+            return .{ .arena = a, .query = query, .placement = try compileRepairPlacement(a, query) };
+        }
+
+        fn liveStores(snapshot: *RepairSnapshot, owner: *RaftApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64) ![]const metadata.StoreRecord {
+            if (snapshot.inventory) |stores| return stores;
+            const a = snapshot.arena;
+            const prefix = try listingStorePrefix(a, metadata_group);
+            var cursor = try txn.openForwardPrefixCursor(prefix);
+            defer cursor.close();
+            var stores: std.ArrayList(metadata.StoreRecord) = .empty;
+            var entry = try cursor.seekAtOrAfter(prefix);
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                const store = try decodeStoredHeader(a, row.value);
+                if (!store.live or store.drain_requested or store.api_url.len == 0 or store.raft_url.len == 0 or
+                    store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0) or
+                    successor_plan.StoreObservation.matchesAny(store, snapshot.query.failures)) continue;
+                const node = (try owner.loadNodeRecordTxn(txn, metadata_group, store.node_id)) orelse continue;
+                defer metadata_table_manager.freeNode(owner.alloc, node);
+                if (metadata_table_manager.nodeLifecycleActive(node.lifecycle)) try stores.append(a, store);
+            }
+            snapshot.inventory = stores.items;
+            return stores.items;
+        }
+    };
+
+    fn quepaxaReplacementCandidateTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, snapshot: *RepairSnapshot) !?successor_plan.Plan {
+        const query = snapshot.query;
+        const placement = snapshot.placement;
         const failures = query.failures;
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
@@ -55559,18 +55598,10 @@ pub const RaftApplyStore = struct {
         }
 
         var available: std.ArrayList(metadata.StoreRecord) = .empty;
-        const rows = try docstore.DocStore.scanPrefixTxn(a, txn, try listingStorePrefix(a, metadata_group));
-        for (rows) |row| {
-            const store = try decodeStoredHeader(a, row.value);
-            if (!store.live or store.drain_requested or store.api_url.len == 0 or store.raft_url.len == 0 or
-                store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0) or
-                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) continue;
-            const node = (try self.loadNodeRecordTxn(txn, metadata_group, store.node_id)) orelse continue;
-            defer metadata_table_manager.freeNode(self.alloc, node);
-            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle)) continue;
-            if (root_incarnations.contains(store.replica_root_incarnation) or root_keys.contains(store.replica_root_public_key) or
-                successor_plan.StoreObservation.matchesAny(store, failures)) continue;
-            if (!placement.allows(pool, store.node_id)) continue;
+        for (try snapshot.liveStores(self, txn, metadata_group)) |store| {
+            if (!placement.allows(pool, store.node_id) or
+                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role) or
+                root_incarnations.contains(store.replica_root_incarnation) or root_keys.contains(store.replica_root_public_key)) continue;
             if (try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, store.node_id) == 0)
                 try available.append(a, store);
         }
@@ -55626,19 +55657,22 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
-        var placement = try compileRepairPlacement(a, query);
-        defer placement.deinit(a);
+        var snapshot = try RepairSnapshot.init(a, query);
+        defer snapshot.placement.deinit(a);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
+        const keys = try docstore.DocStore.scanPrefixKeysPageTxn(a, &txn, prefix, query.after, 64);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
         var page: successor_plan.PlanPage = .{};
-        for (rows) |row| {
-            const group = std.fmt.parseInt(u64, row.key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
-            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query, placement)) orelse continue;
-            page = .{ .after = row.key, .plan = plan };
-            break;
+        for (keys) |key| {
+            // A successful plan borrows this group's roster until encoding.
+            _ = scratch.reset(.retain_capacity);
+            const group = std.fmt.parseInt(u64, key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
+            page.after = key;
+            page.plan = try self.quepaxaReplacementCandidateTxn(scratch.allocator(), &txn, metadata_group, group, true, &snapshot);
+            if (page.plan != null) break;
         }
-        if (page.plan == null and rows.len != 0) page.after = rows[rows.len - 1].key;
         return std.json.Stringify.valueAlloc(alloc, page, .{});
     }
 
@@ -59829,6 +59863,90 @@ fn initialFkRootGeneration(
 fn decodePlacementIntent(alloc: std.mem.Allocator, encoded: []const u8) !raft_reconciler.PlacementIntent {
     var pos: usize = 0;
     return try readPlacementIntent(alloc, encoded, &pos);
+}
+
+test "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page" {
+    const a = std.testing.allocator;
+    const catalog = group_ids.main_metadata_group_id;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/repair", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    try store.applyStandaloneCommand(catalog, .{ .initialize_metadata_incarnation = @splat('1') });
+    for (1..33) |node| {
+        try store.applyStandaloneCommand(catalog, .{ .register_node = .{ .node_id = node } });
+        try store.applyStandaloneCommand(catalog, .{ .register_store = .{
+            .node_id = node,
+            .store_id = node + 100,
+            .reporter_incarnation = node,
+            .replica_root_incarnation = node + 200,
+            .replica_root_public_key = @splat(@intCast(node)),
+            .raft_url = "http://data.local:10000",
+            .api_url = "http://data.local:10001",
+        } });
+    }
+    for (8..10) |id| try store.applyStandaloneCommand(catalog, .{ .upsert_table = .{
+        .table_id = id,
+        .name = if (id == 8) "waiting" else "ready",
+        .schema_json = "{}",
+        .desired_replica_count = 3,
+    } });
+    const voters = [_]u64{ 1, 2, 3 };
+    for (700..764) |group| {
+        const id: u64 = if (group == 763) 9 else 8;
+        var from: [8]u8 = undefined;
+        var to: [8]u8 = undefined;
+        try store.applyStandaloneCommand(catalog, .{ .upsert_range = .{
+            .group_id = group,
+            .table_id = id,
+            .start_key = if (group == 700 or id == 9) "" else try std.fmt.bufPrint(&from, "{d}", .{group}),
+            .end_key = if (group >= 762) null else try std.fmt.bufPrint(&to, "{d}", .{group + 1}),
+        } });
+        var initial: [3]raft_reconciler.PlacementIntent = undefined;
+        for (voters, &initial) |node, *intent| {
+            intent.* = .{
+                .record = .{ .group_id = group, .replica_id = node, .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
+                .store_id = node + 100,
+                .peer_node_ids = &voters,
+            };
+        }
+        const bytes = try std.json.Stringify.valueAlloc(a, initial_placement.Command{
+            .table_id = id,
+            .group_id = group,
+            .placements = &initial,
+        }, .{});
+        defer a.free(bytes);
+        try store.applyStandaloneCommand(catalog, .{ .apply_initial_placements = bytes });
+    }
+
+    // All 64 groups need relocation. Only the last pool has a spare
+    // among the 32 stores. Don't retain the inventory for every miss.
+    var prefix_buf: [192]u8 = undefined;
+    const prefix = try placementGenesisPrefixForGroup(&prefix_buf, catalog);
+    const keys = try store.store.scanPrefixKeysPage(a, prefix, null, 64);
+    defer {
+        for (keys) |key| a.free(key);
+        a.free(keys);
+    }
+    try std.testing.expectEqual(64, keys.len);
+    const buffer = try a.alloc(u8, 512 * 1024);
+    defer a.free(buffer);
+    var bounded: std.heap.FixedBufferAllocator = .init(buffer);
+    const bytes = try store.quepaxaRepairCandidatePageJson(bounded.allocator(), catalog, .{
+        .pools = &.{
+            .{ .tenant_id = "waiting", .node_ids = &.{ 35, 36, 37 } },
+            .{ .tenant_id = "ready", .node_ids = &.{ 1, 2, 4 } },
+        },
+        .dedicated = &.{ .{ .table_id = 8, .pool_index = 0 }, .{ .table_id = 9, .pool_index = 1 } },
+    });
+    const page = try std.json.parseFromSlice(successor_plan.PlanPage, a, bytes, .{});
+    defer page.deinit();
+    const plan = page.value.plan orelse return error.MissingSuccessorPlan;
+    try std.testing.expectEqualStrings(keys[63], page.value.after.?);
+    try std.testing.expectEqual(763, plan.group);
+    try std.testing.expectEqual(4, plan.successor[2].node_id);
 }
 
 test "native Raft return cutover atomically replaces placement and survives a snapshot" {

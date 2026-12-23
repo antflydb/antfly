@@ -51,6 +51,7 @@ pub const StoreObservation = struct {
     }
 
     pub fn matchesAny(store: @import("table_manager.zig").StoreRecord, observations: []const StoreObservation) bool {
+        if (observations.len == 0) return false;
         const actual = fromStore(store) orelse return false;
         for (observations) |observed| {
             if (std.meta.eql(actual, observed)) return true;
