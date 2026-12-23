@@ -237,7 +237,7 @@ func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
 	digest := strings.TrimSuffix(filepath.Base(name), ".pdf")
 	hits := []any{}
 	for _, n := range pages {
-		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "tasks": map[string]string{"ocr": "completed"}, "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 }

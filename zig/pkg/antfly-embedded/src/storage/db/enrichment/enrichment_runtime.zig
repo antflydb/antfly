@@ -23075,6 +23075,11 @@ const UnitChunkPlan = struct {
 };
 
 const ExtractionReprocess = struct {
+    // Even an all-failed publication can contain searchable native text.
+    fn retryLiteralPages(self: @This(), config: document_extraction_mod.Config, published: extraction_completion.Snapshot) bool {
+        return self.only_incomplete and !self.digest_only and !self.review_only and published.failed_ocr != 0 and config.ocr_mode != .visual_descriptions;
+    }
+
     digest_only: bool = false,
     review_only: bool = false,
     review_mask: u8 = 0,
@@ -23642,7 +23647,8 @@ fn processDocumentExtractionAsset(
         config.content_aware and config.ocr_mode == .auto and config.ocr_enabled and
         published.generation != 0 and prior.unit_count != 0 and
         std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
-    const protect_ocr = reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
+    const retry_literal = reprocess.retryLiteralPages(config, published);
+    const protect_ocr = retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
     const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
@@ -24026,6 +24032,9 @@ fn processDocumentExtractionAsset(
     if (resume_pdf or compare_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
     if (compare_pdf and (previous_state.recovered_from_store_scan or previous_state.unit_descriptors.len != prior.unit_count)) return error.OcrEvidenceRegression;
     if (protect_ocr and !resume_pdf) return error.OcrResumeRequiresFullReprocess;
+    if (retry_literal and (previous_state.unit_descriptors.len != prior.unit_count or
+        !prior.matches(request.doc_key, artifact_name, source_fingerprint) or
+        (prior.source_url.len != 0 and !std.mem.eql(u8, prior.source_url, source_url)))) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
     if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
         return error.OcrResumeRequiresFullReprocess;
@@ -24036,6 +24045,7 @@ fn processDocumentExtractionAsset(
         .digest_only = reprocess.digest_only,
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableHeader(collection_alloc, prior, existing_manifest.?, source_fingerprint, request.execution_json),
+        .retry_literal = retry_literal,
         .expected_failed_pages = if (resume_pdf) published.failed_ocr else 0,
         .resume_units = if (resume_pdf and !previous_state.recovered_from_store_scan) previous_state.unit_descriptors else &.{},
         .comparison_units = if (compare_pdf) previous_state.unit_descriptors else &.{},
@@ -32036,6 +32046,136 @@ fn preservesTranscript(a: Allocator, before: document_extraction_mod.Unit, after
     return !grid or next.next() == null;
 }
 
+fn checkRetriedPage(a: Allocator, saved: document_extraction_mod.Unit, candidate: document_extraction_mod.Unit) !void {
+    if (!std.mem.eql(u8, saved.extraction_status orelse "", "failed_ocr") or
+        saved.page_number == null or saved.page_number != candidate.page_number or
+        !std.mem.eql(u8, saved.unit_id, candidate.unit_id) or
+        !try preservesTranscript(a, saved, candidate)) return error.OcrEvidenceRegression;
+}
+
+test "content aware OCR incomplete retries protect fallback text even when every page failed" {
+    const a = std.testing.allocator;
+    const intent = ExtractionReprocess{ .pending = true, .only_incomplete = true };
+    const all_failed = extraction_completion.Snapshot{ .failed_ocr = 1, .retained_ocr = 0 };
+    try std.testing.expect(intent.retryLiteralPages(.{ .ocr_enabled = true }, all_failed));
+    try std.testing.expect(!intent.retryLiteralPages(.{ .ocr_mode = .visual_descriptions }, all_failed));
+    try std.testing.expect(!intent.retryLiteralPages(.{}, .{}));
+    const saved = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .page_number = 1,
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = @constCast("invoice total 25\nABCD00000012"),
+        .extraction_status = @constCast("failed_ocr"),
+        .ocr_attempted = true,
+    };
+    var candidate = saved;
+    candidate.text = @constCast("ABCD00000012");
+    try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(a, saved, candidate));
+    candidate.extraction_status = @constCast("completed");
+    try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(a, saved, candidate));
+    candidate.text = @constCast("invoice total 25 USD\nABCD00000012");
+    try checkRetriedPage(a, saved, candidate);
+    candidate.page_number = 2;
+    try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(a, saved, candidate));
+}
+
+test "content aware OCR incomplete retry checks the persisted page before staging a batched result" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "retry" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(a, store);
+    defer erased.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retry-indexes", .{tmp.sub_path});
+    defer a.free(path);
+    var manager = try index_manager_mod.IndexManager.init(a, path);
+    defer manager.deinit();
+    var runtime = EnrichmentRuntime{
+        .alloc = a,
+        .io_impl = null,
+        .store = erased,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = &manager,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{},
+        .ownership = undefined,
+    };
+    const digest: [64]u8 = @splat('a');
+    const saved = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .page_number = 1,
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = @constCast("invoice total 25\nABCD00000012"),
+        .extraction_status = @constCast("failed_ocr"),
+        .ocr_attempted = true,
+        .source_sha256 = @constCast(&digest),
+    };
+    const key = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", saved.unit_id);
+    defer a.free(key);
+    const fp = try documentExtractionUnitFingerprintAlloc(a, saved);
+    defer a.free(fp);
+    const bytes = try @import("document_unit_payload.zig").encodeAlloc(a, "doc", "pages", saved, fp, "source.pdf", "application/pdf", .{ .range_id = "r" });
+    defer a.free(bytes);
+    try storePutWithRetry(&runtime, key, bytes);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var fingerprints: std.ArrayListUnmanaged([]const u8) = .empty;
+    var lengths: std.ArrayListUnmanaged(usize) = .empty;
+    var tracker = RuntimeDocumentExtractionResourceTracker{ .manager = null };
+    var generated = RuntimeGeneratedUnitCache{};
+    var ctx = RuntimeDocumentExtractionCollectContext{
+        .alloc = arena.allocator(),
+        .runtime = &runtime,
+        .config = .{ .ocr_enabled = true },
+        .doc_key = "doc",
+        .artifact_name = "pages",
+        .source_url = "source.pdf",
+        .source_bytes = "",
+        .source_fingerprint = "source",
+        .retry_literal = true,
+        .expected_failed_pages = 1,
+        .fresh_pdf_sha256 = digest,
+        .resume_units = &.{.{ .key = key, .fingerprint = fp }},
+        .batch_policy = .{ .max_items = 4, .max_bytes = 1024 * 1024 },
+        .desired_unit_keys = &keys,
+        .desired_unit_fingerprints = &fingerprints,
+        .unit_text_lengths = &lengths,
+        .resource_tracker = &tracker,
+        .generated_units = &generated,
+    };
+    defer ctx.deinit();
+    var native = saved;
+    native.ocr_attempted = false;
+    native.extraction_status = @constCast("pending_ocr");
+    native.text = @constCast("ABCD00000012");
+    try RuntimeDocumentExtractionCollectContext.onUnit(&ctx, &native);
+    try std.testing.expectEqual(1, ctx.reconciled_failed_pages);
+    try std.testing.expectEqual(1, ctx.pending_generated_units.items.len);
+    var result = native;
+    result.ocr_attempted = true;
+    result.ocr_used = true;
+    result.method = @constCast("ocr_text");
+    result.extraction_status = @constCast("completed");
+    try std.testing.expectError(error.OcrEvidenceRegression, ctx.finalizeUnit(&result, true));
+    try std.testing.expectEqual(0, keys.items.len);
+    try std.testing.expectEqual(0, generated.entries.items.len);
+    const prior = try storeGetAllocWithRetry(&runtime, key);
+    defer a.free(prior);
+    try std.testing.expectEqualStrings(bytes, prior);
+}
+
 test "content aware OCR in-place evidence guard refuses missing text, cells and failed replacements" {
     const a = std.testing.allocator;
     var old = document_extraction_mod.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .method = @constCast("ocr_text"), .ocr_used = true, .text = @constCast("ticket number\nABCD00000012") };
@@ -32101,6 +32241,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     expected_resumed: u64 = 0,
     digest_only: bool = false,
     verified_pages: usize = 0,
+    retry_literal: bool = false,
     expected_failed_pages: u64 = 0,
     resume_recovery: bool = false,
     reconciled_failed_pages: u64 = 0,
@@ -32197,7 +32338,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (!try self.resumePage(unit)) return error.OcrResumeRequiresFullReprocess;
             return;
         }
-        if (self.resume_units.len != 0 and (self.review_only or generated_kind == .ocr or unit.extraction_status == null) and
+        if (self.resume_units.len != 0 and (self.retry_literal or self.review_only or generated_kind == .ocr or unit.extraction_status == null) and
             try self.resumePage(unit)) return;
         return self.acceptUnit(unit, generated_kind);
     }
@@ -32233,9 +32374,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
         if (number == 0 or number > self.resume_units.len) return self.unverifiedPage();
         const descriptor = self.resume_units[number - 1];
         const a = self.alloc;
-        var saved = try self.previousPage(descriptor, unit, self.digest_only) orelse return self.unverifiedPage();
+        var saved = try self.previousPage(descriptor, unit, self.digest_only or self.retry_literal) orelse return self.unverifiedPage();
         defer saved.deinit();
         if (saved.unit.page_number != number) return self.unverifiedPage();
+        if (self.retry_literal) {
+            if (number != self.verified_pages + 1) return error.OcrResumeRequiresFullReprocess;
+            self.verified_pages += 1;
+        }
         if (self.fresh_pdf_sha256) |*digest| {
             if (saved.unit.source_sha256) |previous| {
                 if (!std.mem.eql(u8, previous, digest)) return self.unverifiedPage();
@@ -32273,12 +32418,18 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 try self.finalizeUnit(if (retry.ocr_recovery != null) &retry else &saved.unit, true);
                 return true;
             }
-            var pending = pendingRetryPage(unit.*) orelse return false;
+            var pending = pendingRetryPage(unit.*) orelse {
+                // The native parser may already have scheduled a read. An
+                // independently proven empty grid can also finish without one.
+                if (self.retry_literal and runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*) != .ocr)
+                    try checkRetriedPage(a, saved.unit, unit.*);
+                return false;
+            };
             try self.acceptUnit(&pending, .ocr);
             return true;
         }
         if (!saved.unit.ocr_attempted) {
-            if (!self.review_only) return false;
+            if (!self.review_only and !self.retry_literal) return false;
             try self.acceptUnit(&saved.unit, null);
             return true;
         }
@@ -32580,6 +32731,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
             resolved.source_sha256 = digest;
         }
         if (self.comparison_units.len != 0) try self.comparePage(&resolved);
+        if (self.retry_literal and generated) {
+            // Only failed pages enter inference during an incomplete retry.
+            // Reload their bound evidence after batching, before staging the
+            // replacement. No retained text or second scan of successful pages.
+            const number = resolved.page_number orelse return error.OcrEvidenceRegression;
+            if (number == 0 or number > self.resume_units.len) return error.OcrEvidenceRegression;
+            var saved = try self.previousPage(self.resume_units[number - 1], &resolved, true) orelse return error.OcrEvidenceRegression;
+            defer saved.deinit();
+            try checkRetriedPage(self.alloc, saved.unit, resolved);
+        }
         self.quality_counts.record(unit.*);
         try self.recordOcrSummary(resolved);
         if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
@@ -32588,7 +32749,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if ((self.digest_only and self.verified_pages != self.resume_units.len) or self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages or self.remaining_review != 0)
+        if (self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages or self.remaining_review != 0 or ((self.digest_only or self.retry_literal) and self.verified_pages != self.resume_units.len))
             return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
         if (self.compared != self.comparison_units.len) return error.OcrEvidenceRegression;

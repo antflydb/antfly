@@ -197,6 +197,14 @@ raster identity and responses over 8192 bytes. A page with no readable text
 and no positive evidence of an omission can still abstain. Localized
 omissions continue to use crops.
 
+For an incomplete-only literal PDF retry, reconcile all saved pages against
+the same source and recipe, even when every OCR call failed. Retain successful
+and native-only units. Compare each replacement against the original failed
+page before publication. The failed status can coexist with searchable text
+and tables. Reload that page by its descriptor after batched inference so
+the comparison holds only one previous payload at a time. If literal evidence
+is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
+
 An explicit review retry reuses the published primary only after verifying
 the source bytes, position and geometry. Match the saved route, pinned
 alternate and logical invocation count. Retry a transient failed crop at its

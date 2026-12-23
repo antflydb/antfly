@@ -571,7 +571,7 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true, failedPages, "", visit)
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true, failedPages, nil, visit)
 	if err != nil {
 		return q, err
 	}
