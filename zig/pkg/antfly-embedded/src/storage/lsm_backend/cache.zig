@@ -271,6 +271,10 @@ pub const Cache = struct {
         .init(0),
     },
     access_clock: CounterU64 = .init(0),
+    // Protected by resource_accounting_mutex. last_access is already
+    // updated under each shard lock on insertion, retain and release.
+    trim_epoch: u64 = 0,
+    trim_cutoff: u64 = 0,
     evict_cursor: std.atomic.Value(usize) = .init(0),
     pressure_target_bytes: std.atomic.Value(usize) = .init(0),
     evict_mutex: std.atomic.Mutex = .unlocked,
@@ -352,7 +356,7 @@ pub const Cache = struct {
             .lsm_block_table_cache,
             self,
             reclaimForResourceManager,
-            .{ .trim = trimIdleEntries },
+            .{ .trim = trimIdleEntries, .trim_during_reads = trimDuringReads },
         ) catch return;
         const store_locked = lockAtomic(&self.resource_accounting_mutex);
         if (self.resource_manager == resource_manager and self.reclaimer_identity == 0) {
@@ -383,18 +387,36 @@ pub const Cache = struct {
     }
 
     fn trimIdleEntries(context: *anyopaque, target: u64) u64 {
+        return trimEntries(context, target, null);
+    }
+
+    fn trimDuringReads(context: *anyopaque, target: u64, epoch: u64) u64 {
+        return trimEntries(context, target, epoch);
+    }
+
+    fn trimEntries(context: *anyopaque, target: u64, epoch: ?u64) u64 {
         const self: *Cache = @ptrCast(@alignCast(context));
         if (target == 0 or !self.resource_accounting_mutex.tryLock()) return 0;
+        if (epoch) |e| {
+            if (self.trim_epoch != e) {
+                self.trim_epoch = e;
+                // Retain recently touched data and everything touched after
+                // this sample. The fence cannot advance during the pass.
+                self.trim_cutoff = self.access_clock.load(.monotonic) -| (self.entryCount() / 8);
+            }
+        }
+        const cutoff = if (epoch != null) self.trim_cutoff else null;
         // Take at most one entry per shard in the cheapest available
         // class. The manager checks for foreground work between batches.
         var retired: [default_shard_count]*Entry = undefined;
         var count: usize = 0;
         var bytes: usize = 0;
         const start = self.evict_cursor.fetchAdd(1, .monotonic);
-        for (0..priority_count) |priority| {
+        const levels = if (cutoff != null) evictionPriority(.run_state) else priority_count;
+        for (0..levels) |priority| {
             for (0..self.shards.len) |offset| {
                 const shard = &self.shards[(start +% offset) % self.shards.len];
-                const entry = self.tryTakeForReclaim(shard, priority, true) orelse continue;
+                const entry = self.tryTakeForReclaim(shard, priority, true, cutoff) orelse continue;
                 retired[count] = entry;
                 count += 1;
                 bytes += entry.byte_cost;
@@ -920,7 +942,7 @@ pub const Cache = struct {
         for (0..priority_count) |priority| {
             for (0..self.shards.len) |offset| {
                 const shard = &self.shards[(start +% offset) % self.shards.len];
-                const entry = self.tryTakeForReclaim(shard, priority, false) orelse continue;
+                const entry = self.tryTakeForReclaim(shard, priority, false, null) orelse continue;
                 const byte_cost = entry.byte_cost;
                 self.destroyEntry(entry);
                 self.releaseResourceBytesAccountingLocked(byte_cost);
@@ -932,13 +954,16 @@ pub const Cache = struct {
 
     const idle_scan_limit = 64;
 
-    fn tryTakeForReclaim(self: *Cache, shard: *Shard, priority: usize, comptime idle: bool) ?*Entry {
+    fn tryTakeForReclaim(self: *Cache, shard: *Shard, priority: usize, comptime idle: bool, cutoff: ?u64) ?*Entry {
         if (!shard.mutex.tryLock()) return null;
         defer shard.mutex.unlock();
         var current = shard.lru_heads[priority];
         var inspected: usize = 0;
         while (current) |entry| : (current = entry.lru_next) {
             if (idle and inspected == idle_scan_limit) {
+                // The reader pass also skips hot and raw entries. Rotating
+                // those would corrupt the LRU order of reclaimable blocks.
+                if (cutoff != null) break;
                 // Rotate the pinned prefix in constant time so the next
                 // sample advances. Release always retouches a lease, so
                 // this preserves the order of every evictable entry.
@@ -954,6 +979,9 @@ pub const Cache = struct {
                 break;
             }
             inspected += 1;
+            if (cutoff) |fence| {
+                if (entry.last_access > fence or entry.kind == .run_table_raw) continue;
+            }
             if (entry.ref_count != 0) continue;
             self.detachEntryLocked(shard, entry);
             return entry;
@@ -1703,6 +1731,91 @@ test "shared LSM cache yields to foreground aggregate admission" {
     defer foreground.release();
     try std.testing.expectEqual(@as(usize, 0), cache.currentBytes());
     try std.testing.expectEqual(@as(u64, 1000), resource_manager.snapshot().memory.used_bytes);
+}
+
+test "post-ingest trim frees real charged blocks under uninterrupted search without flushing hot data" {
+    const alloc = std.testing.allocator;
+    const mib = 1024 * 1024;
+    const block_len = DefaultTableBlockSize;
+    const limit = 14 * mib;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lsm_block_table_cache)] = .{
+        .soft_limit_bytes = 16 * mib,
+        .hard_limit_bytes = 18 * mib,
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(alloc);
+    var cache = Cache.init(alloc, 18 * mib);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    const blocks = 16 * mib / block_len;
+    for (0..blocks) |i| {
+        const data = try alloc.alloc(u8, block_len);
+        @memset(data, @truncate(i));
+        var ref = try cache.putRunTableBlock("ingest", 1, 1, i * block_len, block_len, data);
+        ref.release();
+    }
+    const start = cache.currentBytes();
+    try std.testing.expect(start > limit);
+    manager.post_ingest_reclaim = true;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    manager.post_ingest_read_trim = false;
+    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(0, manager.trimDuringQueries());
+    try std.testing.expectEqual(start, cache.currentBytes());
+    manager.post_ingest_read_trim = true;
+    var total: u64 = 0;
+    for (0..12) |_| {
+        // Simulate successive worker ticks without a wall-clock sleep.
+        manager.trim_resume_ns.store(0, .release);
+        for (blocks - 32..blocks) |i| {
+            var hot = cache.retainRunTableBlock("ingest", 1, 1, i * block_len, block_len).?;
+            defer hot.release();
+            try std.testing.expectEqual(@as(u8, @truncate(i)), hot.runTableBlock()[0]);
+        }
+        const freed = manager.trimDuringQueries();
+        try std.testing.expect(freed <= 2 * mib + block_len + 1024);
+        total += freed;
+        try std.testing.expectEqual(start - total, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    }
+    try std.testing.expectEqual(start - total, cache.currentBytes());
+    try std.testing.expectEqual(total, manager.snapshot().read_trim_bytes);
+    try std.testing.expect(cache.currentBytes() <= limit);
+    try std.testing.expect(cache.currentBytes() > limit - block_len - 1024);
+}
+
+test "post-ingest trim leaves live, re-touched and newly inserted blocks alone" {
+    const alloc = std.testing.allocator;
+    var cache = Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    var pinned = try cache.putRunTableBlock("a", 1, 1, 0, 4, try alloc.dupe(u8, "live"));
+    defer pinned.release();
+    for (1..6) |offset| {
+        var block = try cache.putRunTableBlock("a", 1, 1, offset, 4, try alloc.dupe(u8, "cold"));
+        block.release();
+    }
+    // Snapshot the cache clock. Even a failed owner turn cannot move
+    // the fence past data read between this turn and the next one.
+    for (cache.shards) |*part| try std.testing.expect(part.mutex.tryLock());
+    const blocked = Cache.trimDuringReads(&cache, 1024, 1);
+    for (cache.shards) |*part| part.mutex.unlock();
+    try std.testing.expectEqual(0, blocked);
+    var hot = cache.retainRunTableBlock("a", 1, 1, 2, 4).?;
+    hot.release();
+    var fresh = try cache.putRunTableBlock("a", 1, 1, 6, 4, try alloc.dupe(u8, "late"));
+    fresh.release();
+    var freed: usize = 0;
+    for (0..8) |_| freed += @intCast(Cache.trimDuringReads(&cache, 1024, 1));
+    try std.testing.expect(freed > 0);
+    try std.testing.expectEqual(3, cache.entryCount());
+    try std.testing.expectEqualStrings("live", pinned.runTableBlock());
+    var retained = cache.retainRunTableBlock("a", 1, 1, 2, 4).?;
+    retained.release();
+    var newer = cache.retainRunTableBlock("a", 1, 1, 6, 4).?;
+    newer.release();
+    try std.testing.expect(Cache.trimDuringReads(&cache, 1024, 2) > 0);
 }
 
 test "shared LSM resource reclaimer drops both locks before idle frees" {

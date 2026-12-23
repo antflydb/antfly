@@ -3537,6 +3537,7 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_read_helpers_denied", "counter", "Bounded vector read helpers denied", snapshot.dense_read_tasks.denied);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_batches_total", "counter", "Rerank payload batches ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_batches);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_requests_total", "counter", "Rerank payload requests ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_requests);
+    try health_metrics.appendPromMetric(writer, "antfly_resource_post_ingest_read_trim_bytes", "counter", "Bytes released from cold LSM blocks during post-ingest search traffic", snapshot.read_trim_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_used_bytes", "gauge", "Aggregate physical host memory currently charged to ResourceManager", snapshot.memory.used_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_peak_bytes", "gauge", "Upper bound on aggregate charged memory, summing independently recorded ledger peaks", snapshot.memory.peak_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_soft_limit_bytes", "gauge", "Aggregate managed host-memory soft limit", snapshot.memory.soft_limit_bytes);
@@ -10461,6 +10462,11 @@ pub const DataServer = struct {
                 self.sleepLsmMaintenanceWorker();
                 continue;
             }
+            // Use the existing worker tick. Do not wake unrelated compactions
+            // just because foreground searches prevent a normal idle trim.
+            const resources = &self.provisioned_storage.resource_manager;
+            if (resources.post_ingest_read_trim and self.hotStandbyOwnerJobCanRun(.compaction_publish))
+                _ = resources.trimDuringQueries();
             // Consume accepted work only when its retry boundary is eligible.
             const woke = self.lsm_maintenance_wake.swap(false, .acq_rel);
             if (!woke and !self.backgroundMaintenanceDue(now_ns)) {
