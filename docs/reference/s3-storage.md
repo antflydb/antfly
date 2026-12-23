@@ -737,7 +737,10 @@ For data voters, pin `data_root_id` on each roster member to the 32 lowercase
 hex characters from the approved root identity. The verifier can also
 derive the identity from a Raft WAL, apply store or session owner. A
 table-only inventory needs the explicit pin. Each root belongs to one
-live voter in the cluster. The roster must keep each physical replica's
+live voter in the cluster. The same rule applies to the native data
+directory path across inventories. For example, two Raft or QuePaxa WALs
+under one root cannot establish separate voters by reporting different
+groups in different scopes. The roster must keep each physical replica's
 apply stores, session directory and group tables together. For each
 `group-N/table-db`, include the primary and its `change_journal` envelope.
 The verifier derives both owners from the same root ID, group and backend

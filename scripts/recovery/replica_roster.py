@@ -82,6 +82,7 @@ class LiveReplicaOwners:
         self.roles = set()
         self.groups = {}
         self.roots = set()
+        self.replica_directories = set()
         self.backends = {}
         self._scope_directories = {}
 
@@ -228,6 +229,13 @@ class LiveReplicaOwners:
                     break
             else:
                 raise ValueError("table and journal owners differ from voter")
+        if disk is not None:
+            # A single native data directory is one voter even when its
+            # groups, envelope IDs and recovery scopes are all distinct.
+            key = (member["cluster"], disk.absolute())
+            if key in self.replica_directories:
+                raise ValueError("replica directory claimed by multiple voters")
+            self.replica_directories.add(key)
         return bound
 
     def record(self, member, owner):

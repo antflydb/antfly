@@ -17876,7 +17876,11 @@ the auditor for inventory coverage. Version 4 additionally checks an
 independently pinned operator report against the planned voter roster.
 It binds each cold reopen, local read and quorum result to the rollout
 and each live directory store to its audited envelope and replacement
-key. A missing recovery result blocks every key. The plan owner still
+key. Within a cluster, native replica directory paths must be unique
+across live voters, including when voters report disjoint consensus
+groups through separate inventories. This compares declared paths and
+does not establish physical isolation between volumes.
+A missing recovery result blocks every key. The plan owner still
 supplies the full roster and scope list. No version initiates key
 destruction. On encrypted APFS, stripped Debug CLI `99310c5178bd`
 passed version 4 reconciliation after both document and relational

@@ -13276,6 +13276,40 @@ def test_planned_root_must_be_a_canonical_incarnation(voter_plan, value):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("same_scope", [True, False])
+def test_disjoint_groups_cannot_share_one_live_replica_root(backend, same_scope):
+    from pathlib import Path
+
+    from recovery.replica_roster import LiveReplicaOwners
+
+    def bind(roster, node, base):
+        group = 10 + node
+        if backend == "raft":
+            suffix = "raft-log/state-wal"
+            owner = f"antfly/data-raft/wal/v1/{node:032x}/{group}/{node}"
+        else:
+            suffix = "wal"
+            owner = f"quepaxa-wal/{'61' * 32}/7/{group}/1/{node}"
+        ref = f"wal-{node}"
+        member = dict(
+            voter=str(node),
+            cluster="one",
+            scope_id="local" if same_scope else f"scope-{node}",
+            stores={ref: "key"},
+        )
+        path = f"group-{group}/node-{node}/{suffix}/directory.key"
+        roster.bind_member(member, {ref: path}, {ref: owner}, base)
+
+    roster = LiveReplicaOwners()
+    bind(roster, 1, Path("disk"))
+    bind(roster, 2, Path("separate"))
+    roster = LiveReplicaOwners()
+    bind(roster, 1, Path("disk"))
+    with pytest.raises(ValueError, match="replica directory claimed"):
+        bind(roster, 2, Path("disk"))
+
+
 @pytest.mark.parametrize("table_first", [False, True])
 def test_bind_live_group_backend_across_wal_and_table_only_voters(table_first):
     from recovery.evidence import table_owners
