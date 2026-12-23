@@ -97,94 +97,6 @@ fn decodeReplaySequence(raw: []const u8) ?u64 {
     return std.mem.readInt(u64, raw[0..8], .little);
 }
 
-fn isEmbeddingReplayArtifactKey(key: []const u8) bool {
-    return internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key);
-}
-
-fn appendReplayArtifactsForHint(
-    alloc: Allocator,
-    out: *std.ArrayListUnmanaged([]const u8),
-    artifact_keys: []const []const u8,
-    hint: change_journal_mod.TargetHint,
-) !void {
-    for (artifact_keys) |key| {
-        // Serving lanes must retain final asset roots even when no postings or
-        // vectors changed: replay settles repair debt from that publication.
-        // Keep only the root descriptor, never its navigation/unit payloads.
-        // A later decoder cannot recover keys discarded from the stored lane.
-        const keep = switch (hint) {
-            .dense_vector, .sparse_vector => isEmbeddingReplayArtifactKey(key) or internal_keys.isAssetArtifactKey(key),
-            .graph => internal_keys.isGraphEdgeArtifactKey(key) or
-                internal_keys.isAssetArtifactKey(key) or
-                internal_keys.isChunkArtifactRecordKey(key) or
-                internal_keys.isResolutionArtifactKey(key),
-            // Resolution artifact keys reach the resolution stage too: a
-            // committed sibling resolution re-drives event-identity
-            // composition over the shared source artifact.
-            .resolution => internal_keys.isAssetArtifactKey(key) or
-                internal_keys.isResolutionArtifactKey(key),
-            .promotion => internal_keys.isResolutionArtifactKey(key),
-            .full_text, .algebraic => internal_keys.isAssetArtifactKey(key),
-            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
-        };
-        if (keep) try out.append(alloc, key);
-    }
-}
-
-fn encodeReplayPayloadForHint(
-    alloc: Allocator,
-    record: change_journal_mod.Record,
-    hint: change_journal_mod.TargetHint,
-) ![]u8 {
-    var target_hints = [_]change_journal_mod.TargetHint{hint};
-    var artifact_keys = std.ArrayListUnmanaged([]const u8).empty;
-    defer artifact_keys.deinit(alloc);
-    try appendReplayArtifactsForHint(alloc, &artifact_keys, record.changed_artifact_keys, hint);
-
-    var filtered = change_journal_mod.Record{
-        .version = record.version,
-        .sequence = record.sequence,
-        .target_hints = target_hints[0..],
-    };
-    switch (hint) {
-        .enrichment => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .full_text => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .algebraic => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .dense_vector, .sparse_vector => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .graph => {
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .resolution => {
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .promotion => {
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-    }
-    return try change_journal_mod.encodeRecord(alloc, filtered);
-}
-
 fn writeOriginalReplayHintEntries(txn: anytype, sequence: u64, mask: u8, payload: []const u8) !void {
     const latest_raw = encodeReplaySequence(sequence);
     for (replay_hints) |hint| {
@@ -486,18 +398,19 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
             break :write_hints;
         }
 
-        var decoded = change_journal_mod.decodeRecord(alloc, payload) catch {
+        var projection = change_journal_mod.LaneProjection.init(alloc, payload) catch {
             try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
             charged_bytes += @as(u64, @popCount(mask)) * (internal_keys.replay_key_len + payload.len);
             charged_records += @popCount(mask);
             break :write_hints;
         };
-        defer decoded.deinit();
+        defer projection.deinit(alloc);
+        var output = std.ArrayListUnmanaged(u8).empty;
+        defer output.deinit(alloc);
 
         for (replay_hints) |hint| {
             if ((mask & change_journal_mod.singleHintMask(hint)) == 0) continue;
-            const lane_payload = try encodeReplayPayloadForHint(alloc, decoded.record, hint);
-            defer alloc.free(lane_payload);
+            const lane_payload = try projection.encode(alloc, hint, &output);
             const key = internal_keys.replayEntryKey(replayHintOrdinal(hint), sequence);
             try txn.put(key[0..], lane_payload);
             const latest_key = internal_keys.replayLatestSequenceKey(replayHintOrdinal(hint));
@@ -4233,7 +4146,8 @@ pub const DocStore = struct {
             entries: *std.ArrayListUnmanaged(backend_types.ReplayEntry),
 
             fn handle(self_ctx: *@This(), sequence: u64, payload: []const u8) !void {
-                try self_ctx.entries.append(self_ctx.alloc, .{
+                try self_ctx.entries.ensureUnusedCapacity(self_ctx.alloc, 1);
+                self_ctx.entries.appendAssumeCapacity(.{
                     .sequence = sequence,
                     .payload = try self_ctx.alloc.dupe(u8, payload),
                 });
@@ -7349,9 +7263,14 @@ test "docstore replay lanes preserve bounded asset publication metadata" {
     defer a.free(child);
     const embedding = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "doc", "dense");
     defer a.free(embedding);
+    const raw = try change_journal_mod.encodeRecord(a, .{ .sequence = 9, .changed_artifact_keys = &.{ root, child, embedding } });
+    defer a.free(raw);
+    var projection = try change_journal_mod.LaneProjection.init(a, raw);
+    defer projection.deinit(a);
+    var output = std.ArrayListUnmanaged(u8).empty;
+    defer output.deinit(a);
     inline for (.{ change_journal_mod.TargetHint.full_text, .algebraic, .dense_vector, .sparse_vector, .graph }) |hint| {
-        const payload = try encodeReplayPayloadForHint(a, .{ .sequence = 9, .changed_artifact_keys = &.{ root, child, embedding } }, hint);
-        defer a.free(payload);
+        const payload = try projection.encode(a, hint, &output);
         var decoded = try change_journal_mod.decodeRecord(a, payload);
         defer decoded.deinit();
         const keys = decoded.record.changed_artifact_keys;
@@ -7405,6 +7324,18 @@ test "docstore indexes replay rows by hint and truncates them" {
     }
     try std.testing.expectEqual(@as(usize, 1), all_entries.len);
     try std.testing.expectEqualSlices(u8, payload, all_entries[0].payload);
+
+    const Probe = struct {
+        fn run(a: Allocator, source: *DocStore) !void {
+            const entries = try source.iterateReplayEntriesFromHint(a, 7, .dense_vector);
+            defer {
+                for (entries) |*entry| entry.deinit(a);
+                a.free(entries);
+            }
+            try std.testing.expectEqual(1, entries.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Probe.run, .{&store});
 
     const dense_entries = try store.iterateReplayEntriesFromHint(alloc, 7, .dense_vector);
     defer {

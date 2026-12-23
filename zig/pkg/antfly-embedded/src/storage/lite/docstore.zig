@@ -10455,70 +10455,6 @@ fn encodeReplaySequence(sequence: u64) [8]u8 {
     return raw;
 }
 
-fn isEmbeddingReplayArtifactKey(key: []const u8) bool {
-    return internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key);
-}
-
-fn appendReplayArtifactsForHint(
-    alloc: Allocator,
-    out: *std.ArrayListUnmanaged([]const u8),
-    artifact_keys: []const []const u8,
-    hint: change_journal_mod.TargetHint,
-) !void {
-    for (artifact_keys) |key| {
-        const keep = switch (hint) {
-            .dense_vector, .sparse_vector => isEmbeddingReplayArtifactKey(key),
-            .graph => internal_keys.isGraphEdgeArtifactKey(key) or
-                internal_keys.isAssetArtifactKey(key) or
-                internal_keys.isResolutionArtifactKey(key),
-            .resolution => internal_keys.isAssetArtifactKey(key),
-            .promotion => internal_keys.isResolutionArtifactKey(key),
-            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
-            .full_text, .algebraic => false,
-        };
-        if (keep) try out.append(alloc, key);
-    }
-}
-
-fn encodeReplayPayloadForHint(
-    alloc: Allocator,
-    record: change_journal_mod.Record,
-    hint: change_journal_mod.TargetHint,
-) ![]u8 {
-    var target_hints = [_]change_journal_mod.TargetHint{hint};
-    var artifact_keys = std.ArrayListUnmanaged([]const u8).empty;
-    defer artifact_keys.deinit(alloc);
-    try appendReplayArtifactsForHint(alloc, &artifact_keys, record.changed_artifact_keys, hint);
-
-    var filtered = change_journal_mod.Record{
-        .version = record.version,
-        .sequence = record.sequence,
-        .target_hints = target_hints[0..],
-    };
-    switch (hint) {
-        .enrichment => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .full_text, .algebraic => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-        },
-        .dense_vector, .sparse_vector => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .graph, .resolution, .promotion => {
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-    }
-    return try change_journal_mod.encodeRecord(alloc, filtered);
-}
-
 /// Journal sharing: the reverse of `replayHintOrdinal`, used by
 /// `forEachReplayLane` to recover which hint a lane-scan caller asked for
 /// so it can filter/project the single shared "all" lane entry for it.
@@ -10719,14 +10655,8 @@ fn forEachReplayLaneRaw(
 
 const ReplayLaneFilterStop = error{ReplayLaneFilterStop};
 
-/// Journal sharing: a hint lane no longer carries its own physical copy of
-/// the journal (see `writeReplayEntries`). Every consumer reads the single
-/// "all" lane entry by sequence and, for a hint-specific lane, filters and
-/// re-projects it for its own hint at read time instead -- the exact same
-/// per-hint shape `encodeReplayPayloadForHint` used to produce at write
-/// time, just computed lazily on the entries a catch-up scan actually
-/// visits rather than on every commit regardless of whether anything ever
-/// reads that lane.
+/// Project shared entries lazily using the same lane format as native
+/// stores that maintain a separate copy of each hinted record.
 fn forEachReplayLane(
     store: *Store,
     prefix: []const u8,
@@ -10748,6 +10678,7 @@ fn forEachReplayLane(
         inner_callback: backend_erased.Store.ReplayCallback,
         max_matched: usize,
         max_scanned: usize,
+        output: std.ArrayListUnmanaged(u8) = .empty,
         stats: backend_types.ReplayLaneIterationStats = .{ .scan_batches = 1, .fallback_used = true },
 
         fn handle(ptr: *anyopaque, sequence: u64, payload: []const u8) !void {
@@ -10763,11 +10694,12 @@ fn forEachReplayLane(
                 if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(payload)) {
                     try self.inner_callback(self.inner_ctx, sequence, payload);
                 } else {
-                    var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
-                    defer decoded.deinit();
-                    const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
-                    defer self.store.allocator.free(filtered);
+                    const alloc = self.store.allocator;
+                    var projection = try change_journal_mod.LaneProjection.init(alloc, payload);
+                    defer projection.deinit(alloc);
+                    const filtered = try projection.encode(alloc, self.hint, &self.output);
                     try self.inner_callback(self.inner_ctx, sequence, filtered);
+                    if (self.output.capacity > 64 * 1024) self.output.clearAndFree(alloc);
                 }
                 self.stats.matched_entries += 1;
             }
@@ -10790,6 +10722,7 @@ fn forEachReplayLane(
         .max_matched = max_entries,
         .max_scanned = replayLaneFilterScanBudget(max_entries),
     };
+    defer filter.output.deinit(store.allocator);
     _ = forEachReplayLaneRaw(store, prefix, internal_keys.replay_all_kind, from_sequence, 0, &filter, Filter.handle) catch |err| switch (err) {
         ReplayLaneFilterStop.ReplayLaneFilterStop => {},
         else => return err,
@@ -11329,12 +11262,24 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
 
     const changed_doc_keys = [_][]const u8{"doc:a"};
     const deleted_doc_keys = [_][]const u8{"doc:gone"};
-    const hints = [_]change_journal_mod.TargetHint{ .full_text, .dense_vector };
+    const root = try internal_keys.artifactNamedPrefixAlloc(allocator, "doc:a", "asset", "units");
+    defer allocator.free(root);
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(allocator, "doc:a", "units", "page:000001");
+    defer allocator.free(page);
+    const chunk = try internal_keys.chunkArtifactKeyAlloc(allocator, "doc:a", "chunks", 42);
+    defer allocator.free(chunk);
+    const vector = try internal_keys.embeddingArtifactKeyForDocumentAlloc(allocator, "doc:a", "dense");
+    defer allocator.free(vector);
+    const resolution = try internal_keys.resolutionArtifactKeyAlloc(allocator, "doc:a", "entities");
+    defer allocator.free(resolution);
+    const receipt = try @import("../db/artifact_reprocess_intent.zig").receiptKeyAlloc(allocator, "doc:a", "units");
+    defer allocator.free(receipt);
     const payload = try change_journal_mod.encodeRecord(allocator, .{
         .sequence = 1,
         .changed_doc_keys = changed_doc_keys[0..],
         .deleted_doc_keys = deleted_doc_keys[0..],
-        .target_hints = hints[0..],
+        .changed_artifact_keys = &.{ root, page, chunk, vector, resolution, receipt },
+        .target_hints = &replay_hints,
     });
     defer allocator.free(payload);
 
@@ -11369,6 +11314,7 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
         const LaneContext = struct {
             allocator: Allocator,
             expected_hint: change_journal_mod.TargetHint,
+            expected_artifacts: []const []const u8,
             count: usize = 0,
 
             fn handle(ctx: *@This(), sequence: u64, lane_payload: []const u8) !void {
@@ -11377,19 +11323,30 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
                 defer decoded.deinit();
                 try std.testing.expectEqual(@as(usize, 1), decoded.record.target_hints.len);
                 try std.testing.expectEqual(ctx.expected_hint, decoded.record.target_hints[0]);
+                try std.testing.expectEqualDeep(ctx.expected_artifacts, decoded.record.changed_artifact_keys);
                 ctx.count += 1;
             }
         };
 
-        var full_text_ctx = LaneContext{ .allocator = allocator, .expected_hint = .full_text };
-        const full_text_stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.full_text), 1, 0, &full_text_ctx, LaneContext.handle);
-        try std.testing.expectEqual(@as(usize, 1), full_text_ctx.count);
-        try std.testing.expectEqual(@as(u64, 1), full_text_stats.last_sequence);
-
-        var dense_ctx = LaneContext{ .allocator = allocator, .expected_hint = .dense_vector };
-        const dense_stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.dense_vector), 1, 1, &dense_ctx, LaneContext.handle);
-        try std.testing.expectEqual(@as(usize, 1), dense_ctx.count);
-        try std.testing.expectEqual(@as(u64, 1), dense_stats.last_sequence);
+        // Each consumer must see its publication metadata even when no
+        // postings changed. Page payloads stay out of all hint lanes.
+        for (replay_hints) |hint| {
+            var ctx = LaneContext{
+                .allocator = allocator,
+                .expected_hint = hint,
+                .expected_artifacts = switch (hint) {
+                    .full_text, .algebraic => &.{root},
+                    .dense_vector, .sparse_vector => &.{ root, vector },
+                    .graph => &.{ root, chunk, resolution },
+                    .resolution => &.{ root, resolution },
+                    .promotion => &.{resolution},
+                    .enrichment => &.{receipt},
+                },
+            };
+            const stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(hint), 1, @intFromBool(hint == .dense_vector), &ctx, LaneContext.handle);
+            try std.testing.expectEqual(@as(usize, 1), ctx.count);
+            try std.testing.expectEqual(@as(u64, 1), stats.last_sequence);
+        }
     }
 
     {
