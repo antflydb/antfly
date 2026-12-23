@@ -5234,6 +5234,7 @@ pub const AntflyApiHandler = struct {
     fn historyOwnerFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         try ctx.setHeader("Cache-Control", "no-store");
         const failure = @import("history_owner_operations.zig").ErrorResponse.fromError(err);
+        if (failure.code == .internal_error) std.log.warn("history owner admission failed err={s}", .{@errorName(err)});
         _ = ctx.status(failure.status());
         return ctx.json(failure);
     }
