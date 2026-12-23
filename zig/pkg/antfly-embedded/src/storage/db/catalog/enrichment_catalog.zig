@@ -165,9 +165,9 @@ pub fn externallyMaintained(cfg: anytype) bool {
 }
 
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]EnrichmentConfig {
-    const parsed = try std.json.parseFromSlice([]EnrichmentConfig, alloc, data, .{
-        .allocate = .alloc_always,
-    });
+    // The input stays pinned through the clone below. Borrow unescaped
+    // strings during decoding instead of copying them into the parse arena.
+    const parsed = try std.json.parseFromSlice([]EnrichmentConfig, alloc, data, .{});
     defer parsed.deinit();
 
     const out = try alloc.alloc(EnrichmentConfig, parsed.value.len);

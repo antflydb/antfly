@@ -27302,14 +27302,19 @@ pub const IndexManager = struct {
         };
 
         const configs = try enrichment_catalog.deserializeCatalog(self.alloc, data);
-        defer {
+        errdefer {
             for (configs) |*cfg| cfg.deinit(self.alloc);
             self.alloc.free(configs);
         }
-        for (configs) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        // The decoder already owns every field. Validate the overlay before
+        // publishing anything and adopt its backing array on an ordinary open.
+        try @import("enrichment_execution.zig").apply(self.alloc, &txn, configs);
+        if (self.enrichments.capacity == 0) {
+            self.enrichments = .fromOwnedSlice(configs);
+        } else {
+            try self.enrichments.appendSlice(self.alloc, configs);
+            self.alloc.free(configs);
         }
-        try @import("enrichment_execution.zig").apply(self.alloc, &txn, self.enrichments.items);
     }
 
     fn publicationEnrichments(self: *IndexManager, alloc: Allocator) ![]u8 {
@@ -27394,11 +27399,13 @@ pub const IndexManager = struct {
             self.truncateEnrichments(enrichment_checkpoint);
             self.truncateResolvers(resolver_checkpoint);
         }
+        try self.enrichments.ensureUnusedCapacity(self.alloc, source.enrichments.items.len);
         for (source.enrichments.items) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+            self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
         }
+        try self.resolvers.ensureUnusedCapacity(self.alloc, source.resolvers.items.len);
         for (source.resolvers.items) |cfg| {
-            try self.resolvers.append(self.alloc, try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
+            self.resolvers.appendAssumeCapacity(try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
         }
         try self.retired_resolvers.ensureUnusedCapacity(self.alloc, source.retired_resolvers.items.len);
         errdefer {
@@ -27929,6 +27936,11 @@ pub const IndexManager = struct {
         return changed;
     }
 
+    fn appendEnrichmentClone(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !void {
+        try self.enrichments.ensureUnusedCapacity(self.alloc, 1);
+        self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+    }
+
     fn ensureChunkEnrichment(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !bool {
         if (self.getEnrichment(.chunk, cfg.name)) |existing| {
             if (!std.mem.eql(u8, existing.source_field, cfg.source_field) or
@@ -27945,7 +27957,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -27966,7 +27978,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -27988,7 +28000,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -46428,6 +46440,55 @@ test "parseTextConfig canonicalizes artifact name and accepts internal chunk nam
     var internal = try parseTextConfig(alloc, "{\"chunk_name\":\"internal_chunks_v1\"}");
     defer internal.deinit(alloc);
     try std.testing.expectEqualStrings("internal_chunks_v1", internal.source_artifact_name.?);
+}
+
+test "enrichment catalog reload owns each field once and rolls back on failed overlay" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, path);
+    defer manager.deinit();
+    const data = try enrichment_catalog.serializeCatalog(a, &.{.{
+        .name = "summary",
+        .kind = .asset,
+        .source_field = "body",
+        .context_sources_json =
+        \\{"sources":{"org":{"document":{"table":"orgs","table_id":"lite:2","key_from":"/org"},"fields":["voice"]}}}
+        ,
+    }});
+    defer a.free(data);
+    try store.put(enrichment_catalog_key, data);
+    var runtime_store = try initRuntimeStore(a, &store);
+    defer runtime_store.deinit();
+    const Check = struct {
+        fn run(alloc: Allocator, m: *IndexManager, source: *backend_erased.Store) !void {
+            const original = m.alloc;
+            m.alloc = alloc;
+            defer {
+                m.truncateEnrichments(0);
+                m.enrichments.deinit(alloc);
+                m.enrichments = .empty;
+                m.alloc = original;
+            }
+            try m.loadEnrichmentCatalog(source);
+            try std.testing.expectEqual(1, m.enrichments.items.len);
+            try std.testing.expect(m.enrichments.items[0].context_sources_json.len != 0);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ &manager, &runtime_store.store });
+
+    const key = @import("enrichment_execution.zig").key;
+    try store.put(key, "{\"version\":2,\"rows\":[]}");
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, manager.loadEnrichmentCatalog(&store));
+    try std.testing.expectEqual(0, manager.enrichments.items.len);
+    try store.delete(key);
+    try manager.loadEnrichmentCatalog(&store);
+    try std.testing.expectEqual(1, manager.enrichments.items.len);
+    try std.testing.expectEqualStrings("summary", manager.enrichments.items[0].name);
 }
 
 test "enrichment catalog failed removal preserves order and remains retryable" {
