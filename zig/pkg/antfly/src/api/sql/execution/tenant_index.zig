@@ -176,7 +176,7 @@ const BlockReader = struct {
     }
 };
 
-pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: engine.Request, tenant: S, cut: grants.Cut, permissions: []const []const Json, fence: *live.Fence, principal: S) !engine.Response {
+pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: engine.Request, tenant: S, cut: grants.Cut, permissions: []const []const Json, fence: *live.Fence, principal: S, limits: http.ApiHttpServer.TenantLimits) !engine.Response {
     const pub1 = cut.publication orelse return error.Forbidden;
     if (permissions.len != 1 or permissions[0].len != 3) return error.Forbidden;
     for (permissions[0], [_]S{ tenant, cut.audience_id, pub1.collection }) |v, expected| {
@@ -188,7 +188,6 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const scope = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
     const prefix = if (pub1.tenant_pages) (try scope.Range.init(a, tenant, null)).from else "";
     const root = try fetch(a, server, table, prefix, pub1.digest, ctx);
-    const limits = server.tenantProfile().?.placement.forTenant(tenant).limits;
     var bytes: usize = root.len;
     if (bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
@@ -209,8 +208,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
     const access = if (restricted) acl: {
         const payload = try fetch(a, server, table, "", cut.access_digest, ctx);
-        bytes += payload.len;
-        if (bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
+        // The SDK caps the publication independently of each grant.
+        // Visibility.read enforces its own 32 KiB control-record limit.
         break :acl try Visibility.read(a, payload, cut, manifest.rows);
     } else null;
     if ((if (access) |v| v.count else manifest.rows) > limits.evidence_rows) return error.SqlProgramLimitExceeded;

@@ -1117,7 +1117,9 @@ before key encoding. Omitted tenants retain the normal defaults.
   `index_read_bytes` and `index_write_bytes` each allow up to 16 MiB of
   adaptive index work per operation. `evidence_rows` and `evidence_bytes`
   cap knowledge retrieval at up to 65,536 rows and 24 MiB of immutable
-  payloads. Exceeding a budget fails the operation without truncation.
+  publisher payloads across the manifest, directories and vector blocks.
+  Each reader’s visibility record has its own 32 KiB limit. Exceeding
+  a budget fails the operation without truncation.
 
 Up to 4,096 tenant overrides and 256 nodes per pool are supported.
 The optional `revision` is a 64-character lowercase hexadecimal string
@@ -2419,9 +2421,9 @@ generation, audience or index key parameter.
 The reader verifies the SHA-256 digest and scope of every object it reads.
 Uniform snapshots with up to 256 contributions use the original inline
 format. Larger uniform snapshots use version 2. Restricted snapshots
-use version 3, 4 or 5. Older readers reject unsupported manifests.
+use versions 3 through 7. Older readers reject unsupported manifests.
 
-Versions 3 through 5 skip directory pages with no allowed rows. Within a selected
+Versions 3 through 7 skip directory pages with no allowed rows. Within a selected
 page the reader retains only allowed rows and preserves their original
 vector positions. Directory pages contain evidence, graph edges,
 angular and term postings, and quantized vector directions. After filtering

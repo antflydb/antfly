@@ -9526,7 +9526,7 @@ pub const AntflyApiHandler = struct {
                 if (limits.memory_bytes) |n| index_budget.limit = @min(index_budget.limit, n);
                 if (!self.indexed and self.result.?.output.rows.len > limits.evidence_rows) return error.SqlProgramLimitExceeded;
                 const response = if (self.indexed)
-                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal) catch |err| {
+                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal, limits) catch |err| {
                         if (index_budget.exhausted) return error.SqlProgramLimitExceeded;
                         return err;
                     }

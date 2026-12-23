@@ -635,28 +635,31 @@ const GrantCampaign = struct {
         return digest;
     }
 
-    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) !void {
+    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) ![]const u8 {
         const access = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{}));
         const body = try std.json.Stringify.valueAlloc(a, .{ .enabled = true, .revision = 1, .audience_id = "red", .publication = pub1, .access_digest = access, .access_expires = expires }, .{});
         const key1 = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ key1, body }));
+        return access;
     }
 
     fn accessCampaign(self: *@This(), ctx: *fixture.Context, basic: *fixture.Context, a: std.mem.Allocator, params: []const Json) !void {
         // Table IDs are assigned at startup. Bind the same three rows as
         // the SDK fixture to this instance's actual membership relation.
         const table = self.base.approved.?.table_id;
-        const block = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+        const block_body = try std.json.Stringify.valueAlloc(a, .{
             .scope = .{ .tenant_id = "alpha", .audience_id = "red", .collection = "handbook", .generation = 8, .table_id = table, .dimensions = 2 },
             .start = 0,
             .values = [_][]const u8{ "[1,0]", "[-1,0]", "[1,0]" },
-        }, .{}));
-        const page = try stagePage(ctx, a, try std.fmt.allocPrint(a,
+        }, .{});
+        const block = try stagePage(ctx, a, block_body);
+        const page_body = try std.fmt.allocPrint(a,
             \\{{"tenant_id":"alpha","audience_id":"red","collection":"handbook","generation":8,"vectors":[{{"digest":"{s}","rows":3}}],"revisions":[1,1,1],
             \\"rows":[["a","john","Red handbook","/4A=","[]"],["b","john","Other source","AYA=","[]"],["r","root","Root","/4A=","[\"john\"]"]],
             \\"angular":[{{"bucket":14,"docs":[0,2]}}],"terms":[]}}
-        , .{block}));
-        const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+        , .{block});
+        const page = try stagePage(ctx, a, page_body);
+        const root_body = try std.json.Stringify.valueAlloc(a, .{
             .version = 3,
             .tenant_id = "alpha",
             .audience_id = "red",
@@ -668,24 +671,49 @@ const GrantCampaign = struct {
             .pages = [_][]const u8{page},
             .page_rows = [_]u16{3},
             .last_ids = [_][]const u8{"r"},
-        }, .{}));
+        }, .{});
+        const root = try stagePage(ctx, a, root_body);
         const pub1: search.Publication = .{ .table_id = table, .collection = "handbook", .generation = 8, .digest = root };
         const owner = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         const expiry = 4102444800;
         // The legacy publisher cannot make a version 3 root readable.
         try self.publish(ctx, a, root, 8, &.{});
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, try key(a), "Bw==", expiry);
+        _ = try accessGrant(ctx, a, pub1, try key(a), "Bw==", expiry);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "/w==", expiry);
+        _ = try accessGrant(ctx, a, pub1, owner, "/w==", expiry);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "Bw==", 1);
+        _ = try accessGrant(ctx, a, pub1, owner, "Bw==", 1);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "Bw==", expiry);
+        const visibility = try accessGrant(ctx, a, pub1, owner, "Bw==", expiry);
         try readIndex(basic, a, "Red handbook");
         try probe(basic, params, null);
 
         const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        // An exact read loads this entire publication. The separate
+        // per-reader bitmap must not reduce the publisher's byte budget.
+        const index = @import("../../execution/tenant_index.zig");
+        const cut: grants.Cut = .{
+            .version = 1,
+            .revision = 1,
+            .audience_id = "red",
+            .publication = pub1,
+            .grant_key = owner,
+            .access_digest = visibility,
+            .access_expires = expiry,
+        };
+        const permission = [_]Json{ .{ .string = "alpha" }, .{ .string = "red" }, .{ .string = "handbook" } };
+        const bytes = root_body.len + page_body.len + block_body.len;
+        for ([_]usize{ bytes, bytes - 1 }) |limit| {
+            var fence: @import("../../execution/tenant_knowledge.zig").Fence = .{};
+            const result = index.search(a, ctx.alloc, metadata, .{}, .{ .vector = &.{ 1, 0 }, .exact = true }, "alpha", cut, &.{&permission}, &fence, "basic:tenant-reader", .{ .evidence_bytes = limit });
+            if (limit == bytes) {
+                try std.testing.expectEqual(@as(usize, 2), (try result).hits.len);
+            } else {
+                try std.testing.expectError(error.SqlProgramLimitExceeded, result);
+            }
+        }
+
         const gate = &metadata.tenant_release_test;
         var pending = PendingProbe{ .ctx = basic, .params = params, .indexed = true };
         var group: std.Io.Group = .init;
@@ -700,7 +728,7 @@ const GrantCampaign = struct {
             try ctx.io.sleep(.fromMilliseconds(5), .awake);
         }
         // Only the bitmap pointer changes between admission and release.
-        try accessGrant(ctx, a, pub1, owner, "Bg==", expiry);
+        _ = try accessGrant(ctx, a, pub1, owner, "Bg==", expiry);
         gate.store(0, .release);
         try group.await(ctx.io);
         if (pending.failure) |err| return err;
@@ -783,7 +811,7 @@ const GrantCampaign = struct {
             .page_rows = [_]u16{3},
             .last_ids = [_][]const u8{"r"},
         }, .{}));
-        try accessGrant(ctx, a, .{ .table_id = table, .collection = "handbook", .generation = 9, .digest = root }, try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), "Bw==", 4102444800);
+        _ = try accessGrant(ctx, a, .{ .table_id = table, .collection = "handbook", .generation = 9, .digest = root }, try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), "Bw==", 4102444800);
         const all = try std.json.parseFromSliceLeaky([]const Json, a,
             \\[{"vector":[1,0],"k":2,"exact":true},"tenant_docs"]
         , .{});
