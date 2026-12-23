@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/xml"
 	"math/big"
 	"net/http/httptest"
@@ -43,16 +44,35 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 	if err = os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(t.Context(), Config{Issuer: "https://login.example", Audience: "db", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}, Issuer{Key: key}, RandomID(), "")
+	secret := RandomID()
+	issuerKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(t.Context(), Config{Issuer: "https://id.example", Audience: "antfly", SAMLMetadataFile: file, DirectoryFile: file + ".directory"}, Issuer{Key: issuerKey}, secret, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	d := &login{userCode: RandomID(), expires: now.Add(time.Minute)}
-	s.devices["device"] = d
-	r := httptest.NewRequest("POST", "/activate", strings.NewReader("code="+d.userCode))
+	post := func(path string, values url.Values, output any) {
+		t.Helper()
+		r := httptest.NewRequest("POST", path, strings.NewReader(values.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), output) != nil {
+			t.Fatalf("%s returned %d", path, w.Code)
+		}
+	}
+	var device struct {
+		Code     string `json:"device_code"`
+		UserCode string `json:"user_code"`
+	}
+	post("/device", url.Values{"client_id": {client}}, &device)
+	d := s.sessions.(*memorySessions).items[device.Code]
+	r := httptest.NewRequest("POST", "/activate", strings.NewReader("code="+device.UserCode))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Origin", s.issuer.URL)
+	r.Header.Set("Origin", s.url)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	if w.Code != 303 {
@@ -76,9 +96,20 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	active := true
-	s.dir.data.Users["id"] = Resource{ID: "id", External: session.NameID, Active: &active}
-	s.dir.data.Groups["team"] = Resource{External: "team", Members: []Member{{Value: "id"}}}
+	provision := func(path, body string) Resource {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/scim/v2/"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+secret)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		var res Resource
+		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatalf("SCIM %s returned %d", path, w.Code)
+		}
+		return res
+	}
+	user := provision("Users", `{"externalId":"persistent-123","userName":"alice","region":"west"}`)
+	provision("Groups", `{"externalId":"engineering","displayName":"Engineering","members":[{"value":"`+user.ID+`"}]}`)
 	for _, expected := range []int{200, 400} {
 		payload := url.Values{"SAMLResponse": {form.SAMLResponse}, "RelayState": {form.RelayState}}
 		post := httptest.NewRequest("POST", form.URL, strings.NewReader(payload.Encode()))
@@ -90,7 +121,35 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 			t.Fatalf("want %d, got %d %s", expected, response.Code, response.Body)
 		}
 	}
-	if d.subject != session.NameID {
+	if d.Subject != session.NameID {
 		t.Fatal("subject mismatch")
+	}
+	var result struct {
+		Token string `json:"access_token"`
+	}
+	post("/token", url.Values{"client_id": {client}, "device_code": {device.Code}, "grant_type": {deviceGrant}}, &result)
+	if result.Token == "" {
+		t.Fatal("missing device token")
+	}
+	if path := os.Getenv("ANTFLY_TEST_FIXTURE_DIR"); path != "" {
+		jwks := httptest.NewRecorder()
+		s.ServeHTTP(jwks, httptest.NewRequest("GET", "/jwks", nil))
+		if jwks.Code != 200 {
+			t.Fatal("JWKS unavailable")
+		}
+		// Backdate a second correctly signed credential for expiry tests.
+		identity, _, ok := s.resolve(t.Context(), *d)
+		if !ok {
+			t.Fatal("missing active user")
+		}
+		short, err := s.issuer.Issue(identity, client, time.Now().Add(-Lifetime+20*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string][]byte{"oauth.jwks": jwks.Body.Bytes(), "oauth.jwt": []byte(result.Token), "expiring.jwt": []byte(short)} {
+			if err := os.WriteFile(filepath.Join(path, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

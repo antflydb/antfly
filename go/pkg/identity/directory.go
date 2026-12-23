@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -37,6 +38,7 @@ type Resource struct {
 }
 type records struct {
 	Realm         string
+	Versions      map[string]uint64
 	Users, Groups map[string]Resource
 }
 type Directory struct {
@@ -45,6 +47,7 @@ type Directory struct {
 	lock  *flock.Flock
 	data  records
 	token [32]byte
+	audit *slog.Logger
 }
 
 // OpenDirectory binds a directory to exactly one upstream provider. An
@@ -53,7 +56,7 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 	if realm == "" || len(token) < 32 || path == "" {
 		return nil, errors.New("invalid directory configuration")
 	}
-	d := &Directory{file: path, lock: flock.New(path + ".lock"), token: sha256.Sum256([]byte(token)), data: records{realm, map[string]Resource{}, map[string]Resource{}}}
+	d := &Directory{file: path, lock: flock.New(path + ".lock"), token: sha256.Sum256([]byte(token)), audit: slog.Default(), data: records{Realm: realm, Users: map[string]Resource{}, Groups: map[string]Resource{}, Versions: map[string]uint64{}}}
 	ok, err := d.lock.TryLock()
 	if err != nil || !ok {
 		return nil, fmt.Errorf("directory lock unavailable: %v", err)
@@ -94,7 +97,7 @@ func (d *Directory) commit(next records) error {
 	d.data = next
 	return nil
 }
-func (d *Directory) resolve(subject string) (Identity, bool) {
+func (d *Directory) Lookup(_ context.Context, subject string) (Identity, uint64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, u := range d.data.Users {
@@ -111,9 +114,9 @@ func (d *Directory) resolve(subject string) (Identity, bool) {
 			}
 		}
 		sort.Strings(out.Groups)
-		return out, len(out.Groups) > 0
+		return out, d.data.Versions[u.ID], true
 	}
-	return Identity{}, false
+	return Identity{}, 0, false
 }
 func send(w http.ResponseWriter, status int, data any) {
 	w.WriteHeader(status)
@@ -256,7 +259,7 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		scimError(w, 405)
 		return
 	}
-	if item.External == "" || (!group && (item.Name == "" || len(item.Members) > 0)) || (group && (item.Display == "" || item.Active != nil)) {
+	if item.External == "" || (group && reservedGroup(item.External)) || (!group && (item.Name == "" || len(item.Members) > 0)) || (group && (item.Display == "" || item.Active != nil)) {
 		scimError(w, 400)
 		return
 	}
@@ -282,6 +285,10 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		entries[id] = item
 		if !*item.Active {
+			if next.Versions == nil {
+				next.Versions = map[string]uint64{}
+			}
+			next.Versions[id]++
 			for k, g := range next.Groups {
 				g.Members = slices.DeleteFunc(g.Members, func(m Member) bool { return m.Value == id })
 				next.Groups[k] = g
@@ -292,7 +299,7 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		scimError(w, 500)
 		return
 	}
-	slog.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
+	d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
 	send(w, code, item)
 }
 func sendList[T any](w http.ResponseWriter, list []T, start, count int) {

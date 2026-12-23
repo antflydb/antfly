@@ -43,12 +43,12 @@ func TestBrowserDeviceLogin(t *testing.T) {
 	}
 	defer service.Close()
 	active := true
-	service.dir.data.Users["alice"] = Resource{ID: "alice", External: "idp-sub", Active: &active}
-	service.dir.data.Groups["dev"] = Resource{External: "dev", Members: []Member{{Value: "alice"}}}
+	service.dir.(*Directory).data.Users["alice"] = Resource{ID: "alice", External: "idp-sub", Active: &active}
+	service.dir.(*Directory).data.Groups["dev"] = Resource{External: "dev", Members: []Member{{Value: "alice"}}}
 	post := func(path string, values url.Values, expected int) *http.Response {
 		t.Helper()
 		r := httptest.NewRequestWithContext(ctx, "POST", path, strings.NewReader(values.Encode()))
-		r.Header.Set("Origin", service.issuer.URL)
+		r.Header.Set("Origin", service.url)
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
 		service.ServeHTTP(w, r)

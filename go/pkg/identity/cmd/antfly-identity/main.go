@@ -102,7 +102,7 @@ func run() error {
 			fmt.Println(token.AccessToken)
 			return nil
 		}
-		child := exec.Command("psql", "-X", "-w", "-U", "__antfly_oauth__", "-d", "postgres", "-h", *host, "-p", *port)
+		child := exec.Command("psql", "-X", "-w", "-U", "__antfly_oauth__", "-d", "default", "-h", *host, "-p", *port)
 		for _, setting := range os.Environ() {
 			if !strings.HasPrefix(setting, "PGSERVICE=") && !strings.HasPrefix(setting, "PGHOSTADDR=") {
 				child.Env = append(child.Env, setting)

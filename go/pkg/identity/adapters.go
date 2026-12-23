@@ -1,0 +1,114 @@
+package identity
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+)
+
+// DirectoryBackend owns provisioning, account linking and deactivation. Lookup
+// must return only active accounts and a version that changes on offboarding.
+type DirectoryBackend interface {
+	http.Handler
+	Lookup(ctx context.Context, subject string) (Identity, uint64, bool)
+	Close() error
+}
+
+// TokenIssuer must sign access tokens for the configured issuer and audience
+// with Lifetime and only expose public verification keys through Keys.
+type TokenIssuer interface {
+	Issue(Identity, string, time.Time) (string, error)
+	Keys() jose.JSONWebKeySet
+}
+
+func (i Issuer) Keys() jose.JSONWebKeySet {
+	return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{i.PublicKey()}}
+}
+
+// Adapters are scoped to a single issuer and directory. Nil optional fields
+// select the local file directory, in-memory device sessions and default log.
+type Adapters struct {
+	Tokens        TokenIssuer
+	OpenDirectory func(realm string) (DirectoryBackend, error)
+	Sessions      Sessions
+	Audit         *slog.Logger
+}
+
+// Device holds private pending authorization state. Adapters must protect this
+// data as credentials and discard it on expiration or successful redemption.
+type Device struct {
+	Expires                                                    time.Time
+	UserCode, Browser, Nonce, PKCE, RequestID, Subject, UserID string
+	Version                                                    uint64
+	SSO                                                        []string
+}
+
+// Sessions executes an atomic read-modify-write operation per issuer. Call
+// update exactly once, without retaining references after it returns. Default
+// sessions are intentionally ephemeral and limited to 1,024 pending grants.
+type Sessions interface {
+	Update(context.Context, func(map[string]*Device)) error
+}
+type memorySessions struct {
+	mu    sync.Mutex
+	items map[string]*Device
+}
+
+func (m *memorySessions) Update(ctx context.Context, update func(map[string]*Device)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.items == nil {
+		m.items = make(map[string]*Device)
+	}
+	update(m.items)
+	return nil
+}
+
+// SCIM IDs, explicit local assignments and approved SSO values have disjoint
+// namespaces. They can independently map to the same database role.
+func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool) {
+	user, version, ok := s.dir.Lookup(ctx, d.Subject)
+	if !ok || user.Subject == "" || (d.UserID != "" && (d.UserID != user.Subject || d.Version != version)) {
+		return Identity{}, 0, false
+	}
+	groups := slices.Clone(user.Groups)
+	for _, v := range groups {
+		if reservedGroup(v) {
+			return Identity{}, 0, false
+		}
+	}
+	for _, v := range s.assignments.Manual[user.Subject] {
+		if v != "" {
+			groups = append(groups, "manual:"+v)
+		}
+	}
+	for _, v := range d.SSO {
+		if g := s.assignments.SSO[v]; g != "" {
+			groups = append(groups, "sso:"+g)
+		}
+	}
+	slices.Sort(groups)
+	user.Groups = slices.Compact(groups)
+	return user, version, len(user.Groups) > 0 && len(user.Groups) <= 256
+}
+
+func reservedGroup(s string) bool {
+	return strings.HasPrefix(s, "manual:") || strings.HasPrefix(s, "sso:")
+}
+
+type Assignments struct {
+	// Manual keys are immutable local SCIM user IDs. SSO keys are values from
+	// the named, verified upstream group attribute. Values are local group IDs.
+	Manual     map[string][]string
+	GroupClaim string
+	SSO        map[string]string
+}

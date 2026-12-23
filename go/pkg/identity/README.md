@@ -31,7 +31,27 @@ Configure SCIM at `https://login.example.com/scim/v2` with the dedicated bearer 
 
 1. POST a user with `{"userName":"alice","externalId":"immutable-idp-subject","active":true,"region":"west"}`. Map the exact persistent SAML NameID or OIDC subject to externalId. Email changes do not relink identities.
 2. POST a group with `{"displayName":"Readers","externalId":"engineering","members":[{"value":"returned-user-id"}]}`. Use the immutable group externalId in Antfly role mappings.
-3. Run `antfly-identity token --issuer https://login.example.com` for a bearer token, or `antfly-identity psql --issuer https://login.example.com --host db.example.com` for a TLS-protected PostgreSQL endpoint. Enter the code in the browser and sign in. The client must repeat device authorization after expiry.
+3. Run `antfly-identity token --issuer https://login.example.com` for a bearer token, or `antfly-identity psql --issuer https://login.example.com --host db.example.com` for a TLS-protected PostgreSQL endpoint. The CLI uses database `default`. Enter the code in the browser and sign in. The client must repeat device authorization after expiry.
 4. PATCH the user with `{"Operations":[{"op":"replace","path":"active","value":false}]}`. Deactivation clears memberships. Reactivation needs an explicit active update and a new roster assignment. Login cannot create, adopt or reactivate a directory entry.
 
-The standalone directory is SCIM-authoritative. It issues no grants from browser attributes. Each exchange checks the directory again and emits a five-minute RS256 access token. Previously issued tokens remain usable until expiry at the database. This file store targets small single-process deployments. It rewrites an atomic snapshot on each mutation. Run `go test -race ./...` for local signed SAML, OIDC, device login, SCIM and credential tests.
+## Assignment sources
+
+SCIM controls account activation. By default all groups come from SCIM. To grant independent access, add an optional mapping to the service configuration and restart it.
+
+```json
+{
+  "Assignments": {
+    "Manual": {"returned-user-id": ["support"]},
+    "GroupClaim": "groups",
+    "SSO": {"immutable-idp-group-id": "oncall"}
+  }
+}
+```
+
+Map `manual:support` and `sso:oncall` to database roles separately. The service reserves these prefixes. Manual entries use local immutable IDs. SSO entries match exact group values in a verified OIDC ID token or the named SAML attribute. Both require an active, explicitly provisioned account. Group removal leaves other assignment sources intact. Deactivation discards SCIM memberships and invalidates approved device codes. Explicit reactivation allows independent assignments again on a new login. Review manual configuration and upstream groups before reactivation. The service never links by email or imports an existing local database account.
+
+## Integration and expiry
+
+Applications embedding the module can use `NewWithAdapters` to supply a directory and SCIM handler, an atomic session store, a token issuer and an audit logger. Scope each adapter to one upstream identity namespace. A custom issuer owns key overlap and publication and must issue the configured audience.
+
+Each exchange checks the directory again and emits a five-minute RS256 access token. Previously issued tokens remain usable until expiry at the database. This file store targets small single-process deployments. It rewrites an atomic snapshot on each mutation. Run `go test -race ./...` for local signed SAML, OIDC, device login, SCIM and credential tests.

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, ok := dir.resolve("alice")
+	id, _, ok := dir.Lookup(t.Context(), "alice")
 	if !ok || id.Subject != user.ID || id.Groups[0] != "team" || id.Attributes["attr_region"] != "west" {
 		t.Fatal("membership lost")
 	}
@@ -64,7 +65,7 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := Service{issuer: Issuer{URL: "https://id", Audience: "db", Key: key}, dir: dir, devices: map[string]*login{}}
+	s := Service{issuer: Issuer{URL: "https://id", Audience: "db", Key: key}, dir: dir, sessions: &memorySessions{items: map[string]*Device{}}, audit: dir.audit}
 	poll := func(code string, want int) string {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/token", strings.NewReader(url.Values{"device_code": {code}, "client_id": {client}, "grant_type": {deviceGrant}}.Encode()))
@@ -82,7 +83,7 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 		}
 		return result.Access
 	}
-	s.devices["test"] = &login{subject: "alice", expires: time.Now().Add(time.Minute)}
+	s.sessions.(*memorySessions).items["test"] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
 	raw := poll("test", 200)
 	poll("test", 400)
 	signed, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
@@ -93,16 +94,41 @@ func TestSCIMAndDeviceLifecycle(t *testing.T) {
 	if err = signed.Claims(&key.PublicKey, &claims); err != nil || claims.Subject != user.ID || !claims.Audience.Contains("db") {
 		t.Fatal("unexpected claims", err)
 	}
-	s.devices["pending"] = &login{subject: "alice", expires: time.Now().Add(time.Minute)}
+	s.sessions.(*memorySessions).items["pending"] = &Device{UserID: user.ID, Subject: "alice", Expires: time.Now().Add(time.Minute)}
 	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","path":"active","value":false}]}`, 200)
 	poll("pending", 400)
 	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","value":{"userName":"renamed"}}]}`, 200)
-	if _, ok := dir.resolve("alice"); ok {
+	if _, _, ok := s.resolve(t.Context(), Device{Subject: "alice"}); ok {
 		t.Fatal("profile patch reactivated user")
 	}
 	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","path":"active","value":true}]}`, 200)
-	if _, ok := dir.resolve("alice"); ok {
+	if _, _, ok := s.resolve(t.Context(), Device{Subject: "alice"}); ok {
 		t.Fatal("reactivation restored group")
+	}
+	call("POST", "Groups", `{"externalId":"manual:operator","displayName":"Reserved"}`, 400)
+	s.assignments = Assignments{Manual: map[string][]string{user.ID: {"operator"}}, GroupClaim: "groups", SSO: map[string]string{"approved": "reader"}}
+	login := Device{Subject: "alice", SSO: []string{"approved", "ignored", "approved"}}
+	check := func(want ...string) {
+		t.Helper()
+		who, _, ok := s.resolve(t.Context(), login)
+		if !ok || !slices.Equal(who.Groups, want) {
+			t.Fatalf("unexpected groups %q", who.Groups)
+		}
+	}
+	check("manual:operator", "sso:reader")
+	call("PATCH", "Groups/"+group.ID, `{"Operations":[{"op":"add","path":"members","value":[{"value":"`+user.ID+`"}]}]}`, 200)
+	check("manual:operator", "sso:reader", "team")
+	call("PATCH", "Groups/"+group.ID, `{"Operations":[{"op":"remove","path":"members[value eq \"`+user.ID+`\"]"}]}`, 200)
+	check("manual:operator", "sso:reader")
+	_, version, _ := s.resolve(t.Context(), login)
+	login.UserID, login.Version = user.ID, version
+	call("DELETE", "Users/"+user.ID, "", 204)
+	if _, _, ok := s.resolve(t.Context(), login); ok {
+		t.Fatal("inactive user kept external assignments")
+	}
+	call("PATCH", "Users/"+user.ID, `{"Operations":[{"op":"replace","path":"active","value":true}]}`, 200)
+	if _, _, ok := s.resolve(t.Context(), login); ok {
+		t.Fatal("old device grant survived deactivation")
 	}
 }
 
@@ -114,9 +140,6 @@ func TestIssueInteropFixture(t *testing.T) {
 	iss := Issuer{URL: "https://id.example", Audience: "antfly", Key: key}
 	id := Identity{Subject: "test-user", Groups: []string{"engineering"}, Attributes: map[string]string{"attr_region": "west"}}
 	now := time.Unix(1700000000, 0)
-	if os.Getenv("ANTFLY_TEST_LIVE") == "1" {
-		now = time.Now()
-	}
 	token, err := iss.Issue(id, client, now)
 	if err != nil {
 		t.Fatal(err)
