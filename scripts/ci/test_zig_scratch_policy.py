@@ -2942,6 +2942,38 @@ class StorageKeyPolicy(unittest.TestCase):
                         direct.append((path.name, module))
         self.assertEqual(direct, [])
 
+    def test_vector_repair_access_stays_with_primary_rebuild(self):
+        # A reader, backup, or retirement verifier must reject an incomplete
+        # projection even when its sequence and record count look current.
+        methods = {"decodeForRepairAlloc", "openRepairWriter", "requirePrimaryRebuild"}
+        calls = []
+        for root in (ROOT, ROOT.parent / "lib"):
+            for path in root.rglob("*.zig"):
+                if ".zig-cache" in path.parts or "zig-out" in path.parts:
+                    continue
+                source = path.read_text()
+                if not any(method in source for method in methods):
+                    continue
+                calls.extend(
+                    (path.relative_to(ROOT.parent).as_posix(), fn, method)
+                    for fn, method in operations(source, methods)
+                    if method in methods
+                )
+        storage = "pkg/antfly-embedded/src/storage/"
+        store = storage + "vector_block_store.zig"
+        manager = storage + "db/catalog/index_manager.zig"
+        build = "ensureVectorBlockBaseForEntryAtAppliedSequenceWithEncoding"
+        self.assertCountEqual(
+            calls,
+            [
+                (store, "requirePrimaryRebuild", "decodeForRepairAlloc"),
+                (store, "openInternalWithState", "decodeForRepairAlloc"),
+                (manager, "invalidateVectorBlockProjection", "requirePrimaryRebuild"),
+                (manager, build, "openRepairWriter"),
+                (manager, build, "openRepairWriter"),
+            ],
+        )
+
     def test_retirement_inventory_tracks_native_index_formats(self):
         """New native scopes and wire kinds need a retirement decision in CI."""
         scripts = ROOT.parents[1] / "scripts"

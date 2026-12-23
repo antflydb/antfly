@@ -344,7 +344,7 @@ pub const AppendOptions = struct {
     // append can consume the capacity just checked.
     on_admitted: ?struct {
         ctx: *anyopaque,
-        run: *const fn (*anyopaque) void,
+        run: *const fn (*anyopaque) anyerror!void,
     } = null,
 };
 
@@ -1066,7 +1066,7 @@ pub const Store = struct {
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
         const encoded_at = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
-        if (options.on_admitted) |action| action.run(action.ctx);
+        if (options.on_admitted) |action| try action.run(action.ctx);
         const admitted_at = if (trace and options.on_admitted != null) @import("antfly_platform").time.monotonicNs() else encoded_at;
         var may_have_appended: bool = undefined;
         const written = if (self.wal_protection) |*scope|

@@ -645,7 +645,15 @@ pub const Store = struct {
     }
 
     pub fn openWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
-        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, directory_owner);
+        return openWriterInternal(alloc, storage, root_dir, directory_owner, false);
+    }
+
+    pub fn openRepairWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
+        return openWriterInternal(alloc, storage, root_dir, directory_owner, true);
+    }
+
+    fn openWriterInternal(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, repair: bool) !Store {
+        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, directory_owner, repair);
         defer for (opened.blocks) |*block| block.deinit(alloc);
         alloc.free(opened.blocks);
         opened.blocks = &.{};
@@ -685,7 +693,7 @@ pub const Store = struct {
     }
 
     pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, read_only: bool, previous: ?*const Opened) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, directory_owner);
+        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, directory_owner, false);
     }
 
     pub fn deinit(self: *Store) void {
@@ -898,6 +906,36 @@ pub const Store = struct {
             if (!std.meta.eql(left, right)) return false;
         }
         return true;
+    }
+
+    /// Serialize with vector publication. Read the actual CURRENT after a
+    /// failed append, since the previous reader may predate a WAL rotation.
+    /// Do not open or truncate the WAL while invalidating its serving proof.
+    pub fn requirePrimaryRebuild(alloc: Allocator, storage: lsm_backend.Storage, root: []const u8, owner: ?*const lsm_backend.WalProtection) !void {
+        const path = try std.fs.path.join(alloc, &.{ root, current_name });
+        defer alloc.free(path);
+        const current = storage.readFileAlloc(alloc, path, max_manifest_bytes + protected_wal.manifest_overhead) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer alloc.free(current);
+        defer if (owner != null) std.crypto.secureZero(u8, current);
+        const payload = if (owner) |scope| try protected_wal.openManifest(scope, current) else current;
+        var decoded = try vector_manifest.decodeForRepairAlloc(alloc, payload);
+        defer decoded.deinit(alloc);
+        if (decoded.manifest.requires_primary_rebuild) {
+            // A previous publication may have failed after rename.
+            try storage.syncFileContentsAbsolute(path);
+            try storage.syncParentAbsolute(path);
+            return;
+        }
+        decoded.manifest.requires_primary_rebuild = true;
+        const raw = try decoded.manifest.encodeAlloc(alloc);
+        defer alloc.free(raw);
+        defer if (owner != null) std.crypto.secureZero(u8, raw);
+        const encoded = if (owner) |scope| try protected_wal.sealManifest(alloc, scope, raw) else raw;
+        defer if (owner != null) alloc.free(encoded);
+        try generation_publication.publishControlFile(alloc, storage, path, encoded);
     }
 
     /// Resolve an already-visible control file before installing a recovered view.
@@ -1384,7 +1422,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directoryScope());
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directoryScope(), false);
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -6301,6 +6339,7 @@ fn openInternalWithState(
     read_only: bool,
     validated: []const ValidatedBlock,
     directory_owner: ?*const lsm_backend.WalProtection,
+    repair: bool,
 ) !Opened {
     if (directory_owner) |owner| if (owner.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
     if (directory_owner != null and !storage.supportsHostPathGenerationPublication() and
@@ -6342,7 +6381,7 @@ fn openInternalWithState(
         if (directory_owner != null and !fresh and current.len == 0) return error.InvalidVectorBlockManifest;
         if (current.len != 0) {
             const manifest = if (directory_owner) |scope| try protected_wal.openManifest(scope, current) else current;
-            var decoded = try vector_manifest.decodeAlloc(alloc, manifest);
+            var decoded = if (repair) try vector_manifest.decodeForRepairAlloc(alloc, manifest) else try vector_manifest.decodeAlloc(alloc, manifest);
             store.manifest_segments = decoded.owned_segments;
             decoded.owned_segments = &.{};
             store.manifest_coverages = decoded.owned_coverages;
@@ -10299,6 +10338,36 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
         try std.testing.expect(std.mem.indexOf(u8, wire, key) == null);
         const lookup = try buffer.get(&reopened, a, key, hash, 1, 1);
         try std.testing.expectEqualSlices(f32, expected, lookup.vector.vectorView().?);
+    }
+}
+
+test "vector block rebuild fence survives encrypted and ordinary cold opens" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var scope = lsm_backend.WalProtection.initForDirectory(io, &@splat(63), @splat(9));
+    defer scope.deinit();
+    scope.index_format = .graph;
+    for ([_]?*const lsm_backend.WalProtection{ null, &scope }) |owner| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        {
+            var writer = try Store.openWriter(a, storage, root, owner);
+            defer writer.deinit();
+            try writer.publishEmptyBase(1, 7, .{});
+        }
+        try Store.requirePrimaryRebuild(a, storage, root, owner);
+        try Store.requirePrimaryRebuild(a, storage, root, owner);
+        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openReaders(a, storage, root, owner, true, null));
+        try std.testing.expectError(error.VectorBlockPrimaryRebuildRequired, Store.openWriter(a, storage, root, owner));
+        var repair = try Store.openRepairWriter(a, storage, root, owner);
+        defer repair.deinit();
+        try std.testing.expect(repair.manifest.?.requires_primary_rebuild);
+        try std.testing.expectEqual(@as(u64, 7), repair.covered_source_sequence);
     }
 }
 

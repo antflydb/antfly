@@ -15616,7 +15616,7 @@ pub const HBCIndex = struct {
         var posting_store = &self.experimental_posting_write_store.?;
         if (posting_store.checkpoint == null) {
             // Initial publication has no posting WAL capacity gate.
-            if (options.on_admitted) |action| action.run(action.ctx);
+            if (options.on_admitted) |action| try action.run(action.ctx);
             defer self.experimental_posting_cache_capture_active.store(false, .release);
             self.experimental_posting_capture_enabled = false;
             self.experimental_posting_capture_owner = .none;
@@ -38099,6 +38099,22 @@ test "posting WAL pre-write descriptor pressure retains the HBC writer" {
     try std.testing.expectError(error.ProcessFdQuotaExceeded, result);
     try std.testing.expect(retain_writer);
 
+    // A failed exact-vector fence must leave this posting batch retryable
+    // at the same position, without writing any part of its WAL frame.
+    const Dependency = struct {
+        fn reject(_: *anyopaque) !void {
+            return error.VectorFenceFailed;
+        }
+    };
+    const before = store.wal_committed_bytes;
+    retain_writer = false;
+    try std.testing.expectError(error.VectorFenceFailed, idx.appendExperimentalPostingBatchDurably(batch_id, records, 2, .{
+        .on_admitted = .{ .ctx = &retain_writer, .run = Dependency.reject },
+    }, &retain_writer));
+    try std.testing.expect(retain_writer);
+    try std.testing.expectEqual(before, store.wal_committed_bytes);
+    try std.testing.expectEqual(batch_id, try store.nextBatchId());
+
     // If the device cannot say whether an append reached disk, reopen and
     // retry the posting write. The admitted dependency must execute once.
     const Uncertain = struct {
@@ -38106,7 +38122,7 @@ test "posting WAL pre-write descriptor pressure retains the HBC writer" {
             may_have_appended.* = true;
             return error.InputOutput;
         }
-        fn count(ctx: *anyopaque) void {
+        fn count(ctx: *anyopaque) !void {
             const n: *usize = @ptrCast(@alignCast(ctx));
             n.* += 1;
         }

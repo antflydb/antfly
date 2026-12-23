@@ -1617,6 +1617,9 @@ pub const IndexManager = struct {
     // marker: restart can prove that a replacement base is required without
     // relying on this process-local bit.
     vector_block_projection_dirty: std.atomic.Value(bool) = .init(false),
+    // Protected by vector_block_build_mu. Avoid repeated manifest reads
+    // and fsyncs while subsequent batches wait for the same repair.
+    vector_block_rebuild_persisted: bool = false,
     vector_block_candidate_sequence: @import("antfly_platform").atomic.Value(u64) = @import("antfly_platform").atomic.Value(u64).init(0),
     vector_block_candidate_since_ns: @import("antfly_platform").atomic.Value(u64) = @import("antfly_platform").atomic.Value(u64).init(0),
     resolver_namespace_lookup: ?ResolverNamespaceLookup = null,
@@ -5591,10 +5594,13 @@ pub const IndexManager = struct {
             defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
             if (names.len == 0) return;
         }
-        var opened = if (read_only)
-            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.protection.vectors(), true, null)
-        else
-            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.protection.vectors(), false, null);
+        var opened = vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.protection.vectors(), read_only, null) catch |err| switch (err) {
+            error.VectorBlockPrimaryRebuildRequired => {
+                self.vector_block_projection_dirty.store(true, .release);
+                return;
+            },
+            else => return err,
+        };
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!read_only) {
@@ -5823,7 +5829,7 @@ pub const IndexManager = struct {
         defer if (budgeted_alloc) |*budget| budget.deinit();
         const build_alloc = if (budgeted_alloc) |*budget| budget.allocator() else self.alloc;
         try self.sealVectorBlockWal();
-        var store = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
+        var store = vector_block_store_mod.Store.openRepairWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -5888,7 +5894,7 @@ pub const IndexManager = struct {
 
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         build_mu_locked = true;
-        var publisher = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
+        var publisher = vector_block_store_mod.Store.openRepairWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -6006,6 +6012,7 @@ pub const IndexManager = struct {
         self.installVectorBlockGeneration(shared);
         installed = true;
         self.requestInitialSourceConsolidation(shared);
+        self.vector_block_rebuild_persisted = false;
         self.vector_block_projection_dirty.store(false, .release);
         self.vector_block_build_mu.unlock();
         build_mu_locked = false;
@@ -20762,6 +20769,19 @@ pub const IndexManager = struct {
         });
     }
 
+    // Called under vector_block_build_mu. Publish the invalidation before
+    // the posting WAL can acknowledge a mutation without its exact vectors.
+    fn invalidateVectorBlockProjection(self: *IndexManager) !void {
+        if (self.vector_block_rebuild_persisted and self.vector_block_projection_dirty.load(.acquire)) return;
+        self.vector_block_projection_dirty.store(true, .release);
+        self.clearVectorBlockGeneration();
+        const storage = self.vector_block_storage orelse return;
+        const root = try self.vectorBlockRootAlloc();
+        defer self.alloc.free(root);
+        try vector_block_store_mod.Store.requirePrimaryRebuild(self.alloc, storage, root, self.protection.vectors());
+        self.vector_block_rebuild_persisted = true;
+    }
+
     const ExactVectorCommit = struct {
         manager: *IndexManager,
         entry: *DenseIndex,
@@ -20769,8 +20789,9 @@ pub const IndexManager = struct {
         sequence: u64,
         source_read: ?*docstore_mod.DocStore.Txn,
         published: bool = false,
+        invalidated: bool = false,
 
-        fn publish(ctx: *anyopaque) void {
+        fn publish(ctx: *anyopaque) !void {
             const commit: *@This() = @ptrCast(@alignCast(ctx));
             const manager = commit.manager;
             manager.lockAtomicWithBackoff(&manager.vector_block_build_mu);
@@ -20789,8 +20810,8 @@ pub const IndexManager = struct {
             // Primary artifacts remain authoritative. Fence under the
             // publication mutex even if the subsequent posting append fails.
             if (!commit.published) {
-                manager.vector_block_projection_dirty.store(true, .release);
-                manager.clearVectorBlockGeneration();
+                try manager.invalidateVectorBlockProjection();
+                commit.invalidated = true;
             }
         }
     };
@@ -20882,11 +20903,11 @@ pub const IndexManager = struct {
             .source_read = options.source_read,
         };
         var append: hbc_mod.ExperimentalPostingWalAppendOptions = .{};
-        if (self.vector_block_storage != null and exact_vector_mutations.len != 0) {
+        if (self.vector_block_storage != null and (exact_vector_mutations.len != 0 or posting_capture_has_mutations)) {
             if (capture_active and entry.index.experimentalPostingWalAuthoritative()) {
                 append.on_admitted = .{ .ctx = &exact, .run = ExactVectorCommit.publish };
             } else {
-                ExactVectorCommit.publish(&exact);
+                try ExactVectorCommit.publish(&exact);
             }
         }
         entry.index.persistExperimentalPostingSidecarAtAppliedSequenceWithLease(
@@ -20930,14 +20951,10 @@ pub const IndexManager = struct {
             {
                 self.lockAtomicWithBackoff(&self.vector_block_build_mu);
                 defer self.vector_block_build_mu.unlock();
-                if (posting_capture_has_mutations and !exact.published) {
-                    // Never let an older exact-vector generation answer across a
-                    // source transaction that changed HBC state. Primary
-                    // artifacts remain the safe authority until quiescent
-                    // maintenance publishes the replacement snapshot.
-                    self.vector_block_projection_dirty.store(true, .release);
-                    self.clearVectorBlockGeneration();
-                } else if (!exact.published) {
+                if (posting_capture_has_mutations and !exact.published and !exact.invalidated) {
+                    // An optional sidecar may have skipped its admission hook.
+                    try self.invalidateVectorBlockProjection();
+                } else if (!exact.published and !exact.invalidated) {
                     _ = self.advanceVectorBlockCoverage(applied_sequence) catch |err| blk: {
                         // The posting transaction is already durable. Coverage
                         // acceleration is optional because primary artifacts are
@@ -46150,9 +46167,13 @@ test "dense index unions multiple embedding artifact sources without overwriting
     // Another posting transaction at this same source cut can fail to
     // capture its exact mutations. Its fence must survive a CURRENT reload
     // even though the previous WAL already reports the target sequence.
-    manager.vector_block_projection_dirty.store(true, .release);
-    manager.clearVectorBlockGeneration();
+    try manager.invalidateVectorBlockProjection();
+    try std.testing.expect(manager.vector_block_rebuild_persisted);
+    manager.vector_block_rebuild_persisted = false;
+    // Simulate loss of the in-memory flag across process recovery.
+    manager.vector_block_projection_dirty.store(false, .release);
     manager.bindPrimaryStore(&store, false);
+    try std.testing.expect(manager.vector_block_projection_dirty.load(.acquire));
     if (manager.acquireVectorBlockGeneration()) |stale| {
         stale.release();
         return error.TestUnexpectedResult;
@@ -46161,6 +46182,8 @@ test "dense index unions multiple embedding artifact sources without overwriting
     try manager.ensureVectorBlockBaseAtAppliedSequence("document_vectors", update_sequence);
     try std.testing.expectEqual(@as(usize, 1), test_vector_block_primary_snapshot_builds.load(.acquire));
     try std.testing.expect(!manager.vector_block_projection_dirty.load(.acquire));
+    manager.clearVectorBlockGeneration();
+    manager.bindPrimaryStore(&store, false);
     try std.testing.expect(manager.vectorBlockReadyForDenseIndex("document_vectors"));
 }
 

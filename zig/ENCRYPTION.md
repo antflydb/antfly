@@ -13966,6 +13966,23 @@ that invalidation. A focused index-manager regression reproduced reuse
 of the incomplete generation and now checks that catalog rebinding keeps
 it unavailable until a primary snapshot rebuilds it.
 
+The [vector store](pkg/antfly-embedded/src/storage/vector_block_store.zig)
+records this requirement in `vector-blocks/CURRENT` before the posting
+writer commits a change without its exact-vector updates. The high bit
+of the precision word indicates that the generation requires a primary
+rebuild. The manifest checksum covers this bit. Enrolled stores also
+authenticate it under the existing vector manifest key. If publication
+fails, the posting WAL cannot advance through that admission callback.
+
+Ordinary opens, native backup and retirement inspection reject a marked
+manifest with `VectorBlockPrimaryRebuildRequired`. The index manager
+falls back to primary artifacts. Allow maintenance to rebuild from a
+stable primary snapshot and retry the backup or inventory after the new
+generation is published. Keep the marked manifest and its files intact.
+The repair writer needs the old generation and WAL boundaries to publish
+the replacement safely. A missing or damaged primary needs a separate
+recovery procedure.
+
 Stripped Debug CLI `223733598a6d` passed the expanded drill on Raft and
 QuePaxa with `ANTFLY_VECTOR_FIXTURE_SEED` set to 683, 684 and 685.
 Two dense indexes of the same dimension selected opposite top hits for
@@ -13975,6 +13992,15 @@ and key rotation. All three indexes reported 67 covered rows before
 deletion and 66 afterward. The seed reproduces synthetic input data.
 Scheduling and key generation remain independent. The additional catalog
 rebind guard passed focused Zig tests after this CLI was built.
+
+Stripped Debug CLI `50f0073d9bac` includes the catalog rebind guard
+and durable rebuild requirement. Both resident and backfilled vector
+drills passed on Raft and QuePaxa with seed 683 on encrypted APFS.
+Separate Zig tests forced invalidation, opened marked encrypted and
+plaintext manifests through fresh storage handles, simulated loss of
+the manager's in-memory flag, and verified that the replacement generation
+reopened after primary repair. An injected admission failure left the
+posting WAL length and next batch ID unchanged.
 
 The `graph` enrollment also protects separate
 forward and reverse adjacency stores. Each derives its key from the
