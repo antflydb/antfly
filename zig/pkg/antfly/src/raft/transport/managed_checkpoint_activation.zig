@@ -18,10 +18,9 @@
 //! command containing every signature.
 const std = @import("std");
 const proof = @import("managed_checkpoint_proof.zig");
-const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const Ed25519 = std.crypto.sign.Ed25519;
 
-pub const context = "antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87";
+pub const context = proof.activation_context;
 
 pub const Cut = struct {
     metadata_incarnation: [32]u8,
@@ -129,12 +128,8 @@ pub const Verified = struct {
 /// authorized activation intent and committed cohort. A learner or a
 /// retired root cannot become a voter by presenting a valid signature.
 pub fn verify(cut: Cut, voter: Voter, public: *const proof.PublicKey, approval: *const Approval) !Verified {
-    if (!std.crypto.timing_safe.eql(proof.KeyId, voter.pq_key_id, proof.keyId(public)))
-        return error.InvalidCheckpointVerifier;
     const message = try voter.message(cut);
-    const classical = try Ed25519.PublicKey.fromBytes(voter.classical_key);
-    try Ed25519.Signature.fromBytes(approval.classical).verify(&message, classical);
-    try root_signing.verifyPq(public, &message, context, &approval.pq);
+    try proof.verifyActivation(voter.pq_key_id, public, voter.classical_key, &message, approval.classical, &approval.pq);
     return .{ .node = voter.node, .message = message };
 }
 
@@ -178,6 +173,9 @@ test "managed checkpoint activation requires fresh approvals from every voter" {
         const message = try voter.message(cut);
         const approval: Approval = .{ .classical = (try ed.sign(&message, null)).toBytes(), .pq = (try pq.signWithContext(&message, null, context)).toBytes() };
         verified.* = try verify(cut, voter.*, &public, &approval);
+        var changed_key = public;
+        changed_key[0] ^= 1;
+        try t.expectError(error.InvalidCheckpointVerifier, verify(cut, voter.*, &changed_key, &approval));
         var wrong_cut = cut;
         wrong_cut.nonce[0] ^= 1;
         try t.expectError(error.SignatureVerificationFailed, verify(wrong_cut, voter.*, &public, &approval));

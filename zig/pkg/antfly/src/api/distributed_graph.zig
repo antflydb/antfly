@@ -2332,6 +2332,10 @@ fn executeCrossRangeOnce(
     scoped.graph_table_read_authorizer = grants.authorizer();
 
     for (sorted_query_indexes, 0..) |query_index, i| {
+        // A later operation can consume a prior traversal's results.
+        // Check the live root and accumulated foreign grants on the
+        // coordinator before dispatching any work under that authority.
+        if (req.derived_release) |release| try release.revalidate();
         const graph_query = req.graph_queries[query_index];
         var query_worker = worker;
         if (req.recorded_context_audience != null)
@@ -15094,6 +15098,12 @@ test "artifact graph expansion scopes every named traversal before fanout" {
         seen: [2]bool = .{ false, false },
 
         paged: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.seen[0] or self.seen[1]) return error.Forbidden;
+        }
+
         fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: IncomingSourceGroupsRequest, _: raft_mod.ReadConsistency) !IncomingSourceGroupsResponse {
             return error.UnexpectedTestCall;
         }
@@ -15198,6 +15208,13 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     queries[1].query.start_nodes = .{ .keys = &.{"b"} };
     queries[0].query.params.direction = .both;
     queries[1].query.params.direction = .in;
+    // Revoke as soon as one operation has fetched edges. The next
+    // traversal must never reach the worker, regardless of sort order.
+    var guarded = request;
+    guarded.derived_release = .{ .ptr = &probe, .check = Probe.check };
+    try std.testing.expectError(error.Forbidden, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", guarded, base, .read_index));
+    try std.testing.expect(probe.seen[0] != probe.seen[1]);
+    probe = .{};
     const results = try executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index);
     defer {
         for (results) |*result| result.deinit(alloc);

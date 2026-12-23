@@ -133,10 +133,24 @@ pub fn verifyExtension(input: []const u8, authority: Authority) !void {
 /// Validate against the root-key fingerprint enrolled in metadata. The
 /// caller must check the current metadata floor before accepting any suite.
 fn verify(transcript: Transcript, public: *const PublicKey, signature: *const Signature) !void {
-    if (!std.crypto.timing_safe.eql(KeyId, transcript.sender_key_id, keyId(public)) or
-        std.mem.allEqual(u8, &transcript.recipient_key_id, 0))
-        return error.InvalidCheckpointVerifier;
-    try root_signing.verifyPq(public, &transcript.digest(), transcript.purpose.context(), signature);
+    if (std.mem.allEqual(u8, &transcript.recipient_key_id, 0)) return error.InvalidCheckpointVerifier;
+    try verifyEnrolled(transcript.sender_key_id, public, &transcript.digest(), transcript.purpose.context(), signature);
+}
+
+fn verifyEnrolled(expected: KeyId, public: *const PublicKey, message: *const RouteDigest, domain: []const u8, signature: *const Signature) !void {
+    if (!std.crypto.timing_safe.eql(KeyId, expected, keyId(public))) return error.InvalidCheckpointVerifier;
+    try root_signing.verifyPq(public, message, domain, signature);
+}
+
+pub const activation_context = "antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87";
+
+/// Activation voters sign the same cut with both keys. Keep this domain
+/// separate from the route extension that commits to a classical signature.
+pub fn verifyActivation(expected: KeyId, public: *const PublicKey, classical_key: [32]u8, message: *const RouteDigest, classical_signature: ClassicalSignature, pq: *const Signature) !void {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const classical = try Ed25519.PublicKey.fromBytes(classical_key);
+    try Ed25519.Signature.fromBytes(classical_signature).verify(message, classical);
+    try verifyEnrolled(expected, public, message, activation_context, pq);
 }
 
 pub const keyId = root_signing.pqKeyId;

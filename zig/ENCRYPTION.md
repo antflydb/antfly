@@ -12945,8 +12945,13 @@ python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
 
 Dry run reads the roster, member plans and authority files and returns
 their binding and checkpoint locations without opening a database.
-Remove `--dry-run` and repeat the command. Preserve the exact files and
-roster order across retries. Each call advances at most one member's
+For migration, the preview and first execution stream every plaintext
+source to verify its planned digest before staging the first store.
+Each store verifies its own source again during migration.
+Replace `--dry-run` with `--expect-plan-sha256` and the approved
+`plan_sha256` from the preview. This pins the inputs before the first
+mutation. Repeat the command and preserve the exact files and roster
+order across retries. Each call advances at most one member's
 migration, rotation or recovery. The coordinator reopens the previous
 member before advancing to the next and rechecks all stores during
 `verifying`. Rotation uses each plan's row limit. Use `--cancel` to
@@ -15255,11 +15260,27 @@ restore tests passed, including tampering and bounded replay. The plaintext
 cursor remains available for plaintext stores.
 
 If a later frame fails during an encrypted scratch read, the reader erases
-the prefix it already copied into the destination buffer. For LSM scratch,
-a missing file, unexpected length or failed authentication invalidates the
-generation across leases. Reads, appends and renames then fail until the
+the prefix it already copied into the destination buffer. Sequential
+scratch readers also discard their buffered plaintext and restore the
+logical position. Missing, truncated or unauthenticated files invalidate
+the generation for all readers, including those with buffered frames.
+Spooled HBC builds erase temporary keys, samples, vectors and arena chunks
+on release. Failed row checksums clear the affected output buffers.
+
+For LSM scratch, a missing file, unexpected length or failed authentication
+invalidates the generation across leases. Reads, appends and renames then fail until the
 caller publishes a fresh generation. A caller requesting an out-of-bounds
 range leaves the generation usable.
+
+The distributed graph coordinator rechecks the live derived grant before
+each named traversal. If a grant changes during a multi-operation request,
+the coordinator discards earlier results and blocks the next worker dispatch.
+The final delivery check still applies after the last traversal.
+
+Raft checkpoint activation approvals and route extensions share an enrolled
+ML-DSA-87 verifier. Activation requires both signatures on the voter’s cut.
+Route extensions bind the classical route signature and both endpoint
+identities. Each retains its own signing context and wire encoding.
 
 The decision coordinator rechecks a derived grant around each worker window,
 named embedding batch and generated batch. Generated requests recheck before

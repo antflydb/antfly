@@ -511,8 +511,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/store_root_attestation.zig", "verify", "root"),
                 ("metadata/store_root_enrollment.zig", "validate", "root"),
                 (
-                    "raft/transport/managed_checkpoint_activation.zig",
-                    "verify",
+                    "raft/transport/managed_checkpoint_proof.zig",
+                    "verifyActivation",
                     "ed25519",
                 ),
                 *[
@@ -623,10 +623,29 @@ class HybridProofPolicy(unittest.TestCase):
             sorted(direct),
             [
                 ("metadata/store_root_enrollment.zig", "verifyPq"),
-                ("raft/transport/managed_checkpoint_activation.zig", "verifyPq"),
                 ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),
             ],
         )
+
+    def test_raft_checkpoint_routes_and_approvals_share_enrollment(self):
+        root = ROOT / "antfly/src/raft/transport"
+        activation = (root / "managed_checkpoint_activation.zig").read_text()
+        codec = (root / "managed_checkpoint_proof.zig").read_text()
+        accept = function_flow(activation, "verify")
+        self.assertLess(
+            accept.index("tryproof.verifyActivation("), accept.index("return.{")
+        )
+        approval = function_flow(codec, "verifyActivation")
+        self.assertIn(".verify(message,classical)", approval)
+        self.assertIn(
+            "tryverifyEnrolled(expected,public,message,activation_context,pq)", approval
+        )
+        self.assertIn(
+            "tryverifyEnrolled(transcript.sender_key_id,",
+            function_flow(codec, "verify"),
+        )
+        enrolled = function_flow(codec, "verifyEnrolled")
+        self.assertLess(enrolled.index("keyId(public)"), enrolled.index("verifyPq("))
 
     def test_native_reporter_enrolls_before_signing_and_rechecks_on_apply(self):
         root = ROOT / "antfly/src"
@@ -2130,6 +2149,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "executeSingleCrossRange(alloc,catalog,query_worker,table_name,scoped,",
             attempt,
         )
+        loop = attempt.index("for(sorted_query_indexes,0..)")
+        guard = attempt.index(
+            "if(req.derived_release)|release|tryrelease.revalidate()", loop
+        )
+        self.assertLess(guard, attempt.index("executeSingleCrossRange("))
         self.assertEqual(attempt.count("returnresults"), 1)
         self.assertTrue(attempt.endswith("trygrants.revalidate(alloc);returnresults;"))
 
@@ -2945,6 +2969,19 @@ class ScratchPolicy(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path.name):
                 self.assertEqual(list(operations(path.read_text(), methods)), [])
+
+    def test_spooled_vector_workspaces_erase_plaintext(self):
+        vector = ROOT.parent / "lib/vectorindex/src"
+        index = (vector / "hbc_index.zig").read_text()
+        for name in ("buildSpoolLeaf", "partitionBulkSpool", "routeBulkSpool"):
+            flow = function_flow(index, name)
+            self.assertIn(".scratch.erasingArena(", flow)
+            self.assertNotIn("ArenaAllocator.init(", flow)
+        subtree = function_flow(index, "buildSpoolSubtree")
+        self.assertLess(
+            subtree.index("secureZero(u8,bytes);"),
+            subtree.index("self.alloc.free(bytes);"),
+        )
 
     def test_protected_segment_builders_replay_shared_scratch(self):
         storage = ROOT / "antfly-embedded/src/storage"
