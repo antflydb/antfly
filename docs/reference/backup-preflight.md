@@ -1340,6 +1340,11 @@ identify known dependencies. Repeat the full audit before approving retirement.
 
 The read-only audit verifies the bucket project number and reconciles
 separate paginated listings of ordinary and soft-deleted generations.
+Before clearing the inventory, it repeats both listings within the
+original time budget. Added, removed or duplicate generations, changed
+state, restore token, size, metageneration or Cloud KMS key invalidate the
+audit. The two reads cannot establish an atomic snapshot. Keep the write
+hold in place until reconciliation finishes.
 A retiring key on any retained generation or as the bucket default
 blocks whole-key retirement. An object that reports only a key resource
 leaves a selected version of that key unverified. A failed soft-delete

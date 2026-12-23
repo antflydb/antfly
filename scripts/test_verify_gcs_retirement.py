@@ -243,6 +243,72 @@ def test_incomplete_coverage_blocks_retirement(
     assert report["copies"][0]["required_retiring_keys"] == [VERSION]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "new",
+        "removed",
+        "duplicate",
+        "key",
+        "metadata",
+        "soft_token",
+        "size",
+        "deadline",
+        "stable",
+    ],
+)
+def test_second_listing_reconciles_generations_without_bucket_change(
+    provider, tmp_path, capsys, monkeypatch, change
+):
+    inventory, versions, soft, *_ = provider
+    versions[0].update(size="25", metageneration="2")
+    request = gcp.metadata_client("fixture", compute=False)
+    now = 100
+    monkeypatch.setattr(gcp.time, "monotonic", lambda: now)
+    listings = 0
+
+    def get(path, params, *, timeout):
+        nonlocal now, listings
+        if path == BUCKET + "/o" and "versions" in params and "pageToken" not in params:
+            listings += 1
+            if listings == 2:
+                if change == "new":
+                    versions.append(dict(versions[-1], name=NAME + ".new"))
+                elif change == "removed":
+                    versions.pop()
+                elif change == "duplicate":
+                    versions.append(versions[0])
+                elif change == "key":
+                    versions[0]["kmsKeyName"] = VERSION
+                elif change == "metadata":
+                    versions[0]["metageneration"] = "3"
+                elif change == "soft_token":
+                    soft[0]["restoreToken"] = "different"
+                elif change == "size":
+                    versions[0]["size"] = "26"
+                elif change == "deadline":
+                    now += 301
+                elif change == "stable":
+                    versions.reverse()
+        return request(path, params, timeout=timeout)
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    status, report = run_audit(tmp_path, capsys, inventory, VERSION)
+    assert listings == 2
+    assert report["copies"][2]["required_retiring_keys"] == [VERSION]
+    if change == "stable":
+        assert status == 1
+        assert report["status"] == "retirement_dependency"
+    else:
+        assert status == 2
+        assert report["status"] == "unverified"
+        assert report["incomplete_reasons"] == [
+            "recovery deadline exceeded"
+            if change == "deadline"
+            else "generation_changed_during_audit"
+        ]
+
+
 def test_distinct_version_proves_no_dependency(tmp_path, capsys, provider):
     inventory, *_ = provider
     status, report = run_audit(

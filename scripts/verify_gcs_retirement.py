@@ -48,7 +48,7 @@ def key_dependencies(key, retiring, *, bucket_default=False):
     return RetirementTargets(retiring).cloud(key, bucket_default=bucket_default)
 
 
-def scan_objects(get, path, inventory, targets, copies, soft_deleted):
+def scan_objects(get, path, inventory, targets, soft_deleted):
     mode = {"softDeleted": "true"} if soft_deleted else {"versions": "true"}
     for item in pages(
         get, path, prefix=inventory["prefix"], fields=COPY_FIELDS, **mode
@@ -84,11 +84,11 @@ def scan_objects(get, path, inventory, targets, copies, soft_deleted):
                 raise ValueError("invalid GCS object size")
             row["size_bytes"] = int(item["size"])
         copy = identity(row)
-        if copy in copies or not copy[0].startswith(inventory["prefix"]):
-            raise ValueError("duplicate or out-of-scope GCS generation")
+        if not copy[0].startswith(inventory["prefix"]):
+            raise ValueError("out-of-scope GCS generation")
         matched, unresolved = targets.cloud(row["kms_key_name"])
         row.update(required_retiring_keys=matched, unresolved_retiring_keys=unresolved)
-        copies[copy] = row
+        yield copy, row
 
 
 def audit(get, inventory, retiring, report):
@@ -138,7 +138,12 @@ def audit(get, inventory, retiring, report):
     report["bucket_default_unresolved_retiring_keys"] = unresolved_default
     for soft_deleted in (False, True):
         try:
-            scan_objects(get, path + "/o", inventory, targets, copies, soft_deleted)
+            for copy, row in scan_objects(
+                get, path + "/o", inventory, targets, soft_deleted
+            ):
+                if copy in copies:
+                    raise ValueError("duplicate GCS generation")
+                copies[copy] = row
         except VerificationError:
             # Retain known dependencies when the audit budget or mount
             # expires. Partial evidence can never authorize retirement.
@@ -152,10 +157,27 @@ def audit(get, inventory, retiring, report):
             )
     report["copies"] = [copies[key] for key in sorted(copies)]
     check_soft_deleted_buckets()
-    if read_bucket() != before:
-        problems.append("bucket_changed_during_audit")
     if copies.keys() != expected:
         problems.append("generations_differ_from_inventory")
+    if not problems:
+        # Object writes and metadata changes need not change the bucket
+        # metageneration. Repeat both paginated listings under the original
+        # deadline. Consume the approved set to catch duplicates and missing
+        # generations without keeping another copy of the metadata.
+        for soft_deleted in (False, True):
+            for copy, row in scan_objects(
+                get, path + "/o", inventory, targets, soft_deleted
+            ):
+                if copy not in expected or copies[copy] != row:
+                    problems.append("generation_changed_during_audit")
+                    break
+                expected.remove(copy)
+            if problems:
+                break
+        if expected and not problems:
+            problems.append("generation_changed_during_audit")
+    if read_bucket() != before:
+        problems.append("bucket_changed_during_audit")
     if unresolved_default or any(
         row["unresolved_retiring_keys"] for row in copies.values()
     ):
