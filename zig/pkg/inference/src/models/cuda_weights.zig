@@ -123,8 +123,13 @@ pub fn resolveCudaA4bGptInferenceConfig(
     // reserve, and with it 256-row chunks for prompts past the coalescing limit.
     const prefill_scratch_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB") orelse backend_contracts.resident_expert_prefill_scratch_mb, 2048));
     // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB=0` keeps the qualified
-    // weight share: no packed expert planes and no dense BF16 mirrors.
-    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb, 64 * 1024));
+    // weight share: no dense BF16 mirrors. Asking for packed expert planes
+    // (`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES`) adds their bytes.
+    const planes_mb: u32 = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES")) |scope|
+        (if (std.mem.eql(u8, scope, "off")) 0 else backend_contracts.resident_expert_prefill_planes_mb)
+    else
+        0;
+    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb + planes_mb, 64 * 1024));
     const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }

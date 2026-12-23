@@ -1303,22 +1303,13 @@ pub fn loadA4bResidentFromHostStore(
     const intermediate: usize = config.geometry.expert_intermediate_size;
     const layout = try RoutedQ8Workspace.plan(max_a4b_prefill_rows, config.geometry.top_k, hidden, intermediate);
     const workspace_bytes = layout.bytes;
-    // Packed planes for both projections are the default where the envelope
-    // carries the prefill weight share and they fit it; the tiles on the raw
-    // GGUF layout need a second MMA a block to reproduce the row kernels'
-    // half-block sums. `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off`
-    // keeps those.
-    const both_planes: kernels_mod.KernelModule.RoutedPlaneScope = .both;
-    const planes_fit = backend_contracts.residentExpertPrefillWeightsAdmitted(config) and
-        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        hidden == 2816 and intermediate == 704 and config.geometry.expert_count == 128 and config.geometry.top_k == 8 and
-        self.kernels.supportsRoutedPlanes(both_planes) and
-        self.stats.resident_weight_bytes +| source_bytes +| workspace_bytes +| (config.geometry.moe_layer_count *| both_planes.layerBytes()) <=
-            config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes;
+    // Packed planes are a second resident copy of every expert (12 GiB for
+    // the qualified geometry), so they are opt-in:
+    // `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=both` (or `down`).
+    // The default projects prefill packets with the block kernels on the
+    // GGUF banks, which give the planes' sums from the one resident copy.
     const plane_scope: kernels_mod.KernelModule.RoutedPlaneScope = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES")) |name|
         std.meta.stringToEnum(kernels_mod.KernelModule.RoutedPlaneScope, name) orelse return error.InvalidRoutedPlaneScope
-    else if (planes_fit)
-        both_planes
     else
         .off;
     if (plane_scope != .off and (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or

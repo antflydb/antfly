@@ -151,11 +151,14 @@ pub const resident_expert_device_headroom_mb: u32 = 4 * 1024;
 pub const resident_expert_prefill_scratch_mb: u32 = 512;
 
 /// Weight share a resident request gets beside the grown cache and scratch
-/// for prefill-only copies of its weights: the packed expert planes of the
-/// routed tensor-core tiles (12,252 MiB for the qualified geometry, a second
-/// copy of every expert) and BF16 mirrors of the dense Q4_0 projections
-/// (3,138 MiB). The backend takes either only where its bytes fit the share.
-pub const resident_expert_prefill_weights_mb: u32 = 15400;
+/// for prefill-only copies of its weights: BF16 mirrors of the dense Q4_0
+/// projections (3,138 MiB). The expert projections read the packed banks the
+/// decode kernels use, so the default holds one copy of every expert.
+pub const resident_expert_prefill_weights_mb: u32 = 3200;
+
+/// Added to the weight share when packed expert planes are asked for
+/// (12,252 MiB for the qualified geometry, a second copy of every expert).
+pub const resident_expert_prefill_planes_mb: u32 = 12200;
 
 /// Whether `config` carries the prefill weight share on top of the qualified
 /// envelope's.
