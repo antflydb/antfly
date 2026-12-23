@@ -376,6 +376,13 @@ pub const Coordinator = struct {
                 // Persist the abort before responding so a lost detach can be
                 // reconciled without treating a missing txn as an abort.
                 const unknown: sql.CommitResult = .{ .outcome = .unknown, .reconciliation_id = id };
+                if (conflict.isDefiniteTopologyRefusal()) {
+                    // Routing refused before BEGIN: the same availability
+                    // refusal as a thrown TopologyChanged, not a data conflict.
+                    const cause: ?error{ RowPolicyDenied, StorageReadTemporarilyUnavailable } = error.StorageReadTemporarilyUnavailable;
+                    _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, plan.publication, transactions.SqlAbortAcknowledgement.fromCause(cause)) catch return unknown) orelse return unknown;
+                    return .{ .outcome = .aborted, .abort_cause = cause, .reconciliation_id = id };
+                }
                 const persisted = server.txn_sessions.recordAttemptAbortWithReason(alloc, id, plan.publication, conflict.reason);
                 _ = (persisted catch return unknown) orelse return unknown;
                 const reason: ?sql.ConstraintFailure = if (conflict.reason) |value| switch (value) {

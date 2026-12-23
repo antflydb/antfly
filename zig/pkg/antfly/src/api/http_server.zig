@@ -144,6 +144,34 @@ var batch_conflict_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticG
 /// Public batches re-prepare a definite moved-range BEGIN refusal this often.
 const public_batch_topology_attempts: u8 = 3;
 const public_batch_topology_retry_ns: u64 = 10 * std.time.ns_per_ms;
+
+/// Both representations of a definite moved-range refusal share one retry
+/// budget: a pre-BEGIN conflict and a TopologyChanged after a durable abort.
+/// Ordinary conflicts, constraint failures and other errors pass through.
+fn isPublicBatchTopologyRefusal(result: anyerror!?distributed_txn.CommitOutcome) bool {
+    const outcome = (result catch |err| return err == error.TopologyChanged) orelse return false;
+    return switch (outcome) {
+        .conflict => |conflict| conflict.isDefiniteTopologyRefusal(),
+        else => false,
+    };
+}
+
+test "public batch topology retries treat both definite refusal forms alike" {
+    const refused: distributed_txn.CommitConflict = .{ .table_name = "t", .key = "", .message = "topology changed", .phase = .begin, .retryable = true };
+    try std.testing.expect(isPublicBatchTopologyRefusal(error.TopologyChanged));
+    try std.testing.expect(isPublicBatchTopologyRefusal(.{ .conflict = refused }));
+    var ordinary = refused;
+    ordinary.phase = .prepare;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = ordinary }));
+    var constraint = refused;
+    constraint.reason = .unique_constraint_violation;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = constraint }));
+    var definite_only = refused;
+    definite_only.retryable = false;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = definite_only }));
+    try std.testing.expect(!isPublicBatchTopologyRefusal(null));
+    try std.testing.expect(!isPublicBatchTopologyRefusal(error.CommitOutcomeUnknown));
+}
 var batch_backpressure_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const transactions_api = @import("transactions.zig");
 const docstore_mod = if (builtin.is_test) @import("antfly_local_sources").storage_docstore else struct {};
@@ -17652,7 +17680,10 @@ pub const ApiHttpServer = struct {
             // Only a retained integrity preparation is re-prepared here.
             // Batches without one already retry inside commitBatch, and
             // retrying them again would multiply the attempts.
-            if (result) |_| break result else |err| if (err != error.TopologyChanged) break result else if (retained_preparation == null or attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
+            // The coordinator reports a pre-BEGIN refusal as a conflict and a
+            // post-abort refusal as TopologyChanged; both share this budget.
+            if (!isPublicBatchTopologyRefusal(result)) break result;
+            if (retained_preparation == null or attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
             retained_preparation.?.deinit();
             retained_preparation = null;
             try ensureTableOperationActive(request);

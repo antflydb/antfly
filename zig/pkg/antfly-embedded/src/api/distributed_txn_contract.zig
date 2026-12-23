@@ -175,6 +175,13 @@ pub const CommitConflict = struct {
     phase: ?ParticipantPhase = null,
     reason: ?CommitConflictReason = null,
     retryable: bool = false,
+
+    /// A moved range refused routing before BEGIN was dispatched. Nothing
+    /// applied, so this is availability, not a data conflict. It is the same
+    /// definite refusal as a thrown TopologyChanged after a durable abort.
+    pub fn isDefiniteTopologyRefusal(self: CommitConflict) bool {
+        return self.phase == .begin and self.retryable and self.reason == null;
+    }
 };
 
 pub const CommitConflictReason = enum {

@@ -402,6 +402,7 @@ const AbsentGraph = struct {
         try awaitScalar(ctx, "SELECT n FROM plain_graph WHERE id='a'", 2);
         try awaitScalar(ctx, "SELECT n FROM plain_peer WHERE id='p'", 6);
         try plainEdges(ctx, &.{"b"});
+        try uniqueGraphInsert(ctx);
         inline for (.{ "plain_graph", "plain_peer" }) |table| {
             const read = try std.fmt.allocPrint(ctx.alloc, "CREATE POLICY read_rows ON {s} FOR SELECT TO \"pk-rewriter\" USING(true)", .{table});
             defer ctx.alloc.free(read);
@@ -453,6 +454,25 @@ const AbsentGraph = struct {
         // The unknown client response is observed, never replayed as a new
         // transform. Native intent recovery must retain the prepared postimage.
         try check(ctx);
+    }
+    /// A coordinated graph INSERT on a table without triggers or incoming
+    /// FKs: raw graph preparation stages the row, and its UNIQUE work still
+    /// commits once and refuses a duplicate value.
+    fn uniqueGraphInsert(ctx: *fixture.Context) !void {
+        try command(ctx, "CREATE TABLE unique_graph(id TEXT PRIMARY KEY,n BIGINT UNIQUE)");
+        _ = try fixture.waitServingSchema(ctx, "unique_graph", 0);
+        try batch(ctx, "unique_graph", "{\"inserts\":{\"u\":{\"id\":\"u\",\"n\":1}},\"sync_level\":\"full_index\"}", 201);
+        var index = try fixture.request(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, "/db/v1/tables/unique_graph/indexes/g", .POST, "{\"name\":\"g\",\"type\":\"graph\",\"edge_types\":[{\"name\":\"R\"}]}");
+        defer index.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 201), index.status);
+        try noTriggerState(ctx, "unique_graph");
+        try multiBatch(ctx, "{\"tables\":{\"unique_graph\":{\"inserts\":{\"v\":{\"id\":\"v\",\"n\":2}}},\"plain_peer\":{\"inserts\":{\"q\":{\"id\":\"q\",\"n\":1}}}},\"sync_level\":\"full_index\"}", null);
+        try awaitScalar(ctx, "SELECT n FROM unique_graph WHERE id='v'", 2);
+        // The adopted stage still carries the UNIQUE check.
+        try multiBatch(ctx, "{\"tables\":{\"unique_graph\":{\"inserts\":{\"w\":{\"id\":\"w\",\"n\":2}}},\"plain_peer\":{\"inserts\":{\"r\":{\"id\":\"r\",\"n\":1}}}},\"sync_level\":\"full_index\"}", 409);
+        try scalar(ctx, "SELECT count(*) FROM unique_graph WHERE id='w'", 0);
+        try scalar(ctx, "SELECT count(*) FROM plain_peer WHERE id='r'", 0);
+        try batch(ctx, "plain_peer", "{\"deletes\":[\"q\"],\"sync_level\":\"full_index\"}", 201);
     }
     fn check(ctx: *fixture.Context) !void {
         try awaitScalar(ctx, "SELECT n FROM plain_graph WHERE id='a'", 3);

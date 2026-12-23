@@ -271,11 +271,18 @@ const ReadyRecoveryAttempt = struct {
     }
 };
 
+const max_apply_retry_backoff: u8 = 4;
+
 const PendingApplyTask = struct {
     // Scratch links rebuilt before each drain; retained task ownership does not
     // depend on these indexes surviving compaction or group retirement.
     next_in_group: ?usize = null,
     completed: bool = false,
+    /// Consecutive retryable failures, capped. A task that stays blocked
+    /// (for example a group outside committed placement) backs off
+    /// exponentially in rounds instead of re-running its apply every round.
+    retry_backoff: u8 = 0,
+    retry_skip_rounds: u16 = 0,
     async_storage_apply: bool = false,
     group_id: core.types.GroupId,
     snapshot: ?core.types.Snapshot,
@@ -2157,10 +2164,20 @@ pub const MultiRaft = struct {
             // A retained earlier task fences every later entry, snapshot, and
             // ReadState from the same group, even across a cursor wrap.
             if (self.apply_group_heads.get(task.group_id) != index) continue;
+            // A backing-off head still fences its group and costs no attempt.
+            if (task.retry_skip_rounds != 0) {
+                task.retry_skip_rounds -= 1;
+                _ = self.apply_group_heads.remove(task.group_id);
+                continue;
+            }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
+                    // The first retry runs next round; later ones wait 1, 3,
+                    // 7 and at most 15 rounds while healthy groups proceed.
+                    task.retry_skip_rounds = (@as(u16, 1) << @intCast(task.retry_backoff)) - 1;
+                    task.retry_backoff = @min(task.retry_backoff + 1, max_apply_retry_backoff);
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }
@@ -3795,6 +3812,43 @@ test "multi raft queued preparation retry fences its group without stalling heal
     fixture.failure = null;
     try runtime.flushPendingApply();
     try std.testing.expectEqual([2]u64{ 3, 11 }, fixture.applied);
+}
+
+test "multi raft persistently blocked group backs off while healthy groups apply every round" {
+    const Fixture = struct {
+        blocked: bool = true,
+        blocked_attempts: usize = 0,
+        blocked_applied: u64 = 0,
+        healthy_applied: u64 = 0,
+        fn apply(ptr: *anyopaque, group: u64, _: ?core.types.Snapshot, _: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group == 7) {
+                self.blocked_attempts += 1;
+                if (self.blocked) return error.ApplyStoreGroupRetired;
+                self.blocked_applied = reads[0].index;
+            } else self.healthy_applied = reads[0].index;
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry } } });
+    defer runtime.deinit();
+    try runtime.enqueueApply(7, null, &.{}, &.{.{ .index = 1, .request_ctx = @constCast("blocked") }}, .{});
+    for (0..40) |round| {
+        try runtime.enqueueApply(8, null, &.{}, &.{.{ .index = round + 1, .request_ctx = @constCast("healthy") }}, .{});
+        try runtime.flushPendingApply();
+        try std.testing.expectEqual(@as(u64, round + 1), fixture.healthy_applied);
+    }
+    // Attempts at rounds 1, 2, 4, 8, 16 and 32 rather than all forty.
+    try std.testing.expectEqual(@as(usize, 6), fixture.blocked_attempts);
+    try std.testing.expectEqual(@as(u64, 0), fixture.blocked_applied);
+    // Once placement settles, the capped backoff still applies it promptly.
+    fixture.blocked = false;
+    for (0..16) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 1), fixture.blocked_applied);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
 }
 
 test "multi raft recovered snapshot precedes log replay and read states under retry" {
