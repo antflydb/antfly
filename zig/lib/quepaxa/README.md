@@ -83,6 +83,19 @@ changed draw at step twelve. The bounds here cover two backup proposers,
 three recorders and two draw ranks.
 Run `make tla-check-quepaxa-slow-recovery-draws` from `zig/`.
 
+The [delayed reply model](../../specs/tla/QuePaxaDelayedReply.tla) lets
+the first of two cold backups hold one reply from any of three recorders
+in any phase. The other backup can advance that recorder before delivery.
+The waiting backup can count the old reply, count a retry with the same
+draw, or advance on the other two voters. TLC checked agreement through
+step 14 with two draw ranks, visiting 9,701,758 distinct states to depth
+36. Disabling phase-three carry produced conflicting decisions at depth
+14. The [WAL test](src/contracts.zig) reopens the recorder and delivers
+its original step-nine reply and its step-twelve retry in both orders.
+Both orders converge at step twelve and the original decision survives
+through step eighteen. This covers one delayed reply at a time.
+Run `make tla-check-quepaxa-delayed-reply` from `zig/`.
+
 The [lost reply model](../../specs/tla/QuePaxaRetryDraw.tla) adds a
 phase-zero request whose recorder saves the vote before its reply is lost.
 One such request can be outstanding at a time. The proposer can advance

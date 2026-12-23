@@ -71,11 +71,8 @@ PostBeforeCrash(j,v) ==
 
 DrawRequest(p,draw) == IF p.s % 4 = 0 THEN 8 * draw + (p.v % 8) ELSE p.v
 
-CountWith(i,j,tie,draw) ==
+CountReply(i,j,tie,draw,r) ==
     LET p == prop[i]
-        sent == IF draw = 0 THEN Request(i,j,p.s)
-                ELSE DrawRequest(p,draw)
-        r == Record(rec[j],p.s,sent)
         first == Max(p.reply.first,r.first)
         prior == Max(p.reply.prev,r.prev)
         newest == IF r.s > p.reply.s \/ (r.s = p.reply.s /\ tie) THEN Reply(r) ELSE p.reply
@@ -84,7 +81,6 @@ CountWith(i,j,tie,draw) ==
                        [] p.s % 4 = 3 /\ CarryPrevious -> prior
                        [] OTHER -> p.v
     IN /\ p.s \in Steps /\ j \notin p.seen
-       /\ rec' = [rec EXCEPT ![j] = r]
        /\ IF p.seen = {}
           THEN /\ prop' = [prop EXCEPT ![i].seen = {j}, ![i].reply = Reply(r)]
                /\ issued' = IF draw = 0 THEN RetainIssued(issued,rec',prop') ELSE issued
@@ -99,7 +95,16 @@ CountWith(i,j,tie,draw) ==
                    IN issued' = IF draw = 0 THEN RetainIssued(messages,rec',prop') ELSE issued
                /\ decisions' = IF decide THEN decisions \cup {Value(p.v)} ELSE decisions
 
-Count(i,j,tie) == CountWith(i,j,tie,0)
+CountWith(i,j,tie,draw) ==
+    LET p == prop[i]
+        sent == IF draw = 0 THEN Request(i,j,p.s)
+                ELSE DrawRequest(p,draw)
+        r == Record(rec[j],p.s,sent)
+    IN /\ rec' = [rec EXCEPT ![j] = r]
+       /\ CountReply(i,j,tie,draw,r)
+
+\* Fixed-rank requests read issued[i][s], which has no entry for Done.
+Count(i,j,tie) == prop[i].s \in Steps /\ CountWith(i,j,tie,0)
 
 Next == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
      \/ (\E i \in Proposers, j \in Voters :
