@@ -486,7 +486,7 @@ def test_hourly_comparison(stateful_api):
 
     def sample(batch):
         begin = time.monotonic_ns()
-        if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
+        if os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release"):
             count = competing_zig_processes()
             if count:
                 compiler_overlap[batch] = count

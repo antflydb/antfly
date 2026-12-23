@@ -3749,6 +3749,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         admission_deadline_ns: ?u64,
+        descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
         held: ?@import("antfly_local_sources").api_table_read_source.StatementReadFence = null,
 
@@ -3803,7 +3804,7 @@ pub const ProvisionedTableReadSource = struct {
             const req = self.request.*;
             const opts = db_mod.types.ScanOptions{ .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
-                .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale),
+                .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
                 .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
@@ -4105,6 +4106,20 @@ pub const ProvisionedTableReadSource = struct {
                 state.encoded = encoded.?;
             }
             participant.* = state.participant();
+        }
+        // One applied point lookup for all local Raft shards. The owner
+        // still validates every route, proof and descriptor on each pin.
+        var local_count: usize = 0;
+        for (groups) |*g| local_count += @intFromBool(g.route == .local and g.catalog_fence.route.execution == .raft);
+        const descriptors = if (local_count > 1 and prepared.statement_timeline != null)
+            try self.groupLocalSource().statementDescriptors(a, table, opts)
+        else
+            null;
+        defer if (descriptors) |batch| batch.release(batch.ptr);
+        if (descriptors) |batch| {
+            for (groups) |*g| if (g.route == .local and g.catalog_fence.route.execution == .raft) {
+                g.descriptors = batch;
+            };
         }
         const options: sc.Options = .{ .parallel = parallel, .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
         if (self.join_statement) |binding| if (binding.view.join_targets.len != 0) {

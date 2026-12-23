@@ -138,6 +138,13 @@ pub const JoinReadView = struct {
     }
 };
 pub const StatementReadFence = @import("../storage/statement_read_fence.zig").Fence;
+/// Immutable table metadata borrowed only during a local admission wave.
+/// Each returned fence owns its own storage lease and outlives this batch.
+pub const StatementDescriptors = struct {
+    ptr: *anyopaque,
+    capture: *const fn (*anyopaque, *anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence,
+    release: *const fn (*anyopaque) void,
+};
 pub const FrozenBinding = @import("../storage/db/relational/rows/frozen_contract.zig").Binding;
 
 pub const RelationalStatementScan = struct {
@@ -337,6 +344,7 @@ pub const TableReadSource = struct {
         open_frozen_relational_span: ?*const fn (*anyopaque, std.mem.Allocator, RelationalStatementScan, []const FrozenBinding) anyerror!RelationalReadView = null,
         open_frozen_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, []const u8, FrozenBinding, []const u8, []const u8, db_types.ScanOptions) anyerror!RelationalReadView = null,
         open_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?RelationalReadView = null,
+        statement_descriptors: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, db_types.ScanOptions) anyerror!?StatementDescriptors = null,
         try_statement_read_fence_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence = null,
         acquire_join_view: ?*const fn (*anyopaque, std.mem.Allocator, @import("routing_budget.zig").RouteBudget) anyerror!*JoinReadView = null,
 
@@ -803,9 +811,19 @@ pub const TableReadSource = struct {
     /// Null means temporarily busy, not an unsupported provider. Callers must
     /// release earlier owners before retrying acquisition on any participant.
     pub fn tryStatementReadFenceGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?StatementReadFence {
+        return self.tryStatementReadFenceWithDescriptors(alloc, group, table, opts, consistency, null);
+    }
+
+    pub fn statementDescriptors(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?StatementDescriptors {
+        const prepare = self.vtable.statement_descriptors orelse return null;
+        return BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts });
+    }
+
+    pub fn tryStatementReadFenceWithDescriptors(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, descriptors: ?StatementDescriptors) !?StatementReadFence {
         var fenced = opts;
         fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table, opts, opts.privacy_policy_version);
         const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
+        if (descriptors) |batch| return batch.capture(batch.ptr, self.ptr, alloc, fence, group, table, fenced, consistency);
         const acquire = self.vtable.try_statement_read_fence_group_local_routed orelse return error.SqlStatementSnapshotRequired;
         return BoundaryAbi.call("try_statement_read_fence_group_local_routed", self.boundary_dispatch, acquire, .{ self.ptr, alloc, fence, group, table, fenced, consistency });
     }
