@@ -17,6 +17,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -110,10 +111,45 @@ def failure_category(response):
 
 
 def admission_evidence(path):
+    # Count internal attempts separately from HTTP outcomes. A single query
+    # can exhaust scheduler capacity more than once before its deadline.
+    scheduling = Counter()
+
+    def observe(stream):
+        for line in stream:
+            if re.search(r" err=(?:error\.)?ConcurrencyUnavailable\b", line):
+                if "public table query read failed " in line:
+                    scheduling["query"] += 1
+                elif "background durable job failed " in line:
+                    scheduling["background"] += 1
+                else:
+                    scheduling["other"] += 1
+            yield line
+
     with path.open(errors="replace") as stream:
-        counts = admission_wait_counts(stream)
+        counts = admission_wait_counts(observe(stream))
         stream.seek(0)
-        return dict(counts=counts, samples=admission_wait_samples(stream))
+        return dict(
+            counts=counts,
+            scheduling_failures=scheduling,
+            samples=admission_wait_samples(stream),
+        )
+
+
+def test_comparison_counts_internal_scheduling_failures_without_log_payloads(tmp_path):
+    path = tmp_path / "data.log"
+    path.write_text(
+        "public table query read failed table=private err=error.ConcurrencyUnavailable\n"
+        "public table query read failed table=private err=ConcurrencyUnavailable\n"
+        "background durable job failed owner=11 err=ConcurrencyUnavailable\n"
+        "other err=ConcurrencyUnavailableExtra\n"
+        "other err=ConcurrencyUnavailable\n"
+        "data read-index wait failed error=ReadIndexTimeout commit=2 applied=1\n"
+    )
+    evidence = admission_evidence(path)
+    assert evidence["counts"]["apply_behind"] == 1
+    assert evidence["scheduling_failures"] == {"query": 2, "background": 1, "other": 1}
+    assert "private" not in json.dumps(evidence)
 
 
 @pytest.mark.parametrize(

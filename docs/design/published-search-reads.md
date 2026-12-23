@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1468 and 1469 passed 7,176 reads across 2,400 replacements on 2bebd977cd. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1468 and 1469 had no internal apply/read-index timeouts after the 1464 failure. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1469 retired all 1,224 decisions with 2,519,184 KiB peak combined RSS. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1480 passed 569/569 timeline reads across 200 replacements. Main returned five mixed histograms. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1477 and 1478 hit 504s. 1480 with shared descriptors passed both enabled runs under competing load. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1469 retired all 1,224 decisions before merge. 1481 showed lower isolated write throughput with migration on. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
@@ -795,6 +795,82 @@ never replay an unconfirmed mutation to collect more samples.
   tests and 1476 passed 436 Raft tests. Both suites now run in the
   release ladder. Save failed split cluster logs to diagnose future
   direct API refusals like the one on data node 5 in 1444.
+
+#### Merged-main comparison and admission qualification
+
+- [ ] On 70bdf1df07, 1477 passed 436 Raft, 58 recovery, 143 listener
+  and 358 component checks. Small passed 128 reads, then medium
+  returned one 504 in 69 reads. Traced 1478 returned two in 131.
+  The slowest fence spent 1,397,080 of 1,410,778 µs loading the
+  descriptor. One read-index wait saw commit 67 and applied 66.
+  These are overlapping symptoms. No single cause has been established.
+- [ ] 4fdde01ebe shares an applied point projection among local Raft
+  owners during one timeline acquisition. Check each route and scope,
+  refresh a stale resident descriptor once and release the projection
+  before query execution. Requalify both the descriptor regression
+  and the full suite after integrating #2256.
+- [ ] Compare unmodified main 0e5d52801b, unmodified v0.3.x 4bd1713edd
+  and candidate 9db1f52a43 with automatic migration off and on.
+  Harness 37bb5e7676 adds the release checkout and confirmed batch rate.
+  All timing below is diagnostic. Other compilers overlapped the medium
+  workloads. Do not infer a speedup or change the activation default.
+
+The mixed workload counts only correct reads completed during the writer
+window. Each replacement is counted once after confirmation. Report latency
+for successful materializations and forced scans separately. An interrupted
+run has no comparable rates. Isolated runs issue fixed read traffic before
+the writer starts. The one-reader control serializes the four streams.
+
+| 1480 concurrent, 12k rows | Correct / total | Correct reads/s during writes | Confirmed batches/s | Write p99 ms | Materialized p99 ms | Scan p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| main | 0/4, 2/5 | — | — | — | — | — |
+| off | 88/90, 98/98 | 2.72, 2.69 | 3.24, 2.86 | 549, 1025 | 4567, 4891 | 2910, 4412 |
+| migrate | 321/321, 248/248 | 4.11, 4.80 | 1.30, 1.97 | 2135, 890 | 2076, 3865 | 3654, 3944 |
+
+Both main runs stopped confirming batch 2 after committed_pending and
+a GET 503. Five mixed histograms and two query 503s were observed. Off
+returned two 504s. Both migrate runs passed quiet and sentinel checks.
+
+| 1481 isolated, 12k rows | Correct / total | Correct reads/s | Confirmed batches/s | Write p99 ms | Materialized p99 ms | Scan p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| v0.3.x | 28/400, 29/400 | — | — | — | — | — |
+| main | 116/400, 117/400 | — | — | — | — | — |
+| off | 400/400, 400/400 | 10.77, 10.12 | 4.16, 3.98 | 414, 402 | 337, 513 | 540, 679 |
+| migrate | 400/400, 400/400 | 11.35, 11.19 | 3.54, 3.11 | 526, 477 | 246, 205 | 417, 404 |
+
+Main returned 567 query 503s. The release branch returned 639 query
+503s and 104 connection failures. Its first writer could not connect.
+All four passed 1482 with one reader on 960 rows, 4 shards, 80 reads
+and 20 writes. Host load ranged from 27 to 43 on 14 CPUs.
+
+- [ ] 1483 serial medium isolated. Both candidate modes passed 800/800
+  reads and 200/200 writes each. Migrate measured 4.92 and 3.84 reads/s,
+  materialized p99 260 and 298 ms, forced scan p99 621 and 820 ms,
+  write p99 696 and 892 ms. Off measured 4.28 and 3.69 reads/s,
+  materialized p99 425 and 308 ms, scan p99 449 and 721 ms, write p99
+  1108 and 1353 ms. Main returned a seed POST 503. Disk pressure cut
+  off its second run and the last release-line run. The release line
+  returned 186 query 503s with one outstanding request and no writes.
+  Its log showed repeated ConcurrencyUnavailable errors in public
+  query execution and background jobs. Count internal attempts apart
+  from HTTP failures. Identify the exhausted resource before inferring
+  a cause. This evidence applies to synthetic clusters only.
+- [ ] Repeat under controlled host conditions. Require complete runs,
+  no compiler overlap, correct final cuts and sentinels, zero public
+  failures and no mixed buckets. Compare equal successful work, then
+  qualify 120k rows and 1,200 rotations. Rebase the comparison after
+  #2246. All estimates above predate that change.
+
+Reproduce from the candidate with clean detached controls. The optional
+release control must match the local origin/v0.3.x ref. Only diagnostics
+can reuse source- and hash-verified binaries.
+
+```sh
+python scripts/ci/zig-statement-compare.py MAIN OUT1 --size medium --base-ref 0e5d52801b
+python scripts/ci/zig-statement-compare.py MAIN OUT2 --size medium --isolated --base-ref 0e5d52801b --release-line V03 --reuse OUT1
+python scripts/ci/zig-statement-compare.py MAIN OUT3 --size small --isolated --serial --base-ref 0e5d52801b --release-line V03 --reuse OUT2
+python scripts/ci/zig-statement-compare.py MAIN OUT4 --size medium --isolated --serial --base-ref 0e5d52801b --release-line V03 --reuse OUT2
+```
 
 #### Native reader boundary
 
