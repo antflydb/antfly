@@ -11420,6 +11420,25 @@ just the shard primary and change journal can leave the API unable to start
 after withdrawal of the previous primary key. Inventory the session store
 once per physical root, including offline copies.
 
+Stripped Debug CLI `b3534d78db02` passed the following local
+[packaged replacement drills](bench/consensus/packaged_voter_recovery.py)
+for both document and indexed relational tables. Counts are per run.
+The verifier checks distinct physical stores, one cluster and rollout,
+and the expected count for each successor voter before accepting the
+retirement result.
+
+| Scenario | Voters × live stores | Retained copies | Sealed journals replayed | Old-key dependencies before → after |
+|---|---|---|---|---|
+| Outage | 5 × 6 | 10 | 4 | 10 → 0 |
+| Planned drain | 5 × 6 | 10 | 5 | 10 → 0 |
+| Replacement then split | 3 × 10 | 8 | 2 | 8 → 0 |
+
+During an edge redirect the graph can briefly close read admission.
+The HTTP query handler releases the failed snapshot and retries the
+whole query once, sharing the retry limit with index generation changes.
+Continued contention returns HTTP 503. Cancellation and the original
+deadline apply throughout. The drill still treats HTTP 500 as a failure.
+
 The packaged five-voter drills on encrypted APFS used stripped Debug CLI
 `d6145b7f2d00` for both document and indexed relational tables. Each mode
 covered planned drain and outage. Before and after rewrap the drill
@@ -11460,7 +11479,8 @@ directories including the split child and eight retained copies. The
 verifier replayed both sealed archives. After rewrap, the four tested
 roots had no remaining dependencies on the old wrapping keys.
 
-The same CLI passed repeated compacted replacement in both modes.
+Both `d6145b7f2d00` and `b3534d78db02` passed repeated compacted replacement
+in both modes.
 The [archive collector](../scripts/recovery/quepaxa_history.py) pinned
 the full WAL with its handoff at index 4 and the compacted WAL with a
 snapshot at index 4 and a sealed cut at index 7. Native verification
