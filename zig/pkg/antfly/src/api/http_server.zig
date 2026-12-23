@@ -22239,10 +22239,10 @@ pub const ApiHttpServer = struct {
     /// `require_current`, polls the read barrier until it clears or the wait
     /// ends (409 `artifact_not_current`).
     pub fn handlePublicArtifactDependencies(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, key: []const u8, artifact: []const u8, require_current: bool, wait_timeout_ms: u32) !public_table_http.OwnedResponse {
-        try self.authorizeTableReads(alloc, request, &.{table});
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        try self.authorizeTableReads(a, request, &.{table});
         const context_host = @import("context_host.zig");
         if (!require_current) {
             const read = try self.readArtifactDependencies(a, table, key, artifact);
@@ -22253,11 +22253,17 @@ pub const ApiHttpServer = struct {
         const sources = try context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact);
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
+        // Only the final poll's report is returned. Earlier manifests,
+        // routing snapshots and pending reasons can be large.
+        var poll = std.heap.ArenaAllocator.init(alloc);
+        defer poll.deinit();
         while (true) {
-            const outcome = try self.artifactPendingAlloc(a, table, sources, dependent_identity, key, artifact);
+            try request.ensureActive();
+            _ = poll.reset(.{ .retain_with_limit = 64 * 1024 });
+            const outcome = try self.artifactPendingAlloc(poll.allocator(), table, sources, dependent_identity, key, artifact);
             if (outcome.pending.len == 0) {
                 var report = outcome.read.report;
-                if (report == .object) try report.object.put(a, "current", .{ .bool = true });
+                if (report == .object) try report.object.put(poll.allocator(), "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
             if (platform_time.monotonicNs() >= deadline) {
@@ -22277,10 +22283,10 @@ pub const ApiHttpServer = struct {
     /// source key from every group of every table that reads `table`. Tables
     /// the caller may not read are omitted and make the answer incomplete.
     pub fn handlePublicDependencyImpact(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, body: []const u8) !public_table_http.OwnedResponse {
-        try self.authorizeTableReads(alloc, request, &.{table});
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        try self.authorizeTableReads(a, request, &.{table});
         const Request = struct { key: []const u8, revision: []const u8 = "", traversal: []const u8 = "direct", max_depth: u32 = 8, limit: u32 = 100 };
         const req = std.json.parseFromSliceLeaky(Request, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return badRequest(alloc, "invalid impact request");
         const transitive = std.mem.eql(u8, req.traversal, "transitive");
@@ -22297,17 +22303,21 @@ pub const ApiHttpServer = struct {
         const tables = try self.contextTablesAlloc(a);
         const source = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const input_identity = try context_host.identityAlloc(a, source.table_id);
-        const public_names = try self.publicTableNamesAlloc(a, request, tables);
         // Row policies are scoped by logical name; catalog records carry
         // physical storage names, which a policy never names directly.
         const storage_names = try a.alloc([]const u8, tables.len);
         for (tables, storage_names) |t, *n| n.* = t.name;
         const logical_names = try self.logicalTableNamesInArena(a, request, storage_names);
+        const public_names = try a.alloc([]const u8, logical_names.len);
+        for (logical_names, public_names) |logical, *display| {
+            // Both display and authorization use this same catalog cut.
+            display.* = if (system_catalog.Target.parse(logical)) |target| try target.displayNameAlloc(a) else |_| logical;
+        }
         // Breadth-first over (table, key, artifact): the input row first,
         // then (transitively) each dependent output, followed into the
         // tables whose declarations read that output as `_artifacts.<name>`.
         // Same-document chains are expanded by each group.
-        const Hop = struct { table: []const u8, key: []const u8, artifact: []const u8 };
+        const Hop = context_api.ImpactRow.Hop;
         const Node = struct { identity: []const u8, key: []const u8, artifact: ?[]const u8, depth: u32, via: []const Hop };
         const inputs = try context_host.impactIndexAlloc(a, alloc, tables, .{ .collect_fn = collectContextEnrichments }, transitive);
         const identities = try a.alloc([]const u8, tables.len);
@@ -22318,7 +22328,7 @@ pub const ApiHttpServer = struct {
         var out = std.ArrayListUnmanaged(u8).empty;
         errdefer out.deinit(alloc);
         try out.print(alloc, "{{\"input\":{f},\"dependents\":[", .{std.json.fmt(.{ .table_id = input_identity, .key = req.key }, .{})});
-        var emitted: u32 = 0;
+        var emitted: usize = 0;
         var complete = true;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -22328,20 +22338,23 @@ pub const ApiHttpServer = struct {
             for (inputs.readers(node.identity)) |*reader| {
                 if (node.artifact) |upstream| if (!reader.consumers.contains(upstream)) continue;
                 const dependent = tables[reader.table];
-                _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
-                self.authorizeTableReads(scratch.allocator(), request, &.{dependent.name}) catch |err| switch (err) {
+                const public_name = public_names[reader.table];
+                const logical_name = logical_names[reader.table];
+                const filter_json = self.authorizedReadFilter(alloc, request, logical_name) catch |err| switch (err) {
                     error.Forbidden => {
                         complete = false;
                         continue;
                     },
                     else => return err,
                 };
-                const public_name = public_names[reader.table];
-                const logical_name = logical_names[reader.table];
+                defer if (filter_json.len != 0) alloc.free(filter_json);
+                var filter = if (filter_json.len == 0) null else try search_pattern_filter.PreparedPatternFilter.init(alloc, filter_json);
+                defer if (filter) |*f| f.deinit();
                 const own_identity = identities[reader.table];
                 var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
                 defer span.deinit(alloc);
                 for (span.group_ids) |group| {
+                    try request.ensureActive();
                     if (emitted >= req.limit) {
                         complete = false;
                         break :walk;
@@ -22351,53 +22364,37 @@ pub const ApiHttpServer = struct {
                     // encoded response and the bounded traversal state.
                     _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
                     const tmp = scratch.allocator();
-                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node.identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - emitted }) catch |err| switch (err) {
+                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node.identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - @as(u32, @intCast(emitted)) }) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {
                             complete = false;
                             continue;
                         },
                     };
-                    const page = try std.json.parseFromSliceLeaky(struct { rows: []std.json.Value, complete: bool }, tmp, raw, .{ .ignore_unknown_fields = true });
+                    const page = try context_api.ImpactPage.parse(tmp, raw);
                     if (!page.complete) complete = false;
-                    for (page.rows) |row| {
-                        if (row != .object) continue;
-                        const row_key = row.object.get("key") orelse continue;
-                        const row_artifact = row.object.get("artifact") orelse continue;
-                        if (row_key != .string or row_artifact != .string) continue;
-                        const path: []const std.json.Value = if (row.object.get("path")) |p| (if (p == .array) p.array.items else &.{}) else &.{};
+                    for (page.rows) |*row| {
+                        if (emitted >= req.limit) {
+                            complete = false;
+                            break :walk;
+                        }
                         if (node.artifact) |upstream| {
-                            const first = if (path.len != 0 and path[0] == .string) path[0].string else row_artifact.string;
+                            const first = if (row.path.len != 0) row.path[0] else row.artifact;
                             if (!reader.reads(upstream, first)) continue;
                         }
-                        if (!try self.documentVisibleUnder(dependent.name, logical_name, row_key.string, caller)) {
-                            complete = false;
-                            continue;
-                        }
-                        const version: u64 = if (row.object.get("version")) |v| switch (v) {
-                            .integer => |value| std.math.cast(u64, value) orelse return error.InvalidDependencyState,
-                            .number_string => |value| std.fmt.parseInt(u64, value, 10) catch return error.InvalidDependencyState,
-                            else => return error.InvalidDependencyState,
-                        } else 0;
-                        const visit = (try visited.record(a, reader.table, row_key.string, row_artifact.string, version)) orelse continue;
-                        var r = row;
-                        try r.object.put(tmp, "table", .{ .string = public_name });
-                        if (node.via.len != 0) {
-                            var via = std.json.Array.init(tmp);
-                            for (node.via) |hop| {
-                                var o: std.json.ObjectMap = .empty;
-                                try o.put(tmp, "table", .{ .string = hop.table });
-                                try o.put(tmp, "key", .{ .string = hop.key });
-                                try o.put(tmp, "artifact", .{ .string = hop.artifact });
-                                try via.append(.{ .object = o });
+                        if (filter) |*f| {
+                            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
+                            if (!try self.docMatchesPreparedRowFilter(reads, dependent.name, row.key, f)) {
+                                complete = false;
+                                continue;
                             }
-                            try r.object.put(tmp, "via", .{ .array = via });
                         }
-                        if (emitted != 0) try out.append(alloc, ',');
-                        try out.print(alloc, "{f}", .{std.json.fmt(r, .{})});
-                        emitted += 1;
+                        const visit = (try visited.record(a, reader.table, row.key, row.artifact, row.version orelse 0)) orelse continue;
+                        row.table = public_name;
+                        row.via = if (node.via.len == 0) null else node.via;
+                        try row.appendJson(alloc, &out, &emitted);
                         if (!transitive or !visit.expand) continue;
-                        const depth = node.depth + @as(u32, @intCast(@max(1, path.len)));
+                        const depth = node.depth + @as(u32, @intCast(@max(1, row.path.len)));
                         if (depth >= req.max_depth) {
                             for (inputs.readers(own_identity)) |*next| {
                                 if (next.consumers.contains(visit.artifact)) {
@@ -22415,36 +22412,6 @@ pub const ApiHttpServer = struct {
         }
         try out.print(alloc, "],\"complete\":{},\"traversal\":{f},\"semantics\":\"possible impact: dependency edges establish that outputs consumed the input, not that regenerated bytes differ\"}}", .{ complete, std.json.fmt(req.traversal, .{}) });
         return .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true };
-    }
-
-    /// Public (logical) names of catalog tables, whose admin records carry
-    /// storage names; a table without one keeps its storage name.
-    fn publicTableNamesAlloc(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, tables: []const @import("context_host.zig").TableInfo) ![]const []const u8 {
-        const out = try a.alloc([]const u8, tables.len);
-        for (tables, out) |t, *o| o.* = t.name;
-        defer for (out) |*o| {
-            // Catalog keys (`\x00catalog:...`) render as the public name:
-            // `table` in default.public, `db.schema.table` otherwise.
-            if (system_catalog.Target.parse(o.*)) |target| {
-                if (target.displayNameAlloc(a)) |display| o.* = display else |_| {}
-            } else |_| {}
-        };
-        if (self.source.vtable.system_catalog == null or tables.len == 0) return out;
-        var offset: usize = 0;
-        while (offset < tables.len) {
-            const end = @min(tables.len, offset + 256);
-            const names = try a.alloc([]const u8, end - offset);
-            for (tables[offset..end], names) |t, *n| n.* = t.name;
-            const reply = try self.source.systemCatalog(a, request, .{ .resolve_many = .{ .storage_names = names } });
-            const resolved = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, reply, .{});
-            if (resolved.logical_names.len == names.len) {
-                for (resolved.logical_names, out[offset..end]) |logical, *o| if (logical) |name| {
-                    o.* = name;
-                };
-            }
-            offset = end;
-        }
-        return out;
     }
 
     fn badRequest(alloc: std.mem.Allocator, message: []const u8) !public_table_http.OwnedResponse {

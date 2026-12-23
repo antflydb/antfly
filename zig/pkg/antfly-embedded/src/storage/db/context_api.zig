@@ -274,13 +274,12 @@ const DownstreamWalk = struct { paths: []const []const []const u8, complete: boo
 /// `budget` paths. Allocates in `a` (an arena).
 pub fn downstreamImpactPaths(a: std.mem.Allocator, consumers: anytype, root: []const u8, max_depth: u32, budget: usize) !DownstreamWalk {
     var paths = std.ArrayListUnmanaged([]const []const u8).empty;
-    var queue = std.ArrayListUnmanaged([]const []const u8).empty;
     var visited = std.StringHashMapUnmanaged(void).empty;
     try visited.put(a, root, {});
-    try queue.append(a, try a.dupe([]const u8, &.{root}));
+    // The emitted paths already form a breadth-first queue.
     var head: usize = 0;
-    while (head < queue.items.len) : (head += 1) {
-        const node = queue.items[head];
+    while (head <= paths.items.len) : (head += 1) {
+        const node: []const []const u8 = if (head == 0) &.{root} else paths.items[head - 1];
         const frontier = node[node.len - 1];
         for (consumers) |entry| {
             if (!std.mem.eql(u8, entry.source_artifact_name, frontier)) continue;
@@ -289,7 +288,6 @@ pub fn downstreamImpactPaths(a: std.mem.Allocator, consumers: anytype, root: []c
             try visited.put(a, entry.name, {});
             const path = try std.mem.concat(a, []const u8, &.{ node, &.{entry.name} });
             try paths.append(a, path);
-            try queue.append(a, path);
         }
     }
     return .{ .paths = paths.items, .complete = true };
@@ -386,24 +384,79 @@ test "transitive impact follows every consumer of an artifact" {
     try std.testing.expect(!(try downstreamImpactPaths(a, &consumers, "summary", 8, 2)).complete);
 }
 
-pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8) !void {
-    if (emitted.* != 0) try out.append(alloc, ',');
-    emitted.* += 1;
-    try out.appendSlice(alloc, "{\"table_id\":");
-    try ctx.appendJsonString(alloc, out, table_id);
-    try out.appendSlice(alloc, ",\"key\":");
-    try ctx.appendJsonString(alloc, out, doc_key);
-    try out.appendSlice(alloc, ",\"artifact\":");
-    try ctx.appendJsonString(alloc, out, artifact);
-    if (version != 0) {
-        try out.print(alloc, ",\"version\":{d},\"historical\":{}", .{ version, !current });
-    } else try out.appendSlice(alloc, ",\"live_candidate\":true");
-    try out.appendSlice(alloc, ",\"freshness\":");
-    try ctx.appendJsonString(alloc, out, freshness);
-    try out.appendSlice(alloc, ",\"path\":[");
-    for (path, 0..) |p, i| {
-        if (i != 0) try out.append(alloc, ',');
-        try ctx.appendJsonString(alloc, out, p);
+/// Group-local rows and the HTTP response use the same wire format.
+/// The coordinator adds the public table name and cross-table hops.
+/// Optional fields are absent for versions or candidates as appropriate.
+pub const ImpactRow = struct {
+    pub const Hop = struct { table: []const u8, key: []const u8, artifact: []const u8 };
+
+    table_id: []const u8,
+    key: []const u8,
+    artifact: []const u8,
+    version: ?u64 = null,
+    historical: ?bool = null,
+    live_candidate: ?bool = null,
+    freshness: []const u8,
+    path: []const []const u8,
+    table: ?[]const u8 = null,
+    via: ?[]const Hop = null,
+
+    pub fn appendJson(row: ImpactRow, alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize) !void {
+        if (emitted.* != 0) try out.append(alloc, ',');
+        try out.print(alloc, "{f}", .{std.json.fmt(row, .{ .emit_null_optional_fields = false })});
+        emitted.* += 1;
     }
-    try out.appendSlice(alloc, "]}");
+};
+
+pub const ImpactPage = struct {
+    rows: []ImpactRow,
+    complete: bool,
+
+    pub fn parse(a: std.mem.Allocator, raw: []const u8) !ImpactPage {
+        return @import("antfly-json").parseFromSliceLeaky(ImpactPage, a, raw, .{ .ignore_unknown_fields = true });
+    }
+};
+
+pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8) !void {
+    const row = ImpactRow{
+        .table_id = table_id,
+        .key = doc_key,
+        .artifact = artifact,
+        .version = if (version == 0) null else version,
+        .historical = if (version == 0) null else !current,
+        .live_candidate = if (version == 0) true else null,
+        .freshness = freshness,
+        .path = path,
+    };
+    try row.appendJson(alloc, out, emitted);
+}
+
+test "impact page preserves escaped keys, full versions and candidate fields across hops" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key = "people:\x00\"abc\\";
+    var out = std.ArrayListUnmanaged(u8).empty;
+    var n: usize = 0;
+    try out.appendSlice(a, "{\"rows\":[");
+    try appendImpactRow(a, &out, &n, "srv:1", key, "summary", std.math.maxInt(u64), false, "current", &.{"summary"});
+    try appendImpactRow(a, &out, &n, "srv:1", key, "tags", 0, true, "candidate", &.{ "summary", "tags" });
+    try out.appendSlice(a, "],\"new_field\":{},\"complete\":true}");
+    const page = try ImpactPage.parse(a, out.items);
+    try std.testing.expect(page.complete);
+    try std.testing.expectEqual(2, page.rows.len);
+    const first = page.rows[0];
+    try std.testing.expectEqualStrings(key, first.key);
+    try std.testing.expectEqual(std.math.maxInt(u64), first.version.?);
+    try std.testing.expect(first.historical.? and first.live_candidate == null and first.via == null);
+    var candidate = page.rows[1];
+    try std.testing.expect(candidate.version == null and candidate.historical == null and candidate.live_candidate.?);
+    candidate.table = "people";
+    candidate.via = &.{.{ .table = "teams", .key = "t:1", .artifact = "name" }};
+    var response = std.ArrayListUnmanaged(u8).empty;
+    n = 0;
+    try candidate.appendJson(a, &response, &n);
+    try std.testing.expectEqualStrings(
+        \\{"table_id":"srv:1","key":"people:\u0000\"abc\\","artifact":"tags","live_candidate":true,"freshness":"candidate","path":["summary","tags"],"table":"people","via":[{"table":"teams","key":"t:1","artifact":"name"}]}
+    , response.items);
 }
