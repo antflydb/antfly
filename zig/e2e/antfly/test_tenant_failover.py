@@ -2084,6 +2084,105 @@ def test_tenant_dedicated_range_round_trip(tenant_cluster):
     verify_rows("tenant_stage")
 
 
+@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+def test_tenant_pgwire_owner_change(tenant_cluster):
+    """A buffered read and an uncommitted write both depend on the old owner."""
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    _install_document_cluster(
+        c,
+        2,
+        documents=True,
+        indexed_writes=True,
+        rows_per_tenant=3,
+        transaction_tables=("tenant_other",),
+    )
+    root, other, child = json.loads(c.config_path.read_text())["tenant_isolation"][
+        "tables"
+    ]
+    root.update(partitioned=True, sql_set_writes=False, sql_transactions=False)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "dedicated"},
+    )
+    base = _activate_tenant_tables(c, [root, other, child])[0]
+    password = secrets.token_urlsafe(24)
+    grant, sql, command = _tenant_worker(
+        c,
+        base,
+        ["tenant_docs", "tenant_copy", "tenant_other"],
+        replication=True,
+        password=password,
+    )
+    grant(replicate=True, sql_transactions=True)
+    query = "SELECT label FROM tenant_docs ORDER BY label"
+    target = "SELECT label FROM tenant_other ORDER BY label"
+    insert = (
+        "INSERT INTO tenant_other (_id,account,label,embedding) "
+        "SELECT _id,account,label,embedding FROM tenant_docs"
+    )
+
+    def connect():
+        return psycopg.connect(
+            host="127.0.0.1",
+            port=c.pgwire_ports[0],
+            dbname="default",
+            user="tenant-worker",
+            password=password,
+            autocommit=True,
+            connect_timeout=10,
+        )
+
+    with connect() as reader, connect() as writer:
+        # An insert outside the original result changes only the source head.
+        extra = _native_key("t0", "extra")
+        writer.execute("BEGIN READ WRITE")
+        assert writer.execute(insert).rowcount == 3
+        sql(
+            "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ($1,'t0','extra','[1,0]')",
+            [extra],
+        )
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            writer.execute("COMMIT")
+        # A participant conflict finishes the native transaction.
+        assert writer.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        assert sql(target)["rows"] == []
+        sql("DELETE FROM tenant_docs WHERE _id=$1", [extra])
+
+        reader.execute("BEGIN READ ONLY")
+        reader.execute("DECLARE watch CURSOR FOR " + query)
+        assert reader.execute("FETCH 1 FROM watch").fetchall() == [("t0",)]
+        assert reader.execute("FETCH 1 FROM watch").fetchall() == [("t0/001",)]
+        writer.execute("BEGIN READ WRITE")
+        assert writer.execute(insert).rowcount == 3
+        assert len(writer.execute(target).fetchall()) == 3
+        assert sql(target)["rows"] == []
+        for _ in range(8):
+            result = command(
+                "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
+            )
+            if result["status"] == "cutover":
+                break
+        assert result["status"] == "cutover"
+        assert (
+            _tenant_control(c, root["table_id"], "handoff")["target"]
+            == child["table_id"]
+        )
+
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            reader.execute("FETCH 1 FROM watch")
+        reader.execute("ROLLBACK")
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            writer.execute("COMMIT")
+        writer.execute("ROLLBACK")
+        assert sql(target)["rows"] == []
+        writer.execute("BEGIN READ WRITE")
+        assert writer.execute(insert).rowcount == 3
+        writer.execute("COMMIT")
+        assert reader.execute(target).fetchall() == reader.execute(query).fetchall()
+    c.assert_processes_alive()
+
+
 @pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
 def test_tenant_pgwire_delivery(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
@@ -3500,6 +3599,67 @@ def test_tenant_index_placement_requires_adaptive_source(tenant_cluster):
     assert sql("SELECT label FROM tenant_copy")["rows"] == []
     _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'dedicated' IF GENERATION 1")
     assert _placement_sql(base)[0]["generation"] == "2"
+
+
+def test_tenant_placement_page_memory_limit(tenant_cluster):
+    """Page exhaustion must leave enough of the same budget to record why it stopped."""
+    c = tenant_cluster
+    _install_document_cluster(
+        c, 2, documents=True, indexed_writes=True, rows_per_tenant=64
+    )
+    root, child = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root.update(partitioned=True)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "catalog"},
+    )
+    placement = {
+        "automatic_slots": 1,
+        "sql_management": True,
+        "managed_workers": True,
+        "transfers": {"page_rows": 64},
+        "overrides": [{"tenant_id": "t0", "limits": {"memory_bytes": 1 << 20}}],
+    }
+    endpoints = _activate_tenant_tables(c, [root, child], placement=placement)
+    grant, sql, command = _tenant_worker(
+        c, endpoints[0], ["tenant_docs", "tenant_copy"], replication=True
+    )
+    grant(replicate=True)
+    # A finite SQL job must close its queue marker on a local program limit.
+    job = {"id": "bounded"}
+    result = command(
+        "SUBMIT TENANT JOB",
+        {**job, "statement": "UPDATE tenant_docs SET label=upper(label)"},
+    )
+    assert result["status"] == "pending"
+    assert wait_until(
+        lambda: command("TENANT JOB STATUS", job)["status"] == "failed", timeout_s=30
+    ), command("TENANT JOB STATUS", job)
+    assert command("CANCEL TENANT JOB", job)["status"] == "failed"
+
+    base = endpoints[c.metadata_stable_leader_id(timeout_s=30) - 1]
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'dedicated' IF GENERATION 0")
+
+    def state():
+        return _placement_sql(base)[0]
+
+    assert wait_until(lambda: state()["blocked_reason"] == "capacity", timeout_s=30), (
+        state()
+    )
+    blocked = state()
+    assert blocked["blocked_at"] != "none"
+    assert blocked["owner"] == "shared"
+    assert int(blocked["rows_moved"]) == 0
+    # Retry the same ticket after giving the page room to finish.
+    placement["overrides"][0]["limits"]["memory_bytes"] = 16 << 20
+    _activate_tenant_tables(c, [root, child], placement=placement)
+    base = endpoints[c.metadata_stable_leader_id(timeout_s=30) - 1]
+    assert wait_until(lambda: state()["owner"] == "dedicated", timeout_s=65), state()
+    assert int(state()["rows_moved"]) == 64
+    assert sql("SELECT label FROM tenant_docs ORDER BY label")["rows"] == [
+        [row_label("t0", i)] for i in range(64)
+    ]
+    c.assert_processes_alive()
 
 
 @pytest.mark.parametrize(

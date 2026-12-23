@@ -135,7 +135,11 @@ catalog pair starts a fresh merge of both prefixes, guarded by its grant,
 the new intent and the prior checkpoint. A secondary must catch up under
 the approved worker before it can serve candidates. Worker failures record
 a bounded stage and category conditional on the previously read ticket.
-A missing worker may leave a queued request waiting for its ingress.
+The worker releases page memory before recording a failure under the same
+tenant memory limit. A page that exceeds the limit leaves the original
+cursor in place and reports `capacity`. A finite SQL job that exceeds the
+limit fails and releases its queue entry. A backing allocator failure is
+retryable. A missing worker may leave a queued request waiting for its ingress.
 
 Explicit moves finish after observing the requested owner. Retirement
 finishes after the inactive prefix drains. Both remove the queue marker

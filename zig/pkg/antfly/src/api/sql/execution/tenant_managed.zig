@@ -189,7 +189,8 @@ test "mounted SQL original joins migration checkpoints round-trip escaped legacy
 }
 
 pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S, row: Row, budget: *local.sql_memory_budget) !void {
-    var task = try parse(a, row);
+    const saved = try parse(a, row);
+    var task = saved;
     if (!task.active()) return;
     const profile = server.tenantProfile() orelse return error.Forbidden;
     if (!eq(u8, id, try task.key(a, (try scope.Range.init(a, tenant, null)).from))) return error.Forbidden;
@@ -239,16 +240,15 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
     context.table_write_authorization = .{ .ptr = &identity, .allows = Permissions.write };
     const governor = &server.tenant_jobs.governor;
     const turn = governor.begin(id, task.generation, profile.placement.transfers orelse .{}, if (task.migration) 32 else 64, monotonicNs()) orelse return;
-    const prior_rows = task.rows;
-    var attempt = jobs.Attempt.controller(id, row, &task);
+    // The attempt may replace slices in its working ticket with page data.
+    // Only scalar progress survives. A failed page must reuse the saved ticket.
+    var attempt = jobs.Attempt.controller(id, row, &task, name);
     attempt.page_rows = turn.rows;
-    const route = docs.Route{ .table = name, .op = if (task.migration) .native_job else .sync_replica, .attempt = attempt };
-    const body = try std.json.Stringify.valueAlloc(a, .{ .source = task.source }, .{});
     task.stage = .admission;
-    _ = docs.execute(a, server, &identity, context, route, "", body) catch |err| {
+    attempt.executePage(budget, server, &identity, context) catch |err| {
         // Report bounded categories only. CAS on the original ticket keeps a
         // late failure from replacing a newer plan or advancing a cursor.
-        const oversized = err == error.SqlProgramLimitExceeded or (err == error.OutOfMemory and budget.allocationFailureIsLocal());
+        const oversized = err == error.SqlProgramLimitExceeded;
         const reason: Reason = if (oversized) .capacity else switch (err) {
             error.Forbidden, error.RowPolicyDenied, error.TransactionPrepareAbortedRowPolicyDenied => .authorization,
             error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict => .conflict,
@@ -262,7 +262,7 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
             Process.record(.throttled, 1);
             governor.finish(turn, monotonicNs(), if (oversized) .oversized else .busy);
         }
-        var original = try parse(a, row);
+        var original = saved;
         if (original.reason != reason or original.stage != task.stage) {
             if (comptime @import("builtin").mode == .debug) std.log.warn("tenant maintenance blocked at {s}: {s}", .{ @tagName(task.stage), @errorName(err) });
             original.stage = task.stage;
@@ -277,5 +277,5 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
     governor.finish(turn, monotonicNs(), .success);
     Process.record(.pages, 1);
     if (turn.rows < turn.ceiling) Process.record(.reduced_pages, 1);
-    Process.record(.rows, task.rows -| prior_rows);
+    Process.record(.rows, task.rows -| saved.rows);
 }

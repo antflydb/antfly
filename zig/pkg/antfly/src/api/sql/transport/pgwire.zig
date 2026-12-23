@@ -1929,7 +1929,7 @@ pub const Adapter = struct {
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
         errdefer Credential.release(credential, alloc);
         if (self.server.tenantProfile() != null and credential.tenant_session == null) return error.Unauthorized;
-        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
+        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .detach_transaction = Credential.detachTransaction, .renewable = credential.trusted_server != null };
     }
 
     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
@@ -3132,6 +3132,7 @@ const CursorAdmission = struct {
 const RetainedRead = struct {
     const Domain = @import("antfly_local_sources").system_catalog_domain;
     tenant_grant: ?tenant_grants.Cut = null,
+    routed_policies: ?*const execution.Adapter.TenantPolicies = null,
     adapter: *Adapter,
     policies: []const OwnedRead.Policy,
     bindings: []const Domain.CursorBinding,
@@ -3285,9 +3286,17 @@ const RetainedRead = struct {
         // Advance both hints only after the complete check. The original cut
         // still owns the incarnation, policy digest and materialization fence.
         if (self.tenant_grant) |before| {
-            var caller = try credential.identity(a);
-            defer caller.deinit(a);
-            try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller, context));
+            var caller: ?http.AuthenticatedIdentity = try credential.identity(a);
+            defer caller.?.deinit(a);
+            if (self.routed_policies) |saved| {
+                // Physical bindings alone cannot detect a handoff or a
+                // publication change on the logical root between fetches.
+                var root: execution.Adapter = .{ .server = self.adapter.server, .context = context, .identity = &caller };
+                var policies = saved.*;
+                policies.allocator = a;
+                try policies.validate(&root);
+            }
+            try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller.?, context));
         }
         self.validated = revision;
         self.validated_stamp = cut.stamp;
@@ -3476,6 +3485,14 @@ const Credential = struct {
         return id;
     }
 
+    fn detachTransaction(raw: *anyopaque) void {
+        const self: *Credential = @ptrCast(@alignCast(raw));
+        self.transaction_guard = null;
+        self.tenant_transaction = null;
+        if (self.writable_block) |block| block.destroy();
+        self.writable_block = null;
+    }
+
     fn transactionGuard(self: *const Credential, id: [16]u8) !@import("../../transactions.zig").Mutation {
         const guard = self.transaction_guard orelse return error.SessionLeaseLost;
         if (!std.mem.eql(u8, &id, &guard.id)) return error.SessionLeaseLost;
@@ -3588,7 +3605,7 @@ const Credential = struct {
     fn release(raw: *anyopaque, alloc: std.mem.Allocator) void {
         const self: *Credential = @ptrCast(@alignCast(raw));
         std.crypto.secureZero(u8, &self.verifier_mac);
-        if (self.writable_block) |block| block.destroy();
+        detachTransaction(raw);
         if (self.trusted_identity) |*cached| cached.deinit(alloc);
         if (self.trusted_issuer) |issuer| alloc.free(issuer);
         alloc.free(self.username);
@@ -4376,10 +4393,7 @@ const Job = struct {
                 };
             }
         } else {
-            self.credential.transaction_guard = null;
-            self.credential.tenant_transaction = null;
-            if (self.credential.writable_block) |active| active.destroy();
-            self.credential.writable_block = null;
+            Credential.detachTransaction(self.credential);
         }
         if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
         errdefer if (native_adapter.result_session_id) |id| {
@@ -4418,7 +4432,12 @@ const Job = struct {
                 cluster_slot = null;
                 try slot.release();
             }
-            if (self.credential.writable_block) |active| try active.absorb(&tenant_policies);
+            if (self.credential.writable_block) |active| {
+                try active.absorb(&tenant_policies);
+                if (write_state) |*state| if (result.output.rows_affected != 0) {
+                    try active.trackSources(&tenant_policies, &state.sources);
+                };
+            }
             try tenant_policies.validate(&native_adapter);
             try before.recheck(try tenant_grants.capture(self.alloc, server, identity.?, context));
         }
@@ -4431,6 +4450,12 @@ const Job = struct {
             const pinned = try self.alloc.create(RetainedRead);
             pinned.* = capture;
             pinned.tenant_grant = grant;
+            if (tenant_policies.owners.count() != 0) {
+                // Both maps and their strings already belong to this portal.
+                const routed = try self.alloc.create(execution.Adapter.TenantPolicies);
+                routed.* = tenant_policies;
+                pinned.routed_policies = routed;
+            }
             break :authority_result .{ .ptr = pinned, .validate = RetainedRead.validateBuffered };
         } else null;
         self.result = .{

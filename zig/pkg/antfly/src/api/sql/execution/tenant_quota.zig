@@ -113,7 +113,7 @@ pub const Lease = struct {
             const result = (writer.commitTransactionWithCancellation(a, &.{.{
                 .table_name = name,
                 .writes = &.{.{ .key = self.key, .value = bytes }},
-                .predicates = &.{.{ .key = self.key, .expected_version = version, .expected_content_digest = digest, .unique_absence = current == null }},
+                .predicates = &.{.{ .key = self.key, .expected_version = version, .expected_content_digest = digest }},
             }}, .write, context.cancellation) catch |err| switch (err) {
                 // The coordinator has completed abort handling for these
                 // pre-decision failures. Re-read the ledger before trying

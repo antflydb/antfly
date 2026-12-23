@@ -479,8 +479,15 @@ pub const Control = struct {
         try c.guards.append(x.a, .{ .key = x.grant.grant_key, .expected_version = x.grant.version, .expected_content_digest = x.grant.grant_digest orelse return error.Forbidden });
         return c;
     }
+    pub fn pinVersion(self: *Control, a: A, key: S, version: u64, digest: ?[32]u8) !void {
+        if ((version == 0) != (digest == null)) return error.Forbidden;
+        // Version zero already asserts absence. A concurrent publication
+        // invalidates the observation, just like changing an existing head.
+        // Only user row inserts should report a SQL unique violation.
+        try self.guards.append(a, .{ .key = key, .expected_version = version, .expected_content_digest = digest });
+    }
     pub fn pin(self: *Control, a: A, stream: Stream) !void {
-        try self.guards.append(a, .{ .key = stream.head, .expected_version = stream.version, .expected_content_digest = stream.digest, .unique_absence = stream.version == 0 });
+        try self.pinVersion(a, stream.head, stream.version, stream.digest);
     }
     // A joined source can switch without changing the old stream head.
     // Include its route in the transaction alongside the source heads.
@@ -489,12 +496,15 @@ pub const Control = struct {
         while (it.next()) |owner| {
             if (already_pinned == owner.active) continue;
             if (!std.mem.eql(u8, owner.control, control)) return error.Forbidden;
-            try self.guards.append(a, .{ .key = owner.key, .expected_version = owner.version, .expected_content_digest = owner.digest, .unique_absence = owner.version == 0 });
+            try self.pinVersion(a, owner.key, owner.version, owner.digest);
         }
     }
     pub fn observe(self: *Control, a: A, key: S, doc: ?local.api_table_read_source.LookupResponse) !void {
-        if (doc) |row| if (row.version == 0 or row.expected_content_digest == null) return error.Forbidden;
-        try self.guards.append(a, .{ .key = key, .expected_version = if (doc) |row| row.version else 0, .expected_content_digest = if (doc) |row| row.expected_content_digest else null, .unique_absence = doc == null });
+        if (doc) |row| {
+            if (row.version == 0) return error.Forbidden;
+            return self.pinVersion(a, key, row.version, row.expected_content_digest);
+        }
+        try self.pinVersion(a, key, 0, null);
     }
     pub fn put(self: *Control, a: A, key: S, value: anytype) !void {
         try self.writes.append(a, .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, value, .{}) });
@@ -650,7 +660,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
         .writes = &.{.{ .key = key, .value = try std.json.Stringify.valueAlloc(x.a, .{ .cursor = ack.through }, .{}) }},
         .predicates = &.{
             .{ .key = x.grant.grant_key, .expected_version = x.grant.version, .expected_content_digest = grant_digest },
-            .{ .key = key, .expected_version = if (prior) |doc| doc.version else 0, .expected_content_digest = if (prior) |doc| doc.expected_content_digest orelse return error.Forbidden else null, .unique_absence = prior == null },
+            .{ .key = key, .expected_version = if (prior) |doc| doc.version else 0, .expected_content_digest = if (prior) |doc| doc.expected_content_digest orelse return error.Forbidden else null },
         },
     }}, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     switch (result) {

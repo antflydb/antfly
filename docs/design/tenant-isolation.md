@@ -125,7 +125,10 @@ connection-owned set of catalog observations. Each command must match
 the same native transaction guard and grant incarnation. Describe and
 Execute both use the restricted resolver. Only Execute records a write
 target and charges the statement budget. An execution failure invalidates
-the block. ROLLBACK and disconnect discard uncommitted state.
+the block. ROLLBACK and disconnect discard uncommitted state. When a
+commit conflict or lost lease returns the wire session to idle, the socket
+also drops its transaction guard, grant pin and overlay bookkeeping.
+Only the durable coordinator can resolve an uncertain outcome.
 
 The native SQL session stages rows and read predicates. A later statement
 on the same connection overlays staged rows on its snapshot. The profile
@@ -143,16 +146,25 @@ the owner checks the final image as an insert with SELECT visibility.
 The original absence predicate prevents replacing a concurrently created
 row. An update to an existing row keeps its version and digest predicates.
 A managed target also contributes its original stream head predicate,
-coalesced change events and posting updates. Intermediate
-images from the private overlay never appear on the stream. The private participant inherits the transaction's producer identity.
+coalesced change events and posting updates. Each statement that stages
+writes retains the original stream heads of its managed inputs and the
+owner records of routed inputs. Repeated references must agree. COMMIT
+includes one predicate per head and owner, including absence if no record
+existed yet. A source also written in the block shares the target's head
+predicate. A concurrent insert or handoff therefore aborts the entire copy
+with a serialization failure. Only a duplicate user key produces a unique
+constraint violation.
+Intermediate images from the private overlay never appear on the stream.
+The private participant inherits the transaction's producer identity.
 The coordinator validates a single origin across all participants
 before sealing this complete list for recovery. A lost acknowledgement
 requires reconciliation using the returned transaction ID.
 
 Prepared plans cache syntax. Executing a bound statement reauthenticates its
 authority at execution time. A buffered portal retains its original grant
-alongside the catalog and permission observations. Delivery checks that
-same grant at the protocol's validation boundaries, including resumption.
+alongside the catalog, permission and routing observations. Delivery checks
+the grant at protocol validation boundaries, including resumption. For routed
+reads it also rechecks the owner and both logical and physical policies.
 Grant replacement invalidates the result even if the audience is unchanged.
 See the [listener example](../reference/auth.md#tenant-pgwire-reads).
 

@@ -80,9 +80,9 @@ const Catalog = struct {
             defer _ = scratch.reset(.retain_capacity);
             const row = try self.read(scratch.allocator(), guard.key);
             if (row) |doc| {
-                if (guard.unique_absence or doc.version != guard.expected_version or
+                if (guard.expected_version == 0 or doc.version != guard.expected_version or
                     !std.meta.eql(doc.expected_content_digest, guard.expected_content_digest)) return error.VersionConflict;
-            } else if (!guard.unique_absence) return error.VersionConflict;
+            } else if (guard.expected_version != 0) return error.VersionConflict;
         }
     }
 };

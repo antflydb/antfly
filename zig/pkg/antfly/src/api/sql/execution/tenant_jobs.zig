@@ -98,8 +98,40 @@ pub const Attempt = struct {
     task: ?*managed.Task = null,
     page_rows: u8 = 128,
 
-    pub fn controller(id: S, row: Row, task: *managed.Task) Attempt {
-        return .{ .id = id, .row = row, .task = task, .record = .{ .table = task.source, .input = .{ .id = id, .task = .replicate, .source = task.source }, .username = "", .principal = task.worker, .instance = task.instance, .status = .pending, .sources = (&task.root)[0..1] } };
+    pub fn controller(id: S, row: Row, task: *managed.Task, table: S) Attempt {
+        return .{ .id = id, .row = row, .task = task, .record = .{ .table = table, .input = .{ .id = id, .task = .replicate, .source = task.source }, .username = "", .principal = task.worker, .instance = task.instance, .status = .pending, .sources = (&task.root)[0..1] } };
+    }
+
+    // Return the page's entire allocation to the same tenant budget before
+    // attempting a failure CAS. A backing allocator failure remains retryable.
+    pub fn executePage(self: Attempt, budget: *local.sql_memory_budget, server: *Server, identity: *?http.AuthenticatedIdentity, ctx: Context) !void {
+        var page = std.heap.ArenaAllocator.init(budget.allocator());
+        defer page.deinit();
+        self.execute(page.allocator(), server, identity, ctx) catch |err| {
+            if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return error.SqlProgramLimitExceeded;
+            return err;
+        };
+    }
+
+    fn execute(self: Attempt, a: A, server: *Server, identity: *?http.AuthenticatedIdentity, ctx: Context) !void {
+        const record = self.record;
+        const input = record.input;
+        var program = if (input.task == .sql) try local.sql_compiler.compile(a, input.statement, .{}) else null;
+        defer if (program) |*compiled| compiled.deinit();
+        var route: docs.Route = switch (input.task) {
+            .sql => try record.plan(&program.?),
+            .sync, .replicate => .{ .table = record.table, .op = if (self.task != null and self.task.?.migration) .native_job else .sync_replica },
+            .cutover => .{ .table = record.table, .op = .cutover },
+            .index => .{ .table = record.table, .op = .reindex },
+            .wasm => .{ .table = record.table, .op = .transform },
+        };
+        route.attempt = self;
+        const body = switch (input.task) {
+            .sql, .wasm => "",
+            .index => try std.json.Stringify.valueAlloc(a, .{ .keys = input.keys }, .{}),
+            else => try std.json.Stringify.valueAlloc(a, .{ .source = input.source }, .{}),
+        };
+        _ = try docs.execute(a, server, identity, ctx, route, "", body);
     }
 
     pub fn check(self: Attempt, x: docs.Access) !void {
@@ -124,10 +156,14 @@ pub const Attempt = struct {
         if (self.task) |task| {
             task.rows = try std.math.add(u64, task.rows, n);
             task.reason = .none;
-            task.stage = .none;
+            task.stage = .checkpoint;
             if (finish) task.phase = if (task.preflight) .checked else .ready else if (task.phase == .queued) task.phase = .copying;
             try tx.observe(x.a, self.id, self.row);
-            return task.store(x.a, tx, self.id, false);
+            var checkpoint = task.*;
+            checkpoint.stage = .none;
+            try checkpoint.store(x.a, tx, self.id, false);
+            task.stage = .publish;
+            return;
         }
         var record = self.record;
         if (finish) {
@@ -500,23 +536,8 @@ const Work = struct {
         try user.bindTenantSession(server.alloc);
         ctx.row_policy_credential = &identity;
         ctx.principal = .{ .kind = .user, .subject = user.username };
-        const input = record.input;
-        var program = if (input.task == .sql) try local.sql_compiler.compile(a, input.statement, .{}) else null;
-        defer if (program) |*compiled| compiled.deinit();
-        var route: docs.Route = switch (input.task) {
-            .sql => try record.plan(&program.?),
-            .sync, .replicate => .{ .table = record.table, .op = .sync_replica },
-            .cutover => .{ .table = record.table, .op = .cutover },
-            .index => .{ .table = record.table, .op = .reindex },
-            .wasm => .{ .table = record.table, .op = .transform },
-        };
-        route.attempt = .{ .id = self.id, .row = row, .record = record };
-        const body = switch (input.task) {
-            .sql, .wasm => "",
-            .index => try std.json.Stringify.valueAlloc(a, .{ .keys = input.keys }, .{}),
-            else => try std.json.Stringify.valueAlloc(a, .{ .source = input.source }, .{}),
-        };
-        _ = docs.execute(a, server, &identity, ctx, route, "", body) catch |err| switch (err) {
+        const attempt = Attempt{ .id = self.id, .row = row, .record = record };
+        attempt.executePage(budget, server, &identity, ctx) catch |err| switch (err) {
             error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch, error.UnsupportedSqlExecution, error.UnsupportedSqlShape, error.UndefinedColumn, error.SqlProgramLimitExceeded, error.Forbidden, error.RowPolicyDenied => {
                 // Only transition the original pending record. A committed attempt
                 // that lost its reply or a concurrent cancellation wins the CAS.

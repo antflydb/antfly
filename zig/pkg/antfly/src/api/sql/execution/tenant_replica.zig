@@ -47,7 +47,7 @@ pub fn admit(x: Access, stream: Stream, tx: *Control) !void {
         // ID alone cannot detect a concurrent move away and back.
         const pin = x.owner_pin orelse return error.Forbidden;
         if (pin.active != x.table.id or !eq(pin.key, key) or !eq(pin.control, stream.name)) return error.Forbidden;
-        try tx.guards.append(x.a, .{ .key = key, .expected_version = pin.version, .expected_content_digest = pin.digest, .unique_absence = pin.version == 0 });
+        try tx.pinVersion(x.a, key, pin.version, pin.digest);
         return;
     }
     const row = try Stream.read(x, stream.name, key);
