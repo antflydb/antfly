@@ -5447,16 +5447,19 @@ fn exportAssetInput(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutput,
     defer scope.close();
     const state = scope.get(state_key) catch |err| if (err == error.NotFound) return else return err;
     if (state.len != 32 or !seed_records.matchesAssetState(marker, state)) return;
-    const pos = state_key.len - name.len - 3;
-    const artifact = try std.mem.concat(alloc, u8, &.{ state_key[0..pos], &.{internal_keys.artifact_kind}, "asset\x00\x00", state_key[pos + 1 ..] });
-    defer alloc.free(artifact);
-    const local = @import("db/artifact_local_publication.zig");
     var bound: [64]u8 = undefined;
-    const portable = if (try local.readReceipt(alloc, &scope, artifact)) |receipt| blk: {
+    // A later ordered acceptance can supersede a local receipt still present
+    // from before the first ordered apply. Its bound marker takes precedence.
+    const portable = if (marker.len == 64) marker else blk: {
+        const pos = state_key.len - name.len - 3;
+        const artifact = try std.mem.concat(alloc, u8, &.{ state_key[0..pos], &.{internal_keys.artifact_kind}, "asset\x00\x00", state_key[pos + 1 ..] });
+        defer alloc.free(artifact);
+        const local = @import("db/artifact_local_publication.zig");
+        const receipt = try local.readReceipt(alloc, &scope, artifact) orelse break :blk marker;
         if (receipt.len != 96) return error.InvalidBackupRequest;
         bound = seed_records.boundAssetMarker(state, receipt[0..96]);
         break :blk &bound;
-    } else marker;
+    };
     // Never export a local witness. Its digest is checked against a fresh
     // destination rendering and the actual restored bytes before reuse.
     try reserveProducerRows(out, batch, 2, key.len +| portable.len +| state_key.len +| state.len);

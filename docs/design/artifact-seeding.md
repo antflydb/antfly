@@ -345,11 +345,13 @@ for a cohort protected by a row policy. Upgrade restore readers before
 producing those archives. Older archives remain readable. Recovering inputs
 omitted by an older writer requires a fresh export or resubmitting the seeds.
 
-The destination verifies the source and recipe again on replay. For a
-seeded asset with a local publication receipt, the backup carries a digest
-binding that recipe to its input and output. The destination checks all
-three against the current state before it can issue a local receipt. A
-changed input or altered output takes the normal producer path.
+The destination verifies the source and recipe again on replay. Local
+writers bind a seeded asset to its recipe, input and output at export using
+the local publication receipt. Ordered writers record that binding at seed
+acceptance because they do not issue local receipts. The destination checks
+all three against the current state before it can issue a local receipt.
+A changed input, altered output or legacy ordered seed without this binding
+takes the normal local producer path.
 
 ### Rich document extraction
 

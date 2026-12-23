@@ -89255,6 +89255,61 @@ test "db portable restore retains caller-supplied chunks and their vectors acros
     }
 }
 
+test "db portable restore retains caller-supplied asset from ordered seed preparation" {
+    const a = std.testing.allocator;
+    var archive = std.ArrayList(u8).empty;
+    defer archive.deinit(a);
+    var fake = TestAssetProducer{};
+    const opts = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() },
+    };
+    const asset = try internal_keys.artifactNamedPrefixAlloc(a, "doc:a", "asset", "summary");
+    defer a.free(asset);
+    const receipt = try @import("artifact_local_publication.zig").key(a, asset);
+    defer a.free(receipt);
+    {
+        var tmp = try TestDirectory.init("restore-ordered-seed");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+        // The first packet can be prepared before the first ordered
+        // receipt exists. Its local evidence must not override a later seed.
+        var prior = types.BatchRequest{ .writes = &.{.{ .key = "doc:b", .value =
+            \\{"body":"prior","_artifacts":{"summary":{"value":"old summary"}}}
+        }}, .sync_level = .write };
+        const first = try db.prepareSeedEnrichments(a, prior);
+        defer a.free(first);
+        prior.prepared_enrichments_json = first;
+        try db.applyOrderedCommittedMutation(prior, .{ .term = 1, .index = 1 }, true);
+        const value =
+            \\{"body":"memo","_artifacts":{"summary":{"value":"accepted summary"}}}
+        ;
+        var req = types.BatchRequest{ .writes = &.{ .{ .key = "doc:a", .value = value }, .{ .key = "doc:b", .value = value } }, .sync_level = .write };
+        const packet = try db.prepareSeedEnrichments(a, req);
+        defer a.free(packet);
+        req.prepared_enrichments_json = packet;
+        try db.applyOrderedCommittedMutation(req, .{ .term = 1, .index = 2 }, true);
+        try expectStoredAssetForTest(a, &db, "doc:a", "summary", "accepted summary");
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, receipt));
+        try portable_backup.exportPortable(a, db.core.store, &archive);
+    }
+    var tmp = try TestDirectory.init("restore-local-seed");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), opts);
+    defer db.close();
+    try db.importPortableIntoUnpublishedEmpty(a, archive.items, doc_identity.default_namespace);
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, receipt));
+    const edited = "{\"body\":\"memo\",\"tag\":\"edited\"}";
+    try db.batch(.{ .writes = &.{ .{ .key = "doc:a", .value = edited }, .{ .key = "doc:b", .value = edited } }, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(0, fake.calls);
+    try expectStoredAssetForTest(a, &db, "doc:a", "summary", "accepted summary");
+    try expectStoredAssetForTest(a, &db, "doc:b", "summary", "accepted summary");
+}
+
 test "db portable restore retains caller-supplied asset and extraction inputs on replay" {
     const a = std.testing.allocator;
     var archive = std.ArrayList(u8).empty;

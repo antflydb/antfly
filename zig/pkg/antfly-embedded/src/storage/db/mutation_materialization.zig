@@ -8137,32 +8137,38 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
-            if (decision.outcome == .accepted or decision.outcome == .replaced) {
+            const accepted = decision.outcome == .accepted or decision.outcome == .replaced;
+            const is_local = local_mode: {
+                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer read.abort();
+                break :local_mode try @import("../source_authority.zig").maintenanceMode(&read) == .local;
+            };
+            if (!is_local and !accepted) return decision;
+
+            const local = @import("artifact_local_publication.zig");
+            const parent = if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text;
+            const receipt = local.encode(local.requestRecipe(request), parent, value);
+            if (accepted) {
                 const seed_records = @import("artifact_seed_chunks.zig");
                 const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
                 defer alloc.free(marker_key);
-                const marker = seed_records.assetStateDigest(state_value);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+                // An ordered owner cannot issue a local publication receipt.
+                // Retain only its digest so a later portable restore can verify
+                // the exact recipe, input and output before local publication.
+                if (is_local) {
+                    const marker = seed_records.assetStateDigest(state_value);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+                } else {
+                    const marker = seed_records.boundAssetMarker(state_value, &receipt);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+                }
             }
-            try appendSeededLocalPublicationReceipt(alloc, db, artifact_writes, request, key, if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text, value);
+            if (is_local) {
+                const receipt_key = try local.key(alloc, key);
+                defer alloc.free(receipt_key);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            }
             return decision;
-        }
-
-        /// Accepted seed output is reusable by the local maintenance worker
-        /// exactly as producer output is: record the same publication receipt
-        /// (`recipe || sha256(parent) || sha256(output)`) the worker writes,
-        /// so a later replay of the document skips the producer for it.
-        fn appendSeededLocalPublicationReceipt(alloc: Allocator, db: anytype, artifact_writes: anytype, request: enrichment_types.GeneratedEnrichmentRequest, artifact_key: []const u8, parent: []const u8, output: []const u8) !void {
-            {
-                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
-                defer read.abort();
-                if (try @import("../source_authority.zig").maintenanceMode(&read) != .local) return;
-            }
-            const local = @import("artifact_local_publication.zig");
-            const receipt_key = try local.key(alloc, artifact_key);
-            defer alloc.free(receipt_key);
-            const receipt = local.encode(local.requestRecipe(request), parent, output);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
         }
 
         /// Plain-text seed for a document extraction asset.
