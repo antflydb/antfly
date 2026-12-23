@@ -3816,6 +3816,10 @@ pub const ComputeBackend = struct {
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
         /// name retained for existing callers and tuned native implementations.
+        convPost: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, channel: ?CT, attrs: @import("ml").graph.node.ConvPostAttrs) anyerror!CT = null,
+        channelResidual: ?*const fn (ctx: *anyopaque, input: CT, gate: CT, dims: [4]i64, attrs: @import("ml").graph.node.ChannelResidualAttrs) anyerror!CT = null,
+        hardActivation: ?*const fn (ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.HardActivationAttrs) anyerror!CT = null,
+        scalarResidual: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT, scale_first: bool) anyerror!?CT = null,
         addMultiplyScalarTensor: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT = null,
 
         /// Y = A * scale_a + B * scale_b. Backends may fuse small PLE/residual
@@ -4195,6 +4199,7 @@ pub const ComputeBackend = struct {
 
         /// Exact-erf GELU used by DeBERTa. Without this hook the graph
         /// interpreter must materialize the complete activation on the host.
+        geluExactConsume: ?*const fn (ctx: *anyopaque, input: CT) anyerror!?CT = null,
         geluExact: ?*const fn (ctx: *anyopaque, input: CT) anyerror!CT = null,
 
         /// Tanh-approximate GELU activation used by GGUF `gelu_pytorch_tanh`.
@@ -4454,6 +4459,7 @@ pub const ComputeBackend = struct {
         /// weight:[out_ch, in_ch/groups, kernel_h, kernel_w], bias:[out_ch].
         /// Returns [batch, out_ch, out_h, out_w].
         conv2d: *const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize) anyerror!CT,
+        conv2dPadded: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize, bottom: usize, right: usize) anyerror!CT = null,
         /// Exact NCHW transposed convolution. Backends that do not implement
         /// this operation must leave it null rather than treating it as Conv.
         convTranspose: ?*const fn (ctx: *anyopaque, request: *const ConvTransposeRequest) anyerror!CT = null,

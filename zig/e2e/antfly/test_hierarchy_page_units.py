@@ -16,6 +16,7 @@
 """Documented page browsing uses durable source cursors on both storage engines."""
 
 import base64
+import hashlib
 import os
 from pathlib import Path
 from urllib.parse import quote
@@ -23,13 +24,14 @@ from urllib.parse import quote
 import conftest as harness
 import pytest
 import requests
-
 from helpers import wait_until
 
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_engine", ["local", "lite"])
-def test_page_unit_cursor_survives_reopen_and_fences_source_changes(storage_engine):
+def test_page_unit_cursor_survives_reopen_and_fences_source_changes(
+    storage_engine, pdf_ocr_e2e_server
+):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -52,24 +54,35 @@ def test_page_unit_cursor_survives_reopen_and_fences_source_changes(storage_engi
                 return response.json()
 
             checked("POST", "/tables/docs", {"num_shards": 1})
-            checked(
-                "PUT",
-                "/tables/docs/artifacts/document_units_v1/enrichment",
-                {
-                    "kind": "asset",
-                    "field": "url",
-                    "content_type": "application/json",
-                    "producer": {
-                        "type": "document_extraction",
-                        "config": {
-                            "source": {
-                                "filename_field": "filename",
-                                "content_type_field": "mime_type",
-                                "version_field": "version",
-                            },
+            recipe = {
+                "kind": "asset",
+                "field": "url",
+                "content_type": "application/json",
+                "producer": {
+                    "type": "document_extraction",
+                    "config": {
+                        "source": {
+                            "filename_field": "filename",
+                            "content_type_field": "mime_type",
+                            "version_field": "version",
                         },
                     },
                 },
+            }
+            if storage_engine == "local":
+                producer = recipe["producer"]
+                producer["config"]["ocr"] = {
+                    "mode": "always",
+                    "render": {"dpi": 72, "resolution": "model_input"},
+                    "reader": {
+                        "provider": "antfly",
+                        "model": "antflydb/Florence-2-base@" + "a" * 40,
+                        "api_url": pdf_ocr_e2e_server.reader_api_url,
+                    },
+                }
+
+            checked(
+                "PUT", "/tables/docs/artifacts/document_units_v1/enrichment", recipe
             )
             pdf = (
                 Path(__file__).resolve().parents[2]
@@ -160,6 +173,166 @@ def test_page_unit_cursor_survives_reopen_and_fences_source_changes(storage_engi
             reopened = page(continuation)
             assert [hit["_id"] for hit in reopened] == [second[0]["_id"]]
             assert reopened[0]["_sort"] == second[0]["_sort"]
+
+            def scoped(name, selector="artifact"):
+                return {
+                    **browse,
+                    "hierarchy": {
+                        "children": {**browse["hierarchy"]["children"], selector: name}
+                    },
+                }
+
+            assert page(scoped("document_units_v1"))[0]["_id"] == first[0]["_id"]
+            assert page(scoped("unpublished")) == []
+            if storage_engine == "local":
+                # Rebind only against a sealed manifest, without rerunning
+                # OCR or changing the literal projection or page identities.
+                before = pdf_ocr_e2e_server.stats()["requests"]
+                accepted = checked(
+                    "POST",
+                    "/tables/docs/artifacts/document_units_v1/reprocess",
+                    {"selection": "page_digests", "exact_key": source_id},
+                )
+                assert accepted["reprocessed"] == 1, accepted
+                updated = wait_until(
+                    lambda: ready_manifest(manifest), timeout_s=30, interval_s=0.1
+                )
+                assert updated is not None
+                assert updated["generation"] == manifest["generation"] + 1
+                manifest = updated
+                repaired = page(
+                    {
+                        **scoped("document_units_v1"),
+                        "fields": ["text", "provenance.source_sha256"],
+                        "limit": 2,
+                    }
+                )
+                assert len(repaired) == 2
+                for actual, prior in zip(repaired, [first[0], second[0]], strict=True):
+                    assert actual["_id"] == prior["_id"]
+                    assert actual["_source"]["text"] == prior["_source"]["text"]
+                    assert actual["_source"]["provenance"]["source_sha256"] == (
+                        hashlib.sha256(pdf).hexdigest()
+                    )
+                assert pdf_ocr_e2e_server.stats()["requests"] == before
+                candidate = (
+                    server.api_url
+                    + "/tables/docs/artifacts/document_units_v2/enrichment"
+                )
+                created = session.put(
+                    candidate, headers={"If-None-Match": "*"}, json=recipe, timeout=30
+                )
+                assert created.status_code == 201, created.text
+                duplicate = session.put(
+                    candidate,
+                    headers={"If-None-Match": "*"},
+                    json={**recipe, "field": "wrong"},
+                    timeout=30,
+                )
+                assert duplicate.status_code == 412, duplicate.text
+                assert duplicate.json()["error"] == "artifact_already_exists"
+                jobs = "/tables/docs/artifacts/document_units_v2/reprocess-jobs"
+                job = checked(
+                    "POST",
+                    jobs,
+                    {"advance": False, "selection": "incomplete", "limit": 1},
+                )
+                assert page(scoped("document_units_v2")) == []
+                for _ in range(4):
+                    job = checked("POST", f"{jobs}/{job['job_id']}/advance", {})
+                    if job["phase"] == "succeeded":
+                        break
+                assert job["phase"] == "succeeded"
+                assert wait_until(
+                    lambda: page(scoped("document_units_v2")),
+                    timeout_s=30,
+                    interval_s=0.2,
+                )
+                second_version = page(scoped("document_units_v2"))[0]
+                refreshed = page(scoped("document_units_v1"))[0]
+                assert refreshed["_id"] == first[0]["_id"]
+                manifest = ready_manifest()
+                assert manifest is not None
+                assert second_version["_id"] != first[0]["_id"]
+                assert (
+                    page(
+                        {
+                            **scoped("document_units_v1"),
+                            "search_after": refreshed["_sort"],
+                        }
+                    )[0]["_id"]
+                    == second[0]["_id"]
+                )
+                reads = pdf_ocr_e2e_server.stats()["png_requests"]
+                for version in ("v1", "v2"):
+                    checked(
+                        "PUT",
+                        f"/tables/docs/artifacts/chunks_{version}/enrichment",
+                        {
+                            "kind": "chunk",
+                            "field": "text",
+                            "source_artifact_name": f"document_units_{version}",
+                            "chunk_size": 512,
+                            "chunk_overlap": 50,
+                        },
+                    )
+                    checked(
+                        "POST",
+                        f"/tables/docs/indexes/text_{version}",
+                        {
+                            "type": "full_text",
+                            "field": "text",
+                            **(
+                                {"artifact_name": "chunks_v1"}
+                                if version == "v1"
+                                else {"sources": [{"artifact": "chunks_v2"}]}
+                            ),
+                        },
+                    )
+
+                def promote(target, expected=None):
+                    body = {
+                        "index": target,
+                        "require": "complete",
+                        "idempotency_key": f"{expected}-to-{target}",
+                    }
+                    if expected:
+                        body["expected_index"] = expected
+                    response = request("PUT", "/tables/docs/index-aliases/live", body)
+                    if response.status_code == 409:
+                        return False
+                    assert response.ok, response.text
+                    return True
+
+                live = scoped("live", "index_alias")
+                assert wait_until(
+                    lambda: promote("text_v1"), timeout_s=30, interval_s=0.2
+                )
+                old = page(live)[0]
+                assert old["_id"] == first[0]["_id"]
+                assert wait_until(
+                    lambda: promote("text_v2", "text_v1"), timeout_s=30, interval_s=0.2
+                )
+                assert page(live)[0]["_id"] == second_version["_id"]
+                stale = request(
+                    "POST", "/tables/docs/query", {**live, "search_after": old["_sort"]}
+                )
+                assert stale.status_code == 409, stale.text
+                assert promote("text_v1", "text_v2")
+                assert page(live)[0]["_id"] == old["_id"]
+                assert pdf_ocr_e2e_server.stats()["png_requests"] == reads > 0
+                conflict = request(
+                    "PUT",
+                    "/tables/docs/artifacts/document_units_v1/enrichment",
+                    {**recipe, "field": "different_url"},
+                )
+                assert conflict.status_code == 409, conflict.text
+                assert conflict.json()["error"] == "artifact_producer_in_use"
+                assert conflict.json()["retryable"] is False
+                continuation = {
+                    **scoped("document_units_v1"),
+                    "search_after": refreshed["_sort"],
+                }
 
             # A traversal is source-fenced, rather than pinned to a stale copy.
             document["version"] = "2"
@@ -360,6 +533,164 @@ def test_published_pdf_page_image_hits(embeddinggemma2_model_available):
                 },
             )["responses"][0]
             assert result["status"] == 200 and result["hits"]["hits"] == [], result
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("phase", ["loading_model", "executing", "gateway", "startup"])
+def test_pdf_reader_deadline_retry_ownership(phase, pdf_ocr_e2e_server):
+    """Two refusals are recoverable unless the provider already executed twice."""
+    reader = pdf_ocr_e2e_server
+    failure = (504, {"error": "INFERENCE_TIMEOUT", "phase": phase, "retryable": True})
+    if phase == "gateway":
+        failure = (504, {"error": "upstream timeout"})
+    elif phase == "startup":
+        failure = (
+            503,
+            {
+                "error": "SERVICE_UNAVAILABLE",
+                "reason": "inference_capacity",
+                "retryable": True,
+            },
+        )
+    reader.read_failures = [failure, failure]
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(
+        binary, "127.0.0.1", 0, storage_engine="local"
+    )
+    failed = True
+    try:
+
+        def call(method, path, body=None):
+            resp = requests.request(
+                method, server.api_url + path, json=body, timeout=30
+            )
+            assert resp.ok, resp.text
+            return resp.json()
+
+        call("POST", "/tables/docs", {"num_shards": 1})
+        producer = {
+            "type": "document_extraction",
+            "config": {
+                "source": {
+                    "filename_field": "filename",
+                    "content_type_field": "mime_type",
+                    "version_field": "version",
+                },
+                "ocr": {
+                    "mode": "always",
+                    "render": {"dpi": 72, "resolution": "model_input"},
+                    "reader": {
+                        "provider": "antfly",
+                        "model": "antflydb/Florence-2-base@" + "a" * 40,
+                        "api_url": reader.reader_api_url,
+                    },
+                },
+            },
+        }
+        call(
+            "PUT",
+            "/tables/docs/artifacts/pages/enrichment",
+            {
+                "kind": "asset",
+                "field": "url",
+                "content_type": "application/json",
+                "producer": producer,
+            },
+        )
+        pdf = (
+            Path(__file__).resolve().parents[2]
+            / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
+        ).read_bytes()
+        doc = {
+            "filename": "page.pdf",
+            "mime_type": "application/pdf",
+            "version": "1",
+            "url": "data:application/pdf;base64,"
+            + base64.b64encode(pdf).decode("ascii"),
+        }
+        call(
+            "POST",
+            "/tables/docs/batch",
+            {"inserts": {"page": doc}, "sync_level": "write"},
+        )
+
+        def ready():
+            response = requests.get(
+                server.api_url
+                + "/tables/docs/documents/page/artifacts/pages?detail=raw",
+                timeout=10,
+            )
+            if response.status_code == 404:
+                return None
+            assert response.ok, response.text
+            manifest = response.json()
+            if (
+                manifest.get("unit_count") == 1
+                and manifest.get("merge_status") == "converged"
+            ):
+                return manifest
+            return None
+
+        published = wait_until(ready, timeout_s=40, interval_s=0.15)
+        assert published is not None, reader.stats()
+        executed = phase == "executing"
+        assert len(reader.stats()["requests"]) == (2 if executed else 3), published
+        assert published.get("ocr_failed_count", 0) == int(executed), published
+        if executed:
+            # This page remains available to search and an operator can
+            # explicitly retry it without renewing the automatic budget.
+            def failed_page():
+                response = call(
+                    "POST",
+                    "/tables/docs/query",
+                    {
+                        "fields": [
+                            "text",
+                            "provenance.extraction_warning",
+                            "provenance.extraction_status",
+                        ],
+                        "hierarchy": {
+                            "children": {
+                                "parent": {"level": "source", "id": "page"},
+                                "level": "unit",
+                                "artifact": "pages",
+                            }
+                        },
+                        "order_by": [{"field": "_hierarchy.position"}],
+                        "limit": 1,
+                    },
+                )["responses"][0]
+                hits = response["hits"]["hits"]
+                return hits[0]["_source"] if hits else None
+
+            saved = wait_until(failed_page, timeout_s=10, interval_s=0.1)
+            assert saved and saved["text"]
+            assert saved["provenance"]["extraction_status"] == "failed_ocr"
+            assert "ReadExecutionTimeout" in saved["provenance"]["extraction_warning"]
+            assert len(reader.stats()["requests"]) == 2
+            retry = call(
+                "POST",
+                "/tables/docs/artifacts/pages/reprocess",
+                {"selection": "incomplete", "exact_key": "page"},
+            )
+            assert retry["reprocessed"] == 1, retry
+
+            def republished():
+                value = ready()
+                if value and value["generation"] > published["generation"]:
+                    return value
+                return None
+
+            recovered = wait_until(republished, timeout_s=30, interval_s=0.15)
+            assert (
+                recovered is not None and recovered.get("ocr_failed_count", 0) == 0
+            ), recovered
+            assert len(reader.stats()["requests"]) == 3
         failed = False
     finally:
         server.stop(test_failed=failed)

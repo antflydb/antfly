@@ -31,6 +31,43 @@ pub const TestAllocator = struct {
     }
 };
 
+/// Single-threaded fixture for checking the lock held across a free without
+/// relying on scheduler timing. Only observe the selected eviction call.
+pub const FreeLockProbe = struct {
+    backing: std.mem.Allocator,
+    mutex: ?*std.atomic.Mutex = null,
+    charge: ?*const u64 = null,
+    charge_at_free: u64 = 0,
+    frees: usize = 0,
+    blocked: bool = false,
+
+    pub fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    pub fn expectUnlocked(self: *@This()) !void {
+        self.mutex = null;
+        try std.testing.expect(self.frees != 0);
+        try std.testing.expect(!self.blocked);
+        self.frees = 0;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.mutex) |mutex| {
+            self.frees += 1;
+            if (self.charge) |current| self.charge_at_free = current.*;
+            if (mutex.tryLock()) mutex.unlock() else self.blocked = true;
+        }
+        self.backing.rawFree(memory, alignment, ra);
+    }
+};
+
 /// Leak-checked, single-threaded requested-byte budget for focused fixtures.
 /// SafeAllocator has no memory-limit option; keep the cap outside its metadata.
 pub const BoundedAllocator = struct {

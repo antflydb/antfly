@@ -9,6 +9,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.hierarchy_match_context import HierarchyMatchContext
+    from ..models.hierarchy_match_hit_highlights import HierarchyMatchHitHighlights
     from ..models.hierarchy_match_hit_source import HierarchyMatchHitSource
 
 
@@ -24,6 +25,8 @@ class HierarchyMatchHit:
         field_distance (float | Unset): Raw vector distance when this hit came directly from a dense-vector search;
             lower values are better.
         field_source (HierarchyMatchHitSource | Unset):
+        field_highlights (HierarchyMatchHitHighlights | Unset): Passage highlights for projected text. Offsets are UTF-8
+            bytes relative to the passage and spans relative to the fragment.
         hierarchy (HierarchyMatchContext | Unset):
     """
 
@@ -31,6 +34,7 @@ class HierarchyMatchHit:
     field_score: float
     field_distance: float | Unset = UNSET
     field_source: HierarchyMatchHitSource | Unset = UNSET
+    field_highlights: HierarchyMatchHitHighlights | Unset = UNSET
     hierarchy: HierarchyMatchContext | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,6 +47,10 @@ class HierarchyMatchHit:
         field_source: dict[str, Any] | Unset = UNSET
         if not isinstance(self.field_source, Unset):
             field_source = self.field_source.to_dict()
+
+        field_highlights: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.field_highlights, Unset):
+            field_highlights = self.field_highlights.to_dict()
 
         hierarchy: dict[str, Any] | Unset = UNSET
         if not isinstance(self.hierarchy, Unset):
@@ -60,6 +68,8 @@ class HierarchyMatchHit:
             field_dict["_distance"] = field_distance
         if field_source is not UNSET:
             field_dict["_source"] = field_source
+        if field_highlights is not UNSET:
+            field_dict["_highlights"] = field_highlights
         if hierarchy is not UNSET:
             field_dict["hierarchy"] = hierarchy
 
@@ -68,6 +78,7 @@ class HierarchyMatchHit:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.hierarchy_match_context import HierarchyMatchContext
+        from ..models.hierarchy_match_hit_highlights import HierarchyMatchHitHighlights
         from ..models.hierarchy_match_hit_source import HierarchyMatchHitSource
 
         d = dict(src_dict)
@@ -84,6 +95,13 @@ class HierarchyMatchHit:
         else:
             field_source = HierarchyMatchHitSource.from_dict(_field_source)
 
+        _field_highlights = d.pop("_highlights", UNSET)
+        field_highlights: HierarchyMatchHitHighlights | Unset
+        if isinstance(_field_highlights, Unset):
+            field_highlights = UNSET
+        else:
+            field_highlights = HierarchyMatchHitHighlights.from_dict(_field_highlights)
+
         _hierarchy = d.pop("hierarchy", UNSET)
         hierarchy: HierarchyMatchContext | Unset
         if isinstance(_hierarchy, Unset):
@@ -96,6 +114,7 @@ class HierarchyMatchHit:
             field_score=field_score,
             field_distance=field_distance,
             field_source=field_source,
+            field_highlights=field_highlights,
             hierarchy=hierarchy,
         )
 

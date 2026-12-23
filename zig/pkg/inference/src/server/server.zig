@@ -3665,6 +3665,7 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
     return switch (err) {
         error.Timeout => ctx.status(504).json(.{
             .@"error" = "INFERENCE_TIMEOUT",
+            .phase = "loading_model",
             .message = "the inference deadline expired while loading the model",
             .retryable = true,
         }),
@@ -3695,6 +3696,62 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
             .message = @errorName(err),
         }),
     };
+}
+
+// Image reads may cross a microbatch thread. Record only positively
+// observed phases. Once a page enters execution, a later model lookup in
+// the same request cannot turn its timeout into an admission refusal.
+const ReadDeadline = struct {
+    phase: std.atomic.Value(u8) = .init(0),
+    parent: ?execution_control_mod.ProgressSink = null,
+
+    fn bind(self: *@This(), ctl: *InferenceExecutionControl) void {
+        self.parent = ctl.progress;
+        ctl.progress = .{ .ptr = self, .update_fn = observe };
+    }
+    fn observe(ptr: ?*anyopaque, progress: execution_control_mod.Progress) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr.?));
+        const rank: u8 = switch (progress.phase) {
+            .loading_model, .loading_weights, .preparing_weights => 1,
+            .queued, .tokenizing => 2,
+            .executing, .serializing, .publishing => 3,
+        };
+        _ = self.phase.fetchMax(rank, .monotonic);
+        if (self.parent) |sink| sink.update(progress);
+    }
+    fn name(self: *const @This()) []const u8 {
+        return switch (self.phase.load(.monotonic)) {
+            1 => "loading_model",
+            2 => "preparing",
+            3 => "executing",
+            else => "unknown",
+        };
+    }
+};
+
+fn inferenceTimeoutResponse(ctx: *httpx.Context, phase: []const u8) !httpx.Response {
+    return ctx.status(504).json(.{
+        .@"error" = "INFERENCE_TIMEOUT",
+        .phase = phase,
+        .message = "the inference deadline expired",
+        .retryable = true,
+    });
+}
+
+test "reader deadline phase never reclassifies executed work as cold" {
+    var ctl = InferenceExecutionControl{};
+    var state = ReadDeadline{};
+    state.bind(&ctl);
+    try std.testing.expectEqualStrings("unknown", state.name());
+    try ctl.update(.loading_weights, 0, 1);
+    try std.testing.expectEqualStrings("loading_model", state.name());
+    var bridge = Node.ReadCancellationBridge{ .control = &ctl };
+    const nested = bridge.retainedControl();
+    try nested.update(.queued, 0, 1);
+    try std.testing.expectEqualStrings("preparing", state.name());
+    try nested.update(.executing, 0, 1);
+    try ctl.update(.loading_model, 0, 1);
+    try std.testing.expectEqualStrings("executing", state.name());
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -7130,6 +7187,7 @@ pub const Node = struct {
             runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null),
         );
         defer direct_generation_slot.release();
+        if (execution_control.progress != null) try execution_control.update(.executing, 0, 1);
         const prompt_cache_requested = prompt_cache_key != null and
             self.config.prompt_cache.enabled and
             model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
@@ -9434,6 +9492,11 @@ pub const Node = struct {
         };
     }
 
+    fn imageCompletion(a: std.mem.Allocator, text: []const u8, completion: readers_api.Completion) !readers_api.Completion {
+        if (completion != .complete) return completion;
+        return if (try @import("antfly_documents").tabular.unresolvedOcr(a, text)) .unresolved else .complete;
+    }
+
     fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
@@ -9442,7 +9505,7 @@ pub const Node = struct {
         const tables = try a.alloc(api.DocumentTable, existing.len + 1);
         @memcpy(tables[0..existing.len], existing);
         const cells = try a.alloc(api.DocumentTableCell, grid.count);
-        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .text = result.text[span.start..span.end] };
+        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .column_span = if (span.cell.column_span > 1) @intCast(span.cell.column_span) else null, .text = result.text[span.start..span.end] };
         tables[existing.len] = .{ .id = @intCast(existing.len), .rows = @intCast(grid.rows), .columns = @intCast(grid.columns), .cells = cells, .origin = "native" };
         item.tables = tables;
         return item;
@@ -9452,6 +9515,23 @@ pub const Node = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
+    }
+
+    // Derive the wire and in-process status from the same parse. Keep the
+    // caller's text ownership unchanged until serialization succeeds.
+    fn imageReport(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize, item: *readers_api.Result) !void {
+        if (result.truncated) {
+            item.completion = .length;
+            return;
+        }
+        if (result.grid != null) {
+            item.completion = try imageCompletion(a, result.text, .complete);
+            item.document_json = try gridDocument(a, result, index);
+        } else {
+            const report = try @import("antfly_documents").tabular.checkedReportAlloc(a, result.text, index);
+            item.document_json = report.json;
+            item.completion = if (report.complete) .complete else .unresolved;
+        }
     }
 
     fn qwen3VlEncodedReadBatchResult(
@@ -9472,7 +9552,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = if (result.grid != null) try gridDocument(allocator, result, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+            try imageReport(allocator, result, i, item);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -10649,6 +10729,8 @@ pub const Node = struct {
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
+        if (result.truncated and readers_api.repetitiveTail(result.text))
+            std.log.warn("OCR truncated with repeating suffix completion_tokens={d}", .{result.completion_tokens});
         if (result.truncated and !allow_incomplete) return readTruncation(result.completion_tokens);
         return result;
     }
@@ -11016,6 +11098,7 @@ pub const Node = struct {
             .continue_ctx = &page_control,
             .continue_fn = Continue.check,
         };
+        try control.update(.executing, 0, 1);
         var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
         defer result.deinit();
         try control.check();
@@ -11057,6 +11140,36 @@ pub const Node = struct {
         }
     };
 
+    // The request owns the checkpoint until every worker has unregistered
+    // its page and joined. A failed batch must not cancel other requests
+    // sharing the same decoder epoch.
+    const ReaderBatchControl = struct {
+        owner: InferenceExecutionControl,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn checkpoint(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.stopped.load(.acquire)) return error.Cancelled;
+            if (self.owner.check_fn != null) try self.owner.check();
+        }
+
+        fn pageControl(self: *@This()) InferenceExecutionControl {
+            return self.owner.withCheckpoint(self, checkpoint);
+        }
+    };
+
+    test "LightOnOCR3 active windows stop only siblings of a failed batch" {
+        const owner = InferenceExecutionControl{};
+        var first = ReaderBatchControl{ .owner = owner };
+        var other = ReaderBatchControl{ .owner = owner };
+        const active = first.pageControl();
+        try active.check();
+        first.stopped.store(true, .release);
+        try std.testing.expectError(error.Cancelled, active.check());
+        try other.pageControl().check();
+        try owner.check();
+    }
+
     fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]GenerativeImageReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?GenerativeImageReadResult, images.len);
@@ -11078,39 +11191,42 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
-            capacity_refused: *std.atomic.Value(bool),
+            batch: *ReaderBatchControl,
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
-                    if (task.capacity_refused.load(.acquire)) return;
+                    if (task.batch.stopped.load(.acquire)) return;
                     var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
                     var page_control = task.control;
                     page_control.admission_failure = failure.sink();
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control, task.allow_incomplete) catch |err| {
+                        if (err == error.Cancelled and task.batch.stopped.load(.acquire)) return;
                         task.failures.report(i, err, &failure);
-                        // This request cannot publish a partial response.
-                        // Let active pages retire and leave the rest unplanned.
-                        if (err == error.ResourceTemporarilyUnavailable or err == error.ResourceLimitExceeded) {
-                            task.capacity_refused.store(true, .release);
-                            return;
-                        }
-                        continue;
+                        // Only a returned page value can carry an item-level
+                        // failure. An error makes this request unpublishable.
+                        task.batch.stopped.store(true, .release);
+                        return;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
-        var capacity_refused = std.atomic.Value(bool).init(false);
+        var batch = ReaderBatchControl{ .owner = control };
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
-        defer for (threads[0..spawned]) |thread| thread.join();
+        defer {
+            batch.stopped.store(true, .release);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            try control.check();
+            if (batch.stopped.load(.acquire)) break;
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = if (count > 1) batch.pageControl() else control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .batch = &batch, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             // The request thread owns one worker, including the singleton case.
             if (i + 1 == count) {
                 tasks[i].run();
@@ -11121,6 +11237,7 @@ pub const Node = struct {
         }
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
+        try control.check();
         try failures.finish();
         const output = try allocator.alloc(GenerativeImageReadResult, images.len);
         var copied: usize = 0;
@@ -11268,6 +11385,7 @@ pub const Node = struct {
         }
         fn runInner(self: *@This()) !void {
             try self.checkPage();
+            try self.payload.control.update(.executing, 0, 1);
             const messages = [_]generation.Message{.{ .role = "user", .content = self.payload.prompt, .image_bytes = &self.image, .content_parts = &self.parts }};
             var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size });
             defer result.deinit();
@@ -11574,6 +11692,7 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
+        try control.update(.queued, 0, 1);
         try validateReadCacheDType(resident_model_handle.get(), control.reader_cache_dtype);
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
@@ -11803,6 +11922,7 @@ pub const Node = struct {
     ) ![]readers_api.Result {
         var control = self.bindExecutionControl(null, supplied_control);
         try control.check();
+        if (request.task == .detect and (request.audio != null or request.documents.len != 0)) return error.InvalidDocumentSource;
         if (request.audio) |audio| {
             if (request.images.len > 0 or request.documents.len > 0) return error.InvalidDocumentSource;
             const raw = try std.json.Stringify.valueAlloc(allocator, api.ReadRequest{ .model = model_name, .audio = audio, .audio_options = request.audio_options, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
@@ -11817,7 +11937,7 @@ pub const Node = struct {
         const definition = try self.documentDefinition(allocator, model_name, .read);
         defer if (definition) |bytes| allocator.free(bytes);
         if (request.documents.len > 0 or definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
-            if (request.documents.len > 0 and request.images.len > 0) return error.InvalidDocumentSource;
+            if (request.task == .detect or (request.documents.len > 0 and request.images.len > 0)) return error.InvalidDocumentSource;
             const Image = struct { url: []const u8 };
             const images = try allocator.alloc(Image, request.images.len);
             defer allocator.free(images);
@@ -11864,6 +11984,7 @@ pub const Node = struct {
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
 
+        if (is_qwen3vl and request.task == .detect) return error.InvalidModelForReading;
         if (is_qwen3vl) {
             const contract = try resolvedInferenceExecutorContract(self, "read", &admission_manifest);
             max_tokens = resolveGenerativeReadMaxTokens(&admission_manifest, max_tokens, contract.batch.max_output_tokens_per_item);
@@ -11940,8 +12061,8 @@ pub const Node = struct {
                 allocator.free(out);
             }
             for (qwen_results, 0..) |*result, i| {
-                out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
-                if (!result.truncated) out[i].document_json = if (result.grid != null) try gridDocument(allocator, result.*, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+                out[i] = .{ .text = result.text };
+                try imageReport(allocator, result.*, i, &out[i]);
                 result.text = "";
                 initialized += 1;
             }
@@ -11956,6 +12077,7 @@ pub const Node = struct {
             control,
         );
         defer reader.deinit();
+        if (request.task == .detect and reader != .multistage) return error.InvalidModelForReading;
         try control.update(.loading_model, 1, 1);
 
         const out = try allocator.alloc(readers_api.Result, request.images.len);
@@ -11965,6 +12087,7 @@ pub const Node = struct {
             allocator.free(out);
         }
         const results = try reader.readBatch(image_datas, .{
+            .task = request.task,
             .prompt = normalizeReadPrompt(request.prompt),
             .max_tokens = max_tokens,
             .source_fingerprint = request.source_fingerprint,
@@ -11981,8 +12104,13 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
+            if (request.task == .detect) {
+                try validateDetections(result);
+            } else {
+                item.completion = try imageCompletion(allocator, result.text, result.completion);
+            }
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(allocator, result.regions);
+            item.regions = try readerRegionsAlloc(allocator, result.regions);
             out[i] = item;
             initialized += 1;
         }
@@ -12073,6 +12201,7 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
+        if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
 
@@ -12136,6 +12265,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+                if (request.task == .detect) return error.InvalidModelForReading;
                 const result = try self.documentOperationJson(allocator, model_name, null, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
                 if (request.max_response_bytes) |limit| if (result.len > limit) return error.ResponseTooLarge;
@@ -12203,6 +12333,7 @@ pub const Node = struct {
             defer manifest.deinit();
             if (execution_control.reader_cache_dtype != null and !manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
             if (isGenerativeReadModel(&manifest)) {
+                if (request.task == .detect) return error.InvalidModelForReading;
                 const prompt = try resolveGenerativeReadPrompt(&manifest, request.prompt);
                 const contract = try resolvedInferenceExecutorContract(self, "read", &manifest);
                 const output_tokens = resolveGenerativeReadMaxTokens(&manifest, max_tokens, contract.batch.max_output_tokens_per_item);
@@ -12243,7 +12374,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12251,7 +12382,7 @@ pub const Node = struct {
         // attributable tickets. Compatible work from other requests can fill
         // the same native model batch; component readers without an immutable
         // aggregate generation still use the direct path below.
-        if (try self.tryReadEncodedImagesViaBroker(
+        if (request.task == .read) if (try self.tryReadEncodedImagesViaBroker(
             allocator,
             io,
             model_path,
@@ -12260,7 +12391,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12276,6 +12407,7 @@ pub const Node = struct {
             model_path,
             image_datas,
             request.images,
+            request.task,
             request.prompt,
             max_tokens,
             request.source_fingerprint,
@@ -12283,7 +12415,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, request.task, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12428,8 +12560,8 @@ pub const Node = struct {
         errdefer if (document_json) |value| allocator.free(value);
         const fields_json = if (source.fields_json) |value| try allocator.dupe(u8, value) else null;
         errdefer if (fields_json) |value| allocator.free(value);
-        const regions_json = if (source.regions_json) |value| try allocator.dupe(u8, value) else null;
-        errdefer if (regions_json) |value| allocator.free(value);
+        const regions = try readers_api.cloneRegions(allocator, source.regions);
+        errdefer readers_api.freeRegions(allocator, regions);
         const item_id = if (source.item_id.len > 0) try allocator.dupe(u8, source.item_id) else "";
         errdefer if (item_id.len > 0) allocator.free(@constCast(item_id));
         const source_fingerprint = if (source.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
@@ -12441,7 +12573,7 @@ pub const Node = struct {
             .prompt_tokens = source.prompt_tokens,
             .completion_tokens = source.completion_tokens,
             .fields_json = fields_json,
-            .regions_json = regions_json,
+            .regions = regions,
             .item_id = item_id,
             .source_fingerprint = source_fingerprint,
             .page_number = source.page_number,
@@ -12544,7 +12676,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12564,7 +12696,7 @@ pub const Node = struct {
             if (cancellation.isCancelled()) return error.Canceled;
             try ensureDirectEmbeddingDeadline(deadline_ns);
         }
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -12794,6 +12926,7 @@ pub const Node = struct {
             first.model_path,
             image_datas,
             images,
+            .read,
             first.prompt,
             first.max_tokens,
             // The legacy profiling hook accepts one batch-wide source. Do not
@@ -13125,7 +13258,7 @@ pub const Node = struct {
             item.* = .{ .text = try result_allocator.dupe(u8, result.text), .completion = result.completion, .prompt_tokens = exact_prompt_tokens, .completion_tokens = result.completion_tokens };
             errdefer readers_api.deinitResult(result_allocator, item);
             item.fields_json = try readerFieldsJsonAlloc(result_allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(result_allocator, result.regions);
+            item.regions = try readerRegionsAlloc(result_allocator, result.regions);
             item.item_id = if (raster.item_id.len > 0) try result_allocator.dupe(u8, raster.item_id) else "";
             item.source_fingerprint = if (raster.source_fingerprint) |value| try result_allocator.dupe(u8, value) else null;
             item.page_number = raster.page_number;
@@ -13161,6 +13294,7 @@ pub const Node = struct {
         model_path: []const u8,
         image_datas: []const []const u8,
         encoded_images: ?[]const readers_api.EncodedImage,
+        task: readers_api.Task,
         prompt: ?[]const u8,
         requested_max_tokens: ?usize,
         source_fingerprint: ?[]const u8,
@@ -13171,7 +13305,7 @@ pub const Node = struct {
         var preparation = try self.inferencePreparation();
         defer preparation.deinit();
         preparation.parent = @import("../backends/admitted_allocator.zig").AdmittedAllocator.fromAllocator(allocator);
-        return self.runReadImageBatchPrepared(allocator, preparation.allocator(), model_path, image_datas, encoded_images, prompt, requested_max_tokens, source_fingerprint, execution_fence, result_allocators, control) catch |err|
+        return self.runReadImageBatchPrepared(allocator, preparation.allocator(), model_path, image_datas, encoded_images, task, prompt, requested_max_tokens, source_fingerprint, execution_fence, result_allocators, control) catch |err|
             if (err == error.OutOfMemory) preparation.admission_error orelse err else err;
     }
 
@@ -13182,6 +13316,7 @@ pub const Node = struct {
         model_path: []const u8,
         image_datas: []const []const u8,
         encoded_images: ?[]const readers_api.EncodedImage,
+        task: readers_api.Task,
         prompt: ?[]const u8,
         requested_max_tokens: ?usize,
         source_fingerprint: ?[]const u8,
@@ -13233,9 +13368,11 @@ pub const Node = struct {
                 control,
             );
         defer reader.deinit();
+        if (task == .detect and reader != .multistage) return error.InvalidModelForReading;
         try control.check();
         max_tokens = try reader.resolveMaxTokens(requested_max_tokens, executor_contract.batch.max_output_tokens_per_item);
         const exact_prompt_tokens = try reader.inputTokenCount(.{
+            .task = task,
             .prompt = normalized_prompt,
             .max_tokens = max_tokens,
             .source_fingerprint = source_fingerprint,
@@ -13263,6 +13400,7 @@ pub const Node = struct {
         }
 
         var owned_batch = try reader.readBatchInWorkspace(std.heap.smp_allocator, image_datas, .{
+            .task = task,
             .prompt = normalized_prompt,
             .max_tokens = max_tokens,
             .source_fingerprint = source_fingerprint,
@@ -13274,6 +13412,7 @@ pub const Node = struct {
         if (results.len != image_datas.len) return error.InvalidReadResultCount;
 
         for (results, 0..) |result, i| {
+            if (task == .detect) try validateDetections(result);
             const result_allocator = if (result_allocators) |allocators| allocators[i] else allocator;
             var item: readers_api.Result = .{
                 .text = try result_allocator.dupe(u8, result.text),
@@ -13283,7 +13422,7 @@ pub const Node = struct {
             };
             errdefer readers_api.deinitResult(result_allocator, &item);
             item.fields_json = try readerFieldsJsonAlloc(result_allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(result_allocator, result.regions);
+            item.regions = try readerRegionsAlloc(result_allocator, result.regions);
             if (encoded_images) |images| {
                 item.item_id = if (images[i].item_id.len > 0) try result_allocator.dupe(u8, images[i].item_id) else "";
                 item.source_fingerprint = if (images[i].source_fingerprint) |value| try result_allocator.dupe(u8, value) else null;
@@ -24767,11 +24906,10 @@ pub const Node = struct {
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, regions: std.json.Value };
+        const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, regions: []const readers_api.Region };
         const items = try alloc.alloc(Item, result.items.len);
         for (result.items, items, 0..) |item, *out, i| {
-            const regions = try std.json.parseFromSlice(std.json.Value, alloc, item.regions_json orelse "[]", .{ .allocate = .alloc_always });
-            out.* = .{ .index = i, .text = item.text, .regions = regions.value };
+            out.* = .{ .index = i, .text = item.text, .regions = item.regions };
         }
         return ctx.json(.{ .object = "list", .model = "Apple Vision OCR", .data = items });
     }
@@ -25131,10 +25269,14 @@ pub const Node = struct {
         return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
     }
 
-    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, task: readers_api.Task, supplied: readers_api.BatchResult) !readers_api.BatchResult {
         var batch = supplied;
         errdefer batch.deinit(allocator);
         try control.check();
+        for (batch.items) |*item| {
+            // Generative readers already validated their structured reports.
+            if (task == .read and item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
+        }
         if (selection.publication == null) return batch;
         for (batch.items) |item| {
             if (item.completion == .complete) break;
@@ -26148,7 +26290,13 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
-            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            const page = reply.items[0];
+            result.* = .{ .object = "read", .status = switch (page.completion) {
+                .complete => "complete",
+                .length => "truncated",
+                .unresolved => "unresolved",
+            }, .index = @intCast(index), .text = page.text };
+            if (page.completion != .complete) continue;
             addTranscriptionStructure(structure_arena.allocator(), wire_allocator, result) catch |err| {
                 if (err == error.OutOfMemory and wire_quota.exceeded)
                     return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
@@ -26207,6 +26355,60 @@ pub const Node = struct {
         return .{ .arena = routed.arena, .value = value };
     }
 
+    fn requestsDetection(raw: std.json.Value) bool {
+        if (raw != .object) return false;
+        const flag = raw.object.get("task") orelse std.json.Value.null;
+        return raw.object.contains("detector") or (flag == .string and std.mem.eql(u8, flag.string, "detect"));
+    }
+    fn validDetectionForm(obj: std.json.ObjectMap) bool {
+        if (obj.contains("images")) {
+            if (obj.get("task")) |v| if (v != .string or (!std.mem.eql(u8, v.string, "read") and !std.mem.eql(u8, v.string, "detect"))) return false;
+        }
+        if (obj.get("detector")) |v| if (v != .string) return false;
+        return !requestsDetection(.{ .object = obj }) or obj.contains("images");
+    }
+    fn apiPolygon(a: std.mem.Allocator, polygon: ?[]const [2]f64) !?[]const []const f64 {
+        const points = polygon orelse return null;
+        if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+        // The request arena must outlive the detector's result for composed reads.
+        const copy = try a.dupe([2]f64, points);
+        const rows = try a.alloc([]const f64, copy.len);
+        for (rows, copy) |*row, *point| row.* = point;
+        return rows;
+    }
+
+    fn validateDetections(result: readers_mod.Result) !void {
+        if (result.completion != .complete or result.text.len != 0 or result.regions.len > 1024) return error.InvalidDetection;
+        for (result.regions) |r| {
+            const score = r.confidence orelse return error.InvalidDetection;
+            const b = r.bbox;
+            if (r.polygon) |points| {
+                if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+                for (points) |pt| if (!(pt[0] >= b[0] and pt[1] >= b[1] and pt[0] <= b[2] and pt[1] <= b[3])) return error.InvalidDetection;
+            }
+            if (r.text.len != 0 or r.coordinate_space != .image_pixels_top_left or !(score >= 0 and score <= 1) or
+                !(b[0] >= 0 and b[1] >= 0 and b[2] > b[0] and b[3] > b[1] and std.math.isFinite(b[2]) and std.math.isFinite(b[3]))) return error.InvalidDetection;
+        }
+    }
+    fn copyDetections(a: std.mem.Allocator, result: readers_mod.Result) ![]const api.TextRegion {
+        try validateDetections(result);
+        const out = try a.alloc(api.TextRegion, result.regions.len);
+        for (result.regions, out) |r, *region| region.* = .{ .text = "", .bbox = try a.dupe(f64, &r.bbox), .polygon = try apiPolygon(a, r.polygon), .confidence = r.confidence.?, .coordinate_space = @tagName(r.coordinate_space), .label = if (r.label) |label| try a.dupe(u8, label) else null };
+        return out;
+    }
+
+    // Detection succeeds with an empty transcript, including when no boxes
+    // were found. Never pass its result through transcript quality checks.
+    fn detectionObject(a: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
+        return .{
+            .object = "read",
+            .index = @intCast(index),
+            .status = "complete",
+            .text = "",
+            .regions = try copyDetections(a, result),
+        };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var request_entropy: [16]u8 = undefined;
         ctx.io.random(&request_entropy);
@@ -26248,6 +26450,7 @@ pub const Node = struct {
             if (metadata.value == .object) {
                 const object = metadata.value.object;
                 const forms = @as(usize, @intFromBool(object.contains("images"))) + @intFromBool(object.contains("documents")) + @intFromBool(object.contains("audio"));
+                if (!validDetectionForm(object)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
                 if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
             }
             if (metadata.value == .object) if (metadata.value.object.get("audio")) |audio| {
@@ -26259,8 +26462,8 @@ pub const Node = struct {
                 try ctx.setHeader("content-type", "application/json");
                 return ctx.response.build();
             };
-            framed_document_route = httpInferenceExecutionControl(self, ctx).document_store.configured() or
-                (self.isDocumentOperation(ctx.allocator, metadata.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err));
+            framed_document_route = !requestsDetection(metadata.value) and (httpInferenceExecutionControl(self, ctx).document_store.configured() or
+                (self.isDocumentOperation(ctx.allocator, metadata.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err)));
         } else if (try ctx.body()) |raw| {
             // Preserve numeric lexemes for the typed integer parser. The
             // routing predicates inspect only keys, strings and booleans.
@@ -26278,6 +26481,7 @@ pub const Node = struct {
                 if (parsed_document.value == .object) {
                     const object = parsed_document.value.object;
                     const forms = @as(usize, @intFromBool(object.contains("images"))) + @intFromBool(object.contains("documents")) + @intFromBool(object.contains("audio"));
+                    if (!validDetectionForm(object)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
                     if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
                     if (object.get("audio")) |audio| {
                         if (audio != .string or audio.string.len == 0 or (object.get("model") == null) or object.get("model").? != .string or std.mem.trim(u8, object.get("model").?.string, " \t\r\n").len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
@@ -26288,7 +26492,7 @@ pub const Node = struct {
                         return ctx.response.build();
                     }
                 }
-                if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
+                if (!requestsDetection(parsed_document.value) and (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err)))) {
                     var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
                     var ctl = httpInferenceExecutionControl(self, ctx);
                     ctl.document_diagnostic = &diagnostic;
@@ -26321,6 +26525,16 @@ pub const Node = struct {
             return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
         defer parsed.deinit();
         const body = parsed.value;
+        var detecting = false;
+        if (body.task) |task| {
+            if (std.mem.eql(u8, task, "detect")) detecting = true else if (!std.mem.eql(u8, task, "read")) return ctx.status(400).json(.{ .@"error" = "INVALID_READ_TASK" });
+        }
+        if (detecting or body.detector != null) {
+            if ((body.retain_artifact orelse false) or self.hostedImageReader(body.model) != null or
+                (detecting and (body.prompt != null or body.detector != null or body.max_tokens != null)) or
+                (body.detector != null and std.mem.trim(u8, body.detector.?, &std.ascii.whitespace).len == 0))
+                return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
+        }
         if (body.cache_dtype) |dtype| execution_control.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
         if ((body.images orelse @as([]const api.ImageURL, &.{})).len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "'images' must not be empty" });
@@ -26456,6 +26670,7 @@ pub const Node = struct {
             return modelLoadFailureResponse(ctx, err);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
+        if (detecting and is_qwen3vl) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
         if (execution_control.reader_cache_dtype != null and !admission_manifest.isLightOnOcr3())
             return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
 
@@ -26599,8 +26814,45 @@ pub const Node = struct {
         if (try self.growSlotUnits(ctx, reserved_units, required_units)) |resp| return resp;
         reserved_units = required_units;
 
+        const evidence = try alloc.alloc(?[]const api.TextRegion, if (body.detector != null) image_datas.len else 0);
+        if (body.detector) |name| {
+            const selected = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, name) catch |err| return requestModelResolutionError(ctx, err);
+            defer ctx.allocator.free(selected.path);
+            if (try rejectDisallowedModel(self, ctx, selected.path)) |resp| return resp;
+            const ctl = selected.bind(httpInferenceExecutionControl(self, ctx));
+            var manifest = self.readAdmissionManifest(ctx.allocator, selected, ctl) catch |err| return modelLoadFailureResponse(ctx, err);
+            defer manifest.deinit();
+            for (image_datas) |bytes| {
+                const mime = image_pipeline.mimeEssenceForEncoded(bytes) orelse return inferenceExecutorContractFailureResponse(ctx, error.InvalidInferenceMedia);
+                if (!manifestAcceptsExecutorMime(&manifest, mime)) return inferenceExecutorContractFailureResponse(ctx, error.InvalidInferenceMedia);
+            }
+            const contract = resolvedInferenceExecutorContract(self, "read", &manifest) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+            validateInferenceExecutorInvocation(contract, .{
+                .item_count = image_datas.len,
+                .encoded_media_bytes = batch_bytes,
+                .decoded_pixels = @intCast(decoded_budget.used_pixels),
+                .media_parts_per_item = 1,
+                .has_image = true,
+            }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+            var detector = readers_mod.LoadedReader.loadFromDirWithControl(ctx.allocator, selected.path, &self.session_manager, &self.model_manager, ctl) catch |err| return modelLoadFailureResponse(ctx, err);
+            defer detector.deinit();
+            if (detector != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
+            const batch = detector.readBatchReported(image_datas, .{ .task = .detect, .execution_control = ctl }) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
+                else => return inferenceFailureResponse(ctx, err),
+            };
+            defer {
+                for (batch.results) |*result| result.deinit();
+                ctx.allocator.free(batch.results);
+            }
+            if (batch.results.len != evidence.len) return internalErrorResponse(ctx, "INFERENCE_FAILED", error.InvalidReadResultCount);
+            for (batch.results, evidence) |result, *target| target.* = copyDetections(alloc, result) catch |err| return inferenceFailureResponse(ctx, err);
+        }
+
         if (is_qwen3vl) {
             if (try rejectDisallowedModel(self, ctx, model_path)) |response| return response;
+            var deadline = ReadDeadline{};
+            deadline.bind(&execution_control);
             const qwen_results = self.readGenerativeImagesWithAdmission(
                 ctx.allocator,
                 model_path,
@@ -26609,8 +26861,9 @@ pub const Node = struct {
                 max_tokens,
                 &reserved_units,
                 execution_control,
-                false,
+                readers_api.itemCompletionRequested(attachment_envelope != null, ctx.header(readers_api.completion_header)),
             ) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, deadline.name()),
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
                     .finish_reason = "length",
@@ -26647,7 +26900,11 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
+                if (body.detector) |name| {
+                    results_out[i].detector = name;
+                    results_out[i].detections = evidence[i];
+                }
+                if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -26666,6 +26923,7 @@ pub const Node = struct {
             &self.model_manager,
             execution_control,
         ) catch |err| switch (err) {
+            error.Timeout => return modelLoadFailureResponse(ctx, err),
             error.InvalidModelForReading => return ctx.status(400).json(.{
                 .@"error" = "INVALID_MODEL",
                 .message = "model does not support reading (missing encoder/decoder model files)",
@@ -26685,6 +26943,12 @@ pub const Node = struct {
             else => return ctx.status(500).json(.{ .@"error" = "MODEL_LOAD_FAILED", .message = internalErrorMessage("MODEL_LOAD_FAILED", err) }),
         };
         defer reader.deinit();
+        if (reader == .multistage and reader.multistage.pipeline.recognizer == null and reader.multistage.pipeline.layout == null) {
+            if ((body.task != null and !detecting) or body.detector != null) return ctx.status(400).json(.{ .@"error" = "RECOGNITION_UNSUPPORTED" });
+            if (body.prompt != null or body.max_tokens != null or (body.retain_artifact orelse false)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
+            detecting = true;
+        }
+        if (detecting and reader != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
 
         max_tokens = reader.resolveMaxTokens(max_tokens, executor_contract.batch.max_output_tokens_per_item) catch |err|
             return inferenceFailureResponse(ctx, err);
@@ -26704,10 +26968,12 @@ pub const Node = struct {
         }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
 
         const read_batch = reader.readBatchReported(image_datas, .{
+            .task = if (detecting) .detect else .read,
             .prompt = normalizeReadPrompt(body.prompt),
             .max_tokens = max_tokens,
             .execution_control = execution_control,
         }) catch |err| switch (err) {
+            error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
             error.ImageDecodeFailed => return readImageErrorResponse(ctx, err),
             error.InvalidMaxTokens => return ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
@@ -26728,13 +26994,21 @@ pub const Node = struct {
 
         var completion_tokens: usize = 0;
         for (results, 0..) |result, i| {
-            completion_tokens += estimateTextTokens(result.text);
-            results_out[i] = try borrowApiReadObject(alloc, result, i);
-            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
+            if (detecting) {
+                results_out[i] = detectionObject(alloc, result, i) catch |err| return inferenceFailureResponse(ctx, err);
+            } else {
+                completion_tokens += estimateTextTokens(result.text);
+                results_out[i] = try borrowApiReadObject(alloc, result, i);
+            }
+            if (body.detector) |name| {
+                results_out[i].detector = name;
+                results_out[i].detections = evidence[i];
+            }
+            if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
-        const prompt_tokens = std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
+        const prompt_tokens = if (detecting) 0 else std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
             std.math.maxInt(usize);
         return ctx.json(api.ReadResponse{
             .object = "list",
@@ -26844,6 +27118,7 @@ pub const Node = struct {
         result.tables = tables;
         result.blocks = blocks;
         result.findings = findings;
+        result.status = structure.status(result.text);
     }
 
     // Both HTTP routes retain the reader results through synchronous JSON serialization.
@@ -26863,6 +27138,7 @@ pub const Node = struct {
                 target.* = .{
                     .text = region.text,
                     .bbox = &region.bbox,
+                    .polygon = try apiPolygon(alloc, region.polygon),
                     .coordinate_space = @tagName(region.coordinate_space),
                     .confidence = if (region.confidence) |c| @floatCast(c) else null,
                     .label = region.label,
@@ -32214,27 +32490,21 @@ fn readerFieldsJsonAlloc(allocator: std.mem.Allocator, fields: []const readers_m
     return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{});
 }
 
-fn readerRegionsJsonAlloc(allocator: std.mem.Allocator, regions: []const readers_mod.Region) !?[]const u8 {
-    if (regions.len == 0) return null;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var arr = std.json.Array.init(alloc);
-    try arr.ensureTotalCapacity(regions.len);
-    for (regions) |region| {
-        var obj: std.json.ObjectMap = .empty;
-        try obj.ensureTotalCapacity(alloc, 5);
-        try obj.put(alloc, "text", .{ .string = region.text });
-        var bbox = std.json.Array.init(alloc);
-        try bbox.ensureTotalCapacity(region.bbox.len);
-        for (region.bbox) |coord| bbox.appendAssumeCapacity(.{ .float = coord });
-        try obj.put(alloc, "bbox", .{ .array = bbox });
-        try obj.put(alloc, "coordinate_space", .{ .string = @tagName(region.coordinate_space) });
-        if (region.confidence) |confidence| try obj.put(alloc, "confidence", .{ .float = confidence });
-        if (region.label) |label| try obj.put(alloc, "label", .{ .string = label });
-        arr.appendAssumeCapacity(.{ .object = obj });
+fn readerRegionsAlloc(a: std.mem.Allocator, regions: []const readers_mod.Region) ![]const readers_api.Region {
+    const result = try a.alloc(readers_api.Region, regions.len);
+    var n: usize = 0;
+    errdefer {
+        for (result[0..n]) |r| r.deinit(a);
+        a.free(result);
     }
-    return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .array = arr }, .{});
+    for (regions) |region| {
+        var box: [4]f64 = undefined;
+        for (&box, region.bbox) |*v, coord| v.* = coord;
+        const borrowed = readers_api.Region{ .text = region.text, .bbox = box, .polygon = region.polygon, .coordinate_space = @tagName(region.coordinate_space), .confidence = if (region.confidence) |v| v else null, .label = region.label };
+        result[n] = try borrowed.clone(a);
+        n += 1;
+    }
+    return result;
 }
 
 const DirectExtractionOptions = struct {
@@ -53732,7 +54002,7 @@ test "hosted image reader reuses its live quota across dispatch and reply retent
 test "hosted image reader stops dispatch when retained metadata exceeds its limit" {
     var replies: [3]?readers_api.BatchResult = @splat(null);
     const pages: [3]Node.HostedImagePage = undefined;
-    var items = [_]readers_api.Result{.{ .text = "x", .regions_json = "[123]" }};
+    var items = [_]readers_api.Result{.{ .text = "x", .regions = &.{.{ .text = "abc" }} }};
     const reply: readers_api.BatchResult = .{ .items = &items, .execution = undefined };
     const reply_bytes = @sizeOf(readers_api.Result) + reply.retainedPayloadBytes();
     var queue: Node.HostedReadQueue = .{
@@ -53770,6 +54040,19 @@ test "hosted image reader response size respects finite work capacity" {
 }
 
 test "hosted image reader routes the inference API alias to chat completions" {
+    try checkHostedOcr(@import("antfly_documents").fixtures.get("inventory-ocr.md"), "complete");
+}
+
+test "standalone OCR rejects empty and shifted pages over HTTP" {
+    try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
+    try checkHostedOcr("  \n\t", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
+}
+
+fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -53789,7 +54072,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
-    const source = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+
     const body_json = try std.json.Stringify.valueAlloc(a, .{
         .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
         .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
@@ -53877,6 +54160,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
         try std.testing.expectEqualDeep(expected.value.blocks.?, page.blocks.?);
         try std.testing.expectEqualDeep(expected.value.findings.?, page.findings.?);
     }
+    for (reply.value.data) |page| try std.testing.expectEqualStrings(expected_status, page.status.?);
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -63811,7 +64095,7 @@ test "document work admission exhaustion preserves retryable identity" {
 
 fn checkReaderWorkspaceOutputClone(a: std.mem.Allocator) !void {
     var text = [_]u8{ 'o', 'c', 'r' };
-    var source_items = [_]readers_api.Result{ .{ .text = &text, .item_id = "page-1", .source_fingerprint = "source", .page_number = 2, .regions_json = "[]", .fields_json = "{}", .document_json = "{}" }, .{ .text = &text, .item_id = "page-2", .completion = .length } };
+    var source_items = [_]readers_api.Result{ .{ .text = &text, .item_id = "page-1", .source_fingerprint = "source", .page_number = 2, .regions = &.{.{ .text = "abc" }}, .fields_json = "{}", .document_json = "{}" }, .{ .text = &text, .item_id = "page-2", .completion = .length } };
     const source = readers_api.BatchResult{ .items = &source_items, .execution = .{ .requested_items = 2, .serial_items = 2 }, .usage = .{ .prompt_tokens = 4, .completion_tokens = 2, .total_tokens = 6 } };
     var copy = try Node.cloneReaderBatchResult(a, source);
     defer copy.deinit(a);
@@ -64334,7 +64618,7 @@ test "reader OCR typed structure preserves the generated API wire representation
 
 test "dense ruled form reports native shape and cell text through the read API" {
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
-    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0, .column_span = 6 }, .start = 0, .end = 5 };
     const transcript = "27.50\nFORM01234567".*;
     const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
@@ -64347,6 +64631,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     try std.testing.expectEqualStrings("native", table.get("origin").?.string);
     const cell = table.get("cells").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), cell.get("column_span").?.integer);
     try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
 }
 
@@ -64767,4 +65052,77 @@ test "diarization frame classifiers cannot enter text classification without a t
     model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
     try std.testing.expect(!model.supportsClassification());
     try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
+}
+
+test "standalone OCR preserves truncation and rejects empty or ragged generative responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", " \t", "<table><tr><td>A<td>B<tr><td>B</table>", "ok" }) |text| {
+        for ([_]bool{ true, false }) |truncated| {
+            const item = try Node.structuredGridRead(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0);
+            const expected: []const u8 = if (truncated) "truncated" else if (std.mem.eql(u8, text, "ok")) "complete" else "unresolved";
+            try std.testing.expectEqualStrings(expected, item.status.?);
+            try std.testing.expectEqualStrings(text, item.text);
+            var linked = readers_api.Result{ .text = text };
+            try Node.imageReport(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0, &linked);
+            try std.testing.expectEqual(if (truncated) readers_api.Completion.length else if (std.mem.eql(u8, text, "ok")) readers_api.Completion.complete else readers_api.Completion.unresolved, linked.completion);
+            if (!truncated) {
+                const wire = try std.json.parseFromSliceLeaky(std.json.Value, a, linked.document_json.?, .{});
+                try std.testing.expectEqualStrings(expected, wire.object.get("status").?.string);
+            }
+        }
+    }
+}
+
+test "reader task detection accepts empty transcripts only for validated detections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var result = readers_mod.Result{ .allocator = a, .text = "" };
+    const empty = try Node.detectionObject(a, result, 0);
+    try std.testing.expectEqualStrings("complete", empty.status.?);
+    try std.testing.expectEqual(0, empty.regions.?.len);
+    try std.testing.expectEqual(.unresolved, try Node.imageCompletion(a, "", .complete));
+
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.9, .coordinate_space = .image_pixels_top_left }};
+    result.regions = &regions;
+    const item = try Node.detectionObject(a, result, 1);
+    try std.testing.expectEqualStrings("complete", item.status.?);
+    try std.testing.expectEqualStrings("", item.text);
+    try std.testing.expectEqual(1, item.regions.?.len);
+    try std.testing.expectEqual(1, item.index);
+    result.completion = .unresolved;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+    result.completion = .complete;
+    regions[0].confidence = null;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+}
+
+test "reader task detection isolates typed image evidence and rejects non-image inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        \\{"task":"detect","images":[]}
+        ,
+        \\{"task":"read","detector":"example/det","images":[]}
+        ,
+        \\{"task":"transcriber","audio":"a"}
+        ,
+        \\{"task":"detect","audio":"a"}
+        ,
+        \\{"task":"typo","images":[]}
+        ,
+    }, 0..) |raw, n| {
+        const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try std.testing.expectEqual(n < 3, Node.validDetectionForm(obj.object));
+        if (n < 2) try std.testing.expect(Node.requestsDetection(obj));
+    }
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.97, .coordinate_space = .image_pixels_top_left }};
+    const result = readers_mod.Result{ .text = "", .allocator = a, .regions = &regions };
+    const evidence = try Node.copyDetections(a, result);
+    regions[0].bbox[2] = 0;
+    try std.testing.expectEqual(@as(f64, 3), evidence[0].bbox.?[2]);
+    try std.testing.expectError(error.InvalidDetection, Node.copyDetections(a, result));
 }

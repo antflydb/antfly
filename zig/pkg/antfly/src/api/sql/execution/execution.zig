@@ -64,7 +64,7 @@ test {
 /// Normalize only snapshot admission failures, before the adapter publishes
 /// rows or admits writes. Pure row normalization is also pre-admission; never
 /// apply this classifier to an unknown mutation outcome or an advanced page.
-fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror) anyerror {
+pub fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror) anyerror {
     const normalized = switch (read_errors.normalizeDistributedQueryOperationalError(err)) {
         error.ReadUnavailable, error.DistributedQueryUnavailable => error.SqlStatementReadUnavailable,
         else => |unchanged| unchanged,
@@ -664,6 +664,49 @@ pub const Adapter = struct {
             a.destroy(self);
         }
     };
+    /// A join and all its subqueries share a single policy read set. The
+    /// arena belongs to the HTTP operation, never to the plan cache.
+    pub const TenantPolicies = struct {
+        const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
+        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false, portable: bool = false, writer_version: u8 = 0 };
+        allocator: std.mem.Allocator,
+        cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
+        owners: std.AutoHashMapUnmanaged(u64, @import("tenant_routing.zig").Pin) = .empty,
+
+        pub fn record(self: *TenantPolicies, id: u64, observed: Cut) !void {
+            const entry = try self.cuts.getOrPut(self.allocator, id);
+            if (entry.found_existing and !std.meta.eql(entry.value_ptr.*, observed)) return error.Forbidden;
+            entry.value_ptr.* = observed;
+        }
+
+        pub fn validate(self: *TenantPolicies, root: *Adapter) !void {
+            var pins = self.owners.valueIterator();
+            while (pins.next()) |pin| try pin.validate(self.allocator, root);
+            var internal = root.context;
+            internal.row_policy_install_authority = true;
+            var it = self.cuts.iterator();
+            while (it.next()) |entry| {
+                try internal.ensureActive();
+                const id = entry.key_ptr.*;
+                const bytes = try root.server.source.systemCatalog(self.allocator, internal, .{ .policy_publication_status = id });
+                const stamp = std.json.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+                try stamp.validateShape();
+                if (stamp.table_id != id or stamp.phase != .active) return error.Forbidden;
+                const current = try stamp.servingAuthority() orelse return error.Forbidden;
+                const expected = entry.value_ptr.*;
+                if (stamp.schema_version != expected.schema or current.generation != expected.generation or current.catalog_epoch != expected.epoch) return error.Forbidden;
+            }
+        }
+    };
+    /// Set exclusively by the fixed retrieval projection in the HTTP worker.
+    tenant_retrieval: bool = false,
+    binding_partition: ?u64 = null,
+    partition_resource: ?[]const u8 = null,
+    copying_root: ?u64 = null,
+    tenant_index_table: ?u64 = null,
+    tenant_policies: ?*TenantPolicies = null,
+    tenant_commit: ?*@import("tenant_block.zig").Commit = null,
+
     sql_authority: ?@import("antfly_local_sources").system_catalog_privileges.Authority = null,
     /// Once a native read is retained, statistics attachment is cache-only.
     statistics_reads_started: bool = false,
@@ -957,7 +1000,7 @@ pub const Adapter = struct {
                 return zig017_err;
             });
         }
-        var coordinator = session_api.Coordinator{ .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
+        var coordinator = session_api.Coordinator{ .tenant_commit = self.tenant_commit, .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
         var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failed else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
         if (inherited) |state| {
@@ -1751,6 +1794,7 @@ pub const Adapter = struct {
     fn resolveGraph(ptr: *anyopaque, alloc: std.mem.Allocator, definition: ast.GraphTable) !catalog.Table {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
         try self.context.ensureActive();
+        if (self.server.tenantTraffic(self.identity.*)) return error.Forbidden;
         const database = definition.name.database orelse self.database;
         const namespace = definition.name.namespace orelse self.namespace;
         // Graph catalog resources currently belong to default.public. A
@@ -1797,6 +1841,21 @@ pub const Adapter = struct {
         return table;
     }
 
+    // A signed gateway grant identifies one logical relation. Project it
+    // only while resolving the operator-pinned name, then check its ID
+    // before installing any physical alias. Local users need both grants.
+    fn resourceForBinding(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, id: ?u64) ![]const u8 {
+        if (self.partition_resource) |logical| {
+            const expected = self.binding_partition orelse return error.Forbidden;
+            const entry = try self.server.tenantProfile().?.lookup(expected);
+            const part = entry.partition orelse return error.Forbidden;
+            if ((id != null and id != expected) or !std.mem.eql(u8, target.database, "default") or
+                !std.mem.eql(u8, target.namespace, "public") or !std.mem.eql(u8, target.table, part.name)) return error.Forbidden;
+            return logical;
+        }
+        return try target.resourceNameAlloc(alloc);
+    }
+
     /// Bind unique targets in one metadata epoch. Admission checks every logical
     /// target before projecting its physical permission alias.
     pub fn resolveMany(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action) ![]catalog.Table {
@@ -1804,7 +1863,7 @@ pub const Adapter = struct {
         const sql_principal = try access.principal(self);
         for (targets) |target| {
             try target.validate();
-            const logical = try target.resourceNameAlloc(alloc);
+            const logical = try self.resourceForBinding(alloc, target, null);
             const permission: @import("../../../usermgr/mod.zig").PermissionType = switch (action) {
                 .read => .read,
                 .write, .read_write => .write,
@@ -1837,7 +1896,7 @@ pub const Adapter = struct {
                 self.missing_target_epoch = snapshot.source_epoch;
                 return error.TableNotFound;
             };
-            const logical = try target.resourceNameAlloc(alloc);
+            const logical = try self.resourceForBinding(alloc, target, table.table_id);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;
             const granted = table.sql_access;
@@ -2047,12 +2106,71 @@ pub const Adapter = struct {
         parent.partition_family = family;
     }
 
+    fn requireTenantBoundary(self: *Adapter, alloc: std.mem.Allocator, database: []const u8, table: catalog.Table) !void {
+        const classification = try self.server.tenantProfile().?.lookup(table.id);
+        if (classification.shared_reference) return;
+        if (classification.exclusive_tenant) |owner| {
+            const identity = self.identity.* orelse return error.Forbidden;
+            const scope = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+            const tenant = try scope.selected(alloc, identity.metadata_json) orelse return error.Forbidden;
+            if (!std.mem.eql(u8, owner, tenant)) return error.Forbidden;
+        }
+        const ordinal = for (table.columns, 0..) |column, i| {
+            if (column.type == .string and std.mem.eql(u8, column.name, classification.tenant_column)) break i;
+        } else return error.Forbidden;
+        const caller = (self.identity.* orelse return error.Forbidden).username;
+        var context = self.context;
+        context.setting_read_principal = caller;
+        const bytes = try self.server.source.systemCatalog(alloc, context, .{ .policy_snapshot = .{ .table_id = table.id, .principal = caller, .database = database } });
+        defer alloc.free(bytes);
+        const policies = @import("antfly_local_sources").system_catalog_policies;
+        var parsed = try std.json.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
+        defer parsed.deinit();
+        const snapshot = parsed.value;
+        if (snapshot.table_id != table.id or snapshot.schema_version != table.schema_version or
+            !std.mem.eql(u8, snapshot.principal, caller) or !std.mem.eql(u8, database, snapshot.database)) return error.Forbidden;
+        try classification.requireServing(snapshot.policy_generation, snapshot.catalog_epoch);
+        // Replication treats missing keys as tombstones. Require evidence
+        // of complete visibility on both sides before permitting that use.
+        var boundary = false;
+        var writer_version: u8 = 0;
+        var allows_all = false;
+        var filtered = false;
+        var portable = true;
+        for (snapshot.records) |record| {
+            if (record.table_id != table.id) return error.Forbidden;
+            if (record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) {
+                boundary = true;
+                writer_version = @max(writer_version, record.tenant_writer_version);
+                continue;
+            }
+            const fence = @import("../catalog/tenant_fence.zig");
+            if (!record.permissive or record.roles.len != 1 or !std.mem.eql(u8, record.roles[0], "PUBLIC") or
+                !record.commands.select or !record.commands.insert or !record.commands.update or !record.commands.delete or
+                !fence.unconditional(record.using) or !fence.unconditional(record.with_check)) portable = false;
+            if (!record.commands.select) continue;
+            if (!record.permissive) filtered = true else if (record.roles.len == 1 and std.mem.eql(u8, record.roles[0], "PUBLIC") and @import("../catalog/tenant_fence.zig").unconditional(record.using)) allows_all = true;
+        }
+        if (!boundary or (classification.online_rekey and writer_version != 1)) return error.Forbidden;
+        if (self.tenant_policies) |cuts| {
+            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .writer_version = writer_version, .whole_tenant = allows_all and !filtered, .portable = allows_all and portable });
+        } else if (classification.follow_policy) return error.Forbidden;
+    }
+
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
-        const logical = try target.resourceNameAlloc(alloc);
+        const logical = try self.resourceForBinding(alloc, target, table.table_id);
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
         if (table.table_id == 0 or definition.table_id != table.table_id) return error.InvalidSqlBackendResponse;
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
+        if (self.server.tenantTraffic(self.identity.*)) {
+            const classification = try self.server.tenantProfile().?.lookup(table.table_id);
+            if (self.tenant_index_table) |id| if (table.table_id != id) return error.Forbidden;
+            if (classification.audience_scoped != self.tenant_retrieval) return error.Forbidden;
+            if (action != .read or self.copy_input or binding.is_partition_parent or binding.external_base_source != null or
+                (classification.tenant_keys and binding.storage_mode != .document and !classification.native_sql_writes)) return error.Forbidden;
+            try self.requireTenantBoundary(alloc, target.database, binding);
+        }
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
         binding.schema_json = definition.schema_json;
         binding.logical_relation_id = table.logical_relation_id;
@@ -2098,8 +2216,12 @@ pub const Adapter = struct {
             try self.bindPartitionFamily(alloc, &binding, family, revision);
         }
         self.target = target;
-        if (capture_prepared) try self.recordPreparedBinding(alloc, binding);
         if (self.identity.*) |*identity| try http_server.projectCatalogIdentity(self.server.alloc, identity, logical, table.name);
+        if (self.server.tenantTraffic(self.identity.*)) {
+            const entry = try self.server.tenantProfile().?.lookup(binding.id);
+            if (try @import("tenant_routing.zig").destination(self, alloc, binding, entry)) |dest| return dest;
+        }
+        if (capture_prepared) try self.recordPreparedBinding(alloc, binding);
         if (binding.partition_family == null and !self.copy_input and action != .admin) try @import("../catalog/maintenance.zig").prepareStatistics(self, binding);
         if (self.copy_input) {
             const proof = if (binding.sql_access != null) try self.normalizationProof(alloc, binding) else try self.server.rowPolicyMutationReadProof(alloc, if (self.identity.*) |*identity| identity else null, self.context, binding.id, binding.physical_name, target.database, binding.schema_version, .normalize);
@@ -2111,6 +2233,21 @@ pub const Adapter = struct {
 
     pub fn verify(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table) !void {
         try self.context.ensureActive();
+        if (self.server.tenantTraffic(self.identity.*)) {
+            if (table.partition_route != null or table.partition_family != null or table.materialized_view_id != null or
+                table.graph != null or table.external_base_source != null or table.private_generation != null)
+                return error.Forbidden;
+            if (self.tenant_index_table) |id| if (table.id != id) return error.Forbidden;
+            const entry = try self.server.tenantProfile().?.lookup(table.id);
+            if (entry.audience_scoped != self.tenant_retrieval) return error.Forbidden;
+            if (entry.partitioned or entry.partition != null) {
+                try @import("tenant_routing.zig").verify(self, alloc, entry);
+            }
+            if (self.tenant_policies) |cuts| {
+                if (!entry.shared_reference and !cuts.cuts.contains(table.id))
+                    try self.requireTenantBoundary(alloc, (table.scope orelse return error.Forbidden).database, table);
+            } else if (entry.follow_policy) return error.Forbidden;
+        }
         if (table.private_generation != null) return @import("private_relation.zig").verifyRead(self, alloc, table);
         if (table.partition_route != null)
             return self.authorizePartitionRead(alloc, (table.partition_parent orelse return error.PartitionCatalogChanged).*);
@@ -2369,8 +2506,18 @@ pub const Adapter = struct {
                 if (!scanPermissionsAllow(identity.permissions, table)) return error.Forbidden;
             }
         }
-        const conditions = try alloc.alloc(db_types.RelationalRowQuery.Condition, request.conditions.len);
-        for (request.conditions, conditions) |condition, *output| output.* = .{
+        const classification = if (self.server.tenantTraffic(self.identity.*)) try self.server.tenantProfile().?.lookup(table.id) else null;
+        const partitioned = classification != null and (classification.?.tenant_keys or
+            (classification.?.online_rekey and try @import("tenant_rekey.zig").ready(alloc, self, table)));
+        const automatic = request.primary_key == null and request.index_equality == null and !request.primary_order;
+        // The mandatory owner equality is also a useful leading index key.
+        // Keep every user predicate (including contradictory equalities) and
+        // leave the full 256-condition envelope available to existing queries.
+        const scoped = classification != null and !classification.?.shared_reference and table.storage_mode == .relational and
+            automatic and request.after == null and request.conditions.len < 256;
+        const offset: usize = @intFromBool(scoped);
+        const conditions = try alloc.alloc(db_types.RelationalRowQuery.Condition, request.conditions.len + offset);
+        for (request.conditions, conditions[offset..]) |condition, *output| output.* = .{
             .column = condition.column,
             .op = switch (condition.op) {
                 .neq => .ne,
@@ -2402,7 +2549,7 @@ pub const Adapter = struct {
                     .index = if (request.index_equality) |probe| probe.name else null,
                     .lower = if (request.index_equality) |probe| .{ .values = probe.values } else null,
                     .upper = if (request.index_equality) |probe| .{ .values = probe.values } else null,
-                    .auto_index = request.primary_key == null and request.index_equality == null and !request.primary_order,
+                    .auto_index = automatic,
                     .schema_version = table.schema_version,
                 },
             },
@@ -2428,6 +2575,28 @@ pub const Adapter = struct {
             scan_request.from = key;
             scan_request.to = try pointUpperBound(alloc, key);
         }
+        if (partitioned or scoped) {
+            // A range only prunes work. The owner must still verify every
+            // image against the original signed proof on every page.
+            if (scan_request.opts.row_policy_principal_proof.len == 0)
+                return error.Forbidden;
+            const module = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+            const tenant = try module.selected(alloc, (self.identity.* orelse return error.Forbidden).metadata_json) orelse return error.Forbidden;
+            defer alloc.free(tenant);
+            if (scoped) conditions[0] = .{
+                .column = classification.?.tenant_column,
+                .op = .eq,
+                .value = .{ .string = try alloc.dupe(u8, tenant) },
+                .collation = "binary",
+            };
+            if (!partitioned) return scan_request;
+            const bounds = try module.Range.init(alloc, tenant, request.primary_key orelse request.after);
+            if (request.primary_key == null) {
+                scan_request.from = bounds.from;
+                scan_request.opts.inclusive_from = bounds.inclusive;
+                scan_request.to = bounds.to;
+            } else alloc.free(bounds.to);
+        }
         return scan_request;
     }
 
@@ -2450,6 +2619,14 @@ pub const Adapter = struct {
         fn retireColumns(self: *@This()) void {
             if (self.column_page) |*page| page.deinit();
             self.column_page = null;
+        }
+        fn countRows(ptr: *anyopaque) !?u64 {
+            const self: *ReadCursor = @ptrCast(@alignCast(ptr));
+            try self.adapter.context.ensureActive();
+            if (self.require_primary_digest or self.frozen_archive) return null;
+            const count = try self.view.countRows();
+            try self.adapter.context.ensureActive();
+            return count;
         }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -3301,7 +3478,7 @@ pub const Adapter = struct {
         const cursor = try alloc.create(ReadCursor);
         errdefer alloc.destroy(cursor);
         cursor.* = .{ .alloc = alloc, .adapter = self, .schema_version = table.schema_version, .origin_table_id = if (table.partition_route != null) table.id else null, .require_primary_digest = request.include_primary_digest, .view = view, .projection = projection };
-        var result: catalog.Cursor = .{ .ptr = cursor, .next = ReadCursor.next, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
+        var result: catalog.Cursor = .{ .ptr = cursor, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.include_primary_digest) null else ReadCursor.nextColumns, .close = ReadCursor.close };
         cursor.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, table, &result);
         return result;
     }
@@ -3616,7 +3793,7 @@ pub const Adapter = struct {
                 try @import("authorization_runtime.zig").retainObservedIntent(self, read_set, request.table);
             }
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .origin_table_id = if (request.table.partition_route != null) request.table.id else null, .require_primary_digest = request.request.include_primary_digest, .allow_stale_frozen = historical and self.active_private_mutation, .frozen_archive = historical, .view = view.*, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             wrapper.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, request.table, cursor);
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try @import("read_authority.zig").filter(temporary, request.table, self.identity.*);
@@ -4211,7 +4388,7 @@ pub const Adapter = struct {
                 try @import("authorization_runtime.zig").retainObservedIntent(self, observed, request.table);
             }
             wrapper.* = .{ .alloc = alloc, .adapter = self, .schema_version = request.table.schema_version, .origin_table_id = if (request.table.partition_route != null) request.table.id else null, .require_primary_digest = request.request.include_primary_digest, .view = view, .projection = wrapper.projection };
-            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
+            cursor.* = .{ .ptr = wrapper, .next = ReadCursor.next, .count_rows = ReadCursor.countRows, .next_columns = if (request.request.include_primary_digest) null else ReadCursor.nextColumns, .close = StatementRead.borrowedClose };
             wrapper.statistics_arena = try @import("../catalog/maintenance.zig").attachStatistics(self, alloc, request.table, cursor);
             if (if (overlay_staged) self.staged else null) |staged| {
                 const row_filter = try @import("read_authority.zig").filter(temporary, request.table, self.identity.*);
@@ -4379,6 +4556,21 @@ pub const Adapter = struct {
             self.allocator.destroy(self);
         }
     };
+
+    // The document dispatcher has no general SQL transaction or session.
+    // Normalize RETURNING images with the pinned schema. The data owner
+    // still verifies every statement intent and both row policy images.
+    pub fn prepareTenantMutations(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
+        if (table.has_triggers or table.read_authority != null or self.tenant_policies == null) return error.Forbidden;
+        for (table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
+        try self.verify(alloc, table);
+        try self.requireUnprotectedMutation(alloc, table);
+        var preparation: MutationPreparation = .{ .adapter = self, .table = table, .allocator = alloc };
+        preparation.validator = try self.server.sql_schema_cache.pinValidator(self.server.sqlPlanCacheIo(), alloc, table.schema_json);
+        defer preparation.validator.?.deinit();
+        if (preparation.validator.?.validator().schema.version != table.schema_version) return error.CatalogGenerationChanged;
+        return preparation.normalizeLocal(alloc, input, false);
+    }
 
     fn openMutationPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, key: []const u8, require_visible: bool) !catalog.MutationPreparation {
         return openMutationPreparationWithVisibility(ptr, alloc, table, key, require_visible);
@@ -4767,7 +4959,7 @@ fn scanPermissionsAllow(permissions: []const @import("../../../usermgr/mod.zig")
         .update, .delete => http_server.permissionsAllow(permissions, .table, table.physical_name, .write),
         .update_select, .delete_select => http_server.permissionsAllow(permissions, .table, table.physical_name, .write) and http_server.permissionsAllow(permissions, .table, table.physical_name, .read),
         // Private normalization and integrity observation never emit SQL rows.
-        .normalize, .normalize_select, .integrity, .sql_write => false,
+        .normalize, .normalize_select, .integrity, .sql_write, .tenant_sql_v1 => false,
     };
 }
 

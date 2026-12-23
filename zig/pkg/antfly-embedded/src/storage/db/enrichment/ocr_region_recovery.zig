@@ -344,3 +344,452 @@ test "ruled reader context preserves each band and never includes neighboring te
         last = c.bottom;
     }
 }
+
+/// Cheap stroke projections nominate a crop, never a replacement transcript.
+/// Require several tiles with short strokes across multiple scanlines, off
+/// the footer. A flat image or isolated grid rules cannot meet that test.
+pub const Photo = struct { box: Box, sideways: bool };
+
+/// Prefer a short printed heading inside a dark frame over texture elsewhere
+/// in a photograph. Sample an uninterrupted light margin, dark surround and
+/// several rows of separated strokes below it. Bound candidate work even on
+/// adversarial stripes. Coordinates are in the admitted raster.
+fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Box {
+    var remaining: usize = 64;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 4) {
+        try owner.check();
+        const row = rgba[y * stride ..];
+        var x: u32 = 0;
+        while (x < w) {
+            if (row[x * 4 + 1] < 144) {
+                x += 1;
+                continue;
+            }
+            const left = x;
+            while (x < w and row[x * 4 + 1] >= 144) x += 1;
+            const width = x - left;
+            if (width < 96 or width > @min(768, w / 2)) continue;
+            const pad = width / 14;
+            const depth = width / 8;
+            if (left < pad or x + pad > w or y < pad or y + depth >= h * 9 / 10) continue;
+            if (row[(left - pad / 2) * 4 + 1] > 72 or row[(x + pad / 2) * 4 + 1] > 72) continue;
+            const above = rgba[(y - pad) * stride ..];
+            var dark: u32 = 0;
+            for (0..10) |i| if (above[(left + width * i / 10) * 4 + 1] < 72) {
+                dark += 1;
+            };
+            if (dark < 8) continue;
+            if (remaining == 0) return null;
+            remaining -= 1;
+            var marked: usize = 0;
+            for (y + 1..y + depth) |line| {
+                const band = rgba[line * stride ..];
+                var prev: usize = left;
+                var strokes: usize = 0;
+                for (left + pad..x - pad) |col| {
+                    const at = col * 4 + 1;
+                    const v: u16 = band[at];
+                    if (col - prev < 4 or v >= 152 or band[at - 12] < v + 32 or band[at + 12] < v + 32) continue;
+                    prev = col;
+                    strokes += 1;
+                }
+                if (strokes >= 3) marked += 1;
+            }
+            if (marked >= 3 and marked * 2 < depth) return .{ .left = left - pad, .right = x + pad, .top = y - pad, .bottom = y + depth };
+        }
+    }
+    return null;
+}
+
+/// A failed full-page read with a native stamp is a poor reason to send
+/// another entire photograph. Sample the background before narrowing the
+/// alternate read. White scans, grids and ambiguous layouts keep their route.
+/// This heuristic never certifies coverage or replaces literal text.
+pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
+    var mid: usize = 0;
+    var samples: usize = 0;
+    var tones: u16 = 0;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 16) {
+        try owner.check();
+        var x: u32 = 8;
+        while (x < w) : (x += 16) {
+            const k = y * stride + x * 4;
+            const v = rgba[k + 1];
+            samples += 1;
+            if (rgba[k + 3] != 255 or v < 24 or v > 222) continue;
+            mid += 1;
+            tones |= @as(u16, 1) << @intCast(v / 16);
+        }
+    }
+    if (mid * 2 < samples or @popCount(tones) < 7) return null;
+    if (try framedHeading(rgba, w, h, stride, owner)) |box| return .{ .box = box, .sideways = false };
+    // A rolling 3x3 tile score bounds scratch independently of page height.
+    // Prefer clusters of short, dark strokes to long edges or one busy tile.
+    const edge = 48;
+    var rows: [3][8192 / edge]u16 = @splat(@splat(0));
+    var best: u32 = 0;
+    var result: ?Photo = null;
+    for (0..h * 9 / 10 / edge) |ty| {
+        try owner.check();
+        for (0..w / edge) |tx| {
+            var score: u16 = 0;
+            for (0..edge) |dy| {
+                const start = (ty * edge + dy) * stride + tx * edge * 4;
+                var n: u16 = 0;
+                for (2..edge - 2) |dx| {
+                    const k = start + dx * 4 + 1;
+                    const v: u16 = rgba[k];
+                    if (v < 180 and rgba[k - 8] >= v + 26 and rgba[k + 8] >= v + 26) n += 1;
+                }
+                if (n >= 3 and n <= 14) score += 1;
+            }
+            rows[ty % 3][tx] = score;
+            if (tx < 2 or ty < 2) continue;
+            var total: u32 = 0;
+            var occupied: u32 = 0;
+            for (&rows) |*row| for (row[tx - 2 .. tx + 1]) |v| {
+                total += v;
+                if (v >= 4) occupied += 1;
+            };
+            if (occupied < 3 or total < 24 or total <= best) continue;
+            best = total;
+            var box = Box{ .left = @intCast((tx - 2) * edge), .top = @intCast((ty - 2) * edge), .right = @intCast((tx + 1) * edge), .bottom = @intCast((ty + 1) * edge) };
+            padBox(&box, w, h, @max(edge, @min(w, h) / 8));
+            result = .{ .box = box, .sideways = false };
+        }
+    }
+    return result;
+}
+
+test "PDF evidence photo detail requires texture and clustered strokes" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const pixels = try std.testing.allocator.alloc(u8, 512 * 512 * 4);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (0..512) |row| for (0..512) |col| {
+        pixels[(row * 512 + col) * 4 + 1] = @intCast(40 + (col / 16 % 10) * 16);
+    };
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (110..220) |row| for (110..220) |col| {
+        if (col % 8 == 0 and row % 7 < 4) pixels[(row * 512 + col) * 4 + 1] = 0;
+    };
+    const detail = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?;
+    try std.testing.expect(detail.box.left < 160 and detail.box.right > 160 and detail.box.bottom < 400);
+    // A blank framed rectangle must not win over the busy tile above.
+    for (260..380) |r| for (240..480) |c| {
+        pixels[(r * 512 + c) * 4 + 1] = if (r >= 280 and c >= 260 and c < 460) 184 else 16;
+    };
+    try std.testing.expect(try framedHeading(pixels, 512, 512, 2048, Owner{}) == null);
+    for (290..296) |r| for (310..410) |c| {
+        if (c % 8 == 0) pixels[(r * 512 + c) * 4 + 1] = 40;
+    };
+    const title = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?.box;
+    try std.testing.expect(title.left <= 260 and title.right >= 460 and title.top < 290 and title.bottom >= 296 and title.bottom < 320);
+}
+
+pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
+    const tile = 48;
+    var bounds = Box{ .left = w, .top = h, .right = 0, .bottom = 0 };
+    var count: u32 = 0;
+    var vertical: u32 = 0;
+    var horizontal: u32 = 0;
+    var y: u32 = 0;
+    while (y + tile <= h * 9 / 10) : (y += tile) {
+        try owner.check();
+        var x: u32 = 0;
+        while (x + tile <= w) : (x += tile) {
+            var rows: [tile]u8 = @splat(0);
+            var cols: [tile]u8 = @splat(0);
+            for (2..tile - 2) |j| for (2..tile - 2) |i| {
+                const k = (y + j) * stride + (x + i) * 4;
+                const v: u16 = rgba[k + 1];
+                if (v >= 215 or rgba[k + 3] != 255) continue;
+                if (rgba[k - 8 + 1] >= v + 19 and rgba[k + 8 + 1] >= v + 16) rows[j] += 1;
+                if (rgba[k - 2 * stride + 1] >= v + 19 and rgba[k + 2 * stride + 1] >= v + 16) cols[i] += 1;
+            };
+            var r: u32 = 0;
+            var c: u32 = 0;
+            for (rows, cols) |a, b| {
+                if (a >= 3 and a <= 12) r += 1;
+                if (b >= 3 and b <= 12) c += 1;
+            }
+            if (@max(r, c) < 5 or @max(r, c) > 37) continue;
+            horizontal += r;
+            vertical += c;
+            count += 1;
+            bounds.left = @min(bounds.left, x);
+            bounds.top = @min(bounds.top, y);
+            bounds.right = @max(bounds.right, x + tile);
+            bounds.bottom = @max(bounds.bottom, y + tile);
+        }
+    }
+    if (count < 5 or bounds.right - bounds.left < tile * 3 or bounds.bottom - bounds.top < tile * 2) return null;
+    padBox(&bounds, w, h, tile);
+    return .{ .box = bounds, .sideways = vertical > horizontal * 2 };
+}
+
+pub fn quarterTurn(a: std.mem.Allocator, bytes: []const u8, w: u32, h: u32, stride: usize, clockwise: bool, owner: anytype) ![]u8 {
+    if (w == 0 or h == 0 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or bytes.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return error.InvalidArgument;
+    const rotated = try a.alloc(u8, @as(usize, w) * h * 4);
+    errdefer a.free(rotated);
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        for (0..w) |x| {
+            const dest = if (clockwise) x * h + h - 1 - y else (w - 1 - x) * h + y;
+            @memcpy(rotated[dest * 4 ..][0..4], bytes[y * stride + x * 4 ..][0..4]);
+        }
+    }
+    return rotated;
+}
+
+test "OCR quality photo detector excludes footer and honors padded strides and orientation" {
+    const a = std.testing.allocator;
+    const owner = struct {
+        pub fn check(_: @This()) !void {}
+    }{};
+    const pixels = try a.alloc(u8, 400 * 404 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 255);
+    @memset(pixels[380 * 404 * 4 ..], 0);
+    try std.testing.expect((try photo(pixels, 400, 400, 404 * 4, owner)) == null);
+    for (1..5) |tx| for (1..4) |ty| {
+        for (6..20) |xx| for (0..4) |i| {
+            const k = ((ty * 48 + 5 + i * 7) * 404 + tx * 48 + xx) * 4;
+            @memset(pixels[k..][0..3], 0);
+        };
+    };
+    const selected = (try photo(pixels, 400, 400, 404 * 4, owner)).?;
+    try std.testing.expect(selected.sideways);
+    try std.testing.expect(selected.box.bottom < 380);
+    const rotated = try quarterTurn(a, pixels, 400, 400, 404 * 4, true, owner);
+    defer a.free(rotated);
+    const restored = try quarterTurn(a, rotated, 400, 400, 400 * 4, false, owner);
+    defer a.free(restored);
+    for (0..400) |i| try std.testing.expectEqualSlices(u8, pixels[i * 404 * 4 ..][0..1600], restored[i * 1600 ..][0..1600]);
+}
+
+// Code 128 symbol widths, alternating bars and spaces in module units.
+const widths = [_][]const u8{
+    "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212", "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221", "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221", "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321", "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131", "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131", "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111", "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114", "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242", "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141", "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311", "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
+};
+pub const Barcode = struct {
+    data: [96]u8 = undefined,
+    len: usize = 0,
+    pub fn slice(self: *const @This()) []const u8 {
+        return self.data[0..self.len];
+    }
+};
+fn symbol(runs: []const u16) ?usize {
+    if (runs.len < 6) return null;
+    var sum: u32 = 0;
+    for (runs[0..6]) |v| sum += v;
+    var pattern: [6]u8 = undefined;
+    for (runs[0..6], 0..) |v, i| {
+        const scaled = @as(u32, v) * 11;
+        const n = (scaled + sum / 2) / sum;
+        if (n < 1 or n > 4 or @max(n * sum, scaled) - @min(n * sum, scaled) > sum * 4 / 10) return null;
+        pattern[i] = '0' + @as(u8, @intCast(n));
+    }
+    for (widths, 0..) |code, i| if (std.mem.eql(u8, code[0..6], &pattern)) return i;
+    return null;
+}
+fn decodeRuns(r: []const u16) ?Barcode {
+    if (r.len < 25) return null;
+    const start = symbol(r) orelse return null;
+    if (start != 104 and start != 105) return null;
+    var numeric = start == 105;
+    var checksum = start;
+    var out = Barcode{};
+    var pos: usize = 6;
+    while (pos + 13 <= r.len and pos <= 6 * 98) : (pos += 6) {
+        const n = symbol(r[pos..]) orelse return null;
+        if (symbol(r[pos + 6 ..]) == 106) {
+            if (n != checksum % 103 or out.len == 0 or @abs(@as(i32, r[pos + 12]) - r[pos + 6]) > r[pos + 6] / 2) return null;
+            return out;
+        }
+        checksum += n * (pos / 6);
+        if (numeric and n == 100) {
+            numeric = false;
+            continue;
+        }
+        if (!numeric and n == 99) {
+            numeric = true;
+            continue;
+        }
+        if (numeric) {
+            if (n >= 100 or out.len + 2 > out.data.len) return null;
+            out.data[out.len] = '0' + @as(u8, @intCast(n / 10));
+            out.data[out.len + 1] = '0' + @as(u8, @intCast(n % 10));
+            out.len += 2;
+        } else {
+            if (n >= 95 or out.len == out.data.len) return null;
+            out.data[out.len] = @intCast(n + 32);
+            out.len += 1;
+        }
+    }
+    return null;
+}
+pub fn barcode(bytes: []const u8, w: usize, h: usize, stride: usize, owner: anytype) !?Barcode {
+    if (w < 2 or h < 2 or w > 8192 or h > 8192 or stride < w * 4 or bytes.len < (h - 1) *| stride +| w * 4) return null;
+    for (0..2) |axis| {
+        var first: ?Barcode = null;
+        var last_line: ?usize = null;
+        for (1..33) |sample| {
+            try owner.check();
+            const length = if (axis == 0) w else h;
+            const fixed = (if (axis == 0) h else w) * sample / 33;
+            if (fixed == last_line) continue;
+            last_line = fixed;
+            var runs: [8192]u16 = undefined;
+            var count: usize = 0;
+            var black = false;
+            for (0..length) |i| {
+                const p = if (axis == 0) fixed * stride + i * 4 else i * stride + fixed * 4;
+                const ink = bytes[p + 1] < 128 and bytes[p + 3] == 255;
+                if (count == 0 and !ink) continue;
+                if (ink != black) {
+                    runs[count] = 0;
+                    count += 1;
+                    black = ink;
+                }
+                runs[count - 1] += 1;
+            }
+            if (!black and count != 0) count -= 1;
+            for (0..2) |direction| {
+                if (direction != 0) std.mem.reverse(u16, runs[0..count]);
+                var i: usize = 0;
+                while (i + 25 <= count) : (i += 2) {
+                    const hit = decodeRuns(runs[i..count]) orelse continue;
+                    if (first) |prior| {
+                        if (std.mem.eql(u8, prior.slice(), hit.slice())) return hit;
+                    }
+                    first = hit;
+                    break;
+                }
+                if (i + 25 <= count) break;
+            }
+        }
+    }
+    return null;
+}
+
+const Point = struct { x: f64, y: f64 };
+pub const Quad = [4]Point;
+/// Estimate corners of a light label bounded by a darker surround. Reject
+/// weak edges and small or folded quads before any raster allocation.
+pub fn label(bytes: []const u8, w: usize, h: usize, stride: usize, owner: anytype) !?Quad {
+    if (w < 64 or h < 64 or w > 8192 or h > 8192 or stride < w * 4 or bytes.len < (h - 1) *| stride +| w * 4) return null;
+    var scores: [4]i32 = @splat(-100000000);
+    var q: Quad = undefined;
+    var bright: usize = 0;
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        for (0..w) |x| {
+            const k = y * stride + x * 4;
+            if (bytes[k + 3] != 255 or bytes[k + 1] < 190) continue;
+            bright += 1;
+            const dx: i32 = @intCast(x * h);
+            const dy: i32 = @intCast(y * w);
+            for ([4]i32{ -dx - dy, dx - dy, dx + dy, dy - dx }, 0..) |v, i| {
+                if (v > scores[i]) {
+                    scores[i] = v;
+                    q[i] = .{ .x = @floatFromInt(x), .y = @floatFromInt(y) };
+                }
+            }
+        }
+    }
+    if (bright < w * h / 5 or bright > w * h * 9 / 10) return null;
+    for (scores) |v| if (v == -100000000) return null;
+    for (0..4) |i| {
+        const a = q[i];
+        const b = q[(i + 1) % 4];
+        const c = q[(i + 2) % 4];
+        if (a.x < 2 or a.y < 2 or a.x >= @as(f64, @floatFromInt(w - 2)) or a.y >= @as(f64, @floatFromInt(h - 2))) return null;
+        if ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) < @as(f64, @floatFromInt(w * h)) * 0.15) return null;
+    }
+    return q;
+}
+/// Inverse projective sampling from the unit square to the four corners.
+pub fn rectify(a: std.mem.Allocator, src: []const u8, w: usize, h: usize, stride: usize, q: Quad, owner: anytype) ![]u8 {
+    if (w < 2 or h < 2 or w > 8192 or h > 8192 or stride < w * 4 or src.len < (h - 1) *| stride +| w * 4) return error.InvalidArgument;
+    const dx = q[1].x - q[2].x;
+    const dy = q[1].y - q[2].y;
+    const ex = q[3].x - q[2].x;
+    const ey = q[3].y - q[2].y;
+    const sx = q[0].x - q[1].x + q[2].x - q[3].x;
+    const sy = q[0].y - q[1].y + q[2].y - q[3].y;
+    const det = dx * ey - dy * ex;
+    if (@abs(det) < 1) return error.InvalidArgument;
+    const g = (sx * ey - sy * ex) / det;
+    const k = (sy * dx - sx * dy) / det;
+    const out = try a.alloc(u8, w * h * 4);
+    errdefer a.free(out);
+    for (0..h) |y| {
+        if (y % 32 == 0) try owner.check();
+        const v = @as(f64, @floatFromInt(y)) / @as(f64, @floatFromInt(h - 1));
+        for (0..w) |x| {
+            const u = @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(w - 1));
+            const z = 1 + g * u + k * v;
+            if (!(z > 0.001)) return error.InvalidArgument;
+            const px = ((1 - u - v) * q[0].x + u * (1 + g) * q[1].x + v * (1 + k) * q[3].x) / z;
+            const py = ((1 - u - v) * q[0].y + u * (1 + g) * q[1].y + v * (1 + k) * q[3].y) / z;
+            if (!(px >= 0 and py >= 0 and px < @as(f64, @floatFromInt(w)) - 0.5 and py < @as(f64, @floatFromInt(h)) - 0.5)) return error.InvalidArgument;
+            const p = @as(usize, @intFromFloat(@round(py))) * stride + @as(usize, @intFromFloat(@round(px))) * 4;
+            @memcpy(out[(y * w + x) * 4 ..][0..4], src[p..][0..4]);
+        }
+    }
+    return out;
+}
+test "rectify a perspective label and decode Code 128 B with checksum" {
+    const owner = struct {
+        pub fn check(_: @This()) !void {}
+    }{};
+    const a = std.testing.allocator;
+    const pixels = try a.alloc(u8, 256 * 128 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 0);
+    for (12..115) |y| for (15 + y / 6..240 - y / 7) |x| {
+        @memset(pixels[(y * 256 + x) * 4 ..][0..4], 255);
+    };
+    const q = (try label(pixels, 256, 128, 1024, owner)).?;
+    const corrected = try rectify(a, pixels, 256, 128, 1024, q, owner);
+    defer a.free(corrected);
+    try std.testing.expectEqual(255, corrected[0]);
+    try std.testing.expect((try barcode(corrected, 256, 128, 1024, owner)) == null);
+    for (0..2) |bad| {
+        @memset(pixels, 255);
+        var x: usize = 10;
+        for ([_]usize{ 104, 33, 34, 102 - bad, 106 }) |n| {
+            for (widths[n], 0..) |size, i| {
+                for (0..(size - '0') * 3) |_| {
+                    if (i % 2 == 0) for (10..100) |y| {
+                        @memset(pixels[(y * 256 + x) * 4 ..][0..3], 0);
+                    };
+                    x += 1;
+                }
+            }
+        }
+        const id = try barcode(pixels, 256, 128, 1024, owner);
+        // Repeated sampling of the same physical line must not corroborate it.
+        try std.testing.expect((try barcode(pixels[9 * 1024 ..], 256, 2, 1024, owner)) == null);
+        if (bad == 0) try std.testing.expectEqualStrings("AB", id.?.slice()) else try std.testing.expect(id == null);
+    }
+}
+
+pub fn containsCode(text: []const u8, id: []const u8) bool {
+    if (id.len == 0) return false;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, id)) |i| {
+        const end = i + id.len;
+        if ((i == 0 or !std.ascii.isAlphanumeric(text[i - 1])) and (end == text.len or !std.ascii.isAlphanumeric(text[end]))) return true;
+        start = i + 1;
+    }
+    return false;
+}

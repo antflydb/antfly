@@ -228,10 +228,7 @@ pub const MetadataServer = struct {
         const setting_authority = cfg.api_server_cfg.effectiveSettingAuthority();
         service_cfg.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
-        service_cfg.destination_authorizer = .{
-            .manager = cfg.api_server_cfg.user_manager,
-            .auth_enabled = cfg.api_server_cfg.auth_enabled,
-        };
+        service_cfg.destination_authorizer = cfg.api_server_cfg.destinationAuthorizer();
         var http_config = cfg.http;
         http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire.max_wire_bytes + 4096);
         if (online_capabilities != null) {
@@ -432,10 +429,7 @@ pub const MetadataServer = struct {
                 cfg.api_server_cfg.internal_service_issuer,
             );
             _ = public_write_source.withIndexActivationAdapter(owned_hosted_shard_db.?.adapter());
-            _ = public_write_source.withDestinationAuthorization(.{
-                .manager = cfg.api_server_cfg.user_manager,
-                .auth_enabled = cfg.api_server_cfg.auth_enabled,
-            });
+            _ = public_write_source.withDestinationAuthorization(cfg.api_server_cfg.destinationAuthorizer());
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;
@@ -575,14 +569,16 @@ pub const MetadataServer = struct {
     }
 
     pub fn deinitWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        self.stopIndexSupervisor();
+        // Join ingress before detaching its callbacks. After the SQL drain,
+        // maintenance must not keep starting ReadIndex waits on a lost quorum.
+        self.stopIngressAndMaintenance(deadline);
+
         if (self.svc.backend_runtime) |runtime| if (runtime.io()) |io| self.index_reconciliation.deinit(io);
-        self.stopRestoreSupervisor();
         self.svc.drainCdcJobs();
         if (self.transition_ops_registration) |*registration| registration.deinit();
         self.transition_ops_registration = null;
         if (self.owned_admin_listener) |listener| {
-            listener.deinitWithDeadline(deadline);
+            listener.deinitStopped();
         }
         if (self.owned_http_runtime) |http_runtime| {
             http_runtime.deinit();
@@ -637,14 +633,15 @@ pub const MetadataServer = struct {
             return err;
         };
         errdefer self.svc.stop();
-        errdefer self.stopIndexSupervisor();
         if (self.owned_admin_listener) |listener| {
             listener.start() catch |err| {
                 std.log.err("metadata server start failed step=admin_listener_start err={}", .{err});
                 return err;
             };
-            errdefer listener.stop();
         }
+        // Keep rollback installed through both owner registrations and job
+        // submissions, including a rejected submission after registration.
+        errdefer self.stopIngressAndMaintenance(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
         if (self.index_service_secret) |secret| if (secret.len != 0) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
@@ -665,7 +662,6 @@ pub const MetadataServer = struct {
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
                 self.restore_supervisor_owner_id = try runtime.allocOwnerId();
-                errdefer self.restore_supervisor_owner_id = 0;
                 try runtime.durable_jobs.submit(.{
                     .owner_id = self.restore_supervisor_owner_id,
                     .class = .maintenance,
@@ -682,16 +678,26 @@ pub const MetadataServer = struct {
     }
 
     pub fn stopWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
-        self.stopIndexSupervisor();
-        self.stopRestoreSupervisor();
+        self.stopIngressAndMaintenance(deadline);
         self.svc.stop();
+    }
+
+    fn stopIngressAndMaintenance(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
+        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        self.restore_supervisor_stop.store(true, .release);
+        self.svc.stopLinearizableReads();
+        self.stopRestoreSupervisor();
+        self.stopIndexSupervisor();
     }
 
     pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
         const api = self.owned_public_http_server orelse return;
         if (api.pgwireStats() == null) return;
         if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        // This supervisor can submit session work. Join it before the API
+        // closes that job owner, keeping read barriers open for the actual
+        // SQL drain while the Raft progress driver is still running.
+        self.stopRestoreSupervisor();
         api.drainSqlConnections(deadline) catch |err| {
             std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});
         };
@@ -861,8 +867,10 @@ pub const MetadataServer = struct {
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.owned_admin_mux) |mux| {
                 if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (local_leader) {
                         // Metadata owns the replicated API session keyspace.
                         // Its independent supervisor must renew leases and
@@ -872,9 +880,11 @@ pub const MetadataServer = struct {
                             if (!metadata_authority.isRetryableError(err))
                                 std.log.warn("metadata session maintenance schedule deferred err={s}", .{@errorName(err)});
                         };
+                        if (self.restore_supervisor_stop.load(.acquire)) return;
                         if (mux.public_api.pollRestoreJobsOnce()) |_| {
                             last_unexpected_error = null;
                         } else |err| {
+                            if (self.restore_supervisor_stop.load(.acquire)) return;
                             if (last_unexpected_error == null or last_unexpected_error.? != err)
                                 std.log.err("metadata restore dispatch retry failed err={s}", .{@errorName(err)});
                             last_unexpected_error = err;
@@ -883,6 +893,7 @@ pub const MetadataServer = struct {
                         last_unexpected_error = null;
                     }
                 } else |err| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (metadata_authority.isRetryableError(err)) {
                         last_unexpected_error = null;
                     } else {
@@ -896,6 +907,7 @@ pub const MetadataServer = struct {
             // reset cannot be lost. Periodic reconciliation covers restarts
             // and notifications that never reached this metadata replica.
             self.svc.restore_owner_progress_event.reset();
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.svc.restore_owner_progress_generation.load(.acquire) != observed_progress) continue;
             self.svc.restore_owner_progress_event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
@@ -909,6 +921,7 @@ pub const MetadataServer = struct {
     fn stopRestoreSupervisor(self: *MetadataServer) void {
         self.restore_supervisor_stop.store(true, .release);
         if (self.restore_supervisor_owner_id != 0) {
+            self.svc.restore_owner_progress_event.set(self.svc.raft.host.http_host.host.deps.io);
             if (self.svc.backend_runtime) |runtime| runtime.durable_jobs.closeOwner(self.restore_supervisor_owner_id);
         }
         self.restore_supervisor_owner_id = 0;
@@ -1109,12 +1122,12 @@ const MetadataAdminHttpRuntime = struct {
     }
 
     pub fn deinit(self: *MetadataAdminHttpRuntime) void {
-        self.deinitWithDeadline(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
+        self.stop();
+        self.deinitStopped();
     }
 
-    fn deinitWithDeadline(self: *MetadataAdminHttpRuntime, deadline: runtime_lifecycle.ShutdownDeadline) void {
+    fn deinitStopped(self: *MetadataAdminHttpRuntime) void {
         const alloc = self.alloc;
-        self.stopWithDeadline(deadline);
         self.server.deinit();
         public_api_kernel.deinitHandler(&self.handler);
         self.api_lane_lease.release();
@@ -1543,7 +1556,7 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
                 .api_url = store.api_url,
             };
             const state = entry.value_ptr;
-            state.candidate.local_leader = state.candidate.local_leader or status.local_leader;
+            state.candidate.observeLeadership(status.raft_term, status.local_leader);
             state.has_data = state.has_data or !status.empty or status.doc_count > 0 or status.disk_bytes > 1024;
             state.candidate.doc_count = @max(state.candidate.doc_count, status.doc_count);
             state.candidate.disk_bytes = @max(state.candidate.disk_bytes, status.disk_bytes);
@@ -1683,6 +1696,14 @@ const DataBearingStoreCandidate = struct {
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     updated_at_millis: u64 = 0,
+    raft_term: u64 = 0,
+
+    fn observeLeadership(self: *DataBearingStoreCandidate, term: u64, leader: bool) void {
+        if (term < self.raft_term) return;
+        if (term > self.raft_term) self.local_leader = false;
+        self.raft_term = term;
+        self.local_leader = self.local_leader or leader;
+    }
 };
 
 fn bestDataBearingStoreCandidate(
@@ -1715,7 +1736,7 @@ fn dataBearingStoreCandidate(
     var has_data = false;
     for (store.group_statuses) |status| {
         if (status.group_id != group_id) continue;
-        candidate.local_leader = candidate.local_leader or status.local_leader;
+        candidate.observeLeadership(status.raft_term, status.local_leader);
         if (!status.empty or status.doc_count > 0 or status.disk_bytes > 1024) has_data = true;
         if (status.doc_count > candidate.doc_count) candidate.doc_count = status.doc_count;
         if (status.disk_bytes > candidate.disk_bytes) candidate.disk_bytes = status.disk_bytes;
@@ -1734,10 +1755,31 @@ fn dataBearingStoreCandidate(
 
 fn dataBearingStoreCandidateLessThan(a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
     if (a.local_leader != b.local_leader) return a.local_leader;
+    // A stopped leader can remain healthy in the projected store list
+    // until its lease expires. Prefer the new leader's Raft term over
+    // size estimates and timestamps from unrelated clocks. This only
+    // selects a route. Admission still requires the owner's ReadIndex.
+    if (a.local_leader and a.raft_term != b.raft_term) return a.raft_term > b.raft_term;
     if (a.doc_count != b.doc_count) return a.doc_count > b.doc_count;
     if (a.disk_bytes != b.disk_bytes) return a.disk_bytes > b.disk_bytes;
     if (a.updated_at_millis != b.updated_at_millis) return a.updated_at_millis > b.updated_at_millis;
     return a.store_id < b.store_id;
+}
+
+test "metadata read routing prefers a new leader over a larger obsolete leader" {
+    var old = DataBearingStoreCandidate{ .node_id = 4, .store_id = 4, .doc_count = 100, .disk_bytes = 8192, .updated_at_millis = 900 };
+    var current = DataBearingStoreCandidate{ .node_id = 5, .store_id = 5, .doc_count = 3, .disk_bytes = 4096, .updated_at_millis = 200 };
+    old.observeLeadership(5, true);
+    current.observeLeadership(6, true);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(current, old));
+    try std.testing.expect(!dataBearingStoreCandidateLessThan(old, current));
+    current.observeLeadership(7, false);
+    current.observeLeadership(6, true);
+    try std.testing.expect(!current.local_leader);
+    // Equal or unknown terms keep the previous size tie break.
+    old.observeLeadership(7, true);
+    current.observeLeadership(7, true);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(old, current));
 }
 
 fn nodeHasGroupPlacement(placements: []const raft_reconciler.PlacementIntent, group_id: u64, node_id: u64) bool {
@@ -2019,6 +2061,14 @@ test "metadata server online merge defaults on only for authenticated native dep
 }
 
 test "metadata server can expose admin listener endpoints" {
+    try exerciseMetadataAdminListener(false);
+}
+
+test "metadata server joins the admin listener and retires its owner if supervisor startup fails" {
+    try exerciseMetadataAdminListener(true);
+}
+
+fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     const raft_engine = @import("raft_engine");
     const metadata_http_client = @import("http_client.zig");
     const std_http_executor = @import("../raft/transport/std_http_executor.zig");
@@ -2131,6 +2181,22 @@ test "metadata server can expose admin listener endpoints" {
     try std.testing.expect(public_cfg.session_executor.?.ptr == server.svc.raft.host.http_host.request_executor.ptr);
     try std.testing.expect(public_cfg.session_router != null);
     try std.testing.expect(public_cfg.session_router.?.ptr == @as(*anyopaque, @ptrCast(server.svc)));
+    if (reject_supervisor) {
+        // Decline the restore coordinator after both HTTP listeners bound.
+        // Its owner has been registered, but the lane never took the job.
+        server.index_service_secret = null;
+        const runtime = try server.svc.ensureBackendRuntime();
+        const lane = runtime.threaded_jobs.?;
+        lane.accepting.store(false, .release);
+        defer lane.accepting.store(true, .release);
+        const owner_id = runtime.next_owner_id.load(.acquire);
+        try std.testing.expectError(error.BackendRuntimeShuttingDown, server.start());
+        try std.testing.expectEqual(owner_id + 1, runtime.next_owner_id.load(.acquire));
+        try std.testing.expectEqual(.joined, server.owned_admin_listener.?.listener_task.state);
+        try std.testing.expectEqual(0, server.restore_supervisor_owner_id);
+        try std.testing.expectError(error.BackgroundOwnerClosed, runtime.durable_jobs.pauseOwner(owner_id));
+        return;
+    }
     try server.start();
 
     _ = try server.svc.ensureMetadataReplica(.{

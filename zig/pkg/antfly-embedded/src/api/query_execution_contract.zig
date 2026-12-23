@@ -693,6 +693,25 @@ pub fn appendJsonFieldName(
     try out.append(alloc, ':');
 }
 
+fn binaryFilterForWire(json: []const u8, cached: ?*const filter_predicate.Parsed, has_bindings: bool) ?*const filter_predicate.Parsed {
+    // Shards expand doc-filter bindings over JSON filters only.
+    if (has_bindings or json.len == 0) return null;
+    const parsed = cached orelse return null;
+    return if (parsed.matches(json)) parsed else null;
+}
+
+/// Released owners understand the admitted JSON but may reject the binary
+/// representation. Remove only the borrowed caches on a retry. Keep both
+/// predicates and the independent verification policy unchanged.
+pub fn retryWithJsonFilters(req: *db_mod.types.SearchRequest) bool {
+    const bound = req.doc_filter_bindings.len > 0;
+    if (binaryFilterForWire(req.filter_query_json, req.parsed_filter, bound) == null and
+        binaryFilterForWire(req.exclusion_query_json, req.parsed_exclusion, bound) == null) return false;
+    req.parsed_filter = null;
+    req.parsed_exclusion = null;
+    return true;
+}
+
 fn appendFilterWireField(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -704,10 +723,7 @@ fn appendFilterWireField(
     has_bindings: bool,
 ) !void {
     if (json.len == 0) return;
-    const parsed = cached orelse return appendJsonFieldString(alloc, out, first, json_name, json);
-    // Shards expand doc-filter bindings over JSON filters only.
-    if (has_bindings) return appendJsonFieldString(alloc, out, first, json_name, json);
-    if (!parsed.matches(json)) return appendJsonFieldString(alloc, out, first, json_name, json);
+    const parsed = binaryFilterForWire(json, cached, has_bindings) orelse return appendJsonFieldString(alloc, out, first, json_name, json);
     const bytes = try filter_predicate.encodeTreeAlloc(alloc, parsed.exact);
     defer alloc.free(bytes);
     const encoder = std.base64.url_safe_no_pad.Encoder;
@@ -3206,6 +3222,7 @@ pub const RemoteDocumentArtifactManifest = struct {
     unsupported_reason: ?[]const u8 = null,
     unit_count: usize = 0,
     chunk_count: usize = 0,
+    quality_counts: ?db_mod.types.QualitySummary = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,
@@ -3316,6 +3333,7 @@ pub fn remoteDocumentArtifactManifestAlloc(alloc: std.mem.Allocator, remote: Rem
         .unsupported_reason = unsupported_reason,
         .unit_count = remote.unit_count,
         .chunk_count = remote.chunk_count,
+        .quality_counts = remote.quality_counts,
         .ocr_attempted_count = remote.ocr_attempted_count,
         .ocr_selected_count = remote.ocr_selected_count,
         .ocr_retained_embedded_count = remote.ocr_retained_embedded_count,
@@ -3617,6 +3635,7 @@ pub fn encodeQueryRequestWithOptions(
     if (dense_queries.len > 0 or sparse_queries.len > 0) {
         try appendEmbeddingsField(alloc, &out, &first, dense_queries, sparse_queries);
         try appendEmbeddingLimits(alloc, &out, &first, dense_queries, sparse_queries, req.limit);
+        try appendIndexDistanceBounds(alloc, &out, &first, dense_queries);
     }
     if (req.graph_retrievers_json.len > 0) {
         try appendJsonFieldName(alloc, &out, &first, "_graph_retrievers");
@@ -3720,6 +3739,7 @@ pub const StorageKernelLookupWireRequest = struct {
     } = null,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    credential_filter_json: []const u8 = "",
     include_primary_digest: bool = false,
     include_json_null_fields: bool = false,
     restore_staging_scope: ?[32]u8 = null,
@@ -3747,6 +3767,7 @@ pub const StorageKernelLookupWireRequest = struct {
             .row_policy_receipt = if (self.row_policy_receipt) |receipt| .{ .generation = receipt.generation, .phase = receipt.phase } else null,
             .fields = self.fields,
             .include_all_fields = self.include_all_fields,
+            .credential_filter_json = self.credential_filter_json,
             .include_primary_digest = self.include_primary_digest,
             .include_json_null_fields = self.include_json_null_fields,
             .restore_staging_scope = self.restore_staging_scope,
@@ -3767,11 +3788,15 @@ pub const StorageKernelLookupWireRequest = struct {
     pub fn jsonStringify(self: StorageKernelLookupWireRequest, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (comptime std.meta.fieldNames(StorageKernelLookupWireRequest)) |reflected_name| {
-            if (comptime std.mem.eql(u8, reflected_name, "include_json_null_fields") or std.mem.eql(u8, reflected_name, "artifact_view") or std.mem.eql(u8, reflected_name, "seed_plan_json")) continue;
+            if (comptime std.mem.eql(u8, reflected_name, "credential_filter_json") or std.mem.eql(u8, reflected_name, "include_json_null_fields") or std.mem.eql(u8, reflected_name, "artifact_view") or std.mem.eql(u8, reflected_name, "seed_plan_json")) continue;
             try stream.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "key") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
                 try @import("../storage/db/relational/integrity/json.zig").write(@field(self, reflected_name), stream);
             } else try stream.write(@field(self, reflected_name));
+        }
+        if (self.credential_filter_json.len != 0) {
+            try stream.objectField("credential_filter_json");
+            try stream.write(self.credential_filter_json);
         }
         if (self.include_json_null_fields) {
             try stream.objectField("include_json_null_fields");
@@ -3799,6 +3824,7 @@ test "compiled lookup wire preserves binary scope and every integrity control" {
     const options: db_mod.types.LookupOptions = .{
         .fields = &.{"id"},
         .include_all_fields = false,
+        .credential_filter_json = "{\"term\":{\"tenant\":\"sample\"}}",
         .include_primary_digest = true,
         .include_json_null_fields = true,
         .restore_staging_scope = scope,
@@ -3824,6 +3850,7 @@ test "compiled lookup wire preserves binary scope and every integrity control" {
     defer decoded.deinit();
     try std.testing.expectEqualStrings("\xff\x00\x80", decoded.value.key);
     const actual = decoded.value.options();
+    try std.testing.expectEqualStrings(options.credential_filter_json, actual.credential_filter_json);
     try std.testing.expectEqualSlices(u8, &scope, &actual.restore_staging_scope.?);
     try std.testing.expectEqual(options.restore_staging_plan_id, actual.restore_staging_plan_id);
     try std.testing.expect(actual.include_primary_digest and actual.include_json_null_fields and !actual.include_all_fields);
@@ -3853,6 +3880,7 @@ pub fn encodeStorageKernelLookupRequest(
         .row_policy_receipt = if (opts.row_policy_receipt) |receipt| .{ .generation = receipt.generation, .phase = receipt.phase } else null,
         .fields = opts.fields,
         .include_all_fields = opts.include_all_fields,
+        .credential_filter_json = opts.credential_filter_json,
         .include_primary_digest = opts.include_primary_digest,
         .include_json_null_fields = opts.include_json_null_fields,
         .restore_staging_scope = opts.restore_staging_scope,
@@ -4185,6 +4213,10 @@ pub fn appendQueryHierarchyField(
                 try out.appendSlice(alloc, encoded);
             }
             try out.append(alloc, '}');
+        } else if (children.unit_artifact_name) |name| {
+            try out.appendSlice(alloc, "},\"level\":\"unit\",\"artifact\":");
+            try appendJsonString(alloc, out, name);
+            try out.append(alloc, '}');
         } else try out.appendSlice(alloc, "},\"level\":\"unit\"}");
     } else {
         // `group_by` is its own opt-in control (grouped matches, or explicit
@@ -4416,6 +4448,32 @@ pub fn appendPrunerField(
         try appendJsonFieldF64(alloc, out, &pruner_first, "std_dev_threshold", pruner.std_dev_threshold);
     }
     try out.append(alloc, '}');
+}
+
+// The generated request decoder rejects unknown fields on older workers.
+// Emit the extension only when needed so unbounded requests stay compatible.
+fn appendIndexDistanceBounds(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    first: *bool,
+    queries: []const db_mod.types.NamedDenseQuery,
+) !void {
+    var first_index = true;
+    for (queries) |named| {
+        const q = named.query;
+        if (q.min_distance == null and q.max_distance == null) continue;
+        if (first_index) {
+            try appendJsonFieldName(alloc, out, first, "index_distance_bounds");
+            try out.append(alloc, '{');
+        }
+        try appendJsonFieldName(alloc, out, &first_index, named.index_name);
+        try out.append(alloc, '{');
+        var first_bound = true;
+        if (q.min_distance) |v| try appendJsonFieldF32(alloc, out, &first_bound, "min_distance", v);
+        if (q.max_distance) |v| try appendJsonFieldF32(alloc, out, &first_bound, "max_distance", v);
+        try out.append(alloc, '}');
+    }
+    if (!first_index) try out.append(alloc, '}');
 }
 
 /// Candidate budgets belong to each named vector query, independently of the
@@ -5499,6 +5557,7 @@ pub fn parseRemoteHierarchyMatchesAlloc(
     for (matches, 0..) |match, i| {
         var hit: db_mod.types.ChunkHit = .{ .id = try alloc.dupe(u8, match._id) };
         errdefer hit.deinit(alloc);
+        hit.highlights = try parseRemoteHighlightsAlloc(alloc, match._highlights);
         hit.score = match._score;
         hit.distance = match._distance;
         hit.stored_data = if (match._source) |source| try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(source, .{})}) else null;

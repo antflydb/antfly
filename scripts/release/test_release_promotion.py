@@ -57,9 +57,28 @@ class ReleasePromotionTests(unittest.TestCase):
 
         def invocation(name):
             text = (root / ".github/workflows" / name).read_text()
+            checkout = text.split("          sparse-checkout: |\n", 1)[1].split(
+                "          sparse-checkout-cone-mode:", 1
+            )[0]
+            for tool in (
+                "build_zig_release_archive.sh",
+                "stage_server_symbols.sh",
+                "verify_native_archives.py",
+            ):
+                self.assertIn("scripts/packaging/" + tool, checkout)
             step = text.split(
                 "      - name: Build source-declared runtime archives\n", 1
             )[1].split("\n      - ", 1)[0]
+            controller = (
+                "release-controller"
+                if name == "antfly-artifact-build.yml"
+                else ".ci-dependency-policy"
+            )
+            self.assertIn(f"path: {controller}\n", text)
+            self.assertIn(f"CONTROLLER_ROOT: {controller}\n", step)
+            self.assertIn("ANTFLY_RELEASE_SYMBOLS_DIR:", step)
+            self.assertIn("PLATFORM: ${{ toJSON(matrix) }}", step)
+            self.assertIn(".outputs.build_contract_schema }}", step)
             compiler = text.split("      - name: Install glibc-linked Zig\n", 1)[
                 1
             ].split("\n      - ", 1)[0]
@@ -299,15 +318,21 @@ class ReleasePromotionTests(unittest.TestCase):
             (5, "2"),
             (6, ""),
             (6, "2"),
+            (7, "2"),
         ):
             with (
                 self.subTest(schema=schema, jobs=jobs),
                 tempfile.TemporaryDirectory() as directory,
             ):
                 root = Path(directory)
-                packaging = root / "scripts/packaging"
+                controller = root / "release-controller"
+                packaging = (controller if schema == 7 else root) / "scripts/packaging"
                 packaging.mkdir(parents=True)
                 command = packaging / "build_zig_release_archive.sh"
+                if schema == 7:
+                    (packaging / "verify_native_archives.py").write_text(
+                        "import sys, pathlib\npathlib.Path('verified').write_text(' '.join(sys.argv))\n"
+                    )
                 # Record actual workflow invocations instead of compiling native artifacts.
                 command.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> calls.txt\n")
                 command.chmod(0o755)
@@ -318,6 +343,9 @@ class ReleasePromotionTests(unittest.TestCase):
                     env={
                         **os.environ,
                         "RELEASE_TAG": "v0.3.0",
+                        "BUILD_CONTRACT_SCHEMA": str(schema),
+                        "CONTROLLER_ROOT": "release-controller",
+                        "PLATFORM": '{"archive_os":"Linux"}',
                         "RUNTIME_PRODUCTS": json.dumps(
                             contract.runtime_products(schema)
                         ),
@@ -326,6 +354,13 @@ class ReleasePromotionTests(unittest.TestCase):
                 calls = (root / "calls.txt").read_text().splitlines()
                 self.assertEqual(len(calls), len(contract.runtime_products(schema)))
                 self.assertEqual("--jobs 2" in calls[0], bool(jobs))
+                if schema == 7:
+                    self.assertIn(f"--source-root {root.resolve()}", calls[0])
+                    self.assertIn(
+                        '"apple_providers":false', (root / "verified").read_text()
+                    )
+                else:
+                    self.assertNotIn("--source-root", calls[0])
                 self.assertNotIn("--product", calls[0])
                 self.assertIn(
                     "--archive-name antfly_0.3.0_Linux_x86_64_gnu.tar.gz", calls[0]

@@ -63,6 +63,9 @@ pub const FlatCentroidProbe = struct {
     /// Resolved using authenticated metadata before scan admission. The
     /// transaction's immutable generation lease owns these opaque pointers.
     native_scan_resolved: bool = false,
+    /// The current query already checked this mapping for refill advice.
+    /// This hint is never a substitute for verification or a retained lease.
+    refill_checked: bool = false,
     shared_hint: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     adjacent_span: @import("mapped_checksum_read.zig").AdjacentSpan = .{},
     native_scan_handle: ?NativeLeafScanHandle = null,
@@ -205,6 +208,7 @@ pub const SearchProfile = struct {
     admission_selected_scan_bytes: u64 = 0,
     admission_peak_reserved_bytes: u64 = 0,
     admission_reservations: u64 = 0,
+    timed_scan_yields: u64 = 0,
     admission_fallback_leaves: u64 = 0,
     leaf_scan_bytes: u64 = 0,
     native_leaf_lookup_ns: u64 = 0,
@@ -348,6 +352,9 @@ pub const SearchProfile = struct {
     leaf_payload_stale: u64 = 0,
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
+    native_directory_reuses: u64 = 0,
+    native_row_scans: u64 = 0,
+    native_row_resident_hits: u64 = 0,
     native_adjacent_leaf_hints: u64 = 0,
     native_adjacent_leaf_hint_bytes: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,

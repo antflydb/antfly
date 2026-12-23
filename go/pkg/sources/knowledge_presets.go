@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/declarations"
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
@@ -28,6 +29,9 @@ import (
 // Source, Producer and Resolver use the existing native schemas. This builder
 // adds identities/provenance, not another extraction or matching language.
 type KnowledgePreset struct {
+	// ScopeByAudience creates new canonical and derived identities. Switching
+	// an installed source requires a rebuild and an explicit discovery cutover.
+	ScopeByAudience                                                bool
 	Name, SourceID, Audience, Field, UpstreamArtifact, EntityTable string
 	LocationField, SchemaURI                                       string
 	Producer                                                       map[string]any
@@ -36,6 +40,10 @@ type KnowledgePreset struct {
 }
 
 func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, KnowledgeDeclaration, ArtifactBinding, error) {
+	return buildKnowledgeProcessing(p, false)
+}
+
+func buildKnowledgeProcessing(p KnowledgePreset, shared bool) (ProcessingDeclaration, KnowledgeDeclaration, ArtifactBinding, error) {
 	var plan ProcessingDeclaration
 	var k KnowledgeDeclaration
 	var artifact ArtifactBinding
@@ -55,6 +63,13 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	}
 	p = owned
 	namespace := "source/" + p.SourceID + "/" + p.Name + "/"
+	domain := ""
+	if shared {
+		namespace = "knowledge/v1/" + p.Name + "/{domain}/"
+	} else if p.ScopeByAudience {
+		domain = declarations.AudiencePrefix(p.Audience)
+		namespace = domain + namespace
+	}
 	config := map[string]any{"type": "graph"}
 	asset := map[string]any{"kind": "asset", "content_type": "application/json"}
 	if p.UpstreamArtifact != "" {
@@ -68,7 +83,11 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	if len(p.Producer) > 0 {
 		asset["producer"] = p.Producer
 	}
-	artifactName := NativeIndexName(p.Name+"_extraction", asset)
+	extractionIdentity := asset
+	if p.ScopeByAudience {
+		extractionIdentity = map[string]any{"security_domain": domain, "asset": asset}
+	}
+	artifactName := NativeIndexName(p.Name+"_extraction", extractionIdentity)
 	asset["name"] = artifactName
 
 	source := p.Source
@@ -106,6 +125,9 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	if metadata == nil {
 		metadata = map[string]any{}
 		edge["metadata"] = metadata
+	}
+	if p.ScopeByAudience {
+		metadata["security_domain"] = domain
 	}
 	metadata["source_id"] = "{{ _doc.value.source.id }}"
 	metadata["parent_revision"] = "{{ _doc.value.source.revision }}"
@@ -148,6 +170,10 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	index := NativeIndexName(p.Name+"_graph", config)
 	plan.Indexes = []management.NativeIndexDeclaration{{Name: index, Config: config}}
 	k = KnowledgeDeclaration{Version: 1, Mode: "instance_one_audience", Audience: p.Audience, Entities: []EntityBinding{{Name: p.Name, Index: index, Resolver: execution, Table: p.EntityTable, Namespace: namespace, SourceArtifact: inputName, ResolutionArtifact: resolution, LocationField: p.LocationField, SchemaUri: p.SchemaURI}}, Graphs: []GraphBinding{{Name: p.Name, Index: index, Artifacts: []string{inputName}, Entities: []string{p.Name}, Temporal: management.GraphTemporalBinding{Mapping: "native_intervals_v1", History: "current_state"}, LocationField: p.LocationField, SchemaUri: p.SchemaURI}}}
+	if shared {
+		k.Mode = management.SharedDomainTables
+		k.Entities[0].Namespace = "knowledge/v1/" + p.Name + "/" + declarations.SharedDigest(p.Audience) + "/"
+	}
 	artifact = ArtifactBinding{Name: p.Name, Artifact: artifactName, ContentType: "application/json", Purpose: "structured_extraction", Generated: len(p.Producer) > 0, LocationField: p.LocationField, SchemaUri: p.SchemaURI}
 	if err = ValidateProcessing(&plan); err == nil {
 		err = ValidateKnowledgeProcessing(&k, &plan, p.Audience)

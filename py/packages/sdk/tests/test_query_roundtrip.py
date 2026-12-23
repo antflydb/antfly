@@ -139,7 +139,11 @@ def test_member_traversal_preserves_positional_artifact():
     children = HierarchyChildren(HierarchyChildParent.from_dict(parent), HierarchyChildrenLevel.MEMBER, "pages")
     assert children.to_dict() == {"parent": parent, "level": "member", "artifact": "pages"}
     hinted = {**children.to_dict(), "literal_hint": {"index": "pages_text", "field": "text", "contains": "word"}}
-    assert HierarchyChildren.from_dict(hinted).to_dict() == hinted
+    parsed = HierarchyChildren.from_dict(hinted)
+    assert parsed.to_dict() == hinted
+    assert HierarchyChildren(parsed.parent, parsed.level, "pages", parsed.literal_hint).to_dict() == hinted
+    scoped = {"parent": parent, "level": "unit", "index_alias": "document_search"}
+    assert HierarchyChildren.from_dict(scoped).to_dict() == scoped
 
 
 def test_named_relation_aggregation_preserves_positional_field():

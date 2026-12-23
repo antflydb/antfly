@@ -55,11 +55,15 @@ pub const DocumentReadRequest = struct {
     pub const Operation = enum { lookup, manifest, manifests };
     operation: Operation,
     key_base64: []const u8,
+    credential_filter_json: ?[]const u8 = null,
     query: []const u8 = "",
     artifact_name: []const u8 = "",
 
     pub fn requireShape(self: @This()) !void {
         const limits = @import("antfly_public_limits");
+        if (self.credential_filter_json) |filter| {
+            if (self.operation != .lookup or filter.len == 0 or filter.len > limits.max_request_body_bytes) return error.InvalidArgument;
+        }
         if (self.query.len > limits.max_document_read_query_bytes) return error.InvalidArgument;
         switch (self.operation) {
             .lookup => if (self.artifact_name.len != 0) return error.InvalidArgument,
@@ -69,14 +73,20 @@ pub const DocumentReadRequest = struct {
     }
 
     pub fn encode(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8) ![]u8 {
+        return encodeWithFilter(a, op, key, query, artifact, "");
+    }
+
+    pub fn encodeWithFilter(a: std.mem.Allocator, op: Operation, key: []const u8, query: []const u8, artifact: []const u8, filter: []const u8) ![]u8 {
         const limits = @import("antfly_public_limits");
-        if (key.len > limits.max_internal_document_key_bytes or query.len > limits.max_document_read_query_bytes) return error.InvalidArgument;
-        try (@This(){ .operation = op, .key_base64 = "", .query = query, .artifact_name = artifact }).requireShape();
+        if (key.len > limits.max_internal_document_key_bytes) return error.InvalidArgument;
+        var request: @This() = .{ .operation = op, .key_base64 = "", .query = query, .artifact_name = artifact, .credential_filter_json = if (filter.len != 0) filter else null };
+        try request.requireShape();
         const encoder = std.base64.url_safe_no_pad.Encoder;
         const encoded = try a.alloc(u8, encoder.calcSize(key.len));
         defer a.free(encoded);
         _ = encoder.encode(encoded, key);
-        const body = try std.json.Stringify.valueAlloc(a, @This(){ .operation = op, .key_base64 = encoded, .query = query, .artifact_name = artifact }, .{});
+        request.key_base64 = encoded;
+        const body = try std.json.Stringify.valueAlloc(a, request, .{ .emit_null_optional_fields = false });
         errdefer a.free(body);
         if (body.len > limits.max_document_read_body_bytes) return error.InvalidArgument;
         return body;
@@ -719,11 +729,23 @@ pub const Routes = struct {
         };
     }
 
-    pub fn matchTableScan(path: []const u8) ?TableScan {
+    // Consume the prefix before testing the suffix. A table can itself
+    // be named "documents", "query", or any other operation segment.
+    fn tableOperationPath(path: []const u8, suffix: []const u8) ?[]const u8 {
         if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, documents_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - documents_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const rest = path[tables_prefix.len..];
+        if (!std.mem.endsWith(u8, rest, suffix)) return null;
+        return rest[0 .. rest.len - suffix.len];
+    }
+
+    fn tableOperationName(path: []const u8, suffix: []const u8) ?[]const u8 {
+        const name = tableOperationPath(path, suffix) orelse return null;
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        return name;
+    }
+
+    pub fn matchTableScan(path: []const u8) ?TableScan {
+        const table_name = tableOperationName(path, documents_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
@@ -744,33 +766,22 @@ pub const Routes = struct {
     }
 
     fn matchRelationalRowsPath(path: []const u8, suffix: []const u8) ?TableScan {
-        if (!std.mem.startsWith(u8, path, tables_prefix) or !std.mem.endsWith(u8, path, suffix)) return null;
-        const name = path[tables_prefix.len .. path.len - suffix.len];
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        const name = tableOperationName(path, suffix) orelse return null;
         return .{ .table_name = name };
     }
 
     pub fn matchTableQuery(path: []const u8) ?TableQuery {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, query_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - query_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, query_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableBatch(path: []const u8) ?TableBatch {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, batch_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - batch_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, batch_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableMerge(path: []const u8) ?TableMerge {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, merge_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - merge_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, merge_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
@@ -782,26 +793,17 @@ pub const Routes = struct {
     }
 
     pub fn matchTableDestinationAuthorization(path: []const u8) ?TablePath {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, destination_authorization_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - destination_authorization_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, destination_authorization_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableSchema(path: []const u8) ?TableSchema {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, schema_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - schema_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, schema_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableArtifacts(path: []const u8) ?TableArtifacts {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, artifacts_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - artifacts_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, artifacts_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
@@ -850,10 +852,7 @@ pub const Routes = struct {
     }
 
     fn matchTableArtifactRepairWithSuffix(path: []const u8, suffix: []const u8) ?TableArtifactRepair {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
@@ -876,26 +875,17 @@ pub const Routes = struct {
     }
 
     pub fn matchTableBackup(path: []const u8) ?TableBackup {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, backup_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - backup_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, backup_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableRestore(path: []const u8) ?TableRestore {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, restore_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - restore_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, restore_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
     pub fn matchTableIndexes(path: []const u8) ?TableIndexes {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, indexes_suffix)) return null;
-        const table_name = path[tables_prefix.len .. path.len - indexes_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(path, indexes_suffix) orelse return null;
         return .{ .table_name = table_name };
     }
 
@@ -1042,9 +1032,7 @@ pub const Routes = struct {
     }
 
     pub fn matchTableDocumentArtifacts(path: []const u8) ?TableDocumentArtifacts {
-        if (!std.mem.startsWith(u8, path, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, path, artifacts_suffix)) return null;
-        const rest = path[tables_prefix.len .. path.len - artifacts_suffix.len];
+        const rest = tableOperationPath(path, artifacts_suffix) orelse return null;
         const documents_index = std.mem.indexOf(u8, rest, documents_marker) orelse return null;
         if (documents_index == 0) return null;
         const table_name = rest[0..documents_index];
@@ -1269,100 +1257,70 @@ pub const Routes = struct {
     pub fn matchGroupScan(path: []const u8) ?GroupScan {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, documents_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - documents_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, documents_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupQuery(path: []const u8) ?GroupQuery {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, query_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - query_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, query_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupQueryPreflight(path: []const u8) ?GroupQueryPreflight {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, query_preflight_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - query_preflight_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, query_preflight_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTextStats(path: []const u8) ?GroupTextStats {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, text_stats_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - text_stats_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, text_stats_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupAlgebraicPartials(path: []const u8) ?GroupAlgebraicPartials {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, algebraic_partials_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - algebraic_partials_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, algebraic_partials_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupJoinPartition(path: []const u8) ?GroupJoinPartition {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, join_partition_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - join_partition_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, join_partition_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupJoinRows(path: []const u8) ?GroupJoinRows {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, join_rows_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - join_rows_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, join_rows_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupJoinUnmatched(path: []const u8) ?GroupJoinUnmatched {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, join_unmatched_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - join_unmatched_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, join_unmatched_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupJoinFinalize(path: []const u8) ?GroupJoinFinalize {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, join_finalize_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - join_finalize_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, join_finalize_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupJoinJobState(path: []const u8) ?GroupJoinJobState {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, join_job_state_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - join_job_state_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, join_job_state_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
@@ -1377,10 +1335,7 @@ pub const Routes = struct {
     fn matchGroupBatchWithSuffix(path: []const u8, suffix: []const u8) ?GroupBatch {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
@@ -1431,19 +1386,14 @@ pub const Routes = struct {
     fn matchGroupTableArtifactRepairWithSuffix(path: []const u8, suffix: []const u8) ?GroupTableArtifactRepair {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupDocumentArtifacts(path: []const u8) ?GroupDocumentArtifacts {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, artifacts_suffix)) return null;
-        const table_rest = rest[tables_prefix.len .. rest.len - artifacts_suffix.len];
+        const table_rest = tableOperationPath(rest, artifacts_suffix) orelse return null;
         const documents_index = std.mem.indexOf(u8, table_rest, documents_marker) orelse return null;
         if (documents_index == 0) return null;
         const table_name = table_rest[0..documents_index];
@@ -1537,90 +1487,63 @@ pub const Routes = struct {
     pub fn matchGroupGraphExpand(path: []const u8) ?GroupGraphExpand {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, graph_expand_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - graph_expand_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, graph_expand_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupGraphHydrate(path: []const u8) ?GroupGraphHydrate {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, graph_hydrate_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - graph_hydrate_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, graph_hydrate_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupGraphEdges(path: []const u8) ?GroupGraphEdges {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, graph_edges_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - graph_edges_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, graph_edges_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupVectorWorker(path: []const u8) ?GroupVectorWorker {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, vector_worker_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - vector_worker_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, vector_worker_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTxnBegin(path: []const u8) ?GroupTxnBegin {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, txn_begin_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - txn_begin_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, txn_begin_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTxnPrepare(path: []const u8) ?GroupTxnPrepare {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, txn_prepare_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - txn_prepare_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, txn_prepare_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTxnResolve(path: []const u8) ?GroupTxnResolve {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, txn_resolve_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - txn_resolve_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, txn_resolve_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTxnStatus(path: []const u8) ?GroupTxnStatus {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, txn_status_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - txn_status_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, txn_status_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
     pub fn matchGroupTxnAcknowledge(path: []const u8) ?GroupTxnAcknowledge {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
-        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
-        if (!std.mem.endsWith(u8, rest, txn_acknowledge_suffix)) return null;
-        const table_name = rest[tables_prefix.len .. rest.len - txn_acknowledge_suffix.len];
-        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
+        const table_name = tableOperationName(rest, txn_acknowledge_suffix) orelse return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 
@@ -1740,6 +1663,16 @@ pub const Routes = struct {
         return .{ .group_id = group.group_id };
     }
 };
+
+test "operation names are ordinary table names until a separate suffix follows" {
+    try std.testing.expectEqualStrings("documents", Routes.matchTablePath("/tables/documents").?.table_name);
+    try std.testing.expect(Routes.matchTableScan("/tables/documents") == null);
+    try std.testing.expect(Routes.matchTableQuery("/tables/query") == null);
+    try std.testing.expect(Routes.matchTableBatch("/tables/batch") == null);
+    try std.testing.expect(Routes.matchGroupScan("/internal/v1/groups/7/tables/documents") == null);
+    try std.testing.expectEqualStrings("documents", Routes.matchTableScan("/tables/documents/documents").?.table_name);
+    try std.testing.expectEqualStrings("query", Routes.matchGroupQuery("/internal/v1/groups/7/tables/query/query").?.table_name);
+}
 
 test "public api routes compile" {
     try std.testing.expectEqualStrings("/status", Routes.status);

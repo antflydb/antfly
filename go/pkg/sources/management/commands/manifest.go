@@ -133,6 +133,9 @@ func validateManifestSource(s ManifestSource, seen map[string]bool) string {
 	if s.Publication != "" && !s.Publication.Valid() {
 		return fmt.Sprintf("invalid publication %q", s.Publication)
 	}
+	if p := s.Permissions; p != nil && p.Mode != "" && (p.Mode != "provider" || p.Public || len(p.Readers) != 0) {
+		return "provider mode requires public false and no static readers"
+	}
 	if s.PermissionTtlSeconds != nil && (*s.PermissionTtlSeconds < 60 || *s.PermissionTtlSeconds > 86400) {
 		return "permission_ttl_seconds must be between 60 and 86400"
 	}

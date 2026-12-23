@@ -42,10 +42,19 @@ pub const receipt_encoded_len: usize = 112;
 pub const MutationRequirements = struct {
     values: std.StringHashMapUnmanaged(role_authority.MutationRequirement) = .empty,
     sql: bool,
+    prefix: ?[]const u8 = null,
 
-    pub fn init(alloc: std.mem.Allocator, predicates: anytype, principal: *const role_authority.Payload) !MutationRequirements {
-        var result: MutationRequirements = .{ .sql = principal.purpose == .sql_write };
+    pub fn init(alloc: std.mem.Allocator, predicates: anytype, principal: *const role_authority.Payload, records: []const policies.Record) !MutationRequirements {
+        var result: MutationRequirements = .{ .sql = principal.purpose.sqlMutation() };
         errdefer result.deinit(alloc);
+        for (records) |record| {
+            if (record.tenant_writer_version == 0) continue;
+            if (record.tenant_writer_version != 1 or principal.purpose != .tenant_sql_v1 or result.prefix != null) return error.RowPolicyAuthenticationRequired;
+            const range = try role_authority.tenant_scope.Range.init(alloc, principal.tenant_id orelse return error.RowPolicyAuthenticationRequired, null);
+            alloc.free(range.to);
+            result.prefix = range.from;
+        }
+        if (principal.purpose == .tenant_sql_v1 and result.prefix == null) return error.RowPolicyAuthenticationRequired;
         for (predicates) |predicate| {
             const requirement = predicate.row_policy_requirement;
             if (requirement == .native) continue;
@@ -57,6 +66,7 @@ pub const MutationRequirements = struct {
         return result;
     }
     pub fn deinit(self: *MutationRequirements, alloc: std.mem.Allocator) void {
+        if (self.prefix) |prefix| alloc.free(prefix);
         self.values.deinit(alloc);
     }
     pub fn needsSelect(self: *const MutationRequirements) bool {
@@ -65,9 +75,34 @@ pub const MutationRequirements = struct {
         return false;
     }
     pub fn forKey(self: *const MutationRequirements, key_bytes: []const u8) !role_authority.MutationRequirement {
-        return self.values.get(key_bytes) orelse if (self.sql) error.RowPolicyAuthenticationRequired else .native;
+        const intent = self.values.get(key_bytes) orelse return if (self.sql) error.RowPolicyAuthenticationRequired else .native;
+        // Updates and deletes must find an existing RLS-visible row. They
+        // may address legacy keys until the copy has drained the table.
+        if (self.prefix) |prefix| if (intent.isInsert() and !role_authority.tenant_scope.Range.accepts(prefix, key_bytes)) return error.RowPolicyDenied;
+        return intent;
     }
 };
+
+test "writer barrier refuses stale intents and scopes only new identities" {
+    const a = std.testing.allocator;
+    const records = [_]policies.Record{.{ .id = 1, .generation = 2, .table_id = 1, .schema_version = 1, .schema_digest = @splat(1), .name = "antfly_tenant_key", .commands = .{ .insert = true }, .roles = &.{"PUBLIC"}, .tenant_writer_version = 1 }};
+    var p: role_authority.Payload = .{ .principal = "alice", .table_id = 1, .table = "docs", .database = "default", .access = .write, .roles = &.{}, .auth_revision = 1, .policy_generation = 2, .catalog_epoch = 1, .expires = 100, .tenant_id = "a" };
+    const Predicate = struct { key: []const u8, row_policy_requirement: role_authority.MutationRequirement = .insert_select };
+    const guards = [_]Predicate{ .{ .key = "t/YQ/ok" }, .{ .key = "t/Yg/foreign" }, .{ .key = "t/YQ/bad/suffix" }, .{ .key = "legacy" }, .{ .key = "old", .row_policy_requirement = .update_select } };
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.purpose = .sql_write;
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.purpose = .tenant_sql_v1;
+    p.tenant_id = null;
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.tenant_id = "a";
+    var req = try MutationRequirements.init(a, &guards, &p, &records);
+    defer req.deinit(a);
+    try std.testing.expect((try req.forKey("t/YQ/ok")).isInsert());
+    try std.testing.expect((try req.forKey("old")).isUpdate());
+    for (guards[1..4]) |guard| try std.testing.expectError(error.RowPolicyDenied, req.forKey(guard.key));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, req.forKey("unguarded"));
+}
 
 /// Exact owner-local durable evidence returned only after the bundle,
 /// catalog phase and Raft applied marker have committed in one transaction.
@@ -83,6 +118,17 @@ pub const Receipt = struct {
 
     pub fn key(self: @This(), buffer: *[128]u8) ![]const u8 {
         return std.fmt.bufPrint(buffer, "\x00\x00__metadata__:row_policy_receipt:{d}:{s}", .{ self.generation, @tagName(self.phase) });
+    }
+
+    /// Repeated publication can advance its Raft position. Every other
+    /// field, including both digests, must still describe the same cut.
+    pub fn covers(self: @This(), expected: @This()) bool {
+        if (self.applied_index < expected.applied_index or self.applied_term < expected.applied_term or
+            (self.applied_index == expected.applied_index and self.applied_term != expected.applied_term)) return false;
+        var comparable = expected;
+        comparable.applied_term = self.applied_term;
+        comparable.applied_index = self.applied_index;
+        return std.meta.eql(comparable, self);
     }
 
     pub fn encode(self: @This()) [receipt_encoded_len]u8 {
@@ -148,6 +194,19 @@ pub const PhysicalRow = struct {
     }
 };
 
+/// The ordinary batch and transaction paths must agree on the branch
+/// selected for an upsert and on the SELECT requirement for returned rows.
+pub fn requireDocumentMutation(old: ?[]const u8, new: ?[]const u8, insert: *ReadEvaluation, update_old: *ReadEvaluation, update_new: *ReadEvaluation, delete: *ReadEvaluation, read: ?*ReadEvaluation) !void {
+    if (old) |bytes| {
+        if (!try (if (new == null) delete else update_old).permitsDocument(bytes)) return error.RowPolicyDenied;
+        if (read) |check| if (!try check.permitsDocument(bytes)) return error.RowPolicyDenied;
+    }
+    if (new) |bytes| {
+        if (!try (if (old == null) insert else update_new).permitsDocument(bytes)) return error.RowPolicyDenied;
+        if (read) |check| if (!try check.permitsDocument(bytes)) return error.RowPolicyDenied;
+    }
+}
+
 pub const ReadEvaluation = struct {
     alloc: std.mem.Allocator,
     identity_projection: gate.IdentityProjection,
@@ -156,6 +215,31 @@ pub const ReadEvaluation = struct {
     evaluator: policies.Evaluator,
     scratch: gate.EvaluationScratch,
     conjunction: ?*ReadEvaluation = null,
+    document_fields: ?[]const []const u8 = null,
+
+    pub fn permitsDocument(self: *@This(), bytes: []const u8) !bool {
+        if (self.document_fields == null) return error.RowPolicyCatalogChanged;
+        _ = self.scratch.arena.reset(.retain_capacity);
+        const a = self.scratch.arena.allocator();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // A deterministic denial can be replayed without stalling Raft.
+            else => return false,
+        };
+        return self.permitsDocumentValue(a, value);
+    }
+
+    pub fn permitsDocumentValue(self: *@This(), a: std.mem.Allocator, root: std.json.Value) !bool {
+        const fields = self.document_fields orelse return error.RowPolicyCatalogChanged;
+        if (root != .object) return false;
+        for (self.evaluator.required_columns) |i| {
+            const value = root.object.get(fields[i]) orelse return false;
+            if (value != .string) return false;
+            self.scratch.cells[i] = .json(value);
+        }
+        if (!try self.evaluator.permitsWithScratch(a, self.scratch.cells)) return false;
+        return if (self.conjunction) |other| other.permitsDocumentValue(a, root) else true;
+    }
 
     pub fn deinit(self: *@This()) void {
         if (self.conjunction) |other| other.deinit();
@@ -167,10 +251,32 @@ pub const ReadEvaluation = struct {
     }
 
     pub fn permits(self: *@This(), row: @import("algebraic/relational_row_codec.zig").OrdinalRowView) !bool {
+        if (self.document_fields != null) return error.RowPolicyCatalogChanged;
         if (!try self.scratch.permitsProjected(row, &self.identity_projection)) return false;
         return if (self.conjunction) |other| other.permits(row) else true;
     }
 };
+
+fn documentFields(schema: schema_mod.TableSchema, records: []const policies.Record) !?[]const []const u8 {
+    if (schema.storage_mode != .document) return null;
+    if (records.len == 0) return &.{};
+    const fields = records[0].document_fields orelse return error.RowPolicyCatalogChanged;
+    for (records[1..]) |record| {
+        const other = record.document_fields orelse return error.RowPolicyCatalogChanged;
+        if (fields.len != other.len) return error.RowPolicyCatalogChanged;
+        for (fields, other) |left, right| if (!std.mem.eql(u8, left, right)) return error.RowPolicyCatalogChanged;
+    }
+    return fields;
+}
+
+fn policyColumns(a: std.mem.Allocator, schema: schema_mod.TableSchema, fields: ?[]const []const u8) ![]const sql_catalog.Column {
+    const names = fields orelse return sql_catalog.relationalColumnsLeaky(a, schema);
+    const columns = try a.alloc(sql_catalog.Column, names.len);
+    for (names, columns, 0..) |name, *column, i| {
+        column.* = .{ .name = name, .path = name, .type = .string, .document_path = names[i..][0..1] };
+    }
+    return columns;
+}
 
 pub const Installed = struct {
     alloc: std.mem.Allocator,
@@ -182,7 +288,7 @@ pub const Installed = struct {
         errdefer parsed.deinit();
         const bundle = parsed.value;
         try bundle.validateShape();
-        if (schema.storage_mode != .relational or bundle.table_id != table_id or
+        if (bundle.table_id != table_id or
             bundle.schema_version != schema.version) return error.RowPolicyCatalogChanged;
         const encoded = try schema_mod.serializeSchema(alloc, schema);
         defer alloc.free(encoded);
@@ -194,8 +300,9 @@ pub const Installed = struct {
         // type mapping that rejects tables containing arrays/exact numerics.
         var column_region = std.heap.ArenaAllocator.init(alloc);
         defer column_region.deinit();
-        const columns = try sql_catalog.relationalColumnsLeaky(column_region.allocator(), schema);
-        const table: sql_catalog.Table = .{ .id = table_id, .physical_name = "", .schema_version = schema.version, .columns = columns };
+        const fields = try documentFields(schema, bundle.records);
+        const columns = try policyColumns(column_region.allocator(), schema, fields);
+        const table: sql_catalog.Table = .{ .id = table_id, .physical_name = "", .schema_version = schema.version, .storage_mode = if (fields != null) .document else .relational, .columns = columns };
         const SettingOwner = struct {
             fn load(ptr: *anyopaque, arena: std.mem.Allocator, scope: settings.Scope) !settings.Snapshot {
                 const installed: *Installed = @ptrCast(@alignCast(ptr));
@@ -264,9 +371,11 @@ pub const Installed = struct {
         result.setting_view = try setting_catalog.View.capture(alloc, .{ .ptr = @constCast(self), .load = SettingOwner.load }, .{ .principal = principal.setting_principal orelse principal.principal, .database = principal.database }, &.{});
         errdefer result.setting_view.deinit();
         try result.setting_view.pinSqlUser(principal.principal);
+        try result.setting_view.pinPolicyTenant(principal.tenant_id);
         var column_region = std.heap.ArenaAllocator.init(alloc);
         defer column_region.deinit();
-        const columns = try sql_catalog.relationalColumnsLeaky(column_region.allocator(), schema);
+        const fields = try documentFields(schema, bundle.records);
+        const columns = try policyColumns(column_region.allocator(), schema, fields);
         const PolicyOwner = struct {
             fn load(ptr: *anyopaque, _: std.mem.Allocator, table_id: u64, principal_name: []const u8, database: []const u8) !policies.Snapshot {
                 const installed: *const Installed = @ptrCast(@alignCast(ptr));
@@ -284,7 +393,8 @@ pub const Installed = struct {
                 };
             }
         };
-        const table: sql_catalog.Table = .{ .id = bundle.table_id, .physical_name = "", .schema_version = schema.version, .columns = columns };
+        const table: sql_catalog.Table = .{ .id = bundle.table_id, .physical_name = "", .schema_version = schema.version, .storage_mode = if (fields != null) .document else .relational, .columns = columns };
+        result.document_fields = fields;
         result.policy_view = try policies.View.capture(alloc, .{ .ptr = @constCast(self), .load = PolicyOwner.load }, table, bundle.schema_digest, &result.setting_view);
         errdefer result.policy_view.deinit();
         result.evaluator = try policies.Evaluator.initForAuthenticatedPrincipal(alloc, &result.policy_view, &result.setting_view, action, principal.policy_principal orelse principal.principal, principal.roles);
@@ -309,7 +419,7 @@ pub const Installed = struct {
             .ordinary, .normalize_select => .select,
             .update, .update_select => .update_old,
             .delete, .delete_select => .delete,
-            .normalize, .integrity, .sql_write => return error.RowPolicyAuthenticationRequired,
+            .normalize, .integrity, .sql_write, .tenant_sql_v1 => return error.RowPolicyAuthenticationRequired,
         };
         const evaluation = try self.captureEvaluationUsingLayout(alloc, schema, layout, principal, action);
         errdefer evaluation.deinit();
@@ -608,4 +718,143 @@ test "row-policy coupled schema identity projection preserves headers and reject
     var future = logical;
     future.version = 3;
     try std.testing.expectError(error.RowPolicyCatalogChanged, installed.captureReadEvaluation(a, future, &principal));
+}
+
+test "installed view policy selects owner roles with signed tenant on document images" {
+    const a = std.testing.allocator;
+    const schema: schema_mod.TableSchema = .{ .version = 2, .storage_mode = .document };
+    const schema_bytes = try schema_mod.serializeSchema(a, schema);
+    defer a.free(schema_bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(schema_bytes, &digest, .{});
+    const guard: policies.Predicate = .{ .instructions = &.{
+        .{ .type = .{ .kind = .string }, .operation = .{ .column = 1 } },
+        .{ .type = .{ .kind = .string }, .operation = .{ .call = .{ .function = .auth_attribute, .args = &.{} } } },
+        .{ .type = .{ .kind = .boolean }, .operation = .{ .binary = .{ .op = .eq, .left = 0, .right = 1 } } },
+    }, .root = 2 };
+    const allow: policies.Predicate = .{ .instructions = &.{.{ .type = .{ .kind = .boolean }, .operation = .{ .literal = .{ .bool = true } } }}, .root = 0 };
+    const grant: policies.Record = .{
+        .id = 1,
+        .generation = 1,
+        .table_id = 7,
+        .schema_version = 2,
+        .schema_digest = digest,
+        .name = "app_access",
+        .commands = .{ .select = true, .insert = true, .update = true, .delete = true },
+        .roles = &.{"app"},
+        .using = allow,
+        .with_check = allow,
+        .document_fields = &.{ "", "tenant_id" },
+    };
+    var boundary = grant;
+    boundary.id = 2;
+    boundary.name = "tenant_boundary";
+    boundary.permissive = false;
+    boundary.roles = &.{"PUBLIC"};
+    boundary.using = guard;
+    boundary.with_check = guard;
+    try std.testing.expect(boundary.isTenantBoundary(1, true));
+    try std.testing.expect(!boundary.isTenantBoundary(0, true));
+    try std.testing.expect(!boundary.isTenantBoundary(1, false));
+    var invalid = boundary;
+    invalid.permissive = true;
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
+    invalid = boundary;
+    invalid.roles = &.{"app"};
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
+    invalid = boundary;
+    invalid.with_check = allow;
+    try std.testing.expect(!invalid.isTenantBoundary(1, true));
+    const bytes = try std.json.Stringify.valueAlloc(a, policies.InstallSnapshot{
+        .table_id = 7,
+        .schema_version = 2,
+        .schema_digest = digest,
+        .policy_generation = 3,
+        .catalog_epoch = 5,
+        .phase = .active,
+        .records = &.{ grant, boundary },
+        .settings = &.{},
+    }, .{});
+    defer a.free(bytes);
+    var installed = try Installed.init(a, bytes, 7, schema);
+    defer installed.deinit();
+    var caller: role_authority.Payload = .{
+        .principal = "caller",
+        .roles = &.{"app"},
+        .auth_revision = 1,
+        .table_id = 7,
+        .table = "rows",
+        .database = "main",
+        .policy_generation = 3,
+        .catalog_epoch = 5,
+        .access = .read,
+        .expires = 100,
+    };
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, installed.captureReadEvaluation(a, schema, &caller));
+    caller.tenant_id = "a";
+    const read = try installed.captureReadEvaluation(a, schema, &caller);
+    defer read.deinit();
+    const own = "{\"tenant_id\":\"a\"}";
+    const foreign = "{\"tenant_id\":\"b\"}";
+    try std.testing.expect(try read.permitsDocument(own));
+    for ([_][]const u8{ foreign, "{}", "{\"tenant_id\":null}", "{\"tenant_id\":1}", "{\"tenant_id\":[\"a\"]}" }) |bad|
+        try std.testing.expect(!try read.permitsDocument(bad));
+    try std.testing.expect(!try read.permitsDocument("{\"tenant_id\":\"a\",\"tenant_id\":\"b\"}"));
+    caller.access = .write;
+    const insert = try installed.captureEvaluation(a, schema, &caller, .insert);
+    defer insert.deinit();
+    const before = try installed.captureEvaluation(a, schema, &caller, .update_old);
+    defer before.deinit();
+    const after = try installed.captureEvaluation(a, schema, &caller, .update_new);
+    defer after.deinit();
+    const delete = try installed.captureEvaluation(a, schema, &caller, .delete);
+    defer delete.deinit();
+    try requireDocumentMutation(null, own, insert, before, after, delete, read);
+    try requireDocumentMutation(own, own, insert, before, after, delete, null);
+    try requireDocumentMutation(own, null, insert, before, after, delete, null);
+    try std.testing.expectError(error.RowPolicyDenied, requireDocumentMutation(null, foreign, insert, before, after, delete, null));
+    try std.testing.expectError(error.RowPolicyDenied, requireDocumentMutation(own, foreign, insert, before, after, delete, null));
+    try std.testing.expectError(error.RowPolicyDenied, requireDocumentMutation(foreign, own, insert, before, after, delete, null));
+    try std.testing.expectError(error.RowPolicyDenied, requireDocumentMutation(foreign, null, insert, before, after, delete, null));
+
+    if (try std.testing.environ.containsUnempty(a, "ANTFLY_TENANT_POLICY_BENCHMARK"))
+        try measureTenantPolicy(&installed, schema);
+}
+
+/// Single-threaded policy cost only. Every operation signs and verifies a
+/// proof, captures one evaluation and checks a permitted and a hidden image.
+/// No RPCs, user directory, disk I/O, index work or queueing are measured.
+fn measureTenantPolicy(installed: *const Installed, schema: schema_mod.TableSchema) !void {
+    const time = @import("antfly_platform").time;
+    const key_material = "tenant-policy-benchmark-only-key-material";
+    const scope: role_authority.Scope = .{ .table_id = 7, .table = "rows", .database = "main", .policy_generation = 3, .catalog_epoch = 5 };
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const samples = try std.testing.allocator.alloc(u64, 10000);
+    defer std.testing.allocator.free(samples);
+    for ([_]usize{ 10, 100, 1000, 10000 }) |count| {
+        for ([_]bool{ false, true }) |skew| {
+            const start = time.monotonicNs();
+            for (samples, 0..) |*elapsed, i| {
+                _ = scratch.reset(.retain_capacity);
+                const tenant = if (skew and i % 10 != 0) 0 else (if (skew) i / 10 else i) % count;
+                const name = try std.fmt.allocPrint(a, "t{d}", .{tenant});
+                const own = try std.fmt.allocPrint(a, "{{\"tenant_id\":\"{s}\"}}", .{name});
+                const other = try std.fmt.allocPrint(a, "{{\"tenant_id\":\"t{d}\"}}", .{(tenant + 1) % count});
+                const before = time.monotonicNs();
+                const token = try role_authority.sign(a, key_material, "cluster", .{ .principal = name, .roles = &.{"app"}, .tenant_id = name, .auth_revision = 1 }, scope, 100);
+                var proof = try role_authority.verify(a, key_material, "cluster", scope, 100, token);
+                defer proof.deinit();
+                const evaluation = try installed.captureReadEvaluation(a, schema, &proof.value);
+                defer evaluation.deinit();
+                try std.testing.expect(try evaluation.permitsDocument(own));
+                try std.testing.expect(!try evaluation.permitsDocument(other));
+                elapsed.* = time.monotonicNs() - before;
+            }
+            const total = time.monotonicNs() - start;
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            std.debug.print("tenant_policy tenants={d} hot90={} samples={d} ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d}\n", .{ count, skew, samples.len, samples.len * std.time.ns_per_s / @max(total, 1), samples[4999], samples[9499], samples[9899] });
+        }
+    }
 }

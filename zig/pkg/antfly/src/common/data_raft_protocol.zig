@@ -83,7 +83,13 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
-pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 83;
+pub const batch_visual_description_protocol_version: u16 = 84;
+pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
+pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_content_aware_ocr_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

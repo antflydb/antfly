@@ -430,6 +430,7 @@ test {
     _ = @import("readers/reader.zig");
     _ = @import("readers/lightonocr3.zig");
     _ = @import("readers/multistage_reader.zig");
+    _ = @import("readers/multistage_metadata.zig");
     _ = @import("readers/moondream_reader.zig");
     _ = @import("pipelines/moondream.zig");
     _ = @import("pipelines/moondream_parity_test.zig");

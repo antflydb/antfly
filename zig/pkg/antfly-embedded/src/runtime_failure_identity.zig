@@ -104,6 +104,10 @@ const mappings = [_]Mapping{
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
+    .{ .status = .read_request_timeout, .err = error.ReadRequestTimeout },
+    .{ .status = .read_execution_timeout, .err = error.ReadExecutionTimeout },
+    .{ .status = .read_model_load_timeout, .err = error.ReadModelLoadTimeout },
+    .{ .status = .inference_capacity_unavailable, .err = error.InferenceCapacityUnavailable },
     .{ .status = .read_request_failed, .err = error.ReadRequestFailed },
     .{ .status = .invalid_gcs_url, .err = error.InvalidGcsUrl },
     .{ .status = .gcs_connection_not_found_or_out_of_scope, .err = error.GcsConnectionNotFoundOrOutOfScope },
@@ -405,6 +409,8 @@ const mappings = [_]Mapping{
     .{ .status = .not_found, .err = error.NotFound },
     .{ .status = .file_not_found, .err = error.FileNotFound },
     .{ .status = .busy, .err = error.StorageBusy },
+    .{ .status = .invalid_manifest, .err = error.InvalidManifest },
+    .{ .status = .lite_retirement_backlog_exceeded, .err = error.LiteRetirementBacklogExceeded },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1600,7 +1606,7 @@ test "catalog object annotation namespace diagnostics retain exact identity acro
 }
 
 test "reader failures and scoped GCS failures retain exact storage boundary identity" {
-    inline for (.{ error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
         const failure = failureFromError(expected, .storage_owner, abi.abi_version, 4);
         try std.testing.expect(failure.status != .internal);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
@@ -1703,7 +1709,7 @@ test "unsupported graph node filter survives the storage boundary" {
 }
 
 test "descriptor pressure preserves actionable identities across storage owners" {
-    inline for (.{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.PersistentDescriptorAdmissionExhausted, error.StorageDescriptorPressure }) |err| {
+    inline for (.{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.PersistentDescriptorAdmissionExhausted, error.StorageDescriptorPressure, error.LiteRetirementBacklogExceeded }) |err| {
         const value = statusFromError(err);
         try std.testing.expect(value != .internal);
         try std.testing.expectError(err, statusToError(value));
@@ -1728,4 +1734,10 @@ test "source plan failures preserve exact opaque owner identities" {
     try std.testing.expectEqual(@as(u32, 945), @backingInt(statusFromError(error.SourceCheckpointConflict)));
     try std.testing.expectEqual(@as(u32, 946), @backingInt(statusFromError(error.SourceTransactionIdentityConflict)));
     try std.testing.expectEqual(@as(u32, 947), @backingInt(statusFromError(error.SourceAlreadyCommitted)));
+}
+
+test "invalid manifest survives the storage owner boundary" {
+    const failure = failureFromError(error.InvalidManifest, .storage_owner, abi.abi_version, 0);
+    try std.testing.expectEqual(@as(u32, 1157), @backingInt(failure.status));
+    try std.testing.expectError(error.InvalidManifest, statusToError(failure.status));
 }

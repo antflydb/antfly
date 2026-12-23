@@ -72,13 +72,14 @@ const terminal = .{
     error.ReadOutputTruncated,
 };
 const transient = .{
-    error.CloudflareRateLimited,        error.InferenceUpstreamRateLimited,
-    error.InferenceCapacityUnavailable, error.InferenceTransportUnavailable,
-    error.DocumentRunLeaseLost,         error.DocumentRunStoreNeedsRecovery,
-    error.DocumentRunBusy,              error.DocumentStageInFlight,
-    error.Timeout,                      error.ResourceTemporarilyUnavailable,
-    error.CloudflareInferenceFailed,    error.InvalidCloudflareResponse,
-    error.OutOfMemory,
+    error.CloudflareRateLimited,          error.InferenceUpstreamRateLimited,
+    error.InferenceCapacityUnavailable,   error.InferenceTransportUnavailable,
+    error.DocumentRunLeaseLost,           error.DocumentRunStoreNeedsRecovery,
+    error.ReadRequestTimeout,             error.ReadModelLoadTimeout,
+    error.ReadExecutionTimeout,           error.DocumentRunBusy,
+    error.DocumentStageInFlight,          error.Timeout,
+    error.ResourceTemporarilyUnavailable, error.CloudflareInferenceFailed,
+    error.InvalidCloudflareResponse,      error.OutOfMemory,
 };
 pub fn fromError(err: anyerror) Failure {
     inline for (terminal) |candidate| if (err == candidate) return .{ .retryable = false, .code = @errorName(err), .cause = err };
@@ -111,7 +112,7 @@ pub fn captureCapacityRefusal(a: A, status: u16, body: []const u8, retry_after_m
     return capacityReason(a, status, body, retry_after_ms) != null;
 }
 
-pub const CapacityReason = enum { inference_starting, model_resource_busy, inference_admission };
+pub const CapacityReason = enum { inference_starting, model_resource_busy, inference_admission, inference_capacity };
 
 pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u64) ?CapacityReason {
     if (status != 503 or body.len > max_envelope_bytes) return null;
@@ -132,6 +133,8 @@ pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u6
         .model_resource_busy
     else if (std.mem.eql(u8, code, "SERVICE_UNAVAILABLE") and reason == .string and std.mem.eql(u8, reason.string, "inference_admission"))
         .inference_admission
+    else if (std.mem.eql(u8, code, "SERVICE_UNAVAILABLE") and reason == .string and std.mem.eql(u8, reason.string, "inference_capacity"))
+        .inference_capacity
     else
         return null;
     // A framed final carries the native delay in its body because its outer
@@ -143,11 +146,31 @@ pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u6
     return admission;
 }
 
+/// A gateway deadline cannot establish whether the model ran. Trust only
+/// the phase on a bounded, unambiguous native timeout response.
+pub fn readTimeout(a: A, status: i32, body: []const u8) ?anyerror {
+    if (status != 408 and status != 504) return null;
+    if (body.len > max_envelope_bytes) return error.ReadRequestTimeout;
+    const Envelope = struct { @"error": []const u8, phase: []const u8 = "", retryable: bool };
+    var parsed = std.json.parseFromSlice(Envelope, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return error.ReadRequestTimeout;
+    defer parsed.deinit();
+    const e = parsed.value;
+    // A peer's explicit cancellation is a request rejection. Local owner
+    // cancellation is checked separately and must retain its control identity.
+    if (status == 408 and !e.retryable and std.mem.eql(u8, e.@"error", "INFERENCE_CANCELLED")) return error.ReadRequestFailed;
+    if (status == 504 and e.retryable and std.mem.eql(u8, e.@"error", "INFERENCE_TIMEOUT")) {
+        if (std.mem.eql(u8, e.phase, "executing")) return error.ReadExecutionTimeout;
+        if (std.mem.eql(u8, e.phase, "loading_model")) return error.ReadModelLoadTimeout;
+    }
+    return error.ReadRequestTimeout;
+}
+
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
     if (capacityRefusal(a, status, body)) return fromError(error.InferenceCapacityUnavailable);
     if (recognized(a, body)) |failure| return failure;
+    if (readTimeout(a, status, body)) |err| return fromError(err);
     return switch (status) {
-        408, 425, 429 => .{ .retryable = true, .code = "InferenceUpstreamTemporarilyUnavailable" },
+        425, 429 => .{ .retryable = true, .code = "InferenceUpstreamTemporarilyUnavailable" },
         400...407, 409...424, 426...428, 430...499 => .{ .retryable = false, .code = "DocumentRequestRejected" },
         else => .{ .retryable = true, .code = "InferenceTransportUnavailable" },
     };
@@ -191,7 +214,7 @@ test "cold start and resource refusal require bounded explicit protocol evidence
     try std.testing.expect(!capacityRefusal(a, 503, &@as([4097]u8, @splat(' '))));
 }
 
-test "only the native weighted admission envelope exempts service unavailable from document retries" {
+test "only explicit proxy and native admission envelopes exempt service unavailable from document retries" {
     const a = std.testing.allocator;
     const denied =
         \\{"error":"SERVICE_UNAVAILABLE","message":"server at capacity, try again later","reason":"inference_admission","retryable":true,"retry_after_ms":1000}
@@ -207,4 +230,31 @@ test "only the native weighted admission envelope exempts service unavailable fr
         "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"other\",\"retryable\":true}",
         "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"inference_admission\",\"retryable\":false}",
     }) |body| try std.testing.expect(!capacityRefusal(a, 503, body));
+}
+
+test "reader deadlines and Cloud capacity have distinct retry ownership" {
+    const a = std.testing.allocator;
+    const busy =
+        \\{"error":"SERVICE_UNAVAILABLE","reason":"inference_capacity","retryable":true,"retry_after_ms":1000}
+    ;
+    var hint: ?u64 = null;
+    try std.testing.expectEqual(CapacityReason.inference_capacity, capacityReason(a, 503, busy, &hint).?);
+    try std.testing.expectEqual(@as(?u64, 1000), hint);
+    try std.testing.expect(!capacityRefusal(a, 504, busy));
+    try std.testing.expect(!capacityRefusal(a, 503,
+        \\{"error":"SERVICE_UNAVAILABLE","reason":"inference_capacity","retryable":false}
+    ));
+    const active =
+        \\{"error":"INFERENCE_TIMEOUT","phase":"executing","retryable":true}
+    ;
+    try std.testing.expectEqual(error.ReadExecutionTimeout, fromResponse(a, 504, active).cause.?);
+    try std.testing.expect(readTimeout(a, 403, active) == null);
+    try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 408, active).?);
+    try std.testing.expect(!fromResponse(a, 408,
+        \\{"error":"INFERENCE_CANCELLED","retryable":false}
+    ).retryable);
+    try std.testing.expectEqual(error.ReadModelLoadTimeout, readTimeout(a, 504,
+        \\{"error":"INFERENCE_TIMEOUT","phase":"loading_model","retryable":true}
+    ).?);
+    for ([_][]const u8{ "gateway timeout", "{\"error\":\"INFERENCE_TIMEOUT\"}", "{\"error\":\"INFERENCE_TIMEOUT\",\"phase\":\"executing\",\"phase\":\"loading_model\",\"retryable\":true}", "{\"error\":\"UNRECOGNIZED\",\"phase\":\"executing\",\"retryable\":true}" }) |raw| try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 504, raw).?);
 }

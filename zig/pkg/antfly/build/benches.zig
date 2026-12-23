@@ -231,14 +231,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .target = target,
         .optimize = optimize,
     });
-    const lsm_write_bench_root_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/lsm_write_bench_root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    lsm_write_bench_root_mod.addImport("bloom", bloom_mod);
-    lsm_write_bench_root_mod.addImport("antfly_platform", platform_mod);
-    lsm_write_bench_root_mod.addImport("antfly_hash", hash_mod);
+    const lsm_write_bench_root_mod = makeStorageBenchModule(b, "pkg/antfly/src/lsm_write_bench_root.zig", optimize, native_bench_options, antfly_imports);
     lsm_write_bench_mod.addImport("antfly_zig", lsm_write_bench_root_mod);
     const lsm_write_bench = b.addExecutable(.{
         .name = "lsm_write_bench",
@@ -817,6 +810,11 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const build_quality = b.addExecutable(.{ .name = "bench_build_quality", .root_module = build_quality_mod });
     const build_quality_step = b.step("bench-build-quality", "Build bounded-bootstrap held-out recall benchmark");
     build_quality_step.dependOn(&b.addInstallArtifact(build_quality, .{}).step);
+
+    const segments_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_segments.zig"), .target = target, .optimize = optimize });
+    segments_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
+    const segments = b.addExecutable(.{ .name = "bench_hbc_segments", .root_module = segments_mod });
+    b.step("bench-hbc-segments", "Compare disk-backed HBC replay and streamed cosine segments").dependOn(&b.addInstallArtifact(segments, .{}).step);
 
     const publication_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_publication.zig"), .target = target, .optimize = optimize });
     publication_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);

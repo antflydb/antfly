@@ -389,15 +389,25 @@ from .doc_id_query import DocIdQuery
 from .document_artifact_child_range import DocumentArtifactChildRange
 from .document_artifact_manifest import DocumentArtifactManifest
 from .document_artifact_manifest_list import DocumentArtifactManifestList
+from .document_artifact_manifest_quality_counts_type_0 import DocumentArtifactManifestQualityCountsType0
+from .document_artifact_manifest_resolution import DocumentArtifactManifestResolution
+from .document_artifact_manifest_resolution_entities_item import DocumentArtifactManifestResolutionEntitiesItem
+from .document_artifact_manifest_resolution_entities_item_doc_ref import (
+    DocumentArtifactManifestResolutionEntitiesItemDocRef,
+)
 from .document_artifact_publication_failed_error import DocumentArtifactPublicationFailedError
 from .document_artifact_publication_failed_error_code import DocumentArtifactPublicationFailedErrorCode
 from .document_artifact_publication_failed_error_error import DocumentArtifactPublicationFailedErrorError
 from .document_artifact_reprocess_failure import DocumentArtifactReprocessFailure
 from .document_artifact_reprocess_job import DocumentArtifactReprocessJob
 from .document_artifact_reprocess_job_phase import DocumentArtifactReprocessJobPhase
+from .document_artifact_reprocess_job_reasons_item import DocumentArtifactReprocessJobReasonsItem
 from .document_artifact_reprocess_job_reprocess_status import DocumentArtifactReprocessJobReprocessStatus
 from .document_artifact_reprocess_job_selection import DocumentArtifactReprocessJobSelection
 from .document_artifact_reprocess_job_start_request import DocumentArtifactReprocessJobStartRequest
+from .document_artifact_reprocess_job_start_request_reasons_item import (
+    DocumentArtifactReprocessJobStartRequestReasonsItem,
+)
 from .document_artifact_reprocess_job_start_request_selection import DocumentArtifactReprocessJobStartRequestSelection
 from .document_artifact_reprocess_response import DocumentArtifactReprocessResponse
 from .document_artifact_reprocess_response_reprocess import DocumentArtifactReprocessResponseReprocess
@@ -411,18 +421,27 @@ from .document_artifact_reprocess_worker import DocumentArtifactReprocessWorker
 from .document_artifact_retry_backlog import DocumentArtifactRetryBacklog
 from .document_artifact_retry_backlog_admission_blocked_by import DocumentArtifactRetryBacklogAdmissionBlockedBy
 from .document_artifact_table_reprocess_request import DocumentArtifactTableReprocessRequest
+from .document_artifact_table_reprocess_request_reasons_item import DocumentArtifactTableReprocessRequestReasonsItem
 from .document_artifact_table_reprocess_request_selection import DocumentArtifactTableReprocessRequestSelection
 from .document_artifact_table_reprocess_response import DocumentArtifactTableReprocessResponse
 from .document_artifact_table_reprocess_response_reprocess import DocumentArtifactTableReprocessResponseReprocess
 from .document_artifact_table_reprocess_response_reprocess_status import (
     DocumentArtifactTableReprocessResponseReprocessStatus,
 )
+from .document_artifact_table_reprocess_response_review_preview_type_0 import (
+    DocumentArtifactTableReprocessResponseReviewPreviewType0,
+)
+from .document_extraction_captioning_config import DocumentExtractionCaptioningConfig
+from .document_extraction_captioning_config_granularity import DocumentExtractionCaptioningConfigGranularity
+from .document_extraction_captioning_config_regions_item import DocumentExtractionCaptioningConfigRegionsItem
+from .document_extraction_captioning_config_selection import DocumentExtractionCaptioningConfigSelection
 from .document_extraction_config import DocumentExtractionConfig
 from .document_extraction_config_checksum_algorithm import DocumentExtractionConfigChecksumAlgorithm
 from .document_extraction_config_route_preset import DocumentExtractionConfigRoutePreset
 from .document_extraction_native_text_config import DocumentExtractionNativeTextConfig
 from .document_extraction_native_text_config_policy import DocumentExtractionNativeTextConfigPolicy
 from .document_extraction_ocr_config import DocumentExtractionOcrConfig
+from .document_extraction_ocr_config_caption_format import DocumentExtractionOcrConfigCaptionFormat
 from .document_extraction_ocr_config_mode import DocumentExtractionOcrConfigMode
 from .document_extraction_reader_config import DocumentExtractionReaderConfig
 from .document_extraction_reader_config_provider import DocumentExtractionReaderConfigProvider
@@ -1073,6 +1092,7 @@ from .hierarchy_group_by_field import HierarchyGroupByField
 from .hierarchy_group_by_level import HierarchyGroupByLevel
 from .hierarchy_match_context import HierarchyMatchContext
 from .hierarchy_match_hit import HierarchyMatchHit
+from .hierarchy_match_hit_highlights import HierarchyMatchHitHighlights
 from .hierarchy_match_hit_source import HierarchyMatchHitSource
 from .hierarchy_matches import HierarchyMatches
 from .hierarchy_projection import HierarchyProjection
@@ -1087,6 +1107,7 @@ from .index_alias import IndexAlias
 from .index_alias_request import IndexAliasRequest
 from .index_alias_request_require import IndexAliasRequestRequire
 from .index_alias_require import IndexAliasRequire
+from .index_distance_bounds import IndexDistanceBounds
 from .index_execution_config import IndexExecutionConfig
 from .index_maintenance_owner_proof import IndexMaintenanceOwnerProof
 from .index_maintenance_request import IndexMaintenanceRequest
@@ -1288,6 +1309,7 @@ from .inference_read_object import InferenceReadObject
 from .inference_read_object_object import InferenceReadObjectObject
 from .inference_read_request import InferenceReadRequest
 from .inference_read_request_cache_dtype import InferenceReadRequestCacheDtype
+from .inference_read_request_task import InferenceReadRequestTask
 from .inference_read_response import InferenceReadResponse
 from .inference_read_response_document import InferenceReadResponseDocument
 from .inference_read_response_events_item import InferenceReadResponseEventsItem
@@ -2375,6 +2397,11 @@ from .query_namespace_table_privacy_findings_response_412 import QueryNamespaceT
 from .query_namespace_table_privacy_findings_response_422 import QueryNamespaceTablePrivacyFindingsResponse422
 from .query_namespace_table_privacy_findings_response_428 import QueryNamespaceTablePrivacyFindingsResponse428
 from .query_profile import QueryProfile
+from .query_profile_dense_indexes import QueryProfileDenseIndexes
+from .query_profile_dense_indexes_additional_property import QueryProfileDenseIndexesAdditionalProperty
+from .query_profile_dense_indexes_additional_property_contributions_item import (
+    QueryProfileDenseIndexesAdditionalPropertyContributionsItem,
+)
 from .query_profile_value_verification import QueryProfileValueVerification
 from .query_profile_value_verification_plans_item import QueryProfileValueVerificationPlansItem
 from .query_profile_value_verification_plans_item_operation import QueryProfileValueVerificationPlansItemOperation
@@ -2385,6 +2412,7 @@ from .query_request_computed import QueryRequestComputed
 from .query_request_computed_additional_property import QueryRequestComputedAdditionalProperty
 from .query_request_embeddings import QueryRequestEmbeddings
 from .query_request_foreign_sources import QueryRequestForeignSources
+from .query_request_index_distance_bounds import QueryRequestIndexDistanceBounds
 from .query_request_params import QueryRequestParams
 from .query_request_post_filter import QueryRequestPostFilter
 from .query_request_query import QueryRequestQuery
@@ -3315,15 +3343,21 @@ __all__ = (
     "DocumentArtifactChildRange",
     "DocumentArtifactManifest",
     "DocumentArtifactManifestList",
+    "DocumentArtifactManifestQualityCountsType0",
+    "DocumentArtifactManifestResolution",
+    "DocumentArtifactManifestResolutionEntitiesItem",
+    "DocumentArtifactManifestResolutionEntitiesItemDocRef",
     "DocumentArtifactPublicationFailedError",
     "DocumentArtifactPublicationFailedErrorCode",
     "DocumentArtifactPublicationFailedErrorError",
     "DocumentArtifactReprocessFailure",
     "DocumentArtifactReprocessJob",
     "DocumentArtifactReprocessJobPhase",
+    "DocumentArtifactReprocessJobReasonsItem",
     "DocumentArtifactReprocessJobReprocessStatus",
     "DocumentArtifactReprocessJobSelection",
     "DocumentArtifactReprocessJobStartRequest",
+    "DocumentArtifactReprocessJobStartRequestReasonsItem",
     "DocumentArtifactReprocessJobStartRequestSelection",
     "DocumentArtifactReprocessResponse",
     "DocumentArtifactReprocessResponseReprocess",
@@ -3337,16 +3371,23 @@ __all__ = (
     "DocumentArtifactRetryBacklog",
     "DocumentArtifactRetryBacklogAdmissionBlockedBy",
     "DocumentArtifactTableReprocessRequest",
+    "DocumentArtifactTableReprocessRequestReasonsItem",
     "DocumentArtifactTableReprocessRequestSelection",
     "DocumentArtifactTableReprocessResponse",
     "DocumentArtifactTableReprocessResponseReprocess",
     "DocumentArtifactTableReprocessResponseReprocessStatus",
+    "DocumentArtifactTableReprocessResponseReviewPreviewType0",
+    "DocumentExtractionCaptioningConfig",
+    "DocumentExtractionCaptioningConfigGranularity",
+    "DocumentExtractionCaptioningConfigRegionsItem",
+    "DocumentExtractionCaptioningConfigSelection",
     "DocumentExtractionConfig",
     "DocumentExtractionConfigChecksumAlgorithm",
     "DocumentExtractionConfigRoutePreset",
     "DocumentExtractionNativeTextConfig",
     "DocumentExtractionNativeTextConfigPolicy",
     "DocumentExtractionOcrConfig",
+    "DocumentExtractionOcrConfigCaptionFormat",
     "DocumentExtractionOcrConfigMode",
     "DocumentExtractionReaderConfig",
     "DocumentExtractionReaderConfigProvider",
@@ -3992,6 +4033,7 @@ __all__ = (
     "HierarchyMatchContext",
     "HierarchyMatches",
     "HierarchyMatchHit",
+    "HierarchyMatchHitHighlights",
     "HierarchyMatchHitSource",
     "HierarchyProjection",
     "HighlightFragment",
@@ -4005,6 +4047,7 @@ __all__ = (
     "IndexAliasRequest",
     "IndexAliasRequestRequire",
     "IndexAliasRequire",
+    "IndexDistanceBounds",
     "IndexExecutionConfig",
     "IndexMaintenanceOwnerProof",
     "IndexMaintenanceRequest",
@@ -4210,6 +4253,7 @@ __all__ = (
     "InferenceReadObjectObject",
     "InferenceReadRequest",
     "InferenceReadRequestCacheDtype",
+    "InferenceReadRequestTask",
     "InferenceReadResponse",
     "InferenceReadResponseDocument",
     "InferenceReadResponseEventsItem",
@@ -5055,6 +5099,9 @@ __all__ = (
     "QueryNamespaceTablePrivacyFindingsResponse422",
     "QueryNamespaceTablePrivacyFindingsResponse428",
     "QueryProfile",
+    "QueryProfileDenseIndexes",
+    "QueryProfileDenseIndexesAdditionalProperty",
+    "QueryProfileDenseIndexesAdditionalPropertyContributionsItem",
     "QueryProfileValueVerification",
     "QueryProfileValueVerificationPlansItem",
     "QueryProfileValueVerificationPlansItemOperation",
@@ -5065,6 +5112,7 @@ __all__ = (
     "QueryRequestComputedAdditionalProperty",
     "QueryRequestEmbeddings",
     "QueryRequestForeignSources",
+    "QueryRequestIndexDistanceBounds",
     "QueryRequestParams",
     "QueryRequestPostFilter",
     "QueryRequestQuery",

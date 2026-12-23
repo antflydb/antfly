@@ -29745,6 +29745,11 @@ components:
         chunk_count:
           type: integer
           description: Number of indexable chunks derived from the units.
+        quality_counts:
+          type: object
+          nullable: true
+          description: Versioned page quality counts for this generation. Missing legacy evidence is unknown.
+          additionalProperties: true
         ocr_attempted_count:
           type: integer
           description: Number of pages for which OCR was attempted.
@@ -30686,17 +30691,47 @@ components:
       type: object
       description: Bounded request for reprocessing a derived artifact across source rows in key order.
       properties:
+        dry_run:
+          type: boolean
+          default: false
+          description: With needs_review, inspect retained quality evidence without scheduling work or
+            calling inference.
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum:
+              - footer_only
+              - uncovered_text_regions
+              - identifier_disagreement
+              - identifier_unverified
+              - low_confidence
+              - garbled_text
+              - redaction_marker
+              - table_fragment
         selection:
           type: string
           enum:
             - all
             - incomplete
+            - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
-            manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds
-            reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance
-            does not certify inference completion.
+            manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
+        exact_key:
+          type: string
+          minLength: 1
+          x-go-type-skip-optional-pointer: false
+          description: Restrict this pass to one nonempty source key. Cannot be combined with range bounds
+            or shard cursors. A missing key scans zero rows.
         from_key:
           type: string
           description: Exclusive lower bound source document key. Use the prior response next_key to continue.
@@ -30782,7 +30817,21 @@ components:
           type: string
           enum:
             - triggered
-          description: Indicates that reprocessing was accepted.
+            - preview
+          description: Indicates acceptance or a read-only estimate.
+        review_preview:
+          type: object
+          nullable: true
+          properties:
+            documents:
+              type: integer
+            pages:
+              type: integer
+              description: Upper bound on page rereads for this pass, excluding transport retries.
+            reused_ocr_pages:
+              type: integer
+            unknown_documents:
+              type: integer
         reprocess_status:
           type: string
           enum:
@@ -30833,17 +30882,36 @@ components:
       type: object
       description: Request to create a durable table artifact reprocess job.
       properties:
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum:
+              - footer_only
+              - uncovered_text_regions
+              - identifier_disagreement
+              - identifier_unverified
+              - low_confidence
+              - garbled_text
+              - redaction_marker
+              - table_fragment
         selection:
           type: string
           enum:
             - all
             - incomplete
+            - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
-            manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds
-            reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance
-            does not certify inference completion.
+            manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
         from_key:
           type: string
           description: Exclusive lower bound source document key.
@@ -30885,17 +30953,36 @@ components:
         - last_updated_at_millis
         - expires_at_millis
       properties:
+        reasons:
+          type: array
+          description: Select pages matching any reason. Only valid for needs_review.
+          items:
+            type: string
+            enum:
+              - footer_only
+              - uncovered_text_regions
+              - identifier_disagreement
+              - identifier_unverified
+              - low_confidence
+              - garbled_text
+              - redaction_marker
+              - table_fragment
         selection:
           type: string
           enum:
             - all
             - incomplete
+            - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
-            manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds
-            reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance
-            does not certify inference completion.
+            manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
         job_id:
           type: integer
           format: uint64
@@ -31099,6 +31186,13 @@ components:
           format: uint64
         peer_node_ids:
           type: array
+          items:
+            type: integer
+            format: uint64
+        learner_node_ids:
+          type: array
+          description: Non-voting members still assigned to this group. Separate from the voting peer
+            list.
           items:
             type: integer
             format: uint64
@@ -37700,10 +37794,13 @@ components:
                   - unit
           - required:
               - artifact
+              - index_alias
+          - required:
+              - index_alias
             properties:
               level:
                 enum:
-                  - unit
+                  - member
           - properties:
               level:
                 enum:
@@ -37746,7 +37843,8 @@ components:
         artifact:
           type: string
           minLength: 1
-          description: Producer name; required for member traversal and omitted for unit traversal.
+          description: Producer name. Required for members. For units, select one extraction producer
+            before paging.
         literal_hint:
           type: object
           additionalProperties: false
@@ -37770,6 +37868,11 @@ components:
               type: string
               minLength: 3
               maxLength: 4096
+        index_alias:
+          type: string
+          minLength: 1
+          description: For unit traversal, follow the unique extraction producer of this index alias.
+            Mutually exclusive with artifact.
     HierarchyChildrenOrderBy:
       type: array
       minItems: 1
@@ -37976,8 +38079,9 @@ components:
     SemanticRetriever:
       type: object
       additionalProperties: false
-      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one
-        query text and the same template, effort and distance bounds.
+      description: Exactly one of `text` or `vector`. Semantic retrievers share one query text, template
+        and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds
+        are open. Apply bounds before grouping, ranking and fusion.
       properties:
         index:
           type: string
@@ -38020,11 +38124,14 @@ components:
         max_distance:
           type: number
           format: float
-          description: Exclude results farther than this; replaces `distance_under`.
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly below this value on this dense retriever. For cosine,
+            0.30 keeps similarity above 0.70.
         min_distance:
           type: number
           format: float
-          description: Exclude results closer than this; replaces `distance_over`.
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly above this value on this dense retriever.
     QueryFusion:
       type: object
       additionalProperties: false
@@ -38391,6 +38498,24 @@ components:
           description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
+    IndexDistanceBounds:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Exclusive distance bounds in the dense index's native metric. Supply at least one.
+        When both are set, min_distance must be smaller than max_distance.
+      properties:
+        max_distance:
+          type: number
+          format: float
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly below this value. For cosine, 0.30 keeps similarity
+            above 0.70.
+        min_distance:
+          type: number
+          format: float
+          x-go-type-skip-optional-pointer: false
+          description: Keep only distances strictly above this value.
     QueryRequest:
       type: object
       not:
@@ -38561,6 +38686,8 @@ components:
                   - required:
                       - filter_prefix
                   - required:
+                      - index_distance_bounds
+                  - required:
                       - distance_under
                   - required:
                       - distance_over
@@ -38695,9 +38822,10 @@ components:
 
             `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
 
-            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`,
 
-            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4
+            but may
 
             not be combined with `retrievers`. Graph operations reference a
 
@@ -39263,6 +39391,22 @@ components:
             Supported for exact text-backed, match_all, and filter-only requests;
 
             not supported for semantic_search or count-only requests.
+        index_distance_bounds:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            $ref: '#/components/schemas/IndexDistanceBounds'
+          description: >
+            Bounds keyed by selected dense index name for semantic_search or embeddings.
+
+            Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+
+            Cannot be combined with distance_under or distance_over.
+
+            With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+          example:
+            video_visual_vectors_v2:
+              max_distance: 0.3
         distance_under:
           deprecated: true
           x-go-type-skip-optional-pointer: false
@@ -39271,7 +39415,7 @@ components:
           description: >
             Maximum distance threshold for semantic similarity search. Results with distance
 
-            greater than this value are excluded. Lower distances indicate higher similarity.
+            greater than or equal to this value are excluded. Lower distances indicate higher similarity.
 
 
             Useful for filtering out low-confidence matches.
@@ -39284,7 +39428,7 @@ components:
           description: >
             Minimum distance threshold for semantic similarity search. Results with distance
 
-            less than this value are excluded.
+            less than or equal to this value are excluded.
 
 
             Useful for excluding near-exact duplicates or finding dissimilar documents.
@@ -40103,6 +40247,55 @@ components:
 
         when the request sets `profile: true`.
       properties:
+        dense_indexes:
+          type: object
+          description: Per-index dense search settings and contributions to the returned page. A zero
+            count can also result from fusion or paging.
+          additionalProperties:
+            type: object
+            properties:
+              k:
+                type: integer
+                format: int64
+              max_distance:
+                type: number
+                format: float
+                x-go-type-skip-optional-pointer: false
+              min_distance:
+                type: number
+                format: float
+                x-go-type-skip-optional-pointer: false
+              page_hits:
+                type: integer
+                format: int64
+              contributions:
+                type: array
+                description: Dense list contributions recorded at fusion for hits on this page. Omitted
+                  when fusion details are unavailable.
+                items:
+                  type: object
+                  required:
+                    - position
+                    - rank
+                    - score
+                    - contribution
+                  properties:
+                    position:
+                      type: integer
+                      format: int64
+                      description: One-based position on the returned page.
+                    rank:
+                      type: integer
+                      format: int64
+                      description: One-based rank within this list before fusion.
+                    score:
+                      type: number
+                      format: double
+                      description: Raw score in the list.
+                    contribution:
+                      type: number
+                      format: double
+                      description: Weighted score added by this list before reranking.
         aggregation_execution:
           type: string
           description: Aggregation execution path, such as materialized_temporal or scan. Present when
@@ -40821,6 +41014,14 @@ components:
           type: object
           additionalProperties: true
           x-go-name: source
+        _highlights:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/HighlightFragment'
+          description: Passage highlights for projected text. Offsets are UTF-8 bytes relative to the
+            passage and spans relative to the fragment.
         hierarchy:
           $ref: '#/components/schemas/HierarchyMatchContext'
     QueryHitHierarchy:
@@ -45901,6 +46102,125 @@ components:
           maximum: 16384
           default: 4096
           description: Maximum width or height of a rendered page.
+    ExecutionPolicy:
+      type: object
+      additionalProperties: false
+      description: Non-semantic execution policy for one producer or index maintenance operation. Updates
+        persist separately from the frozen publication catalog and affect future invocations without invalidating
+        accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
+        the bounded reprocess APIs. Node/provider ceilings still apply.
+      properties:
+        max_output_tokens_per_item:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 4294967295
+          description: Invocation output-token budget for reader/generator assets and document-extraction
+            OCR pages. Overrides producer max_tokens at execution only; it does not change the stored
+            recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject
+            accepted output. Omit to use the producer budget.
+        batch_items:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          description: Maximum items to process in one batch for this operation.
+        batch_bytes:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          format: uint64
+          description: Approximate maximum source bytes to process in one batch for this operation.
+        max_document_pages:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          format: uint32
+          description: Maximum PDF pages admitted for one request-atomic document operation.
+        max_encoded_bytes_per_attachment:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+          minimum: 1
+          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
+            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
+            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
+            retain their own budgets. Changing this setting preserves accepted artifacts.
+        max_ocr_recovery_regions:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
+            additional reader calls per affected page. Requires visible marks separable by whitespace
+            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
+            to disable. Changing this execution limit preserves published generations.
+    DocumentExtractionCaptioningConfig:
+      type: object
+      description: Independent generated visual evidence for PDF pages. Supply one reader or image generator.
+        In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is
+        also configured. A caption-only producer uses the declared artifact name. Update each artifact
+        independently after creation.
+      x-antfly-exactly-one-of:
+        - reader
+        - generator
+      properties:
+        reader:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        generator:
+          $ref: '#/components/schemas/GeneratorConfig'
+        granularity:
+          type: string
+          enum:
+            - auto
+            - region
+            - page
+          description: Auto uses reader grounding or whole-page generation. Region requires grounded output.
+        selection:
+          type: string
+          enum:
+            - auto
+            - all
+            - explicit
+          description: Auto checks visual eligibility. Explicit reads only the supplied one-based pages
+            or pages with selected regions.
+        pages:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: integer
+            minimum: 1
+          description: Strictly increasing page numbers for explicit selection.
+        regions:
+          type: array
+          minItems: 1
+          maxItems: 256
+          description: For explicit grounded selection instead of pages. Run once per selected page and
+            retain only boxes contained within one of its selected regions.
+          items:
+            type: object
+            required:
+              - page
+              - bbox
+            properties:
+              page:
+                type: integer
+                minimum: 1
+              bbox:
+                type: array
+                description: Left, top, right, bottom in displayed image coordinates normalized to 0–1000.
+                minItems: 4
+                maxItems: 4
+                items:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000
+        revision:
+          type: string
+          description: Operator-declared immutable revision for external deployments.
+        render:
+          $ref: '#/components/schemas/DocumentExtractionRenderConfig'
+        execution:
+          $ref: '#/components/schemas/ExecutionPolicy'
     DocumentExtractionOcrConfig:
       type: object
       description: Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers
@@ -45918,9 +46238,25 @@ components:
           enum:
             - auto
             - always
+            - visual_descriptions
           default: auto
           description: '`auto` reads PDF pages whose native text fails `native_text.quality`, and images.
-            `always` reads every page.'
+            `always` reads every page. `visual_descriptions` produces only generated visual descriptions
+            in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader
+            or generator. Omit prompt and OCR recovery options.'
+        caption_format:
+          type: string
+          enum:
+            - grounding
+            - regions
+            - page
+          description: Visual descriptions only. Reader-native grounding (reader default), prompted image
+            blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+        caption_revision:
+          type: string
+          pattern: ^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$
+          description: Operator-declared revision of an external vision deployment. Required for external
+            captions. Antfly models use the immutable model reference instead.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple
@@ -45939,6 +46275,13 @@ components:
           description: Optional revision-pinned vision generator for bounded crop transcription after
             the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
             corroborate the source before publication.
+        detector:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        content_aware:
+          type: boolean
+          description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank
+            or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled
+            by default.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
@@ -46286,6 +46629,8 @@ components:
           description: Strip HTML markup from HTML sources before storing their text.
         native_text:
           $ref: '#/components/schemas/DocumentExtractionNativeTextConfig'
+        captioning:
+          $ref: '#/components/schemas/DocumentExtractionCaptioningConfig'
         ocr:
           $ref: '#/components/schemas/DocumentExtractionOcrConfig'
         transcription:
@@ -46740,57 +47085,6 @@ components:
           type: string
           pattern: ^[0-9]+(ms|s|m|h)$
           description: Coalescing delay before a background rebuild (for example `2s`).
-    ExecutionPolicy:
-      type: object
-      additionalProperties: false
-      description: Non-semantic execution policy for one producer or index maintenance operation. Updates
-        persist separately from the frozen publication catalog and affect future invocations without invalidating
-        accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
-        the bounded reprocess APIs. Node/provider ceilings still apply.
-      properties:
-        max_output_tokens_per_item:
-          type: integer
-          format: uint32
-          minimum: 1
-          maximum: 4294967295
-          description: Invocation output-token budget for reader/generator assets and document-extraction
-            OCR pages. Overrides producer max_tokens at execution only; it does not change the stored
-            recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject
-            accepted output. Omit to use the producer budget.
-        batch_items:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          description: Maximum items to process in one batch for this operation.
-        batch_bytes:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          format: uint64
-          description: Approximate maximum source bytes to process in one batch for this operation.
-        max_document_pages:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          format: uint32
-          description: Maximum PDF pages admitted for one request-atomic document operation.
-        max_encoded_bytes_per_attachment:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          format: uint64
-          minimum: 1
-          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
-            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
-            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
-            retain their own budgets. Changing this setting preserves accepted artifacts.
-        max_ocr_recovery_regions:
-          type: integer
-          minimum: 1
-          maximum: 8
-          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
-            additional reader calls per affected page. Requires visible marks separable by whitespace
-            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
-            to disable. Changing this execution limit preserves published generations.
     TranscriberDiarizationConfig:
       type: object
       additionalProperties: false
@@ -59843,6 +60137,19 @@ components:
         - documents
         - audio
       properties:
+        task:
+          type: string
+          enum:
+            - read
+            - detect
+          description: Image task. Read transcribes the image. Detect returns text locations in regions
+            without transcription and accepts no prompt, token budget or second detector. Omit to infer
+            detection for detector-only models.
+        detector:
+          type: string
+          minLength: 1
+          description: Independent detector model for an image read. Run it before full-frame recognition
+            and return its evidence in detections.
         metadata_only:
           type: boolean
           description: Return document source fingerprints and page counts without processing pages.
@@ -59991,6 +60298,17 @@ components:
         text:
           type: string
           description: Recognized text within the region
+        polygon:
+          type: array
+          description: Optional outline in the same coordinate space as bbox, in vertex order.
+          minItems: 3
+          maxItems: 64
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: number
         bbox:
           type: array
           nullable: true
@@ -60181,6 +60499,14 @@ components:
       required:
         - text
       properties:
+        detections:
+          type: array
+          description: Image-space detector evidence separate from recognition regions.
+          items:
+            $ref: '#/components/schemas/InferenceTextRegion'
+        detector:
+          type: string
+          description: Model selected for independent detection.
         audio:
           allOf:
             - $ref: '#/components/schemas/InferenceAudioReadMetadata'

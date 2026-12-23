@@ -63,8 +63,22 @@ pub fn encodeRgbaViewWithOptions(scratch_alloc: Allocator, output_alloc: Allocat
     try cancellation.check();
     if (view.format != .rgba8) return error.InvalidRgbaSize;
     view.validate() catch return error.InvalidRgbaSize;
-    const width = view.width;
-    const height = view.height;
+    const Rows = struct {
+        source: ImageU8,
+        stride: usize,
+        pub fn row(self: @This(), y: usize) ![]const u8 {
+            return self.source.data[y * self.stride ..][0 .. @as(usize, self.source.width) * 4];
+        }
+    };
+    return encodeRgbaRows(scratch_alloc, output_alloc, view.width, view.height, Rows{ .source = view, .stride = try view.rowStride() }, options);
+}
+
+/// Each borrowed row is consumed before requesting the next. Producers may
+/// reuse a single scanline, including for non-contiguous image transforms.
+pub fn encodeRgbaRows(scratch_alloc: Allocator, output_alloc: Allocator, width: u32, height: u32, rows: anytype, options: EncodeOptions) ![]u8 {
+    const cancellation = options.cancellation;
+    try cancellation.check();
+    if (width == 0 or height == 0 or width > std.math.maxInt(usize) / 4) return error.InvalidRgbaSize;
     const png_overhead = 8 + chunkTotalLen(13) + chunkTotalLen(0) + chunkTotalLen(0);
     if (options.max_output_bytes < png_overhead) return error.ImageTooLarge;
     // Deflate writes up to eight lookahead bytes without advancing its logical
@@ -72,7 +86,7 @@ pub fn encodeRgbaViewWithOptions(scratch_alloc: Allocator, output_alloc: Allocat
     const compression_ceiling = @max(9, (options.max_output_bytes - png_overhead) +| 8);
     var compressed = try CompressionBuffer.init(scratch_alloc, compression_ceiling);
     defer compressed.deinit();
-    compressRgba(&compressed.writer, view, cancellation) catch |err| return compressed.failure orelse err;
+    compressRgba(&compressed.writer, width, height, rows, cancellation) catch |err| return compressed.failure orelse err;
     try cancellation.check();
     const zlib = compressed.writer.buffered();
     const zlib_len = zlib.len;
@@ -123,9 +137,8 @@ pub fn encodeRgbaViewWithOptions(scratch_alloc: Allocator, output_alloc: Allocat
     return out;
 }
 
-fn compressRgba(writer: *std.Io.Writer, view: ImageU8, cancellation: CancellationProbe) !void {
-    const row_bytes = @as(usize, view.width) * 4;
-    const stride = try view.rowStride();
+fn compressRgba(writer: *std.Io.Writer, width: u32, height: u32, rows: anytype, cancellation: CancellationProbe) !void {
+    const row_bytes = @as(usize, width) * 4;
     try writer.writeAll(std.compress.flate.Container.zlib.header());
     var adler = Adler32.init();
     var history: [std.compress.flate.max_window_len]u8 = undefined;
@@ -135,11 +148,12 @@ fn compressRgba(writer: *std.Io.Writer, view: ImageU8, cancellation: Cancellatio
         .raw,
         .default,
     );
-    for (0..view.height) |row| {
+    for (0..height) |row| {
+        try cancellation.check();
         try compressor.writer.writeByte(0);
         adler.update(&.{0});
-        const offset = row * stride;
-        const row_data = view.data[offset..][0..row_bytes];
+        const row_data = try rows.row(row);
+        if (row_data.len != row_bytes) return error.InvalidRgbaSize;
         var chunk_offset: usize = 0;
         while (chunk_offset < row_data.len) {
             try @import("image_work_control").check();

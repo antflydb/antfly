@@ -24,6 +24,10 @@ pub const SpecialFieldSelection = struct {
     all_artifacts: bool = false,
     all_chunks: bool = false,
     all_embeddings: bool = false,
+
+    pub fn any(self: SpecialFieldSelection) bool {
+        return self.all_artifacts or self.all_chunks or self.all_embeddings;
+    }
 };
 
 pub const FieldSelectionPlan = struct {
@@ -70,8 +74,12 @@ pub fn supportsOpeningLookup(key: []const u8, opts: types.LookupOptions) bool {
         keys.isDocumentUnitArtifactRecordKey(key)) return false;
     // The ordinary owner handles private controls and derived fields
     // after activation. A point read may project primary fields only.
+    // The opening reader uses the same primary snapshot lookup as the
+    // activated owner. It evaluates the credential filter on the full
+    // logical row before projecting any requested fields.
     inline for (comptime std.meta.fieldNames(types.LookupOptions)) |name| {
         if (comptime !(std.mem.eql(u8, name, "fields") or std.mem.eql(u8, name, "include_all_fields") or
+            std.mem.eql(u8, name, "credential_filter_json") or
             std.mem.eql(u8, name, "output_exact") or std.mem.eql(u8, name, "privacy_policy_version") or
             std.mem.eql(u8, name, "row_policy_database") or std.mem.eql(u8, name, "row_policy_principal_proof") or
             std.mem.eql(u8, name, "execution_io") or std.mem.eql(u8, name, "execution_deadline_ns") or std.mem.eql(u8, name, "cancellation")))
@@ -85,7 +93,7 @@ pub fn supportsOpeningLookup(key: []const u8, opts: types.LookupOptions) bool {
         }
     }
     const special = parseSpecialFieldSelection(opts.fields);
-    return !special.all_artifacts and !special.all_chunks and !special.all_embeddings;
+    return !special.any();
 }
 
 pub fn buildLookupFieldSelectionPlan(opts: types.LookupOptions) FieldSelectionPlan {

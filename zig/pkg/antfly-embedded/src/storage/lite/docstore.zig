@@ -1992,6 +1992,68 @@ test "lite reclamation capacity reserve drains wide value graphs" {
     try std.testing.expect((try store.checkWithCancel(null)).valid);
 }
 
+test "lite vacuum capture abandonment releases the pin and permits a fresh copy" {
+    const Hook = struct {
+        store: *Store,
+        cancel: ?*maintenance.CancelToken = null,
+        fn notify(ptr: *anyopaque, phase: Store.MaintenancePhase) !void {
+            if (phase != .copy) return;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cancel) |token| {
+                self.store.file.change_capture.?.abandon();
+                token.request();
+                return;
+            }
+            // Model a full retirement queue while the copy holds the old roots.
+            const state = self.store.file.ledger.?;
+            const original_limit = state.pending_limit;
+            state.pending_limit = state.pending.count();
+            defer self.store.file.ledger.?.pending_limit = original_limit;
+            try std.testing.expectError(error.LiteRetirementBacklogExceeded, self.store.putCatalogRecord("meta", "rejected"));
+            try std.testing.expect(self.store.file.change_capture.?.overflow);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "vacuum-abandon.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    store.file.retirement_work_pages = 0;
+    for (0..16) |_| try store.putCatalogRecord("meta", "before");
+    try std.testing.expect(try store.file.retirementNeedsService());
+    var hook: Hook = .{ .store = &store };
+    store.test_maintenance_hook = .{ .ptr = &hook, .notify = Hook.notify };
+    try std.testing.expectError(error.FileBusy, store.vacuum());
+    try std.testing.expect(store.file.change_capture == null);
+    var parent = maintenance.CancelToken{};
+    hook.cancel = &parent;
+    try std.testing.expectError(error.MaintenanceCanceled, store.vacuumWithCancel(&parent));
+    store.test_maintenance_hook = null;
+    try std.testing.expect(store.file.change_capture == null);
+    try store.maintenance_cancel.check();
+    const previous = (try store.getCatalogRecordAlloc(a, "meta")).?;
+    defer a.free(previous);
+    try std.testing.expectEqualStrings("before", previous);
+
+    // Between the low and high watermarks the next group services debt
+    // without waiting for a worker. Inline collection remains disabled.
+    const state = store.file.ledger.?;
+    const original_limit = state.pending_limit;
+    const collected = state.collected;
+    state.pending_limit = state.pending.count() * 3;
+    try store.putCatalogRecord("meta", "after");
+    store.file.ledger.?.pending_limit = original_limit;
+    try std.testing.expect(store.file.ledger.?.collected > collected);
+    _ = try store.vacuum();
+    const stored = (try store.getCatalogRecordAlloc(a, "meta")).?;
+    defer a.free(stored);
+    try std.testing.expectEqualStrings("after", stored);
+    try std.testing.expect((try store.checkWithCancel(null)).valid);
+}
+
 test "lite reclamation owner vacuum reports final publication size" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5630,8 +5692,29 @@ pub const Store = struct {
     /// not the thread that could be holding this store's writer slot.
     fn performVacuum(self: *Store, cancel: ?*const maintenance.CancelToken, automatic: bool, from_background_worker: bool) !native.VacuumReport {
         if (self.read_only) return error.ReadOnly;
+        // Overflow makes publication impossible. Cancel only this copy,
+        // without canceling the maintenance worker or any future rewrite.
+        const Parent = struct {
+            fn check(ptr: *const anyopaque) !void {
+                const token: *const maintenance.CancelToken = @ptrCast(@alignCast(ptr));
+                try token.check();
+            }
+        };
+        var copy_cancel = maintenance.CancelToken{ .parent = if (cancel) |token| .{ .ptr = token, .check_fn = Parent.check } else .none };
+        return self.copyAndPublishVacuum(&copy_cancel, cancel, automatic, from_background_worker) catch |err| {
+            // A canceled caller takes precedence over local pressure. Preserve
+            // real I/O and publication errors, even if cancellation races them.
+            if (err == error.MaintenanceCanceled and copy_cancel.requested.load(.acquire)) {
+                if (cancel) |token| try token.check();
+                return error.FileBusy;
+            }
+            return err;
+        };
+    }
+
+    fn copyAndPublishVacuum(self: *Store, copy_cancel: *maintenance.CancelToken, cancel: ?*const maintenance.CancelToken, automatic: bool, from_background_worker: bool) !native.VacuumReport {
         const io = self.file.runtime();
-        var capture = native.ChangeCapture{};
+        var capture = native.ChangeCapture{ .copy_cancel = copy_cancel };
         defer capture.deinit(self.allocator);
         var source = blk: {
             const configured = self.writerAdmission();
@@ -5681,7 +5764,7 @@ pub const Store = struct {
             defer self.mutex.unlock();
             break :blk self.maintenance_policy.status.temporary_bytes;
         };
-        const compact = if (workspace_reservation == 0) (try source.liveStats(cancel)).compact_size else 0;
+        const compact = if (workspace_reservation == 0) (try source.liveStats(copy_cancel)).compact_size else 0;
         var redo_rewrite = false;
         {
             lockStore(self);
@@ -5717,7 +5800,7 @@ pub const Store = struct {
             self.mutex.unlock();
         }
         if (@import("builtin").is_test) if (self.test_maintenance_hook) |hook| try hook.notify(hook.ptr, .copy);
-        var image = try source.prepareVacuum(cancel);
+        var image = try source.prepareVacuum(copy_cancel);
         defer image.deinit();
         if (redo_rewrite) {
             source.close();
@@ -5731,6 +5814,7 @@ pub const Store = struct {
             break :blk self.file.activeCheckpoint().commit_sequence + 1;
         };
         image.prepared.private_retirement_epoch = 0;
+        try copy_cancel.check();
         try image.prepared.preparePublicationSequence(initial_sequence);
         // Catch-up, including the final fenced residual, only journals its
         // metadata. The adopted owner services any new checkpoint debt later.
@@ -5789,7 +5873,7 @@ pub const Store = struct {
         const max_rounds = 8;
         var backoff_ms: u64 = 1;
         for (0..max_rounds) |round| {
-            if (cancel) |token| try token.check();
+            try copy_cancel.check();
             const final_round = round + 1 == max_rounds;
             if (!self.file.syncsSkipped()) try image.prepared.file.sync(io);
             const reserved = blk: {
@@ -5870,9 +5954,9 @@ pub const Store = struct {
                 backoff_ms = @min(backoff_ms * 2, 64);
             }
             if (final_round) break;
-            try self.applyResidualVacuumChanges(&image, &capture, cancel);
+            try self.applyResidualVacuumChanges(&image, &capture, copy_cancel);
         }
-        std.log.warn("lite vacuum gave up: the writer slot stayed busy through every round captured={d} overflow={}", .{ capture.count, capture.overflow });
+        std.log.warn("lite vacuum gave up: the writer slot stayed busy through every round", .{});
         return error.FileBusy;
     }
 
@@ -5939,7 +6023,7 @@ pub const Store = struct {
         }
         var snapshot = try self.file.captureFullReadSnapshot();
         snapshot.page_cache_policy = .metadata_only;
-        std.mem.swap(native.ChangeCapture, changes, capture);
+        changes.* = capture.takeChanges();
         return snapshot;
     }
 
@@ -6440,19 +6524,49 @@ pub const Store = struct {
     /// so adopting the header and redo sequences is enough. Never holds both
     /// store locks at once.
     pub fn adoptWriterTip(self: *Store, writer: *Store) void {
-        lockStoreExclusive(writer);
-        const header = writer.file.header;
-        const redo_sequences: ?[2]u64 = if (writer.file.redo) |redo| .{ redo.durable_sequence, redo.checkpoint_sequence } else null;
-        writer.mutex.unlock();
+        _ = self.adoptWriterTipImpl(writer, false);
+    }
+
+    /// The owner holds the writer lease after a generated commit. Reuse
+    /// the published cut only when the two stores share the same file
+    /// and index inputs. Otherwise the owner must run its full comparison.
+    pub fn tryAdoptPublication(self: *Store, writer: *Store) bool {
+        return self.adoptWriterTipImpl(writer, true);
+    }
+
+    fn adoptWriterTipImpl(self: *Store, writer: *Store, comptime check_publication: bool) bool {
+        const tip = capture: {
+            lockStoreExclusive(writer);
+            defer writer.mutex.unlock();
+            const file = &writer.file;
+            if (check_publication and (writer.secret_store_uncertain or file.checkpoint_publication_uncertain or
+                file.transaction_header != null or file.durable_header != null or (file.redo != null and file.redo.?.unsynced_from != null))) return false;
+            break :capture .{
+                .header = file.header,
+                .identity = if (check_publication) file.dataIdentity() orelse return false else {},
+                .verified = check_publication and file.free_pages_verified,
+                .redo_sequences = if (file.redo) |redo| [2]u64{ redo.durable_sequence, redo.checkpoint_sequence } else null,
+            };
+        };
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        self.file.adoptIndexPublicationHeader(header) catch return;
-        if (redo_sequences) |sequences| if (self.file.redo) |*redo| {
+        if (check_publication) {
+            if (self.secret_store_uncertain or !std.meta.eql(self.file.dataIdentity() orelse return false, tip.identity)) return false;
+            const before = self.file.activeCheckpoint();
+            const after = tip.header.checkpoints[tip.header.active_checkpoint];
+            if (after.commit_sequence < before.commit_sequence or before.index_catalog_root_page != after.index_catalog_root_page or
+                !std.mem.eql(u8, &before.logical.indexes, &after.logical.indexes)) return false;
+        }
+        if (!self.file.tryAdoptIndexPublicationHeader(tip.header)) return false;
+        if (tip.redo_sequences) |sequences| if (self.file.redo) |*redo| {
             redo.durable_sequence = @max(redo.durable_sequence, sequences[0]);
             redo.checkpoint_sequence = @max(redo.checkpoint_sequence, sequences[1]);
         };
+        if (check_publication and tip.verified)
+            self.file.inheritAllocatorProofReceipt(.{ .header = tip.header, .identity = tip.identity }) catch {};
         self.assessment_cache = null;
         self.publishReadCheckpointAssumeLocked();
+        return true;
     }
 
     pub const BackgroundWriteAdmission = struct {
@@ -7563,7 +7677,12 @@ pub const Store = struct {
         if (artifact_lease_only) {
             try self.file.beginArtifactLeaseTransaction();
         } else {
-            try self.file.reclaimRetirementPressure();
+            // This is before beginTransaction and before any member applied.
+            // Preserve generic FileBusy elsewhere, especially after publication.
+            self.file.reclaimRetirementPressure() catch |err| switch (err) {
+                error.FileBusy => return error.LiteRetirementBacklogExceeded,
+                else => return err,
+            };
             try self.file.beginTransaction();
         }
         errdefer self.file.abortTransaction();
@@ -8238,8 +8357,18 @@ const RuntimeStore = struct {
         const io = store.file.runtime();
         if (!store.generation_lock.tryLockShared(io)) return error.WouldBlock;
         defer store.generation_lock.unlockShared(io);
-        var file = try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        // Recovery treats an unreadable checkpoint slot or manifest as a
+        // reason to try the older slot. Don't let that fallback consume a
+        // cancellation and certify a stale replay cut. Deliver cancellation
+        // at the boundaries of the short, nonblocking reader open instead.
+        try io.checkCancel();
+        var file = open: {
+            const previous = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous);
+            break :open try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        };
         errdefer file.close();
+        try io.checkCancel();
         // An independently restored path can reuse a replay generation. Its
         // checkpoint cannot certify visibility for the retained namespace.
         if (!file.sameDataFile(&store.file)) return error.EnrichmentSourceChanged;
@@ -10344,7 +10473,8 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .resolution => internal_keys.isAssetArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
-            .enrichment, .full_text, .algebraic => false,
+            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
+            .full_text, .algebraic => false,
         };
         if (keep) try out.append(alloc, key);
     }
@@ -10368,6 +10498,7 @@ fn encodeReplayPayloadForHint(
     switch (hint) {
         .enrichment => {
             filtered.changed_doc_keys = record.changed_doc_keys;
+            filtered.changed_artifact_keys = artifact_keys.items;
         },
         .full_text, .algebraic => {
             filtered.changed_doc_keys = record.changed_doc_keys;
@@ -10627,11 +10758,17 @@ fn forEachReplayLane(
             // still needs.
             const mask = try change_journal_mod.encodedRecordHintMask(payload);
             if ((mask & change_journal_mod.singleHintMask(self.hint)) != 0) {
-                var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
-                defer decoded.deinit();
-                const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
-                defer self.store.allocator.free(filtered);
-                try self.inner_callback(self.inner_ctx, sequence, filtered);
+                // The shared journal already holds the exact enrichment
+                // projection for discovery. Borrow it through the callback.
+                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(payload)) {
+                    try self.inner_callback(self.inner_ctx, sequence, payload);
+                } else {
+                    var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
+                    defer decoded.deinit();
+                    const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
+                    defer self.store.allocator.free(filtered);
+                    try self.inner_callback(self.inner_ctx, sequence, filtered);
+                }
                 self.stats.matched_entries += 1;
             }
             self.stats.scanned_entries += 1;

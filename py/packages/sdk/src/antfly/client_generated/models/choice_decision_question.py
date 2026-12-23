@@ -18,14 +18,16 @@ T = TypeVar("T", bound="ChoiceDecisionQuestion")
 
 @_attrs_define
 class ChoiceDecisionQuestion:
-    """
-    Attributes:
-        type_ (ChoiceDecisionQuestionType):
-        name (str):
-        instructions (str):
-        choices (list[DecisionChoice]):
-        embedding_options (EmbeddingDecisionAcceptance | Unset): Question-specific acceptance policy for embedding
-            similarity. Trained decision models reject it.
+    """GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT],
+    [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted.
+
+        Attributes:
+            type_ (ChoiceDecisionQuestionType):
+            name (str):
+            instructions (str):
+            choices (list[DecisionChoice]):
+            embedding_options (EmbeddingDecisionAcceptance | Unset): Question-specific acceptance policy for embedding
+                similarity. Trained decision models reject it.
     """
 
     type_: ChoiceDecisionQuestionType

@@ -1967,6 +1967,15 @@ pub const ApiHttpServerConfig = struct {
 
     pub const SettingAuthority = struct { secret: []const u8, issuer: []const u8 };
 
+    pub fn destinationAuthorizer(self: *const ApiHttpServerConfig) stored_destination_authorization.Authorizer {
+        var result: stored_destination_authorization.Authorizer = .{ .manager = self.user_manager, .auth_enabled = self.auth_enabled };
+        const secret = self.trusted_principal_secret orelse return result;
+        const issuer = self.trusted_principal_issuer orelse return result;
+        const store = self.secret_store orelse return result;
+        if (secret.len >= 32 and issuer.len > 0) result.external = .{ .store = store, .issuer = issuer, .secret = secret };
+        return result;
+    }
+
     pub fn effectiveSettingAuthority(self: *const ApiHttpServerConfig) ?SettingAuthority {
         if (self.setting_authority_secret != null or self.setting_authority_issuer != null) {
             const secret = self.setting_authority_secret orelse return null;
@@ -2236,6 +2245,16 @@ pub const TableVisibility = enum {
 };
 
 pub const AuthenticatedIdentity = struct {
+    const Destination = struct {
+        provider: stored_destination_authorization.External,
+        principal: []u8,
+        tables: [][]u8,
+
+        fn deinit(self: Destination, alloc: std.mem.Allocator) void {
+            alloc.free(self.principal);
+            freeOwnedStrings(alloc, self.tables);
+        }
+    };
     const CatalogAlias = struct { logical: []u8, physical: []u8 };
     /// Present only for a locally authenticated database user.
     user_instance_id: ?[16]u8 = null,
@@ -2244,15 +2263,32 @@ pub const AuthenticatedIdentity = struct {
     /// intersect the request's admitted permission snapshot with this live
     /// policy source so revocation can take effect within a long request.
     live_user_manager: ?*usermgr.UserManager = null,
+    /// Capture before local authentication. An ACL or credential change
+    /// during a restricted statement invalidates its entire response.
+    admitted_authorization_revision: ?u64 = null,
     bound_policy_roles: ?[32]u8 = null,
     catalog_aliases: []CatalogAlias = &.{},
     /// Stable identity of the credential that authenticated this request.
     /// Multiple API keys owned by one user must not become interchangeable
     /// transaction-session capabilities.
     credential_principal: []u8 = &.{},
+    // Kept separate from the session credential and unrelated job authority.
+    destination: ?Destination = null,
+
     /// Stable binding for a user token verified against the configured
     /// upstream issuer and signing authority.
     trusted_changefeed_owner: ?[32]u8 = null,
+    /// Issued only for a tenant audience after verification with the
+    /// configured external issuer. Internal credentials never set this.
+    gateway_policy: ?struct {
+        revision: u64,
+        expires: i64,
+        write_table: ?u64 = null,
+        // Set only on the request's credential after checking the live grant.
+        admitted_table: ?u64 = null,
+    } = null,
+    tenant_session: []u8 = &.{},
+
     /// True only for an audience-bound node/service credential. A generic
     /// trusted upstream user is deliberately not an internal service.
     is_internal_service: bool = false,
@@ -2263,6 +2299,18 @@ pub const AuthenticatedIdentity = struct {
     row_filter: []usermgr.RowFilterEntry = &.{},
     metadata_json: []u8 = &.{},
     roles: [][]u8 = &.{},
+
+    pub fn bindTenantSession(self: *AuthenticatedIdentity, alloc: std.mem.Allocator) !void {
+        const module = usermgr.row_policy_authority.tenant_scope;
+        const tenant = module.selected(alloc, self.metadata_json) catch |err| switch (err) {
+            error.InvalidTenantClaim => return error.Unauthorized,
+            else => return err,
+        };
+        defer if (tenant) |id| alloc.free(id);
+        if (tenant == null and !std.mem.startsWith(u8, self.username, module.prefix)) return;
+        const session = module.session(self.credential_principal, self.user_instance_id, tenant orelse "", if (self.gateway_policy) |gateway| gateway.revision else 0);
+        self.tenant_session = try alloc.dupe(u8, &session);
+    }
 
     /// Resolve one storage binding before matching logical policy scopes. Keep
     /// this single-hop: a logical table name may itself resemble a storage ID.
@@ -2279,8 +2327,10 @@ pub const AuthenticatedIdentity = struct {
             alloc.free(alias.physical);
         }
         alloc.free(self.catalog_aliases);
+        if (self.tenant_session.len > 0) alloc.free(self.tenant_session);
         alloc.free(self.username);
         if (self.credential_principal.len > 0) alloc.free(self.credential_principal);
+        if (self.destination) |d| d.deinit(alloc);
         for (self.permissions) |*permission| permission.deinit(alloc);
         if (self.permissions.len > 0) alloc.free(self.permissions);
         for (self.row_filter) |*entry| entry.deinit(alloc);
@@ -2294,6 +2344,8 @@ pub const AuthenticatedIdentity = struct {
 
 pub const StatusSource = struct {
     ptr: *anyopaque,
+    /// Optional operator observation. SQL admission always takes its own cut.
+    ranked_sql_ready: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!bool = null,
     vtable: *const VTable,
     standalone_hot_standby: ?@import("standalone_hot_standby.zig").Port = null,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -4408,6 +4460,9 @@ pub const ApiHttpServer = struct {
     scope_retirement_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_poll_after_ns: std.atomic.Value(u64) = .init(0),
+    /// Mounted tests can stop a completed statement just before its last
+    /// ReadIndex. 0 = disabled, 1 = armed, 2 = waiting for a grant update.
+    tenant_release_test: if (builtin.is_test) std.atomic.Value(u8) else void = if (builtin.is_test) .init(0) else {},
     fk_publication_test_control: if (builtin.is_test) struct {
         paused: std.atomic.Value(bool) = .init(false),
         in_flight: std.atomic.Value(u32) = .init(0),
@@ -4544,6 +4599,12 @@ pub const ApiHttpServer = struct {
     inference_sessions: @import("antfly_local_sources").common_inference_gateway.Sessions = .{},
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
+    tenant_admission: common_config.TenantAdmission = .{},
+    tenant_work: common_config.TenantProfile.placement_types.control.Meter = .{},
+    tenant_maintenance: common_config.TenantAdmission = .{},
+    tenant_document_units: common_config.TenantAdmission = .{},
+    tenant_search_activity: @import("sql/execution/tenant_search_activity.zig").Activity = .{},
+    tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
     query_embedding_cache: query_embedding_cache.QueryEmbeddingCache,
     /// Shared immutable SQL plan cache. Plans contain no catalog, auth, or
@@ -5561,6 +5622,9 @@ pub const ApiHttpServer = struct {
         }
         self.embedding_provider_runtime.deinit();
         self.incoming_graph_routes.deinit();
+        self.tenant_admission.deinit(self.owner_alloc);
+        self.tenant_maintenance.deinit(self.owner_alloc);
+        self.tenant_document_units.deinit(self.owner_alloc);
         self.local_resource_manager.deinit(self.owner_alloc);
         self.table_definition_cache.deinit();
         self.* = undefined;
@@ -6274,26 +6338,38 @@ pub const ApiHttpServer = struct {
     }
 
     fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        // Drain can race a maintenance quantum already submitted to the
+        // job lane. Finish an admitted operation, then leave subsequent
+        // scans for recovery instead of accumulating one quorum timeout
+        // per independent task while the SQL owner is joining.
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.runSqlCommandProducerMaintenanceOnce();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").recoverUnpublished(self, self.alloc, 32) catch |err| {
             std.log.warn("unpublished SQL completion cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").retireSettledObservations(self, self.alloc, 64) catch |err| {
             std.log.warn("SQL completion observation retirement deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.retryPendingTransactionRecovery(32) catch |err| {
             std.log.warn("failed to advance stable transaction recovery err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (self.txn_sessions.durable) |store| {
             const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             @import("sql/session/connections.zig").reconcileExpired(store, &self.txn_sessions, self.alloc, now_ms) catch |err| {
                 std.log.warn("expired SQL connection cleanup deferred err={s}", .{@errorName(err)});
             };
         }
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.maybeCleanupExpiredSqlAbortReceipts() catch |err| {
             std.log.warn("SQL abort receipt cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeCleanupExpiredSessions();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeRenewOwnedSessionLeases();
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
@@ -6563,6 +6639,11 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
+            error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
+            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
+        };
         const protocol = @import("../metadata/topology_protocol.zig");
         if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and self.permitPublicationCoordinator()) {
             const io = self.embedding_provider_runtime.io;
@@ -6601,11 +6682,11 @@ pub const ApiHttpServer = struct {
             // The metadata issuer owns prepared decisions and native source
             // cleanup even when session maintenance is local-only.
             defer {
-                if (self.mutationBackgroundExecutionPermitted()) {
+                if (!self.sql_command_upkeep_closing.load(.acquire) and self.mutationBackgroundExecutionPermitted()) {
                     self.runPreparedRecoveryOnce();
                     self.runSqlLockMaintenanceOnce();
                 }
-                self.runScopeRetirementMaintenanceOnce();
+                if (!self.sql_command_upkeep_closing.load(.acquire)) self.runScopeRetirementMaintenanceOnce();
             }
             return self.runLocalSessionMaintenanceOnce();
         }
@@ -6924,6 +7005,20 @@ pub const ApiHttpServer = struct {
         const table = for (snapshot.tables) |entry| {
             if (entry.table_id == owner_range.table_id) break entry.name;
         } else return;
+        // Admin snapshots include ordinary user tables. A document named
+        // "control" is never a grant to run memory maintenance. Check the
+        // catalog's native owner and incarnation before any data lookup.
+        if (self.source.vtable.system_catalog != null) {
+            if (!self.source.vtable.supports_query_definitions) return;
+            const bytes = self.source.systemCatalog(a, .{ .native_service = .memory }, .{ .query_definition = table }) catch |err| switch (err) {
+                // The catalog compares service ownership before returning
+                // definitions. An ordinary table is outside this worker's remit.
+                error.Forbidden => return,
+                else => return err,
+            };
+            const definition = (try std.json.parseFromSliceLeaky(?system_catalog.QueryDefinition, a, bytes, .{})) orelse return;
+            if (definition.native_service != .memory or definition.table_id != owner_range.table_id) return;
+        } else if (!std.mem.startsWith(u8, table, "memory_")) return;
         const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
@@ -7004,7 +7099,7 @@ pub const ApiHttpServer = struct {
             const bound_logical = (try server.logicalTableNamesInArena(a, .{}, &.{table}))[0];
             if (!std.mem.eql(u8, logical, bound_logical)) return error.StoredDestinationAuthorizationInvalid;
             const payload = try memoryExecutionGrantPayload(a, logical, context.principal, attribution_metadata_json);
-            const authority: stored_destination_authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
+            const authority: stored_destination_authorization.Authorizer = server.cfg.destinationAuthorizer();
             try authority.authorize(a, executor, &.{}, payload, signature);
             if (std.mem.eql(u8, executor, stored_destination_authorization.auth_disabled_principal)) {
                 context.admin = !server.cfg.auth_enabled;
@@ -8207,6 +8302,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSqlLockMaintenanceOnce(self: *ApiHttpServer) void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (!self.sql_prepared_work_mutex.tryLock()) return;
         defer self.sql_prepared_work_mutex.unlock();
         const now = self.apiMonotonicNs();
@@ -8920,7 +9016,7 @@ pub const ApiHttpServer = struct {
     /// Transport-neutral readiness operation used by root probe adapters in
     /// both direct and independently linked runtimes.
     pub fn checkReady(self: *ApiHttpServer) !void {
-        _ = try self.source.status();
+        if ((try self.source.status()).local_manifest_unreadable) return error.InvalidManifest;
     }
 
     fn localTableRuntimeStatuses(
@@ -9983,7 +10079,33 @@ pub const ApiHttpServer = struct {
         return try self.txn_sessions.cleanupExpired(self.alloc, cutoff_ns);
     }
 
+    pub const TenantLease = common_config.TenantAdmission.Lease;
+
+    pub const TenantLimits = common_config.TenantProfile.placement_types.Limits;
+
+    pub fn tenantProfile(self: *const ApiHttpServer) ?common_config.TenantProfile {
+        const config = self.cfg.node_config orelse return null;
+        return config.tenant_isolation;
+    }
+
+    pub fn tenantOperator(identity: AuthenticatedIdentity) bool {
+        return identity.tenant_session.len == 0 and identity.live_user_manager != null and
+            permissionsAllow(identity.permissions, .@"*", "*", .admin);
+    }
+
+    pub fn tenantTraffic(self: *const ApiHttpServer, identity: ?AuthenticatedIdentity) bool {
+        return self.tenantProfile() != null and (identity == null or !tenantOperator(identity.?));
+    }
+
     pub fn authenticateRequest(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
+        var identity = try self.authenticateCredential(request);
+        errdefer identity.deinit(self.alloc);
+        if (identity.live_user_manager != null or identity.gateway_policy != null)
+            try identity.bindTenantSession(self.alloc);
+        return identity;
+    }
+
+    fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
         if (request.trusted_principal) |trusted_principal| {
             const token = std.mem.trim(u8, trusted_principal, " \t\r\n");
             const secret = self.cfg.trusted_principal_secret orelse return error.Unauthorized;
@@ -9993,6 +10115,7 @@ pub const ApiHttpServer = struct {
 
         const value = request.authorization orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        const admitted_revision = manager.authorization_revision.load(.acquire);
 
         if (std.mem.startsWith(u8, value, "Basic ")) {
             const encoded = value["Basic ".len..];
@@ -10013,6 +10136,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, user.username, credential_principal, manager_permissions, manager_row_filters, user.metadata_json, manager_roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = user.instance_id;
             return identity;
         }
@@ -10030,6 +10154,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = validated.user_instance_id;
             return identity;
         }
@@ -10048,6 +10173,37 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        if (identity.gateway_policy) |gateway| {
+            const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
+            // A SQL mutation uses separate owner checks to find the old
+            // row, normalize its replacement, check relational constraints,
+            // and publish the new image.
+            // Each proof is scoped to one phase on the admitted target.
+            const mutation_phase = switch (scope.purpose) {
+                .update, .update_select, .delete, .delete_select, .normalize, .normalize_select, .integrity => scope.access == .read,
+                .sql_write, .tenant_sql_v1 => scope.access == .write,
+                .ordinary => false,
+            };
+            const write = permission == .write and mutation_phase and
+                gateway.admitted_table == scope.table_id and identity.tenant_session.len != 0 and
+                (if (self.tenantProfile()) |profile| profile.gateway_sql_writes else false) and
+                try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read);
+            if ((!read and !write) or
+                identity.is_internal_service or identity.live_user_manager != null or
+                !std.mem.startsWith(u8, identity.credential_principal, "trusted:")) return error.RowPolicyAuthenticationRequired;
+            if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, permission)) return error.Forbidden;
+            const authority = usermgr.row_policy_authority;
+            const tenant = try authority.tenantFromMetadata(self.alloc, identity.metadata_json) orelse return error.RowPolicyAuthenticationRequired;
+            defer self.alloc.free(tenant);
+            // Do not select policies as a same-named local database user.
+            return authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{
+                .principal = identity.credential_principal,
+                .roles = &.{},
+                .tenant_id = tenant,
+                .expires_before = gateway.expires,
+                .auth_revision = gateway.revision,
+            }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+        }
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or
             !(std.mem.startsWith(u8, identity.credential_principal, "basic:") or
@@ -10064,12 +10220,14 @@ pub const ApiHttpServer = struct {
             }
         }
         var bound_scope = scope;
+        bound_scope.admitted_instance = identity.user_instance_id;
+        bound_scope.admitted_metadata = identity.metadata_json;
         bound_scope.access = switch (permission) {
             .read => .read,
             .write => .write,
             else => return error.RowPolicyAuthenticationRequired,
         };
-        if (scope.purpose != .ordinary and scope.purpose != .sql_write) {
+        if (scope.purpose != .ordinary and !scope.purpose.sqlMutation()) {
             if (permission != .write) return error.RowPolicyAuthenticationRequired;
             bound_scope.access = .read;
         }
@@ -10105,7 +10263,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
-        if (purpose == .ordinary or purpose == .sql_write) return error.RowPolicyAuthenticationRequired;
+        if (purpose == .ordinary or purpose.sqlMutation()) return error.RowPolicyAuthenticationRequired;
         return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
     }
 
@@ -10147,6 +10305,19 @@ pub const ApiHttpServer = struct {
         defer alloc.free(bytes);
         var parsed = try std.json.parseFromSlice(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
+        if (self.tenantProfile()) |profile| {
+            if (identity == null) return error.Forbidden;
+            if (!tenantOperator(identity.?.*)) {
+                const classification = try profile.lookup(table_id);
+                if (identity.?.tenant_session.len == 0 or (classification.shared_reference and permission != .read))
+                    return error.Forbidden;
+                if (parsed.value) |status| {
+                    if (status.phase != .active and status.phase != .disabled) return error.RowPolicyCatalogChanged;
+                    const active = try status.servingAuthority();
+                    try classification.requireServing(if (active) |v| v.generation else null, if (active) |v| v.catalog_epoch else null);
+                } else try classification.requireServing(null, null);
+            }
+        }
         const publication = parsed.value orelse return null;
         try publication.validateShape();
         if (publication.table_id != table_id or
@@ -10155,13 +10326,18 @@ pub const ApiHttpServer = struct {
         const serving = (try publication.servingAuthority()) orelse return null;
         const authenticated = identity orelse return error.RowPolicyAuthenticationRequired;
         const scope: usermgr.row_policy_authority.Scope = .{
+            .admitted_instance = authenticated.user_instance_id,
+            .admitted_metadata = authenticated.metadata_json,
             .table_id = table_id,
             .table = physical_table,
             .database = database,
             .policy_generation = serving.generation,
             .catalog_epoch = serving.catalog_epoch,
             .purpose = purpose,
-            .access = if (sql_delegation != null and permission == .write and (purpose == .ordinary or purpose == .sql_write)) .write else .read,
+            // Local users derive access when the manager signs. Gateway
+            // credentials have no local manager to perform that conversion.
+            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose.sqlMutation())) or
+                (authenticated.gateway_policy != null and purpose.sqlMutation()))) .write else .read,
         };
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
@@ -10373,6 +10549,10 @@ pub const ApiHttpServer = struct {
         else
             try self.alloc.dupe(u8, "{}");
 
+        errdefer self.alloc.free(metadata_json);
+        const tenant_audience = std.mem.eql(u8, jsonStringField(payload.get("aud")) orelse "", "antfly:tenant");
+        const active_tenant = if (tenant_audience) try usermgr.row_policy_authority.tenantFromMetadata(self.alloc, metadata_json) orelse return error.Unauthorized else null;
+        defer if (active_tenant) |tenant| self.alloc.free(tenant);
         const trusted_user_authority = self.cfg.trusted_principal_secret orelse "";
         const trusted_changefeed_owner = if (!is_internal_service and expected_issuer != null and
             std.mem.eql(u8, trusted_user_authority, secret))
@@ -10381,20 +10561,53 @@ pub const ApiHttpServer = struct {
                 .domain = "antfly:trusted-changefeed-owner:v1",
                 .issuer = expected_issuer.?,
                 .subject = subject,
-                .tenant = jsonStringField(payload.get("tenant")) orelse "",
+                .tenant = active_tenant orelse jsonStringField(payload.get("tenant")) orelse "",
             });
             var owner: [32]u8 = undefined;
             std.crypto.auth.hmac.sha2.HmacSha256.create(&owner, &digest, secret);
             break :blk owner;
         } else null;
+        const gateway_policy: @FieldType(AuthenticatedIdentity, "gateway_policy") = if (tenant_audience) blk: {
+            const revision = jsonIntegerField(payload.get("auth_revision")) orelse return error.Unauthorized;
+            const issued = issued_at orelse return error.Unauthorized;
+            if (trusted_changefeed_owner == null or !std.mem.eql(u8, expected_issuer.?, self.cfg.trusted_principal_issuer orelse return error.Unauthorized) or
+                !std.mem.eql(u8, jsonStringField(payload.get("principal_kind")) orelse "", "user") or subject.len == 0 or
+                revision <= 0 or exp <= now or issued > now or exp -| issued > 300) return error.Unauthorized;
+            const tenant = active_tenant.?;
+            if (payload.get("tenant")) |claim| if (claim != .string or !std.mem.eql(u8, claim.string, tenant)) return error.Unauthorized;
+            const write_table: ?u64 = if (payload.get("tenant_sql_write_table_id")) |field| write: {
+                const id = jsonStringValue(field) orelse return error.Unauthorized;
+                if (id.len == 0 or id[0] == '0' or id.len > 20) return error.Unauthorized;
+                for (id) |digit| if (!std.ascii.isDigit(digit)) return error.Unauthorized;
+                break :write std.fmt.parseInt(u64, id, 10) catch return error.Unauthorized;
+            } else null;
+            break :blk .{ .revision = @intCast(revision), .expires = exp, .write_table = write_table };
+        } else null;
+        const destination: @FieldType(AuthenticatedIdentity, "destination") = destination: {
+            if (is_internal_service or kid != null or payload.get("aud") != null) break :destination null;
+            const scope = payload.get("destination_tables") orelse break :destination null;
+            var tables = std.json.parseFromValue([]const []const u8, self.alloc, scope, .{}) catch return error.Unauthorized;
+            defer tables.deinit();
+            if (tables.value.len == 0) break :destination null;
+            const provider = self.cfg.destinationAuthorizer().external orelse break :destination null;
+            if (!std.mem.eql(u8, secret, provider.secret) or !std.mem.eql(u8, expected_issuer orelse "", provider.issuer))
+                break :destination null;
+            const tenant = jsonStringField(payload.get("tenant")) orelse return error.Unauthorized;
+            const principal = try provider.principalAlloc(self.alloc, tenant, subject);
+            errdefer self.alloc.free(principal);
+            break :destination .{ .provider = provider, .principal = principal, .tables = try cloneOwnedStrings(self.alloc, tables.value) };
+        };
+        errdefer if (destination) |d| d.deinit(self.alloc);
+        const username = try self.alloc.dupe(u8, subject);
+        errdefer self.alloc.free(username);
+        const credential_principal = try std.fmt.allocPrint(self.alloc, "trusted:{s}:{s}", .{ jsonStringField(payload.get("iss")) orelse "", subject });
+        errdefer self.alloc.free(credential_principal);
         return .{
-            .username = try self.alloc.dupe(u8, subject),
+            .username = username,
+            .destination = destination,
+            .gateway_policy = gateway_policy,
             .trusted_changefeed_owner = trusted_changefeed_owner,
-            .credential_principal = try std.fmt.allocPrint(
-                self.alloc,
-                "trusted:{s}:{s}",
-                .{ jsonStringField(payload.get("iss")) orelse "", subject },
-            ),
+            .credential_principal = credential_principal,
             .is_internal_service = is_internal_service,
             .mcp_creation_discovery = jsonBoolField(payload.get("mcp_creation_discovery")),
             .permissions = permissions,
@@ -10710,7 +10923,7 @@ pub const ApiHttpServer = struct {
     };
 
     pub fn queryEmbeddingSecurityScope(authenticated_identity: ?AuthenticatedIdentity) QueryEmbeddingSecurityScope {
-        if (authenticated_identity) |identity| return .{ .domain = .principal, .value = identity.username, .attribution_principal = identity.username, .attribution_metadata_json = identity.metadata_json };
+        if (authenticated_identity) |identity| return .{ .domain = .principal, .value = if (identity.tenant_session.len != 0) identity.tenant_session else identity.username, .attribution_principal = identity.username, .attribution_metadata_json = identity.metadata_json };
         return .{ .domain = .anonymous, .value = "" };
     }
 
@@ -11335,23 +11548,29 @@ pub const ApiHttpServer = struct {
         return if (try self.submitAgentJobPass(runtime, kind, record, if (record.delegation == null) identity else null)) .scheduled else .busy;
     }
 
+    /// Caller holds agent_job_mutex through submission to serialize with shutdown.
+    pub fn reserveBackgroundPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, id: []const u8, tenant: []const u8) !?usize {
+        if (self.agent_jobs_closing.load(.acquire)) return null;
+        var tenant_passes: usize = 0;
+        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
+            if (std.mem.eql(u8, scheduled.job_id, id)) return null;
+            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
+        };
+        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return null;
+        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else return null;
+        if (self.agent_job_owner_id.load(.acquire) == 0) {
+            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        }
+        return slot;
+    }
+
     fn submitAgentJobPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
         const tenant = agentJobTenant(record);
         platform_sync.lockYielding(&self.agent_job_mutex);
         defer self.agent_job_mutex.unlock();
-        if (self.agent_jobs_closing.load(.acquire)) return false;
-        var tenant_passes: usize = 0;
-        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
-            if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
-            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
-        };
-        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return false;
-        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
-            if (entry == null) break index;
-        } else return false;
-        if (self.agent_job_owner_id.load(.acquire) == 0) {
-            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
-        }
+        const slot = try self.reserveBackgroundPass(runtime, record.job_id, tenant) orelse return false;
         const work = try self.alloc.create(AgentJobWork);
         errdefer self.alloc.destroy(work);
         const job_id = try self.alloc.dupe(u8, record.job_id);
@@ -15387,10 +15606,7 @@ pub const ApiHttpServer = struct {
             if (principal.len > 0) fingerprint else "",
             principal,
         );
-        const authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             alloc,
             replication_sources_json,
@@ -15595,10 +15811,7 @@ pub const ApiHttpServer = struct {
             destination_authorization_fingerprint,
             destination_authorization_principal,
         );
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             manifest.replication_sources_json,
@@ -17085,16 +17298,15 @@ pub const ApiHttpServer = struct {
         while (start < participants.count()) {
             const end = @min(participants.count(), start + 256);
             const names = participants.keys()[start..end];
-            const bytes = try self.source.systemCatalog(alloc, request, .{ .resolve_many = .{ .storage_names = names, .expected_revision = revision } });
-            const resolved = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{});
-            if (resolved.logical_names.len != names.len) return error.RowPolicyCatalogChanged;
+            var scratch = std.heap.ArenaAllocator.init(@import("antfly_local_sources").sql_memory_budget.reclaimingAllocator(alloc));
+            defer scratch.deinit();
+            const resolved = try @import("sql/execution/policy_integrity_reads.zig").resolveOwners(self.source, scratch.allocator(), request, names, revision, .sign);
             revision = resolved.revision;
-            for (names, resolved.logical_names, participants.values()[start..end]) |physical, logical, *participant| {
-                const id = participant.table_id orelse return error.RowPolicyCatalogChanged;
-                const target = try system_catalog.Target.parse(logical orelse return error.RowPolicyCatalogChanged);
-                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, target.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
+            for (names, resolved.owners, participants.values()[start..end]) |physical, owner, *participant| {
+                const id = try owner.requireId(participant.table_id);
+                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, owner.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
                     participant.proof = proof;
-                    participant.database = target.database;
+                    participant.database = try alloc.dupe(u8, owner.database);
                     participant.admitted_at = @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s));
                 }
             }
@@ -17584,6 +17796,9 @@ pub const ApiHttpServer = struct {
             error.PersistentDescriptorAdmissionExhausted,
             => return error.StorageDescriptorPressure,
             error.ResourceBudgetExceeded,
+            // DB.batchInternal changes a committed failure into
+            // CommitVisibilityNotSatisfied before this boundary.
+            error.LiteRetirementBacklogExceeded,
             error.TextMergeBackpressureTimeout,
             error.TextMergeBackpressureUnavailable,
             error.TextMergeRuntimeShutdown,
@@ -17889,6 +18104,25 @@ pub const ApiHttpServer = struct {
                 else => return err,
             };
         }
+    }
+
+    /// Storage evaluates the credential filter on the full visible row in the projection snapshot.
+    pub fn lookupVisibleDocument(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_reads.TableReadSource,
+        table: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+        context: api_operation.RequestContext,
+        identity: ?AuthenticatedIdentity,
+    ) !?table_reads.LookupResponse {
+        const filter = try resolveEffectiveRowFilterJson(alloc, identity, table);
+        defer if (filter) |value| alloc.free(value);
+        var options = opts;
+        options.credential_filter_json = filter orelse "";
+        return self.lookupWithReadinessRetry(alloc, source, table, key, options, consistency, context);
     }
 
     /// Point reads use the same bounded cold-runtime readiness policy as
@@ -19440,6 +19674,14 @@ pub const ApiHttpServer = struct {
         return error.NotFound;
     }
 
+    // A protected cut needs a coordinated seal and a fresh policy
+    // publication on restore. Uncoordinated table exports cannot supply it.
+    fn requiresTenantPolicyBackup(self: *const ApiHttpServer, table_id: u64) bool {
+        const profile = self.tenantProfile() orelse return false;
+        const entry = profile.lookup(table_id) catch return false;
+        return !entry.shared_reference;
+    }
+
     fn executePublicTableBackup(
         ptr: *anyopaque,
         _: std.mem.Allocator,
@@ -19468,6 +19710,7 @@ pub const ApiHttpServer = struct {
             }, location, operation_request) catch |err| return switch (err) {
                 error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
                 error.BackupRepositoryBusy => error.BackupOutcomeAmbiguous,
+                error.TenantPolicyBackupConflict => error.TenantPolicyBackupConflict,
                 error.InvalidRequest => error.UnsupportedBackupFormat,
                 error.NoTables => error.NotFound,
             };
@@ -19492,6 +19735,7 @@ pub const ApiHttpServer = struct {
             };
             defer self.source.freeAdminSnapshot(&authoritative_snapshot);
             const record = tables_api.findTableByName(&authoritative_snapshot, table_name) orelse return error.NotFound;
+            if (self.requiresTenantPolicyBackup(record.table_id)) return error.TenantPolicyBackupConflict;
             if (record.storage_migration != null) return error.UnsupportedBackupMigrationState;
             admitted_fence = backups_api.tableBackupFence(&authoritative_snapshot, record);
             if (expected_fence) |expected| {
@@ -19633,10 +19877,7 @@ pub const ApiHttpServer = struct {
                 error.RestoreDestinationReauthorizationRequired => return error.RestoreDestinationReauthorizationRequired,
                 else => return error.InvalidBackupRequest,
             };
-            const destination_authorizer: stored_destination_authorization.Authorizer = .{
-                .manager = self.cfg.user_manager,
-                .auth_enabled = self.cfg.auth_enabled,
-            };
+            const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
                 self.alloc,
                 manifest.replication_sources_json,
@@ -21017,7 +21258,7 @@ pub const ApiHttpServer = struct {
             normalized_index_json,
             table_name,
             destination_principal,
-            .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+            self.cfg.destinationAuthorizer(),
         ) catch return error.InvalidIndexRequest;
         defer alloc.free(authorized_index_json);
 
@@ -21826,7 +22067,7 @@ pub const ApiHttpServer = struct {
             } else if (request.principal != null or self.cfg.auth_enabled) return error.Forbidden else stored_destination_authorization.auth_disabled_principal;
             const template = try std.json.Stringify.valueAlloc(a, parts.parameters, .{});
             const payload = try parts.payloadAlloc(a, owner_table_id, template);
-            const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+            const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             const signature = authorizer.signatureAlloc(a, principal, payload) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.Forbidden,
@@ -21862,7 +22103,7 @@ pub const ApiHttpServer = struct {
         // Only `$source` bindings may differ from what was signed.
         if (!instantiatesTemplate(try std.json.parseFromSliceLeaky(std.json.Value, a, template.string, .{}), parts.parameters)) return error.StoredDestinationAuthorizationInvalid;
         const payload = try parts.payloadAlloc(a, owner_table_id, template.string);
-        const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+        const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         try authorizer.authorize(a, principal.string, &.{}, payload, signature.string);
         try parts.requireReadOnly(a);
         var identity: ?AuthenticatedIdentity = null;
@@ -22299,10 +22540,11 @@ pub const ApiHttpServer = struct {
         };
 
         const binding = common_config.provider_transport_route.managedDefault(self.configuredInferenceAPIURL(), self.antfly_provider != null) catch return error.InternalFailure;
-        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding) catch |err| {
+        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding, request.create_artifact_only) catch |err| {
+            if (err == error.ArtifactAlreadyExists) return error.ArtifactAlreadyExists;
             std.log.warn("artifact enrichment validation failed stage=assemble_table table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
-                error.EnrichmentInUse => return error.Conflict,
+                error.EnrichmentInUse => return error.DependencyConflict,
                 error.InvalidTableIndexMetadata, error.InvalidExtensionEnrichment => return error.InvalidEnrichmentRequest,
                 else => return error.InternalFailure,
             }
@@ -22385,7 +22627,8 @@ pub const ApiHttpServer = struct {
         self.source.replaceTableDefinition(table_before, replacement) catch |err| switch (err) {
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
-            error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => {
+            error.IndexReferencedByAlias => return error.DependencyConflict,
+            error.IndexAliasGraphConflict, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => {
                 std.log.warn("artifact enrichment metadata conflict table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
                 return error.Conflict;
             },
@@ -22846,6 +23089,34 @@ pub const ApiHttpServer = struct {
             zig017_return_error = error.NoTables;
             break :zig017_failure error.NoTables;
         };
+        // Check the complete selection before any attempt marker or owner
+        // freeze. Silently omitting a protected table would publish a partial
+        // recovery point, including potentially stale private grant state.
+        var policy_pins: backup_cohort_driver.PolicyPins = .empty;
+        defer policy_pins.deinit(op_alloc);
+        if (self.tenantProfile()) |profile| for (table_names) |name| {
+            const record = tables_api.findTableByName(&authoritative_snapshot, name) orelse continue;
+            const entry = profile.lookup(record.table_id) catch continue;
+            if (entry.shared_reference) continue;
+            if (self.source.vtable.compare_and_set_backup_cohort == null or
+                (if (record.sql_persistence) |native| native.kind == .unlogged else false))
+                return error.TenantPolicyBackupConflict;
+            var internal = operation_request;
+            internal.row_policy_install_authority = true;
+            const bytes = self.source.systemCatalog(op_alloc, internal, .{ .policy_publication_status = record.table_id }) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return error.Canceled,
+                error.DeadlineExceeded => return error.DeadlineExceeded,
+                else => return error.MetadataCapabilityUnavailable,
+            };
+            defer op_alloc.free(bytes);
+            const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
+            var stamp = std.json.parseFromSlice(Stamp, op_alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.TenantPolicyBackupConflict;
+            defer stamp.deinit();
+            stamp.value.validateShape() catch return error.TenantPolicyBackupConflict;
+            if (stamp.value.table_id != record.table_id or stamp.value.phase != .active) return error.TenantPolicyBackupConflict;
+            entry.requireServing(stamp.value.generation, stamp.value.catalog_epoch) catch return error.TenantPolicyBackupConflict;
+            policy_pins.put(op_alloc, record.table_id, .{ .generation = stamp.value.generation, .catalog_epoch = stamp.value.catalog_epoch }) catch return error.InternalFailure;
+        };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err) catch |zig017_err| {
                 zig017_return_error = zig017_err;
@@ -23179,7 +23450,7 @@ pub const ApiHttpServer = struct {
             }, self.table_writes orelse return zig017_failure: {
                 zig017_return_error = error.MetadataCapabilityUnavailable;
                 break :zig017_failure error.MetadataCapabilityUnavailable;
-            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, req.location, connection) catch |err| switch (err) {
+            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, &policy_pins, req.location, connection) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => return zig017_failure: {
                     zig017_return_error = error.MetadataCapabilityUnavailable;
                     break :zig017_failure error.MetadataCapabilityUnavailable;
@@ -23901,7 +24172,7 @@ pub const ApiHttpServer = struct {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
-            const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+            const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             for (job.value.plan.targets) |target| {
                 (stored_destination_authorization.authorizeReplicationSourcesJson(self.alloc, target.table.replication_sources_json, target.table.name, authorizer) catch |zig017_err| {
                     zig017_return_error = zig017_err;
@@ -24844,7 +25115,7 @@ pub const ApiHttpServer = struct {
                     .validating => .validated,
                     .canceling => .canceled,
                     else => unreachable,
-                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
+                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
@@ -25365,7 +25636,7 @@ pub const ApiHttpServer = struct {
         };
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
-        const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+        const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         for (@constCast(plan.targets)) |*target| {
             const fingerprint = try stored_destination_authorization.destinationConfigFingerprintAlloc(a, target.table.replication_sources_json, target.table.indexes_json);
             const effective = try restoreDestinationPrincipal(a, target.table.replication_sources_json, target.table.indexes_json, if (principal.len != 0) fingerprint else "", principal);
@@ -26064,7 +26335,7 @@ pub const ApiHttpServer = struct {
                     table_manifest.replication_sources_json,
                     table_name,
                     effective_destination_principal,
-                    .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+                    self.cfg.destinationAuthorizer(),
                 ) catch return error.InvalidRequest;
                 op_alloc.free(table_manifest.replication_sources_json);
                 table_manifest.replication_sources_json = sealed_replication_sources_json;
@@ -26073,14 +26344,11 @@ pub const ApiHttpServer = struct {
                     table_manifest.indexes_json,
                     table_name,
                     effective_destination_principal,
-                    .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+                    self.cfg.destinationAuthorizer(),
                 ) catch return error.InvalidRequest;
                 op_alloc.free(table_manifest.indexes_json);
                 table_manifest.indexes_json = sealed_indexes_json;
-                const destination_authorizer: stored_destination_authorization.Authorizer = .{
-                    .manager = self.cfg.user_manager,
-                    .auth_enabled = self.cfg.auth_enabled,
-                };
+                const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
                 stored_destination_authorization.authorizeReplicationSourcesJson(
                     op_alloc,
                     table_manifest.replication_sources_json,
@@ -26901,7 +27169,7 @@ pub const ApiHttpServer = struct {
                 }
             }
             if (authority.signature.len == 0) return;
-            const verifier: stored_destination_authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
+            const verifier: stored_destination_authorization.Authorizer = server.cfg.destinationAuthorizer();
             try verifier.authorize(authority.alloc, authority.executor, &.{}, authority.payload, authority.signature);
             if (std.mem.eql(u8, authority.executor, stored_destination_authorization.auth_disabled_principal)) return;
             const manager = server.cfg.user_manager orelse return error.StoredDestinationAuthorizationRevoked;
@@ -27194,7 +27462,7 @@ pub const ApiHttpServer = struct {
                     true,
                 ) catch |err| {
                     if (err == error.StoredDestinationCredentialUnsupported)
-                        return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                        return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                     return try contextual_operations.textAlloc(self.alloc, 400, "invalid graph resolver destination configuration");
                 };
                 if (!allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -27204,7 +27472,7 @@ pub const ApiHttpServer = struct {
                     request.index_name,
                     request.body,
                     self.tableApi(.{
-                        .destination_authorization_principal = storedDestinationPrincipal(authenticated_identity),
+                        .destination_authorization_principal = destinationGrantPrincipal(authenticated_identity),
                     }),
                 );
                 defer response.deinit(self.alloc);
@@ -27377,7 +27645,7 @@ pub const ApiHttpServer = struct {
             request.replication_sources_json orelse "[]",
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextual_operations.textAlloc(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -27387,32 +27655,35 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextual_operations.textAlloc(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
 
-        const destination_principal = storedDestinationPrincipal(authenticated_identity);
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
-        const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const destination_principal = destinationGrantPrincipal(authenticated_identity);
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
+        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             request.replication_sources_json orelse "[]",
             table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => return err,
+        };
         if (request.replication_sources_json) |old| self.alloc.free(old);
         request.replication_sources_json = sealed_replication_sources_json;
-        const sealed_indexes_json = try stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
+        const sealed_indexes_json = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             self.alloc,
             request.indexes_json orelse tables_api.default_indexes_json,
             table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => return err,
+        };
         if (request.indexes_json) |old| self.alloc.free(old);
         request.indexes_json = sealed_indexes_json;
 
@@ -27588,17 +27859,11 @@ pub const ApiHttpServer = struct {
         defer if (proof) |token| self.alloc.free(token);
         lookup_options.opts.row_policy_principal_proof = proof orelse "";
         lookup_options.opts.row_policy_database = if (proof != null) database else "";
-        var result = (source.lookup(self.alloc, request.table_name, request.key, lookup_options.opts, .read_index) catch |err| switch (err) {
+        var result = (self.lookupVisibleDocument(self.alloc, source, request.table_name, request.key, lookup_options.opts, .read_index, .{}, authenticated_identity) catch |err| switch (err) {
             error.TableNotFound => return try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             else => return err,
         }) orelse return try contextual_operations.textAlloc(self.alloc, 404, "not found");
         defer result.deinit(self.alloc);
-        const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, authenticated_identity, request.table_name);
-        defer if (row_filter_json) |value| self.alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.docJsonMatchesRowFilter(request.key, result.json, value)))
-                return try contextual_operations.textAlloc(self.alloc, 404, "not found");
-        }
         return contextual_operations.json(try self.alloc.dupe(u8, result.json), false);
     }
 
@@ -29220,6 +29485,8 @@ pub const ApiHttpServer = struct {
         };
         defer parsed.deinit();
 
+        if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
+        if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
         const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
@@ -29326,6 +29593,7 @@ pub const ApiHttpServer = struct {
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .selection = running_state.selection,
+            .reasons = running_state.reasons,
             .limit = running_state.limit,
             .shard_cursors = shard_resumes,
         };
@@ -29382,7 +29650,7 @@ pub const ApiHttpServer = struct {
             current.replication_sources_json,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -29392,24 +29660,24 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed)
             return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
 
-        const principal = storedDestinationPrincipal(authenticated_identity);
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const principal = destinationGrantPrincipal(authenticated_identity);
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             current.replication_sources_json,
             table_name,
             principal,
             destination_authorizer,
-        ) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
+        ) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration"),
+        };
         defer self.alloc.free(sealed_replication_sources);
         const sealed_indexes = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             self.alloc,
@@ -29417,7 +29685,10 @@ pub const ApiHttpServer = struct {
             table_name,
             principal,
             destination_authorizer,
-        ) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
+        ) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration"),
+        };
         defer self.alloc.free(sealed_indexes);
 
         if (!std.mem.eql(u8, current.replication_sources_json, sealed_replication_sources) or
@@ -29562,7 +29833,7 @@ pub const ApiHttpServer = struct {
             manifest.replication_sources_json,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -29572,7 +29843,7 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -29639,7 +29910,7 @@ pub const ApiHttpServer = struct {
 
     fn clusterRestoreAdmissionManifestErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
         return switch (err) {
-            error.StoredDestinationCredentialUnsupported => contextualJsonErrorResponse(alloc, 422, "durable destinations require Basic or API-key authentication"),
+            error.StoredDestinationCredentialUnsupported => contextualJsonErrorResponse(alloc, 422, "durable destinations require Basic, API-key or delegated write authorization"),
             error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(alloc, 403, "destination authorization is missing or revoked"),
             error.RestoreDestinationReauthorizationRequired => contextualJsonErrorResponse(alloc, 409, "restore destination authorization must be refreshed"),
             error.BackupManifestTooLarge => contextualJsonErrorResponse(alloc, 413, "table backup manifest is too large"),
@@ -34706,6 +34977,7 @@ pub fn permissionsAllow(
 
 pub fn transactionPrincipal(authenticated_identity: ?AuthenticatedIdentity) ?[]const u8 {
     const identity = authenticated_identity orelse return null;
+    if (identity.tenant_session.len != 0) return identity.tenant_session;
     if (identity.credential_principal.len == 0) return identity.username;
 
     // Basic authentication has exactly one credential identity per user, and
@@ -34832,18 +35104,35 @@ pub fn resourcePermissionCurrentlyAllowed(
     return manager.permissionsCurrentlyAllowedWithUserInstance(identity.username, identity.credential_principal, &.{.{ .resource_type = resource_type, .resource = logical_name, .permission_type = permission_type }}, identity.user_instance_id);
 }
 
-fn storedDestinationAllowedForIdentity(
+pub fn destinationGrantPrincipal(authenticated_identity: ?AuthenticatedIdentity) []const u8 {
+    if (authenticated_identity) |identity| {
+        if (identity.destination) |d| return d.principal;
+    }
+    return storedDestinationPrincipal(authenticated_identity);
+}
+
+pub fn storedDestinationAllowedForIdentity(
+    alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     table_name: []const u8,
 ) !bool {
     const identity = authenticated_identity orelse return true;
+    if (identity.destination) |d| {
+        for (d.tables) |table| {
+            if (std.mem.eql(u8, table, "*") or std.mem.eql(u8, table, table_name)) break;
+        } else return false;
+        for (identity.row_filter) |entry| {
+            if (std.mem.eql(u8, entry.table, "*") or std.mem.eql(u8, entry.table, table_name)) return false;
+        }
+        return d.provider.allowed(alloc, d.principal, &.{table_name});
+    }
     if (!std.mem.startsWith(u8, identity.credential_principal, "basic:") and
         !std.mem.startsWith(u8, identity.credential_principal, "api-key:"))
         return error.StoredDestinationCredentialUnsupported;
     return permissionsAllow(identity.permissions, .table, table_name, .write);
 }
 
-fn replicationDestinationsAllowedForIdentity(
+pub fn replicationDestinationsAllowedForIdentity(
     alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     replication_sources_json: []const u8,
@@ -34860,13 +35149,13 @@ fn replicationDestinationsAllowedForIdentity(
             if (route != .object) return error.InvalidCreateTableRequest;
             const target = route.object.get("target_table") orelse return error.InvalidCreateTableRequest;
             if (target != .string or target.string.len == 0) return error.InvalidCreateTableRequest;
-            if (!(try storedDestinationAllowedForIdentity(authenticated_identity, target.string))) return false;
+            if (!(try storedDestinationAllowedForIdentity(alloc, authenticated_identity, target.string))) return false;
         }
     }
     return true;
 }
 
-fn graphResolverDestinationsAllowedForIdentity(
+pub fn graphResolverDestinationsAllowedForIdentity(
     alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     indexes_json: []const u8,
@@ -34874,12 +35163,13 @@ fn graphResolverDestinationsAllowedForIdentity(
 ) !bool {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
-    if (single_index) return try graphResolverValueDestinationsAllowed(authenticated_identity, parsed.value);
+    if (single_index) return try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, parsed.value);
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
-    return try graphResolverValueDestinationsAllowed(authenticated_identity, parsed.value);
+    return try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, parsed.value);
 }
 
 fn graphResolverValueDestinationsAllowed(
+    alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     value: std.json.Value,
 ) !bool {
@@ -34892,17 +35182,17 @@ fn graphResolverValueDestinationsAllowed(
                     if (resolver != .object) return error.InvalidCreateTableRequest;
                     const table = resolver.object.get("table") orelse continue;
                     if (table != .string or table.string.len == 0) return error.InvalidCreateTableRequest;
-                    if (!(try storedDestinationAllowedForIdentity(authenticated_identity, table.string))) return false;
+                    if (!(try storedDestinationAllowedForIdentity(alloc, authenticated_identity, table.string))) return false;
                 }
             }
             var it = object.iterator();
             while (it.next()) |entry| {
                 if (std.mem.eql(u8, entry.key_ptr.*, "resolvers") or index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
-                if (!(try graphResolverValueDestinationsAllowed(authenticated_identity, entry.value_ptr.*))) return false;
+                if (!(try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, entry.value_ptr.*))) return false;
             }
         },
         .array => |array| for (array.items) |item| {
-            if (!(try graphResolverValueDestinationsAllowed(authenticated_identity, item))) return false;
+            if (!(try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, item))) return false;
         },
         else => {},
     }
@@ -37476,8 +37766,10 @@ test "artifact operations apply source document row filter visibility" {
     };
 
     const FakeReads = struct {
+        reads: usize = 0,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
+                .supports_credential_filtered_lookup = true,
                 .ptr = self,
                 .vtable = &.{
                     .lookup = lookup,
@@ -37488,24 +37780,23 @@ test "artifact operations apply source document row filter visibility" {
         }
 
         fn lookup(
-            _: *anyopaque,
+            ptr: *anyopaque,
             inner_alloc: std.mem.Allocator,
             table_name: []const u8,
             key: []const u8,
-            _: db_mod.types.LookupOptions,
+            opts: db_mod.types.LookupOptions,
             _: raft_mod.ReadConsistency,
         ) !?table_reads.LookupResponse {
             if (!std.mem.eql(u8, table_name, "docs")) return null;
-            const json = if (std.mem.eql(u8, key, "doc:public"))
-                "{\"tenant\":\"acme\"}"
-            else if (std.mem.eql(u8, key, "doc:private"))
-                "{\"tenant\":\"other\"}"
+            const fake: *@This() = @ptrCast(@alignCast(ptr));
+            fake.reads += 1;
+            const json = if (std.mem.eql(u8, key, "doc:public")) "{\"tenant\":\"acme\",\"title\":\"example\"}" else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
+            if (opts.credential_filter_json.len != 0 and !try search_pattern_filter.storedDocMatchesPatternFilter(inner_alloc, key, json, opts.credential_filter_json)) return null;
+            const selected = if (opts.fields.len != 0 and std.mem.eql(u8, opts.fields[0], "_chunks"))
+                try inner_alloc.dupe(u8, "{\"_chunks\":[]}")
             else
-                return null;
-            return .{
-                .json = try inner_alloc.dupe(u8, json),
-                .version = 1,
-            };
+                (try @import("antfly_local_sources").storage_db_document_query.lookupJsonWithOutput(inner_alloc, inner_alloc, json, opts)).json;
+            return .{ .json = selected, .version = 1 };
         }
 
         fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
@@ -37536,6 +37827,21 @@ test "artifact operations apply source document row filter visibility" {
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity));
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:missing", identity));
     try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:private", null));
+    var unsupported = reads.source();
+    unsupported.supports_credential_filtered_lookup = false;
+    try std.testing.expectError(error.UnsupportedCredentialFilter, server.lookupVisibleDocument(alloc, unsupported, "docs", "doc:public", .{}, .read_index, .{}, identity));
+    const fields: db_mod.types.LookupOptions = .{ .fields = &.{"title"}, .include_all_fields = false };
+    var allowed = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", fields, .read_index, .{}, identity)).?;
+    defer allowed.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"title\":\"example\"}", allowed.json);
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", fields, .read_index, .{}, identity)) == null);
+    const chunks: db_mod.types.LookupOptions = .{ .fields = &.{"_chunks"}, .include_all_fields = false };
+    const before_lookup = reads.reads;
+    var selected = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", chunks, .read_index, .{}, identity)).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"_chunks\":[]}", selected.json);
+    try std.testing.expectEqual(before_lookup + 1, reads.reads);
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", chunks, .read_index, .{}, identity)) == null);
 }
 
 test "join auth applies read permission and row filters to joined tables" {
@@ -42820,7 +43126,7 @@ test "api http server authenticates trusted principal" {
         }
     };
 
-    const secret = "trusted-principal-test-secret";
+    const secret = "trusted-principal-test-secret-more-than-32";
     const now: i64 = @intCast(@divFloor(nowNs(), std.time.ns_per_s));
     const payload = try std.fmt.allocPrint(
         std.testing.allocator,
@@ -42859,6 +43165,24 @@ test "api http server authenticates trusted principal" {
         .catalog_epoch = 1,
     }, .read));
     try std.testing.expectError(error.UnsupportedOperation, server.rowPolicyWriteProof(std.testing.allocator, .{}, 7, "docs", "main", null));
+    const scoped_payload = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"iss":"trusted-upstream","sub":"alice","principal_kind":"user","aud":"antfly:tenant","metadata":{{"tenant_id":"alpha"}},"auth_revision":3,"tables":["docs"],"operations":["read"],"iat":{d},"exp":{d}}}
+    , .{ now, now + 20 });
+    defer std.testing.allocator.free(scoped_payload);
+    const scoped_token = try encodeTrustedPrincipalToken(std.testing.allocator, secret, scoped_payload);
+    defer std.testing.allocator.free(scoped_token);
+    var gateway = try server.authenticateRequest(.{ .trusted_principal = scoped_token });
+    defer gateway.deinit(std.testing.allocator);
+    const scope: usermgr.row_policy_authority.Scope = .{ .table_id = 7, .table = "docs", .database = "main", .policy_generation = 1, .catalog_epoch = 1 };
+    const proof = try server.signRowPolicyPrincipal(&gateway, scope, .read);
+    defer std.testing.allocator.free(proof);
+    var verified = try usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now, proof);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("alpha", verified.value.tenant_id.?);
+    try std.testing.expectEqualStrings("trusted:trusted-upstream:alice", verified.value.principal);
+    try std.testing.expectEqual(@as(u64, 3), verified.value.auth_revision);
+    try std.testing.expectError(error.Forbidden, usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now + 20, proof));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, server.signRowPolicyPrincipal(&gateway, scope, .write));
 }
 
 test "api http server treats only exact extension prefixes as admin routes" {
@@ -48381,8 +48705,9 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expectEqual(@as(u16, 202), pending_resp.status);
         try std.testing.expect(std.mem.indexOf(u8, pending_resp.body, "\"status\":\"committed_pending\"") != null);
     }
-    writes.commit_error = error.RetainedEffectsFull;
-    {
+    const admission_pressures = [_]anyerror{ error.RetainedEffectsFull, error.LiteRetirementBacklogExceeded };
+    for (admission_pressures) |pressure| {
+        writes.commit_error = pressure;
         var pressured = try executeHttpxTestRequest(&server, .{
             .method = .POST,
             .uri = "/tables/docs/batch",
@@ -48443,7 +48768,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 11) + abort_causes.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(@as(usize, 10) + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;
@@ -65023,7 +65348,14 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     errdefer owned.deinit(alloc);
     owned.user_instance_id = value.user_instance_id;
     owned.is_internal_service = value.is_internal_service;
+    if (value.destination) |d| {
+        const principal = try alloc.dupe(u8, d.principal);
+        errdefer alloc.free(principal);
+        owned.destination = .{ .provider = d.provider, .principal = principal, .tables = try cloneOwnedStrings(alloc, d.tables) };
+    }
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
+    owned.gateway_policy = value.gateway_policy;
+    owned.tenant_session = try alloc.dupe(u8, value.tenant_session);
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
     owned.user_instance_id = value.user_instance_id;
@@ -67070,9 +67402,9 @@ test "resolver curation HTTP destination checks ignore opaque control metadata" 
     const payload = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"_curation_proposals":{"resolvers":"invalid evidence"},"_resolver_curation":{"resolvers":[{"table":"protected"}]},"_resolver_namespaces":{"resolvers":false}}
     , .{});
-    try std.testing.expect(try graphResolverValueDestinationsAllowed(null, payload));
+    try std.testing.expect(try graphResolverValueDestinationsAllowed(std.testing.allocator, null, payload));
     const actual = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
-    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverValueDestinationsAllowed(null, actual));
+    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverValueDestinationsAllowed(std.testing.allocator, null, actual));
 }
 
 test "native memory worker separates model and finalization budgets while fencing leadership" {
@@ -69130,6 +69462,12 @@ test "SQL shutdown joins main pgwire ingress before source retirement and backen
     try server.drainSqlConnections(@import("../common/runtime_lifecycle.zig").ShutdownDeadline.afterMilliseconds(1000));
     try std.testing.expect(server.pgwire_listener == null);
     try std.testing.expect(server.sql_command_upkeep_closing.load(.acquire));
+    // A queued job can start after ingress has stopped. It must leave
+    // deferred work for the next live owner, not begin another scan.
+    server.sql_lock_work_pending.store(true, .release);
+    server.runSqlLockMaintenanceOnce();
+    try server.runSessionMaintenanceOnce();
+    try std.testing.expect(server.sql_lock_work_pending.load(.acquire));
     // The shared backend is still borrowed and usable after accept is joined.
     var rebound = try address.listen(io, .{ .reuse_address = true });
     rebound.deinit(io);
@@ -70597,4 +70935,104 @@ test "api agent job driver runs only where it owns the job stores" {
     // Losing leadership (or moving to a new term) stops the driver.
     clustered.restore_leadership_term.store(4, .release);
     try std.testing.expect(!clustered.agentJobDriverPermitted());
+}
+
+test "durable external destinations intersect signed permissions with current policy" {
+    const a = std.testing.allocator;
+    const secret = "01234567890123456789012345678901";
+    const FakeSource = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/secrets.json", .{tmp.sub_path});
+    defer a.free(path);
+    var store = try common_secrets.FileStore.init(a, path);
+    defer store.deinit();
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .trusted_principal_issuer = "cloudaf", .trusted_principal_secret = secret, .secret_store = &store }, .{ .ptr = undefined, .vtable = &.{ .status = FakeSource.status } }, null, null);
+    defer server.deinit();
+    const now: i64 = @intCast(@divFloor(nowNs(), std.time.ns_per_s));
+    const payload = try std.fmt.allocPrint(a,
+        \\{{"iss":"cloudaf","tenant":"instance","sub":"cloud_api_key:key","tables":["docs"],"operations":["admin"],"destination_tables":["entities","other"],"iat":{d},"exp":{d}}}
+    , .{ now, now + 60 });
+    defer a.free(payload);
+    const token = try encodeTrustedPrincipalToken(a, secret, payload);
+    defer a.free(token);
+    var identity = try server.authenticateTrustedPrincipal(token, secret);
+    defer identity.deinit(a);
+    const grants = stored_destination_authorization;
+    const principal = destinationGrantPrincipal(identity);
+    try std.testing.expectEqualStrings("external:cloudaf:instance:cloud_api_key:key", principal);
+    const authorizer = server.cfg.destinationAuthorizer();
+    // Colony's TestDestinationPolicyWire produces this exact signed policy.
+    const fixture =
+        \\cae26411e3ad039cccd141ed980f9c2ab89bbee18b16682107b92d124ec4707b.{"issuer":"cloudaf","tenant":"instance","issued":1200,"expires":1800,"excluded":["antfly_sources"],"grants":[{"subject":"key","expires":1700,"tables":["*"]}]}
+    ;
+    const external = authorizer.external.?;
+    const key = "external:cloudaf:instance:key";
+    try std.testing.expect(try external.verifyAt(a, fixture, key, &.{"entities"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"antfly_sources"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1199));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1700));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1800));
+    try std.testing.expect(!try external.verifyAt(a, fixture, "external:cloudaf:instance:other", &.{"entities"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture ++ " ", key, &.{"entities"}, 1200));
+    var clone = (try cloneCatalogIdentity(a, identity)).?;
+    defer clone.deinit(a);
+    try std.testing.expectEqualStrings(principal, destinationGrantPrincipal(clone));
+    const indexes =
+        \\{"knowledge":{"type":"graph","resolvers":[{"name":"entity","table":"entities"}]}}
+    ;
+    const sources =
+        \\[{"type":"postgres","routes":[{"target_table":"entities"}]}]
+    ;
+    try std.testing.expect(!try graphResolverDestinationsAllowedForIdentity(a, identity, indexes, false));
+    const body = try std.fmt.allocPrint(a,
+        \\{{"issuer":"cloudaf","tenant":"instance","issued":{d},"expires":{d},"excluded":["reserved"],"grants":[{{"subject":"cloud_api_key:key","expires":{d},"tables":["entities","extra"]}}]}}
+    , .{ now, now + 300, now + 200 });
+    defer a.free(body);
+    var h = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+    h.update("antfly.destination-policy.v1\x00");
+    h.update(body);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const raw = try std.fmt.allocPrint(a, "{s}.{s}", .{ std.fmt.bytesToHex(digest, .lower), body });
+    defer a.free(raw);
+    var entry = try store.put(a, grants.External.policy_key, raw);
+    defer entry.deinit(a);
+    try std.testing.expect(try graphResolverDestinationsAllowedForIdentity(a, identity, indexes, false));
+    try std.testing.expect(try replicationDestinationsAllowedForIdentity(a, identity, sources));
+    try std.testing.expect(!try storedDestinationAllowedForIdentity(a, identity, "other"));
+    try std.testing.expect(!try storedDestinationAllowedForIdentity(a, identity, "extra"));
+    const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", principal, authorizer);
+    defer a.free(sealed);
+    const cdc = try grants.sealReplicationSourcesJsonForPrincipalAlloc(a, sources, "docs", principal, authorizer);
+    defer a.free(cdc);
+    try grants.authorizeIndexesJson(a, sealed, "docs", authorizer);
+    try grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer);
+    try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, grants.authorizeIndexesJson(a, sealed, "copy", authorizer));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", "external:cloudaf:other:cloud_api_key:key", authorizer));
+    // Ordinary credentials retain the last good snapshot. A missing or
+    // malformed projection must stop delegated work until a healthy reload.
+    const overlay = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/overlay.json", .{tmp.sub_path});
+    defer a.free(overlay);
+    var layered = try common_secrets.FileStore.initLayeredWithIo(a, std.testing.io, &.{ overlay, path });
+    defer layered.deinit();
+    try std.testing.expect(try layered.destinationAllowed(secret, "cloudaf", principal, &.{"entities"}));
+    var deny = try layered.put(a, grants.External.policy_key, "invalid");
+    defer deny.deinit(a);
+    try std.testing.expect(!try layered.destinationAllowed(secret, "cloudaf", principal, &.{"entities"}));
+    try tmp.dir.deleteFile(std.testing.io, "secrets.json");
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secrets.json", .data = "{" });
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
+    const healthy = try std.json.Stringify.valueAlloc(a, .{ .secrets = &.{.{ .key = grants.External.policy_key, .value = raw }} }, .{});
+    defer a.free(healthy);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secrets.json", .data = healthy });
+    try grants.authorizeIndexesJson(a, sealed, "docs", authorizer);
+    try std.testing.expect(try store.delete(grants.External.policy_key));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
 }

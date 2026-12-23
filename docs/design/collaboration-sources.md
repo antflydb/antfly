@@ -464,3 +464,51 @@ GoogleHTTPClient carries verified requested JWT scopes for service accounts when
 the token response omits them; explicit response scopes always win. Authorized-user
 credentials always use the actual token response scopes. Hosted workers, resource
 previews, legacy Drive adapters and standalone clients use this shared client.
+
+## Viewer authorization for shared drive indexes
+
+One managed connection can index a text corpus for several employees. The
+importer's permission lease controls publication freshness. Each query also
+needs a fresh content decision from the employee's delegated account.
+
+The management contract accepts
+`"permissions":{"mode":"provider","public":false,"readers":[]}`.
+Omitting mode retains the existing static policy. A host supporting provider
+mode must isolate the destination from direct reads, reserve it after archival,
+and enforce the caller's table and row restrictions on candidate selection.
+Standalone profiles reject this mode until a host supplies those guarantees.
+
+### Query contract
+
+1. Resolve a single viewer credential within the authenticated tenant and
+   instance. Include its binding revision and the publication in the search
+   fence. Keep credentials out of catalog entries, clients and model inputs.
+2. Use `ViewerIndexedTarget` with the trusted catalog binding and a
+   `ViewerAuthorizer`. Ordinary indexed targets refuse provider publications.
+   Only the trusted search worker sees the unfiltered candidate window.
+3. Provide ordered identity and revision evidence to the authorizer. It
+   returns one decision per candidate. Missing evidence, a changed version
+   or denied access suppresses that item. On incomplete decisions or an
+   unavailable provider, discard the page. Never return provider diagnostics.
+4. Project allowed evidence, omitting parent directories and native match
+   totals. Reconcile source and viewer fences before rank fusion, decisions
+   and cited answers. No previous positive decision survives the request.
+
+This is ranked retrieval. Up to 20 candidates per selected source are checked
+with at most four workers per source. Denied matches can leave a short or
+empty page even if accessible items exist deeper in the ranking. Never offer
+exhaustive grep, counts or arbitrary queries from this path. Source names are
+catalog metadata for eligible connected readers. Choose non-sensitive aliases.
+
+### Provider evidence
+
+Google Workspace uses the selected shared drive, file ID and indexed version.
+The delegated Drive token must authorize file content and the current file
+must allow download. Google evaluates groups and restricted descendants.
+See [Drive capabilities](https://developers.google.com/workspace/drive/api/guides/manage-sharing).
+
+Microsoft 365 binds the work tenant and configured drive. A OneDrive grant
+must resolve to the viewer's own work drive. Team libraries require the
+SharePoint grant. The worker requests the [Graph content redirect](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
+without following it, validates its origin and compares the current item ID,
+ETag and content revision. Treat the redirect as secret. Never cache or log it.

@@ -326,6 +326,50 @@ pub fn sgemmTransBF16Weights(
 // Production code that has access to an Io should prefer the canonical
 // variants above so matmul work composes with the caller's thread pool.
 
+// Only split a BLAS call across workers when the library offers
+// thread-local control. Never change process-wide BLAS settings here.
+pub const ThreadBlas = struct {
+    const target = @import("builtin");
+    pub const supported = build_options.enable_system_blas and target.os.tag == .macos and target.os.version_range.semver.min.major >= 15;
+    extern "c" fn BLASSetThreading(threading: c_int) c_int;
+    extern "c" fn BLASGetThreading() c_int;
+
+    pub fn enter() ?c_int {
+        if (comptime !supported) return null;
+        const previous = BLASGetThreading();
+        if (previous == 1) return previous;
+        if (BLASSetThreading(1) != 0) return null;
+        return previous;
+    }
+
+    pub fn leave(previous: c_int) void {
+        if (comptime supported) {
+            if (previous != 1) _ = BLASSetThreading(previous);
+        }
+    }
+};
+
+/// Accumulate a normal product into an output panel. The caller has
+/// selected BLAS and populated the bias. Padding contains other live panels.
+pub fn sgemmPanel(io: ?Io, m: usize, n: usize, k: usize, a: []const f32, b: []const f32, output: []f32, stride: usize) Cancelable!void {
+    return sgemmStridedPanel(io, m, n, k, a, b, n, output, stride);
+}
+
+pub fn sgemmStridedPanel(io: ?Io, m: usize, n: usize, k: usize, a: []const f32, b: []const f32, input_stride: usize, output: []f32, stride: usize) Cancelable!void {
+    std.debug.assert(useBlas() and stride >= n and input_stride >= n and m > 0 and n > 0 and k > 0);
+    std.debug.assert(a.len >= m * k and b.len >= (k - 1) * input_stride + n and output.len >= (m - 1) * stride + n);
+    if (io) |active| try active.checkCancel();
+    c.sgemm(c.CblasRowMajor, c.CblasNoTrans, c.CblasNoTrans, @intCast(m), @intCast(n), @intCast(k), 1, a.ptr, @intCast(k), b.ptr, @intCast(input_stride), 1, output.ptr, @intCast(stride));
+    if (io) |active| try active.checkCancel();
+}
+
+test "native detector normal SGEMM panels preserve bias and neighbouring columns" {
+    if (!useBlas()) return error.SkipZigTest;
+    var dest = [_]f32{ -1, 1, 1, -2, -3, 2, 2, -4 };
+    try sgemmPanel(null, 2, 2, 3, &.{ 1, 2, 3, 4, 5, 6 }, &.{ 1, 0, 0, 1, 2, 1 }, dest[1..], 4);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 8, 6, -2, -3, 18, 13, -4 }, &dest);
+}
+
 pub fn sgemmSync(
     m: usize,
     n: usize,

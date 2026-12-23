@@ -420,6 +420,16 @@ pub fn requestToRef(alloc: Allocator, request: GeneratedEnrichmentRequest) !Gene
     });
 }
 
+/// Select the output of either a durable ref or a planned request. The
+/// artifact on an embedding request names its input, never its output.
+pub fn generatedOutputName(request: anytype) []const u8 {
+    const name = switch (request.kind) {
+        .dense_embedding, .sparse_embedding => request.embedding_name,
+        .asset, .chunk_text => request.artifact_name,
+    };
+    return if (name.len > 0) name else request.index_name;
+}
+
 pub fn requestArtifactName(request: GeneratedEnrichmentRequest) []const u8 {
     return if (request.artifact_name.len > 0) request.artifact_name else request.index_name;
 }

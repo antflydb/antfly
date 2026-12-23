@@ -26,7 +26,7 @@ const image = @import("antfly_image");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const A = std.mem.Allocator;
 const V = std.json.Value;
-const adapter_version = "antfly-documents-v16";
+const adapter_version = "antfly-documents-v17";
 const durable = @import("durable.zig");
 
 /// Payloads are borrowed for the complete synchronous operation. Durable runs
@@ -140,6 +140,22 @@ pub fn readRequestFromValue(a: A, root: V) !ReadRequest {
 
 pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
+}
+
+// Only the synthetic direct-reader definition inherits the durable worker
+// allowance. Keep the stored definition stable for checkpoint replay.
+fn readDeadline(start: u64, caller: ?u64, budget_ms: u64, durable_direct_image: bool) u64 {
+    const ms = if (durable_direct_image) 1_800_000 else budget_ms;
+    const end = start +| ms * std.time.ns_per_ms;
+    return @min(caller orelse end, end);
+}
+
+test "durable direct image deadline preserves shorter caller and definition limits" {
+    const second = std.time.ns_per_s;
+    try std.testing.expectEqual(1800 * second, readDeadline(0, null, 60_000, true));
+    try std.testing.expectEqual(90 * second, readDeadline(0, 90 * second, 60_000, true));
+    try std.testing.expectEqual(60 * second, readDeadline(0, null, 60_000, false));
+    try std.testing.expectEqual(7 * second, readDeadline(second, 90 * second, 6_000, false));
 }
 
 pub fn Service(comptime Node: type) type {
@@ -480,8 +496,9 @@ pub fn Service(comptime Node: type) type {
             if (request.cache_dtype) |dtype| control.reader_cache_dtype =
                 try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype);
             if (audio_request and control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
-            const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
-            control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
+            const durable_direct_image = supplied.document_session != null and shared == null and
+                known_definition == null and definition_bytes == null and request.images != null;
+            control.deadline_ns = readDeadline(@import("antfly_platform").time.monotonicNs(), control.deadline_ns, def.budget.deadline_ms, durable_direct_image);
             var local_graph = Graph{};
             const graph = snapshot orelse &local_graph;
             if (snapshot == null) {
@@ -1483,6 +1500,7 @@ pub fn Service(comptime Node: type) type {
                         offset += 2;
                     }
                     const text = try cf.text(cf.field(page, "text") orelse return error.InvalidDocumentArtifact);
+                    try @import("antfly_documents").tabular.validateReadPage(backing, page, text);
                     var segment = cf.object();
                     try cf.put(a, &segment, "start", .{ .integer = @intCast(offset) });
                     try cf.put(a, &segment, "end", .{ .integer = @intCast(offset + text.len) });
@@ -2181,6 +2199,7 @@ test "document nested composites share one budget and one rendered view" {
     defer document_result.deinit();
     const document_page = document_result.value.object.get("data").?.array.items[0];
     try std.testing.expectEqual(@as(i64, 3), hosted_page.object.get("blocks").?.array.items[0].object.get("table_id").?.integer);
+    try std.testing.expectEqualStrings("unresolved", hosted_page.object.get("status").?.string);
     try std.testing.expectEqualStrings("unresolved_table_markup", hosted_page.object.get("findings").?.array.items[0].string);
     for ([_][]const u8{ "text", "tables", "blocks", "findings" }) |key| {
         const expected = try std.json.Stringify.valueAlloc(a, hosted_page.object.get(key).?, .{});
@@ -2642,6 +2661,10 @@ test "document extraction validates retained manifests and preserves manifest so
     try std.testing.expectEqualStrings("one", inputs[0].object.get("id").?.string);
     try std.testing.expectEqualStrings("First", inputs[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("two", inputs[1].object.get("id").?.string);
+    const shifted = try std.json.parseFromSliceLeaky(V, a,
+        \\{"document":{"status":"complete","sources":[{"id":"one"}]},"data":[{"source_id":"one","number":1,"status":"complete","kind":"page","origin":"transcription","text":"A|B\n---|---\nMonday"}]}
+    , .{});
+    try std.testing.expectError(error.DocumentUnresolved, service.inputsFromRead(a, std.testing.allocator, shifted, .{}, .{}));
     const empty_source = try std.json.parseFromSliceLeaky(V, a,
         \\{"document":{"status":"complete","sources":[{"id":"one"},{"id":"two"}]},"data":[{"source_id":"one","number":1,"text":"First"}]}
     , .{});
@@ -3151,9 +3174,7 @@ test "document regional encoding bounds every provider and nested view before di
             self.calls += 1;
             const items = try a.alloc(readers.Result, 1);
             items[0] = .{ .text = "Total", .completion = .complete };
-            if (std.mem.eql(u8, model, "fast")) items[0].regions_json =
-                \\[{"id":0,"text":"Total","bbox":[0,0,256,256],"confidence":0.1}]
-            ;
+            if (std.mem.eql(u8, model, "fast")) items[0].regions = &.{.{ .id = 0, .text = "Total", .bbox = .{ 0, 0, 256, 256 }, .confidence = 0.1 }};
             return .{ .items = items, .execution = .{ .requested_items = 1, .serial_items = 1 } };
         }
         fn invokeCloudflare(_: *@This(), _: A, _: c.Binding, _: V, _: Control, _: *c.Run) anyerror!V {

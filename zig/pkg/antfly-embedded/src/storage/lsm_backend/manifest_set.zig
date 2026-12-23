@@ -29,6 +29,24 @@ const link_magic = "ALSMNXT1";
 pub const header_len = 28;
 pub const max_segments = 64;
 
+/// Location of the last check attempted. Keep paths and record contents out
+/// of the error identity sent to remote clients.
+pub const Diagnostic = struct {
+    file: ?Kind = null,
+    id: u64 = 0,
+    checkpoint: u64 = 0,
+    offset: u64 = 0,
+    check: []const u8 = "read_descriptor",
+
+    pub fn format(self: Diagnostic, writer: *std.Io.Writer) !void {
+        try writer.writeAll("file=");
+        if (self.file) |kind| {
+            try writer.print("manifest-{d}.{s}", .{ self.id, @tagName(kind) });
+        } else try writer.writeAll("manifest.bin");
+        try writer.print(" checkpoint={d} offset={d} check={s}", .{ self.checkpoint, self.offset, self.check });
+    }
+};
+
 pub const Descriptor = struct {
     checkpoint: u64,
     first_segment: u64,
@@ -45,7 +63,16 @@ pub const Descriptor = struct {
     }
 
     pub fn decode(raw: []const u8) !@This() {
-        if (raw.len != 36 or !std.mem.eql(u8, raw[0..8], magic) or Crc32.hash(raw[0..32]) != std.mem.readInt(u32, raw[32..36], .little)) return error.InvalidManifest;
+        var diagnostic: Diagnostic = .{};
+        return decodeWithDiagnostic(raw, &diagnostic);
+    }
+
+    pub fn decodeWithDiagnostic(raw: []const u8, diagnostic: *Diagnostic) !@This() {
+        diagnostic.* = .{ .check = "descriptor_header" };
+        if (raw.len != 36 or !std.mem.eql(u8, raw[0..8], magic)) return error.InvalidManifest;
+        diagnostic.check = "descriptor_checksum";
+        if (Crc32.hash(raw[0..32]) != std.mem.readInt(u32, raw[32..36], .little)) return error.InvalidManifest;
+        diagnostic.check = "descriptor_ids";
         const out = Descriptor{
             .checkpoint = std.mem.readInt(u64, raw[8..16], .little),
             .first_segment = std.mem.readInt(u64, raw[16..24], .little),
@@ -103,6 +130,9 @@ pub fn nextSegment(allocator: Allocator, storage: Storage, root: []const u8, id:
     defer allocator.free(path);
     const raw = storage.readFileAlloc(allocator, path, header_len + 1) catch |err| switch (err) {
         error.FileNotFound => return null,
+        // A link has exactly one fixed-size header. The storage drivers
+        // signal an oversized read differently, but both mean a bad link.
+        error.StreamTooLong, error.FileTooBig => return error.InvalidManifest,
         else => return err,
     };
     defer allocator.free(raw);
@@ -199,6 +229,7 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
     try writer.logical(&inner_header);
     var runs: usize = 0;
     while (source.nextRun()) |run| {
+        try run.validateForJournal(next_run_id);
         runs += 1;
         try writer.logical(&manifest.runHeader(run));
         try writer.logical(run.path);
@@ -209,6 +240,7 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
     }
     var paths: usize = 0;
     while (source.nextObsolete()) |obsolete| {
+        if (obsolete.path.len == 0) return error.InvalidManifest;
         paths += 1;
         var path_header: [12]u8 = undefined;
         std.mem.writeInt(u64, path_header[0..8], obsolete.delete_after_ns, .little);
@@ -298,6 +330,56 @@ pub fn load(allocator: Allocator, storage: Storage, root: []const u8, descriptor
         } else return .{ .bytes = try bytes.toOwnedSlice(allocator), .descriptor = descriptor, .active_segment = id, .segments = count };
     }
     return error.ManifestJournalBacklogExceeded;
+}
+
+test "lsm publication snapshot rejects unreplayable records before replacing a checkpoint or appending an edit" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/publication";
+    try storage.createDirPath(root);
+    const path = try pathAlloc(allocator, root, 1, .checkpoint);
+    defer allocator.free(path);
+    const base = try manifest.encodeJournalFrameAlloc(allocator, 0, true, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{} });
+    defer allocator.free(base);
+    try replace(allocator, storage, path, base);
+    const Source = struct {
+        run: ?manifest.RunMeta,
+        pub fn runCount(_: *@This()) usize {
+            return 1;
+        }
+        pub fn obsoleteCount(_: *@This()) usize {
+            return 0;
+        }
+        pub fn nextRun(self: *@This()) ?manifest.RunMeta {
+            defer self.run = null;
+            return self.run;
+        }
+        pub fn nextObsolete(_: *@This()) ?manifest.ObsoletePathMeta {
+            return null;
+        }
+    };
+    for (0..6) |i| {
+        var run = manifest.RunMeta{ .id = 2, .level = 0, .size_bytes = 1, .path = "runs/2.tbl", .smallest_namespace_name = null, .smallest_key = "a", .largest_namespace_name = null, .largest_key = "z", .entry_count = 1 };
+        switch (i) {
+            0 => run.id = 0,
+            1 => run.visibility_id = 3,
+            2 => run.tombstone_count = 2,
+            3 => run.id = 3,
+            4 => {
+                run.id = 4;
+                run.visibility_id = 1;
+            },
+            else => run.path = "",
+        }
+        var source = Source{ .run = run };
+        try std.testing.expectError(error.InvalidManifest, writeCheckpoint(allocator, storage, root, 1, 0, 3, &source, 4096));
+        try std.testing.expectError(error.InvalidManifest, manifest.encodeJournalFrameAlloc(allocator, 1, false, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{run} }));
+    }
+    const intact = try storage.readFileAlloc(allocator, path, 4096);
+    defer allocator.free(intact);
+    try std.testing.expectEqualSlices(u8, base, intact);
 }
 
 test "manifest set checkpoint handoff preserves the advancing suffix from either descriptor" {

@@ -421,8 +421,8 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_httpx_json_test_step = b.step("lib-httpx-json-test", "Run standalone lib/httpx JSON helper tests");
     lib_httpx_json_test_step.dependOn(&run_httpx_json_tests.step);
 
+    // The HTTP protocol corpus uses std.testing.fuzz, which needs Zig's default runner.
     const httpx_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_mod,
         .filters = selectTestFilters(b, &.{}),
     });
@@ -529,6 +529,37 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_compress_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.compress });
     const run_lib_compress_tests = b.addRunArtifact(lib_compress_tests);
     b.step("lib-compress-test", "Run bounded native compression and differential decoder tests").dependOn(&run_lib_compress_tests.step);
+
+    const pressure = b.createModule(.{
+        .root_source_file = b.path("lib/vectorindex/posting_pressure.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    pressure.addImport("vectorindex", vectorindex_mod);
+    pressure.addImport("antfly_vector", vector_mod);
+    pressure.addImport("device", b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/benchmark_device_io.zig"),
+        .target = target,
+        .optimize = optimize,
+    }));
+    const pressure_bench = b.addExecutable(.{ .name = "posting-pressure", .root_module = pressure });
+    b.step("install-posting-pressure", "Measure immutable posting cache eviction on Linux")
+        .dependOn(&b.addInstallArtifact(pressure_bench, .{}).step);
+
+    const reuse_module = b.createModule(.{
+        .root_source_file = b.path("lib/vectorindex/quantized_reuse.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    reuse_module.addImport("vectorindex", vectorindex_mod);
+    reuse_module.addImport("antfly_hash", hash_mod);
+    const reuse_bench = b.addExecutable(.{ .name = "quantized-reuse", .root_module = reuse_module });
+    b.step("install-quantized-reuse", "Measure immutable HBC leaf reuse across checkpoints")
+        .dependOn(&b.addInstallArtifact(reuse_bench, .{}).step);
+    const reuse_tests = b.addTest(.{ .root_module = reuse_module });
+    b.step("test-quantized-reuse", "Test HBC checkpoint reuse classification")
+        .dependOn(&b.addRunArtifact(reuse_tests).step);
 
     const lib_vectorindex_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -1177,7 +1208,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("antfly-retained-graph-db-test", "Verify primary and graph snapshots share one completed replay cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
 
     const native_fk_generation_tests = b.addTest(.{
-        .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest" },
+        .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "unacknowledged policy generations replay", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly-embedded/src/native_fk_generation_test_root.zig"),
@@ -1476,8 +1507,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     // release below must see their shared compiler/linker/runtime consumers.
     for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory", "antfly-api-sql-extension-originals-test", "antfly-metadata-sql-extension-test", "sql-package-callable-test" }) |name|
         unit_gate.dependOn(&b.top_level_steps.get(name).?.step);
-    if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
+    // The macOS final link adds runtime archives that need the same strip policy.
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
+    @import("antfly_platform").strip_policy.apply(b, strip);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };

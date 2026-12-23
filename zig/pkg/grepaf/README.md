@@ -486,7 +486,7 @@ or query-cache records, and credentialed requests do not follow redirects.
 
 Set `scan_only: true` on a table when an adapter projects the grep document after reading the underlying table. The CLI then evaluates its pattern locally over ordered pages and still applies configured permission and scope filters.
 
-Exact searches request `Prefer: retained-snapshot`. Standalone Lite captures a bounded, expiring local checkpoint on this request. Ordinary ordered first pages on Lite continue to use live reads. Older Lite servers report that retained reads are unavailable. The server release archive includes the matching grep executable.
+Exact searches request `Prefer: retained-snapshot`. Standalone Lite captures a bounded, expiring local checkpoint on this request. Ordinary ordered first pages on Lite continue to use live reads. Older Lite servers report that retained reads are unavailable.
 
 Exact searches enumerate projected documents in stable ID order and replay
 `remote_snapshot` with each typed `_sort` cursor. Missing, changed or expired
@@ -940,7 +940,7 @@ python3 ../scripts/packaging/package_grep_release.py --binary zig-out/bin/grepaf
 
 The archive includes the executable, its SHA-256 manifest, Apache license,
 third-party notices, all four shell completion files, a man page, connection and
-document schemas, and compatibility documentation. The server archive includes the executable.
+document schemas, and compatibility documentation. Install grepaf from its own release.
 Cross-target archives copy generated tooling without executing the target binary. CLI regression tests compare every generated asset with the
 current CLI output. Regenerate `generated/` using `--generate` after flag changes.
 The server E2E artifact includes grep so real-server tests use the same checkout.
@@ -983,9 +983,12 @@ content before every source has completed extraction. Gaps emit a coverage warni
 and a `coverage` JSON event with the observed incarnation and target/published
 revisions. Summary `scan_complete` reports whether the retained scan finished;
 `coverage_complete` reports whether selected source coverage was observed complete
-and stable across the scan. Overall `complete` requires both. Incomplete coverage
-exits 2 even with matches (including quiet mode); a no-match over that content is
-not an exhaustive corpus no-match. `--require-complete` rejects known gaps before
+and stable across the scan. Overall `complete` requires both. By default, incomplete
+coverage exits 2 even with matches (including quiet mode). With
+`--allow-incomplete`, a successful scan with stable partial coverage exits 0
+for a match or 1 for no match in the available evidence. Coverage events and
+JSON completeness still report the gap. Changed observations and scan errors
+still exit 2. The mutually exclusive `--require-complete` rejects known gaps before
 searching each selected artifact stream. Revision progress can make coverage
 uncertain without invalidating the retained scan. Status observations are not
 snapshot-bound coverage certificates. Authorization failures, unknown readiness,
@@ -5236,3 +5239,38 @@ expired snapshots produce incomplete/error status (exit 2), never a complete
 no-match (exit 1). Source publication alone does not establish extraction
 completeness. API credentials and current server authorization/RLS govern access;
 client principal/source filters only narrow the result set.
+
+### Provider-authorized shared drives
+
+Use a profile with the source service configured and run
+`grepaf --profile demo --source engineering --search 'replication'`.
+The service searches the index and checks the matching files through your
+connected Google or Microsoft account. Your query stays in the indexed
+search service for this operation. Only item identifiers are needed for
+provider checks. Missing grants can hide a source. Restricted files can
+leave the ranked window short or empty. Exact grep and raw scans exclude
+these sources because they cannot perform delegated item checks.
+
+## Public sources
+
+A named source saves a manifest URL in your user configuration. It fetches the
+current table bindings on each invocation. Only register hosts you trust with
+your search terms. Public sources require HTTPS except for local development
+on loopback. Use a credential-free URL ending in `/grep.json` with an optional
+collection selector. The manifest cannot redirect queries to a different host
+or API root.
+
+```sh
+grepaf source add grepstein 'https://platform.grepstein.io/v1/grep.json?collection=all'
+grepaf source list
+grepaf --source grepstein --json -F 'flight logs'
+grepaf skill --agent codex
+grepaf source remove grepstein
+```
+
+The skill installation is optional. Restart the agent session after installing
+it. Keep table credentials and private table configuration out of public
+commands. Named public scans ignore GREPAF_TABLE_TOKEN. Check the scan summary for
+errors and incomplete coverage before drawing conclusions. If a snapshot or
+collection changes during a scan, restart it. Use a versioned download for a
+reproducible count.

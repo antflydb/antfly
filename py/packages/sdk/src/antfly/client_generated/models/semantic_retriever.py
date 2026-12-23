@@ -12,8 +12,9 @@ T = TypeVar("T", bound="SemanticRetriever")
 
 @_attrs_define
 class SemanticRetriever:
-    """Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same
-    template, effort and distance bounds.
+    """Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense
+    retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping,
+    ranking and fusion.
 
         Attributes:
             index (str | Unset): Embedding index to search. When omitted, Antfly binds the table's only eligible
@@ -27,8 +28,9 @@ class SemanticRetriever:
             k (int | Unset): Nearest neighbors this list contributes; defaults to the candidate window.
             template (str | Unset): Handlebars template for multimodal query embedding; replaces `embedding_template`.
             effort (float | Unset): Recall and latency tradeoff; replaces `search_effort`.
-            max_distance (float | Unset): Exclude results farther than this; replaces `distance_under`.
-            min_distance (float | Unset): Exclude results closer than this; replaces `distance_over`.
+            max_distance (float | Unset): Keep only distances strictly below this value on this dense retriever. For cosine,
+                0.30 keeps similarity above 0.70.
+            min_distance (float | Unset): Keep only distances strictly above this value on this dense retriever.
     """
 
     index: str | Unset = UNSET

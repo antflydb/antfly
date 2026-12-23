@@ -21,6 +21,7 @@ pub const Context = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     strip: bool,
+    wasm_strip: bool,
     paths: runtime.Paths,
     backend: runtime.BackendOptions,
     graph: runtime.Graph,

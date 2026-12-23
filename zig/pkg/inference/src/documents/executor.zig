@@ -76,13 +76,13 @@ fn verify(driver: Driver, a: A, page: c.Page, region: ?c.Region, candidate: Cand
     return .{ .outcome = if (driver.validate_fn) |call| try call(driver.ptr, page, region, candidate, run) else .unsupported };
 }
 
+fn invalidTable(a: A, candidate: Candidate) !bool {
+    for (candidate.findings) |code| if (std.mem.eql(u8, code, "unresolved_table_markup")) return true;
+    return tabular.hasInvalidTable(a, candidate.text);
+}
+
 fn meaningful(text: []const u8) bool {
-    if (!std.unicode.utf8ValidateSlice(text)) return false;
-    var count: usize = 0;
-    for (text) |b| if (b > ' ' and b != 0x7f) {
-        count += 1;
-    };
-    return count > 0;
+    return !tabular.emptyTranscript(text);
 }
 
 fn selectedBinding(def: c.Definition, action: Action) !?c.Binding {
@@ -114,6 +114,61 @@ fn defaultAction(r: c.Read, page: c.Page, region: ?c.Region) Action {
     return .accept;
 }
 
+// This policy selects a primary transcription from the original raster. It
+// never changes native text, accepts a region patch or grants verification.
+fn selectImagePage(a: A, def: c.Definition, driver: Driver, index: usize, source: c.Page, run: *c.Run) !c.Page {
+    if (source.kind != .image or meaningful(source.native_text) or meaningful(source.text) or source.regions.len != 0 or source.tables.len != 0) return error.DocumentCapabilityMismatch;
+    const policy = def.read.?;
+    var needs_table = false;
+    var compare_table = false;
+    var first_grid: ?[32]u8 = null;
+    var rejected = source;
+    for ([_][]const u8{ policy.reader, policy.accurate_reader.? }, 0..) |name, i| {
+        const binding = try def.binding(name, .read);
+        run.call() catch |err| return interrupted(a, rejected, err);
+        try run.emit(.{ .phase = .reading, .source_id = source.source_id, .page_number = source.number, .model = binding.model });
+        var scratch = std.heap.ArenaAllocator.init(run.work_allocator orelse a);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        const candidate = driver.read_fn(driver.ptr, tmp, binding, index, null, run) catch |err| return interrupted(a, rejected, err);
+        var found = false;
+        var malformed = try tabular.scanTables(tmp, candidate.text, &found);
+        for (candidate.findings) |code| if (std.mem.eql(u8, code, "unresolved_table_markup")) {
+            malformed = true;
+            break;
+        };
+        var result = try applyPage(a, source, candidate, binding.model, run.limits.max_regions);
+        const grid = try @import("content.zig").readerGridDigest(tmp, candidate);
+        const table = grid != null or found;
+        if (malformed) try ir.finding(a, &result, "unresolved_table_markup", true);
+        var bad_region = false;
+        for (result.regions) |region| if (regionNeedsRefinement(region, policy.min_confidence)) {
+            bad_region = true;
+            break;
+        };
+        if (result.status == .complete and (candidate.origin != .transcription or !meaningful(candidate.text) or malformed or
+            (needs_table and !table) or
+            (compare_table and (!std.meta.eql(first_grid, grid) or !std.mem.eql(u8, std.mem.trim(u8, rejected.text, " \t\n\r"), std.mem.trim(u8, candidate.text, " \t\n\r")))) or bad_region or (candidate.confidence orelse 1) < policy.min_confidence))
+            result.status = .unresolved;
+        try annotate(a, &result);
+        if (result.status == .complete and result.blocks.len == 0) try completeMarkup(a, &result, run.limits.max_regions);
+        try ir.validateBlocks(result, run.limits.max_regions);
+        if (result.status == .complete and (i == 1 or !table)) {
+            try run.emit(.{ .phase = .decision, .source_id = source.source_id, .page_number = source.number, .model = binding.model, .action = .accept });
+            return result;
+        }
+        compare_table = table and result.status == .complete;
+        if (result.status == .complete) result.status = .unresolved;
+        if (i == 0) {
+            first_grid = grid;
+            needs_table = table or malformed;
+            rejected = result;
+            try run.emit(.{ .phase = .decision, .source_id = source.source_id, .page_number = source.number, .model = binding.model, .action = .accurate });
+        } else return result;
+    }
+    unreachable;
+}
+
 pub const Result = struct { page: c.Page, output_bytes: usize };
 pub fn readPage(a: A, def: c.Definition, driver: Driver, page_index: usize, supplied: c.Page, run: *c.Run) !c.Page {
     return (try readPageReported(a, def, driver, page_index, supplied, run)).page;
@@ -135,6 +190,12 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
         try run.emit(.{ .phase = .native_text, .source_id = page.source_id, .page_number = page.number });
         return .{ .page = page, .output_bytes = output_bytes };
     }
+    if (r.image_selection == .retry_incomplete) {
+        page = try selectImagePage(a, def, driver, page_index, page, run);
+        const output_bytes = try run.outputJson(page);
+        try run.emit(.{ .phase = if (page.status == .complete) .accepted else .unresolved, .source_id = page.source_id, .page_number = page.number });
+        return .{ .page = page, .output_bytes = output_bytes };
+    }
     const initial = try def.binding(r.reader, .read);
     try run.call();
     try run.emit(.{ .phase = .reading, .source_id = page.source_id, .page_number = page.number, .model = initial.model });
@@ -142,9 +203,12 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     // Initial model output is a candidate too. A non-empty string does not
     // demonstrate coverage of source text that the adapter already observed.
     const missing_native = !support.coversNative(page.native_text, candidate.text);
+    const truncated = candidate.truncated or candidate.status == .truncated;
+    const empty_image = page.kind != .audio and !meaningful(candidate.text);
+    const invalid_table = page.kind != .audio and !truncated and try invalidTable(a, candidate);
     var verified_repair: ValidationReceipt = .{ .outcome = .unsupported };
     var verification_interruption: ?anyerror = null;
-    if (missing_native and ir.hasFinding(page, "native_font_fallback")) {
+    if (missing_native and !truncated and candidate.status != .unresolved and !empty_image and !invalid_table and ir.hasFinding(page, "native_font_fallback")) {
         verified_repair = verify(driver, a, page, null, candidate, run) catch |err| switch (err) {
             error.DocumentBudgetExhausted, error.DocumentRendererUnavailable => blk: {
                 verification_interruption = err;
@@ -159,9 +223,16 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     const supported_repair = verified_repair.outcome == .source_supported;
     try ir.finding(a, &page, "native_text_superseded_by_verification", supported_repair);
     try ir.finding(a, &page, "native_text_coverage_incomplete", missing_native and !supported_repair);
-    if (missing_native and !supported_repair) page.status = .unresolved;
+    if (!truncated and missing_native and !supported_repair) page.status = .unresolved;
+    // A missing cell can shift every value under the wrong header. Retain
+    // the source text and retry the whole page, even with confident regions.
+    if (invalid_table) {
+        page.status = .unresolved;
+        try ir.finding(a, &page, "unresolved_table_markup", true);
+    }
+    if (empty_image and page.status == .complete) page.status = .unresolved;
     var refined_whole = false;
-    if ((missing_native and !supported_repair) or page.status == .truncated) {
+    if (empty_image or invalid_table or (missing_native and !supported_repair) or page.status == .truncated) {
         // A truncated region list cannot identify the missing page tail.
         page = try refine(a, def, driver, page_index, page, null, run);
         refined_whole = true;
@@ -201,7 +272,7 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
             page.base_reader_attribution = page.reader_attribution orelse page.base_reader_attribution;
             page.reader_attribution = null;
             page.blocks = &.{};
-            try ir.finding(a, &page, "unresolved_table_markup", false);
+            if (page.status == .complete) try ir.finding(a, &page, "unresolved_table_markup", false);
             try ir.finding(a, &page, "table_reference_unresolved", false);
         }
         const projection = try ir.projectRevisedTables(a, page.tables, page.regions, revisions, run.limits.max_regions);
@@ -329,7 +400,10 @@ fn annotate(a: A, page: *c.Page) !void {
 fn completeMarkup(a: A, page: *c.Page, limit: usize) !void {
     const parsed = try tabular.TextFormat.ocr_markup.structure(a, page.text);
     if (parsed.blocks.len > limit) return error.DocumentRegionLimitExceeded;
-    for (parsed.findings) |code| try ir.finding(a, page, code, true);
+    for (parsed.findings) |code| {
+        try ir.finding(a, page, code, true);
+        if (std.mem.eql(u8, code, "unresolved_table_markup")) page.status = .unresolved;
+    }
     if (page.tables.len == 0) {
         const tables = try ir.cloneTables(a, parsed.tables, limit);
         for (tables) |*table| table.origin = ir.inheritOrigin(table.origin, page.origin);
@@ -482,7 +556,8 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         // A second answer is not evidence of improvement. Keep the original if
         // no validator can establish support for the replacement. Incomplete
         // candidates cannot replace it, so skip expensive corroboration.
-        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete);
+        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete) and
+            (page.kind == .audio or !try invalidTable(scratch.allocator(), candidate));
         const receipt: ValidationReceipt = if (complete and (driver.validate_fn != null or driver.verify_fn != null)) verified: {
             try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
             break :verified try verify(driver, scratch.allocator(), page.*, current.*, candidate, run);
@@ -1294,4 +1369,75 @@ test "document silence evidence accepts empty audio without accepting empty reco
     try std.testing.expect(!ir.hasFinding(empty, "audio_silence"));
     try std.testing.expectError(error.InvalidDocumentModelResult, applyPage(work, input, .{ .text = "invented", .silent_audio = true }, "speech", 16));
     try std.testing.expectError(error.InvalidDocumentModelResult, applyPage(work, .{ .source_id = "image", .number = 1, .kind = .image }, .{ .text = "", .silent_audio = true }, "speech", 16));
+}
+
+test "composed OCR retries shifted table cells and never accepts a ragged replacement" {
+    const Fake = struct {
+        const header = "<table><tr><th>Hidden</th><th>Date</th></tr>";
+        const bad = header ++ "<tr><td>Monday</td></tr></table>";
+        const good = header ++ "<tr><td></td><td>Monday</td></tr></table>";
+        fixed: bool,
+        initial: []const u8,
+        calls: usize = 0,
+        fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .text = if (self.fixed and std.mem.eql(u8, binding.model, "accurate")) good else self.initial, .status = .complete };
+        }
+        fn validate(_: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            try std.testing.expectEqualStrings(good, candidate.text);
+            return .source_supported;
+        }
+    };
+    const def: c.Definition = .{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "accurate", .model = "accurate", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate" } };
+    for ([_][]const u8{ Fake.bad, "A|B\n---|---\nMonday", "", " \t", "\u{a0}\u{3000}" }) |initial| for ([_]bool{ true, false }) |fixed| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var run = c.Run{ .limits = def.budget };
+        defer run.deinit();
+        var fake = Fake{ .fixed = fixed, .initial = initial };
+        const result = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{ .source_id = "redacted", .number = 1, .kind = .page }, &run);
+        try std.testing.expectEqual(2, fake.calls);
+        try std.testing.expectEqual(if (fixed) c.Status.complete else c.Status.unresolved, result.status);
+        try std.testing.expectEqual(!fixed and meaningful(initial), ir.hasFinding(result, "unresolved_table_markup"));
+        try std.testing.expectEqualStrings(if (fixed) Fake.good else initial, result.text);
+    };
+}
+
+test "image selection retries once from scratch and never verifies a replacement" {
+    const Fake = struct {
+        first: Candidate,
+        second: Candidate,
+        fn read(raw: *anyopaque, _: A, b: c.Binding, index: usize, bbox: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(index == 3 and bbox == null);
+            return if (std.mem.eql(u8, b.name, "fast")) self.first else self.second;
+        }
+    };
+    const def = c.Definition{ .models = &.{ .{ .name = "fast", .model = "small", .operation = .read }, .{ .name = "accurate", .model = "large", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate", .image_selection = .retry_incomplete } };
+    const good = "<table><tr><td>a</td><td>b</td></tr></table>";
+    const bad = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>";
+    for ([_]Fake{
+        .{ .first = .{ .text = "ok" }, .second = .{ .text = "" } },
+        .{ .first = .{ .text = "", .status = .unresolved }, .second = .{ .text = "ok" } },
+        .{ .first = .{ .text = bad }, .second = .{ .text = good } },
+        .{ .first = .{ .text = good }, .second = .{ .text = good } },
+        .{ .first = .{ .text = good }, .second = .{ .text = "<table><tr><td>b</td><td>a</td></tr></table>" } },
+        .{ .first = .{ .text = "tail", .truncated = true }, .second = .{ .text = "" } },
+        .{ .first = .{ .text = good }, .second = .{ .text = "lost table" } },
+        .{ .first = .{ .text = "" }, .second = .{ .text = bad } },
+        .{
+            .first = .{ .text = "a", .tables = &.{.{ .id = 0, .rows = 1, .columns = 1, .cells = &.{.{ .row = 0, .column = 0, .text = "a" }} }} },
+            .second = .{ .text = "a", .tables = &.{.{ .id = 0, .rows = 1, .columns = 2, .cells = &.{.{ .row = 0, .column = 1, .text = "a" }} }} },
+        },
+    }, 0..) |fixture, i| {
+        var fake = fixture;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var run = c.Run{ .limits = .{} };
+        const page = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read }, 3, .{ .source_id = "img", .number = 1, .kind = .image }, &run);
+        try std.testing.expectEqual(@as(usize, if (i == 0) 1 else 2), run.usage.model_calls);
+        try std.testing.expectEqualStrings(if (i == 0) "small" else "large", page.model.?);
+        try std.testing.expectEqual(i < 4, page.status == .complete);
+    }
 }

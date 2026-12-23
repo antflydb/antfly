@@ -35,9 +35,13 @@ pub const Session = Implementation;
 pub const Implementation = struct {
     privacy: ?Source.privacy_read.PolicySnapshot = null,
     required_indexes: ?Source.required_sql_indexes.Lease = null,
+    policy: ?*Source.row_policy_bundle.ReadEvaluation = null,
     row_policy_lease: ?Source.row_policy_gate.Gate.Lease = null,
     range_proofs: ?[]const Types.range_protection.Proof = null,
     text: ?*Source.text_rows.Owner = null,
+    vector_keys: ?[]const []const u8 = null,
+    vector_digest: ?[32]u8 = null,
+    vector_position: usize = 0,
     preparation_runtime: ?Source.relational_expression.PreparationRuntime = null,
     alloc: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -60,6 +64,7 @@ pub const Implementation = struct {
     lower: []const u8,
     upper: []const u8,
     after: std.ArrayListUnmanaged(u8) = .empty,
+    count_candidate: bool,
     started: bool = false,
     done: bool = false,
     failed: bool = false,
@@ -139,6 +144,7 @@ pub const Implementation = struct {
             .conditions = conditions,
             .filter = filter,
             .range = .{ .start = try owned.dupe(u8, range.start), .end = try owned.dupe(u8, range.end) },
+            .count_candidate = input.fields.len == 0 and opts.row_policy_principal_proof.len == 0 and input.expression_equalities.len == 0,
             .from = try owned.dupe(u8, from),
             .to = try owned.dupe(u8, to),
             .inclusive_from = opts.inclusive_from,
@@ -162,12 +168,13 @@ pub const Implementation = struct {
     }
 
     pub fn textFilterDigest(self: *const Implementation) ?[32]u8 {
-        return if (self.text) |text| text.query_digest else null;
+        return if (self.text) |text| text.query_digest else self.vector_digest;
     }
 
     pub fn deinit(self: *Implementation) void {
         if (self.required_indexes) |*lease| lease.deinit();
         if (self.text) |text| text.deinit();
+        if (self.policy) |evaluation| evaluation.deinit();
         if (self.row_policy_lease) |*lease| lease.release();
         self.txn.abort();
         if (self.schema) |*schema| schema.release();
@@ -244,6 +251,29 @@ pub const Implementation = struct {
         return result;
     }
 
+    /// The persisted cardinality covers the entire owned range, including
+    /// rows awaiting TTL cleanup. Only use it when physical and visible
+    /// membership agree. A declined probe must leave the cursor untouched.
+    pub fn countRows(self: *Implementation) !?u64 {
+        try self.checkpoint();
+        if (!self.count_candidate or self.started or self.done or self.from.len != 0 or self.to.len != 0 or
+            self.conditions.len != 0 or self.filter != null or self.privacy != null or self.range_proofs != null or
+            self.include_document or self.include_primary_digest or self.text != null or self.vector_keys != null) return null;
+        if (self.schema) |schema| if (schema.visibilityTtlDurationNs() != 0) return null;
+        // A late-opened scan may pair newer ownership bounds with a
+        // statement's older transaction. Its counter belongs to the range
+        // in the transaction. Decline if the cursor would clip that range.
+        const raw = self.txn.get(Source.range_state.range_key) catch |err| switch (err) {
+            error.NotFound => null, // The implicit owner range is unbounded.
+            else => return err,
+        };
+        const pinned = if (raw) |bytes| try Source.range_state.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
+        if (!std.mem.eql(u8, pinned.start, self.range.start) or !std.mem.eql(u8, pinned.end, self.range.end)) return null;
+        const count = try Source.range_cardinality.loadOrProveEmptyFromTxn(&self.txn);
+        try self.checkpoint();
+        return count;
+    }
+
     pub fn next(self: *Implementation, alloc: std.mem.Allocator, limit: u32) !View.Page {
         if (limit == 0 or limit > 4096) return error.InvalidRelationalRowsBudget;
         try self.checkpoint();
@@ -314,6 +344,7 @@ pub const Implementation = struct {
                     }
                     break :version 0;
                 };
+                if (session.policy) |evaluation| if (!try evaluation.permitsDocument(bytes)) return .@"continue";
                 const visible = if (session.privacy) |policy| try Source.privacy_read.project(temporary, policy, key, bytes, &session.txn) else bytes;
                 const root = try std.json.parseFromSliceLeaky(std.json.Value, temporary, visible, .{ .parse_numbers = false });
                 if (session.filter) |*filter| if (!try filter.matchesJson(temporary, key, root)) return .@"continue";
@@ -362,7 +393,23 @@ pub const Implementation = struct {
             }
         };
         var context = Context{ .session = self, .owned = owned, .scratch = &scratch, .limit = limit, .begin = time.monotonicNs() };
-        if (self.text) |text| {
+        if (self.vector_keys) |keys| {
+            while (self.vector_position < keys.len) : (self.vector_position += 1) {
+                try self.checkpoint();
+                const key = keys[self.vector_position];
+                if (!self.range.contains(key) or (self.from.len != 0 and std.mem.lessThan(u8, key, self.from)) or
+                    (self.to.len != 0 and std.mem.order(u8, key, self.to) != .lt)) continue;
+                const physical = try internal.documentKeyAlloc(owned, key);
+                if (try Context.admit(&context, physical) == .stop) break;
+                const raw = self.txn.get(physical) catch |err| switch (err) {
+                    error.NotFound => return error.IndexRebuilding,
+                    else => return err,
+                };
+                if (raw.len > 16 * 1024 * 1024) return error.RelationalRowResultTooLarge;
+                const bytes = try context.scratch.allocator().dupe(u8, raw);
+                if (try Context.visit(&context, physical, bytes) == .stop) break;
+            }
+        } else if (self.text) |text| {
             var candidates = std.heap.ArenaAllocator.init(alloc);
             defer candidates.deinit();
             while (true) {

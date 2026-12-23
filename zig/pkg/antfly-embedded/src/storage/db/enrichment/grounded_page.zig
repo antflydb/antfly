@@ -1,0 +1,504 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const document = @import("document_extraction.zig");
+
+const PixelBox = [4]f64;
+pub const Detection = struct {
+    polygon: ?[]const [2]f64 = null,
+    label: ?[]const u8 = null,
+    bbox: PixelBox,
+    confidence: f64,
+    text: []const u8,
+    coordinate_space: []const u8,
+};
+const Response = struct { text: []const u8, status: []const u8 = "complete", regions: []const Detection };
+pub const Page = struct {
+    version: u8 = 1,
+    width: u32,
+    height: u32,
+    detector: []const u8 = "",
+    detections: []const Detection = &.{},
+    reader: []const u8 = "",
+    generated: []const document.OcrReaderRegion = &.{},
+    rejected_visual: bool = false,
+    missing: []const PixelBox = &.{},
+    // Indices into detections, kept for review rather than sent through
+    // individual recognition calls without row or column context.
+    ambiguous_table: []const u16 = &.{},
+    candidates: []const Candidate = &.{},
+    recovery_reader: []const u8 = "",
+};
+
+pub fn decode(a: std.mem.Allocator, raw: []const u8, model: []const u8, w: u32, h: u32) !Page {
+    if (raw.len > 512 * 1024 or w == 0 or h == 0) return error.InvalidDetection;
+    const rows = try std.json.parseFromSliceLeaky([]const Response, a, raw, .{ .ignore_unknown_fields = true });
+    if (rows.len != 1 or rows[0].regions.len > 1024 or !std.mem.eql(u8, rows[0].status, "complete") or std.mem.trim(u8, rows[0].text, &std.ascii.whitespace).len != 0) return error.InvalidDetection;
+    for (rows[0].regions) |region| {
+        if (region.text.len != 0 or !std.mem.eql(u8, region.coordinate_space, "image_pixels_top_left") or !(region.confidence >= 0 and region.confidence <= 1)) return error.InvalidDetection;
+        if (region.polygon) |points| {
+            if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+            for (points) |pt| if (!(pt[0] >= region.bbox[0] and pt[1] >= region.bbox[1] and pt[0] <= region.bbox[2] and pt[1] <= region.bbox[3])) return error.InvalidDetection;
+        }
+        _ = @import("ocr_routing.zig").translate(.{ 0, 0, w, h }, region.bbox) orelse return error.InvalidDetection;
+    }
+    return .{ .width = w, .height = h, .detector = model, .detections = rows[0].regions };
+}
+
+pub fn save(a: std.mem.Allocator, unit: *document.Unit, page: Page) !void {
+    const raw = try std.json.Stringify.valueAlloc(a, page, .{});
+    if (unit.grounded_page_json) |old| a.free(old);
+    unit.grounded_page_json = raw;
+}
+
+// Coverage is deliberately asymmetric. A tiny stamp in a large detection,
+// or an entire page block overlapping a small sign, proves nothing.
+fn intersectionArea(box: PixelBox, text: PixelBox) f64 {
+    return @max(0, @min(box[2], text[2]) - @max(box[0], text[0])) * @max(0, @min(box[3], text[3]) - @max(box[1], text[1]));
+}
+
+fn covered(box: PixelBox, text: PixelBox) bool {
+    const intersection = intersectionArea(box, text);
+    const area = (box[2] - box[0]) * (box[3] - box[1]);
+    const ref = (text[2] - text[0]) * (text[3] - text[1]);
+    return area > 0 and ref > 0 and intersection >= 0.7 * area and intersection >= 0.5 * ref;
+}
+
+pub fn coversNative(unit: document.Unit, page: Page) bool {
+    const d = unit.native_text_diagnostics orelse return false;
+    const g = d.glyph_mappings orelse return false;
+    if (!d.extraction_complete or d.has_nontext_visual or document.footerIdentifier(unit.text) or d.semantic_coverage == .unknown or d.has_unrendered_annotations or d.actual_text_incomplete or d.outline_fallback or d.outside_page_runs != 0 or d.invisible_runs != 0 or d.unaligned_runs != 0 or d.unpositioned_spans != 0 or d.emitted_run_count == 0 or d.emitted_run_count != d.source_run_count or g.direct == 0 or g.fallback != 0 or g.unresolved != 0 or (unit.page_rotation orelse 0) != 0) return false;
+    if (page.detections.len == 0 or unit.text_regions.len > 1024 or !document.hasMeaningfulOcrContent(unit.text) or document.uncertainIdentifier(unit.text) or std.ascii.findIgnoreCase(unit.text, "[redacted]") != null) return false;
+    const b = unit.page_bbox orelse return false;
+    const scale = @as(f64, @floatFromInt(unit.ocr_effective_render_dpi orelse return false)) / 72;
+    const h: f64 = @floatFromInt(page.height);
+    if (scale <= 0 or @ceil((b[2] - b[0]) * scale) != @as(f64, @floatFromInt(page.width)) or @ceil((b[3] - b[1]) * scale) != h) return false;
+    const meaningful = retainedSpans(unit);
+    for (page.detections) |det| {
+        if (det.confidence < 0.9) return false;
+        for (unit.text_regions, 0..) |region, i| {
+            if (meaningful[i] == .invalid) continue;
+            const t = region.bbox;
+            if (covered(det.bbox, .{ (t[0] - b[0]) * scale, h - (t[3] - b[1]) * scale, (t[2] - b[0]) * scale, h - (t[1] - b[1]) * scale })) break;
+        } else return false;
+    }
+    return true;
+}
+
+// A caption may mention lettering that the literal pass missed. Treat such
+// quotations as a reason to inspect the source, never as transcription.
+// Bound the work across the page, including adversarial repeated prefixes.
+fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *usize) bool {
+    for ([_][2][]const u8{ .{ "\"", "\"" }, .{ "“", "”" }, .{ "«", "»" } }) |quotes| {
+        var rest = description;
+        while (std.mem.indexOf(u8, rest, quotes[0])) |start| {
+            rest = rest[start + quotes[0].len ..];
+            const end = std.mem.indexOf(u8, rest, quotes[1]) orelse break;
+            const phrase = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+            rest = rest[end + quotes[1].len ..];
+            if (!document.hasMeaningfulOcrContent(phrase)) continue;
+            if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
+            budget.* -= 1;
+            var cursor: usize = 0;
+            while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
+                const after = at + phrase.len;
+                if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) break;
+                cursor = after;
+                if (cursor > literal.len - phrase.len) return true;
+            } else return true;
+        }
+    }
+    return false;
+}
+
+test "content aware OCR caption hints require distinct uncorroborated words" {
+    var budget: usize = 64;
+    try std.testing.expect(!mentionsMissingText("A door", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The sign says \"Open\"", "OPEN now", &budget));
+    try std.testing.expect(mentionsMissingText("The sign says “Open”", "unopened", &budget));
+    try std.testing.expect(mentionsMissingText("The door says \"EXIT\"", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The sign says \"...\"", "", &budget));
+}
+
+pub fn withCaptionHints(a: std.mem.Allocator, page: Page, literal: []const u8) ![]const PixelBox {
+    if (page.generated.len == 0) return page.missing;
+    var result: std.ArrayList(PixelBox) = .empty;
+    errdefer result.deinit(a);
+    try result.appendSlice(a, page.missing);
+    var budget: usize = 64;
+    for (page.generated) |region| {
+        if (!mentionsMissingText(region.text, literal, &budget)) continue;
+        if (region.coordinate_space != .image_pixels_top_left) return error.InvalidVisualDescription;
+        const box = @import("ocr_routing.zig").translate(.{ 0, 0, page.width, page.height }, region.bbox) orelse return error.InvalidVisualDescription;
+        // Keep precise detector crops ahead of larger visual hints.
+        for (result.items) |prior| {
+            if (covered(box, prior)) break;
+        } else try result.append(a, box);
+    }
+    return result.toOwnedSlice(a);
+}
+
+// Compare in page points after native/reader selection. A draft may be
+// discarded or shortened, and a transcription-only reader can also return
+// typed regions. Only text linked to retained bytes can satisfy a detection.
+fn pageBox(unit: document.Unit, det: Detection) ?PixelBox {
+    const box = unit.page_bbox orelse return null;
+    const pdf = @import("antfly_pdf");
+    return pdf.nativeRasterBboxToPagePoints(.{ .min_x = box[0], .min_y = box[1], .max_x = box[2], .max_y = box[3] }, unit.ocr_effective_render_dpi orelse return null, unit.ocr_rendered_width orelse return null, unit.ocr_rendered_height orelse return null, unit.page_rotation, det.bbox);
+}
+
+// Validate each span once per page. A malformed or oversized span list
+// cannot authorize a skip. Bound total UTF-8 scanning even for aliases.
+const SpanKind = enum { invalid, text, table };
+fn retainedSpans(unit: document.Unit) [1024]SpanKind {
+    var meaningful: [1024]SpanKind = @splat(.invalid);
+    if (unit.text_regions.len > meaningful.len) return meaningful;
+    var remaining = unit.text.len;
+    for (unit.text_regions, 0..) |region, i| {
+        const span = region.span;
+        if (span[0] >= span[1] or span[1] > unit.text.len) continue;
+        const bytes = unit.text[span[0]..span[1]];
+        if (bytes.len > remaining) break;
+        remaining -= bytes.len;
+        if (!document.hasMeaningfulOcrContent(bytes)) continue;
+        const literal = std.mem.trim(u8, bytes, &std.ascii.whitespace);
+        meaningful[i] = if ((std.mem.startsWith(u8, literal, "<table>") or std.mem.startsWith(u8, literal, "<table ")) and std.mem.endsWith(u8, literal, "</table>")) .table else .text;
+    }
+    return meaningful;
+}
+
+// Only infer a geometric correspondence for a simple, completely filled
+// grid. Never synthesize text, assign recovered cells, or use this on the
+// native skip path. Uncertain tables keep their original review evidence.
+const TableGrid = struct {
+    rows: usize = 0,
+    columns: usize = 0,
+
+    fn take(s: *[]const u8, token: []const u8) bool {
+        const input = std.mem.trimStart(u8, s.*, &std.ascii.whitespace);
+        if (!std.mem.startsWith(u8, input, token)) return false;
+        s.* = input[token.len..];
+        return true;
+    }
+
+    fn parse(text: []const u8) ?TableGrid {
+        var rest = text;
+        if (!take(&rest, "<table>") and !take(&rest, "<table border=\"1\" class=\"dataframe\">")) return null;
+        var grid = TableGrid{};
+        const header = take(&rest, "<thead>");
+        var in_header = header;
+        var body = !header and take(&rest, "<tbody>");
+        while (take(&rest, "<tr>") or take(&rest, "<tr style=\"text-align: right;\">")) {
+            var cols: usize = 0;
+            while (take(&rest, if (in_header) "<th>" else "<td>")) {
+                const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+                const cell = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+                // Empty generated headers contain no literal evidence.
+                if (if (in_header) cell.len != 0 else std.mem.indexOfAny(u8, cell, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == null) return null;
+                rest = rest[end..];
+                if (!take(&rest, if (in_header) "</th>" else "</td>")) return null;
+                cols += 1;
+            }
+            if (!take(&rest, "</tr>") or cols < 2 or cols > 64 or (grid.columns != 0 and grid.columns != cols)) return null;
+            grid.columns = cols;
+            if (in_header) {
+                if (!take(&rest, "</thead>")) return null;
+                in_header = false;
+                body = take(&rest, "<tbody>");
+            } else grid.rows += 1;
+        }
+        if (in_header or grid.rows < 2 or grid.rows * grid.columns > 1024 or (body and !take(&rest, "</tbody>")) or !take(&rest, "</table>") or std.mem.trim(u8, rest, &std.ascii.whitespace).len != 0) return null;
+        return grid;
+    }
+
+    fn lessY(_: void, a: PixelBox, b: PixelBox) bool {
+        return a[1] + a[3] < b[1] + b[3];
+    }
+    fn lessX(_: void, a: PixelBox, b: PixelBox) bool {
+        return a[0] < b[0];
+    }
+
+    fn matches(grid: TableGrid, boxes: []PixelBox) bool {
+        if (grid.rows * grid.columns != boxes.len) return false;
+        std.mem.sort(PixelBox, boxes, {}, lessY);
+        var left: [64]f64 = @splat(0);
+        var right: [64]f64 = @splat(std.math.inf(f64));
+        var last_center: f64 = -std.math.inf(f64);
+        for (0..grid.rows) |i| {
+            const row = boxes[i * grid.columns ..][0..grid.columns];
+            std.mem.sort(PixelBox, row, {}, lessX);
+            var top: f64 = 0;
+            var bottom = std.math.inf(f64);
+            for (row, 0..) |box, j| {
+                if (j != 0 and row[j - 1][2] > box[0]) return false;
+                left[j] = @max(left[j], box[0]);
+                right[j] = @min(right[j], box[2]);
+                if (left[j] >= right[j]) return false;
+                top = @max(top, box[1]);
+                bottom = @min(bottom, box[3]);
+            }
+            if (top >= bottom or top <= last_center) return false;
+            last_center = (top + bottom) * 0.5;
+            for (row) |box| if (bottom - top < (box[3] - box[1]) * 0.5) return false;
+        }
+        return true;
+    }
+};
+
+const Coverage = union(enum) { outside, ambiguous, matched, table: usize };
+
+fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]SpanKind) Coverage {
+    const target = pageBox(unit, det) orelse return .outside;
+    if (unit.text_regions.len > meaningful.len) return .outside;
+    var status: Coverage = .outside;
+    for (unit.text_regions, 0..) |region, i| {
+        if (meaningful[i] == .invalid) continue;
+        const overlap = intersectionArea(target, region.bbox);
+        if (overlap <= 0) continue;
+        if (meaningful[i] == .table and overlap >= 0.7 * (target[2] - target[0]) * (target[3] - target[1])) {
+            status = if (status == .outside) .{ .table = i } else .ambiguous;
+            continue;
+        }
+        if (covered(target, region.bbox)) return .matched;
+        status = .ambiguous;
+    }
+    return status;
+}
+
+pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
+    const raw = unit.grounded_page_json orelse return;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var page = try std.json.parseFromSliceLeaky(Page, scratch, raw, .{});
+    if (page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height or page.detections.len > 1024 or page.version != 1) return error.InvalidDetection;
+    var boxes: std.ArrayList(PixelBox) = .empty;
+    // Spend the crop budget on wholly unrepresented locations first.
+    // Keep ambiguous overlaps for review, even when the budget runs out.
+    var uncertain: std.ArrayList(u16) = .empty;
+    if (page.detections.len != 0) {
+        const meaningful = retainedSpans(unit.*);
+        const groups = try scratch.alloc(std.ArrayList(u16), @min(unit.text_regions.len, meaningful.len));
+        @memset(groups, .empty);
+        var ambiguous: std.ArrayList(PixelBox) = .empty;
+        for (page.detections, 0..) |det, index| switch (coverage(unit.*, det, &meaningful)) {
+            .table => |id| try groups[id].append(scratch, @intCast(index)),
+            .outside => try boxes.append(scratch, det.bbox),
+            .ambiguous => try ambiguous.append(scratch, det.bbox),
+            .matched => {},
+        };
+        for (groups, 0..) |group, i| {
+            if (group.items.len == 0) continue;
+            const span = unit.text_regions[i].span;
+            if (TableGrid.parse(unit.text[span[0]..span[1]])) |grid| {
+                const cells = try scratch.alloc(PixelBox, group.items.len);
+                for (cells, group.items) |*cell, id| cell.* = page.detections[id].bbox;
+                if (grid.matches(cells)) continue;
+            }
+            try uncertain.appendSlice(scratch, group.items);
+        }
+        try boxes.appendSlice(scratch, ambiguous.items);
+    }
+    page.ambiguous_table = uncertain.items;
+    page.missing = boxes.items;
+    page.missing = try withCaptionHints(scratch, page, unit.text);
+    if (page.missing.len != 0 or page.ambiguous_table.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
+}
+
+const recovery = @import("ocr_region_recovery.zig");
+pub const Candidate = struct { box: PixelBox, text: []const u8 };
+pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8) !?recovery.Plan {
+    const raw = unit.grounded_page_json orelse return null;
+    var decoded = try std.json.parseFromSlice(Page, a, raw, .{});
+    defer decoded.deinit();
+    const page = decoded.value;
+    if (page.width != w or page.height != h or page.missing.len == 0) return null;
+    return planBoxes(page.missing, w, h, limit);
+}
+
+fn planBoxes(boxes: []const PixelBox, w: u32, h: u32, limit: u8) ?recovery.Plan {
+    var result = recovery.Plan{};
+    for (boxes) |missing| {
+        if (result.count >= @min(limit, recovery.max_regions)) break;
+        const b = @import("ocr_routing.zig").translate(.{ 0, 0, w, h }, missing) orelse return null;
+        const pad: u32 = 16;
+        const box = recovery.Box{ .left = @as(u32, @intFromFloat(b[0])) -| pad, .top = @as(u32, @intFromFloat(b[1])) -| pad, .right = @min(w, @as(u32, @intFromFloat(@ceil(b[2]))) +| pad), .bottom = @min(h, @as(u32, @intFromFloat(@ceil(b[3]))) +| pad) };
+        for (result.boxes[0..result.count]) |prior| {
+            if (covered(box.rasterBbox(), prior.rasterBbox())) break;
+        } else {
+            result.boxes[result.count] = box;
+            result.count += 1;
+        }
+    }
+    return if (result.count > 0) result else null;
+}
+
+// A truncated contact sheet has no grounded reader output to reconcile.
+// Only when the whole-page band planner abstains, reuse high-confidence
+// detector boxes unexplained by the retained native spans. These crops
+// contribute review candidates only. Never clear the primary failure.
+pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, detector: []const u8, w: u32, h: u32, limit: u8) !?recovery.Plan {
+    const raw = unit.grounded_page_json orelse return null;
+    if (detector.len == 0 or unit.tables_json != null or (@hasField(document.Unit, "page_review") and unit.page_review != null) or unit.ocr_used or
+        !std.mem.eql(u8, unit.method, "pdf_text") or !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
+        !document.hasNumberedPhotoLabels(unit.text) or unit.text_regions.len == 0 or unit.text_regions.len > 1024 or
+        w != unit.ocr_rendered_width or h != unit.ocr_rendered_height) return null;
+    var decoded = try std.json.parseFromSlice(Page, work, raw, .{});
+    defer decoded.deinit();
+    var page = decoded.value;
+    if (page.version != 1 or page.width != w or page.height != h or !std.mem.eql(u8, page.detector, detector) or
+        page.detections.len > 1024 or page.candidates.len != 0 or page.generated.len != 0 or page.ambiguous_table.len != 0) return null;
+    const meaningful = retainedSpans(unit.*);
+    if (std.mem.indexOfScalar(SpanKind, &meaningful, .table) != null) return null;
+    var boxes: std.ArrayList(PixelBox) = .empty;
+    defer boxes.deinit(work);
+    var ambiguous: std.ArrayList(PixelBox) = .empty;
+    defer ambiguous.deinit(work);
+    for (page.detections) |det| {
+        if (!(det.confidence >= 0.8 and det.confidence <= 1) or pageBox(unit.*, det) == null) continue;
+        switch (coverage(unit.*, det, &meaningful)) {
+            .outside => try boxes.append(work, det.bbox),
+            .ambiguous => try ambiguous.append(work, det.bbox),
+            .matched, .table => {},
+        }
+    }
+    try boxes.appendSlice(work, ambiguous.items);
+    const crops = planBoxes(boxes.items, w, h, limit) orelse return null;
+    page.missing = boxes.items;
+    try save(a, unit, page);
+    return crops;
+}
+
+pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8) !void {
+    var decoded = try std.json.parseFromSlice(Page, work, unit.grounded_page_json.?, .{});
+    defer decoded.deinit();
+    var page = decoded.value;
+    var entries: [recovery.max_regions]Candidate = undefined;
+    if (page.candidates.len >= entries.len or line.len > 8192) return error.InvalidDetection;
+    @memcpy(entries[0..page.candidates.len], page.candidates);
+    entries[page.candidates.len] = .{ .box = box, .text = line };
+    page.candidates = entries[0 .. page.candidates.len + 1];
+    page.recovery_reader = model;
+    try save(a, unit, page);
+}
+
+test "content aware OCR rejects detector silence and finds omitted signs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page = try decode(a,
+        \\[{"text":"","regions":[{"text":"","bbox":[1,2,21,12],"confidence":0.99,"coordinate_space":"image_pixels_top_left"}]}]
+    , "sample", 100, 100);
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, 6 }, .bbox = .{ 1, 88, 21, 98 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast("NOTICE"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true };
+    try save(a, &unit, page);
+    try reconcile(a, &unit);
+    try std.testing.expect(!document.hasUncoveredDetection(unit));
+    unit.text = &.{};
+    try reconcile(a, &unit);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
+    try std.testing.expect(document.pageTasks(unit).?.ocr == .partial);
+    unit.text = @constCast("NOTICE");
+    try reconcile(a, &unit);
+    try std.testing.expect(!document.hasUncoveredDetection(unit));
+    unit.native_text_diagnostics = .{ .source_run_count = 1, .emitted_run_count = 1, .glyph_mappings = .{ .direct = 6 } };
+    try std.testing.expect(coversNative(unit, page));
+    unit.native_text_diagnostics.?.has_nontext_visual = true;
+    try std.testing.expect(!coversNative(unit, page));
+    unit.native_text_diagnostics.?.has_nontext_visual = false;
+    unit.text = @constCast("ABCD00000001");
+    try std.testing.expect(!coversNative(unit, page));
+    try std.testing.expectError(error.InvalidDetection, decode(a, "[]", "sample", 100, 100));
+    try std.testing.expectError(error.InvalidDetection, decode(a,
+        \\[{"text":"","regions":[{"text":"","bbox":[1,2,101,12],"confidence":0.99,"coordinate_space":"image_pixels_top_left"}]}]
+    , "sample", 100, 100));
+}
+
+test "content aware OCR spends the last recovery slot outside a coarse text block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, 6 }, .bbox = .{ 0, 60, 100, 100 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast("NOTICE"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true };
+    const first = Detection{ .bbox = .{ 2, 4, 24, 10 }, .text = "", .confidence = 0.97, .coordinate_space = "image_pixels_top_left" };
+    var second = first;
+    second.bbox = .{ 50, 70, 80, 90 };
+    try save(a, &unit, .{ .width = 100, .height = 100, .detections = &.{ first, second } });
+    try reconcile(a, &unit);
+    const one = (try plan(a, unit, 100, 100, 1)).?;
+    try std.testing.expectEqual(@as(u32, 54), one.boxes[0].top);
+    const both = (try plan(a, unit, 100, 100, 2)).?;
+    try std.testing.expectEqual(@as(usize, 2), both.count);
+    try std.testing.expectEqual(@as(u32, 0), both.boxes[1].top);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
+}
+
+test "content aware OCR requires retained cells and aligned rows before clearing a coarse grid" {
+    const html = "<table><tr><td>One</td><td>Two</td></tr><tr><td>Three</td><td>Four</td></tr></table>";
+    try std.testing.expect(TableGrid.parse("<table><tr><td></td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>") == null);
+    try std.testing.expect(TableGrid.parse("<table><tr><td colspan=\"2\">1</td></tr><tr><td>3</td><td>4</td></tr></table>") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, html.len }, .bbox = .{ 0, 60, 100, 100 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast(html ++ " [REDACTED]"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true, .extraction_status = @constCast("completed"), .ocr_output_quality = @constCast("{}") };
+    var cells: [5]Detection = @splat(.{ .bbox = .{ 2, 4, 24, 10 }, .text = "", .confidence = 0.95, .coordinate_space = "image_pixels_top_left" });
+    cells[1].bbox = .{ 50, 4, 74, 10 };
+    cells[2].bbox = .{ 5, 20, 23, 28 };
+    cells[3].bbox = .{ 56, 20, 80, 28 };
+    cells[4].bbox = .{ 2, 75, 35, 85 };
+    for ([_]usize{ 4, 3, 5 }) |n| {
+        try save(a, &unit, .{ .width = 100, .height = 100, .detections = cells[0..n] });
+        try reconcile(a, &unit);
+        try std.testing.expectEqual(n != 4, document.hasUncoveredDetection(unit));
+        try std.testing.expectEqual(n == 5, (try plan(a, unit, 100, 100, 4)) != null);
+        const reasons = document.pageQuality(unit).reasons;
+        try std.testing.expectEqualStrings("redaction_marker", reasons[reasons.len - 1]);
+        if (n == 3) try std.testing.expect(document.pageTasks(unit).?.ocr == .partial);
+    }
+    cells[3].bbox = .{ 80, 20, 90, 28 };
+    try save(a, &unit, .{ .width = 100, .height = 100, .detections = cells[0..4] });
+    try reconcile(a, &unit);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
+    try std.testing.expect((try plan(a, unit, 100, 100, 4)) == null);
+}
+
+test "content aware OCR truncated sheet suggests unrepresented labels without replacing native text" {
+    const a = std.testing.allocator;
+    const label = "one01.jpg two02.jpg three03.jpg four04.jpg";
+    var spans = [_]document.TextRegion{.{ .bbox = .{ 10, 80, 40, 90 }, .span = .{ 0, 9 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .text = @constCast(label), .text_regions = &spans, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .method = @constCast("pdf_text"), .ocr_attempted = true, .extraction_status = @constCast("failed_ocr"), .extraction_warning = @constCast("ReadOutputTruncated") };
+    defer if (unit.grounded_page_json) |raw| a.free(raw);
+    const region = Detection{ .bbox = .{ 10, 10, 40, 20 }, .confidence = 0.91, .text = "", .coordinate_space = "image_pixels_top_left" };
+    var missing = region;
+    missing.bbox = .{ 20, 60, 50, 70 };
+    var weak = region;
+    weak.bbox = .{ 80, 60, 95, 70 };
+    weak.confidence = 0.2;
+    try save(a, &unit, .{ .width = 100, .height = 100, .detector = "det@rev", .detections = &.{ region, weak, missing } });
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@other", 100, 100, 4) == null);
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 101, 100, 4) == null);
+    unit.text = @constCast("ordinary native page");
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4) == null);
+    unit.text = @constCast(label);
+    const crops = (try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4)).?;
+    try std.testing.expectEqual(@as(usize, 1), crops.count);
+    try std.testing.expectEqual(@as(u32, 44), crops.boxes[0].top);
+    try addReview(a, a, &unit, crops.boxes[0].rasterBbox(), "label", "alternate");
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4) == null);
+    try std.testing.expectEqualStrings(label, unit.text);
+    try std.testing.expect(document.pageQuality(unit).status == .unresolved);
+}

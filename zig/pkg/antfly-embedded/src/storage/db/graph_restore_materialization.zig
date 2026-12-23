@@ -232,6 +232,14 @@ fn appendRelationItem(
     drops: *types.GraphRelationDrops,
 ) !void {
     if (item != .object) return;
+    const domains = @import("resolver_domain.zig");
+    const record = try domains.owner(doc_key);
+    // Shared graphs only accept canonical endpoints from the resolver map.
+    // Raw mention keys, explicit external ids and templates are not authority.
+    if (record != null) {
+        if (mapping.source_template.len != 0 or mapping.target_template.len != 0) return error.InvalidGraphEdges;
+        if (artifact_value != .object or artifact_value.object.get("_entities") == null) return EndpointMatch.drop(.{}, drops);
+    }
     const mapped_edge_type = if (mapping.edge_type_template.len > 0)
         try renderTemplate(alloc, mapping.edge_type_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
@@ -317,6 +325,13 @@ fn appendRelationItem(
         }
         break :blk jsonEndpointDocumentId(target_value) orelse return match.drop(drops);
     };
+    if (record) |bound| {
+        if (source_table == null or target_table == null) return EndpointMatch.drop(.{}, drops);
+        domains.requireOwner(bound, source_doc) catch return EndpointMatch.drop(.{}, drops);
+        domains.requireOwner(bound, target_doc) catch return EndpointMatch.drop(.{}, drops);
+        if (!try lookup.fromResolution(alloc, artifact_value, source_doc, source_table.?) or
+            !try lookup.fromResolution(alloc, artifact_value, target_doc, target_table.?)) return EndpointMatch.drop(.{}, drops);
+    } else if (domains.isShared(source_doc) or domains.isShared(target_doc)) return EndpointMatch.drop(.{}, drops);
     if (writes.items.len >= edge_limit) return error.ResourceLimitExceeded;
 
     const weight = if (mapping.weight_template.len > 0) blk: {
@@ -349,6 +364,19 @@ fn appendRelationItem(
         owned_metadata = tagged;
     }
 
+    if (record) |bound| {
+        var metadata = try std.json.parseFromSlice(std.json.Value, alloc, owned_metadata, .{});
+        defer metadata.deinit();
+        if (metadata.value != .object) return error.InvalidGraphEdges;
+        const a = metadata.arena.allocator();
+        try metadata.value.object.put(a, "source_id", .{ .string = bound.id });
+        try metadata.value.object.put(a, "security_domain", .{ .string = bound.digest });
+        try metadata.value.object.put(a, "source_table", .{ .string = source_table.? });
+        try metadata.value.object.put(a, "target_table", .{ .string = target_table.? });
+        const sealed = try std.json.Stringify.valueAlloc(alloc, metadata.value, .{});
+        alloc.free(owned_metadata);
+        owned_metadata = sealed;
+    }
     const owned_index_name = try alloc.dupe(u8, index_name);
     errdefer alloc.free(owned_index_name);
     const owned_source = try alloc.dupe(u8, source_doc);
@@ -682,6 +710,7 @@ const Span = struct {
 pub const MentionLookup = struct {
     const Group = struct { first: usize, repeated: bool = false };
     const Key = struct { group: usize, span: Span };
+    resolved: std.StringHashMapUnmanaged([]const u8) = .empty,
     groups: std.StringHashMapUnmanaged(Group) = .empty,
     spans: std.AutoHashMapUnmanaged(Key, ?usize) = .empty,
     built: bool = false,
@@ -691,7 +720,21 @@ pub const MentionLookup = struct {
     // Restore keeps this lookup across page-local scratch allocators.
     owner: ?Allocator = null,
 
+    fn fromResolution(self: *MentionLookup, alloc: Allocator, artifact: std.json.Value, key: []const u8, table: []const u8) !bool {
+        if (self.resolved.count() == 0) {
+            const refs = artifact.object.get("_entities") orelse return false;
+            if (refs != .object) return false;
+            for (refs.object.values()) |ref| {
+                const target = canonicalEntityDocumentId(ref) orelse continue;
+                const home = canonicalEntityTable(ref) orelse continue;
+                try self.resolved.put(self.owner orelse alloc, target, home);
+            }
+        }
+        return std.mem.eql(u8, self.resolved.get(key) orelse return false, table);
+    }
+
     pub fn deinit(self: *MentionLookup, alloc: Allocator) void {
+        self.resolved.deinit(self.owner orelse alloc);
         self.groups.deinit(self.owner orelse alloc);
         self.spans.deinit(self.owner orelse alloc);
     }

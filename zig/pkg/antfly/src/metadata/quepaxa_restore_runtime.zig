@@ -25,8 +25,8 @@ const kernel = @import("../api/kernel_bridge.zig");
 const Executor = @import("../raft/transport/std_http_executor.zig").StdHttpExecutor;
 const router_mod = @import("../api/table_router.zig");
 const http_api = @import("../api/http_server.zig");
-const ReadSource = @import("../api/table_reads.zig").HostedProvisionedTableReadSource;
-const WriteSource = @import("../api/table_writes.zig").HostedProvisionedTableWriteSource;
+const ReadSource = @import("antfly_source_root").antfly_sources.table_reads.HostedProvisionedTableReadSource;
+const WriteSource = @import("antfly_source_root").antfly_sources.table_writes.HostedProvisionedTableWriteSource;
 
 pub fn Runtime(comptime Group: type) type {
     return struct {
@@ -81,7 +81,7 @@ pub fn Runtime(comptime Group: type) type {
             _ = self.writes.withSecretStore(base.secret_store);
             _ = self.reads.withRemoteContent(base.remote_content);
             _ = self.writes.withRemoteContent(base.remote_content);
-            _ = self.writes.withDestinationAuthorization(.{ .manager = base.user_manager, .auth_enabled = base.auth_enabled });
+            _ = self.writes.withDestinationAuthorization(base.destinationAuthorizer());
 
             var cfg = base;
             cfg.deployment_mode = .distributed;

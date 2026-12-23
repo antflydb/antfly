@@ -23,6 +23,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// The key used by fusion weights, _index_scores and per-index profiles.
+pub fn weightName(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "$full_text_results")) return "full_text";
+    if (std.mem.startsWith(u8, name, "$full_text_results.")) return name["$full_text_results.".len..];
+    if (std.mem.startsWith(u8, name, "$aknn_results.")) return name["$aknn_results.".len..];
+    return name;
+}
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -54,6 +62,9 @@ pub const RankedResult = struct {
 pub const IndexScore = struct {
     index_name: []const u8,
     score: f64,
+    // Zero means no local fusion provenance (e.g. a raw shard score).
+    rank: u32 = 0,
+    contribution: f64 = 0,
 };
 
 pub const FusionHit = struct {
@@ -107,7 +118,6 @@ fn rrfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
     defer {
         var it = score_map.iterator();
         while (it.next()) |entry| {
-            alloc.free(entry.key_ptr.*);
             for (entry.value_ptr.index_scores.items) |is| alloc.free(is.index_name);
             entry.value_ptr.index_scores.deinit(alloc);
         }
@@ -121,16 +131,14 @@ fn rrfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
 
             const gop = try score_map.getOrPut(alloc, hit.doc_id);
             if (!gop.found_existing) {
-                const owned_id = alloc.dupe(u8, hit.doc_id) catch |err| {
-                    _ = score_map.remove(hit.doc_id);
-                    return err;
-                };
-                gop.key_ptr.* = owned_id;
                 gop.value_ptr.* = .{
                     .score = 0.0,
                     .index_scores = std.ArrayListUnmanaged(IndexScore).empty,
                     .index_count = 0,
                 };
+                // Most candidates occur on only one list. Allocate one
+                // score, then grow only for additional votes.
+                try gop.value_ptr.index_scores.ensureTotalCapacityPrecise(alloc, 1);
             }
             gop.value_ptr.score += rrf_score;
             gop.value_ptr.index_count += 1;
@@ -139,6 +147,8 @@ fn rrfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
             try gop.value_ptr.index_scores.append(alloc, .{
                 .index_name = index_name,
                 .score = hit.score,
+                .rank = @intCast(rank + 1),
+                .contribution = rrf_score,
             });
         }
     }
@@ -155,7 +165,6 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
     defer {
         var it = score_map.iterator();
         while (it.next()) |entry| {
-            alloc.free(entry.key_ptr.*);
             for (entry.value_ptr.index_scores.items) |is| alloc.free(is.index_name);
             entry.value_ptr.index_scores.deinit(alloc);
         }
@@ -181,7 +190,7 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
 
         const score_range = max_score - min_score;
 
-        for (result.hits) |hit| {
+        for (result.hits, 0..) |hit, rank| {
             const normalized = if (score_range > 0)
                 (hit.score - min_score) / score_range
             else
@@ -191,16 +200,14 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
 
             const gop = try score_map.getOrPut(alloc, hit.doc_id);
             if (!gop.found_existing) {
-                const owned_id = alloc.dupe(u8, hit.doc_id) catch |err| {
-                    _ = score_map.remove(hit.doc_id);
-                    return err;
-                };
-                gop.key_ptr.* = owned_id;
                 gop.value_ptr.* = .{
                     .score = 0.0,
                     .index_scores = std.ArrayListUnmanaged(IndexScore).empty,
                     .index_count = 0,
                 };
+                // Most candidates occur on only one list. Allocate one
+                // score, then grow only for additional votes.
+                try gop.value_ptr.index_scores.ensureTotalCapacityPrecise(alloc, 1);
             }
             gop.value_ptr.score += rsf_score;
             gop.value_ptr.index_count += 1;
@@ -209,6 +216,8 @@ fn rsfFuse(alloc: Allocator, results: []const RankedResult, config: FusionConfig
             try gop.value_ptr.index_scores.append(alloc, .{
                 .index_name = index_name,
                 .score = hit.score,
+                .rank = @intCast(rank + 1),
+                .contribution = rsf_score,
             });
         }
     }
@@ -244,25 +253,14 @@ fn buildSortedHits(alloc: Allocator, score_map: *std.StringHashMapUnmanaged(Accu
     var i: usize = 0;
     var it = score_map.iterator();
     while (it.next()) |entry| {
-        var copied_index_scores = try alloc.alloc(IndexScore, entry.value_ptr.index_scores.items.len);
-        var scores_initialized: usize = 0;
-        errdefer {
-            for (copied_index_scores[0..scores_initialized]) |is| {
-                alloc.free(is.index_name);
-            }
-            alloc.free(copied_index_scores);
-        }
-        for (entry.value_ptr.index_scores.items, 0..) |is, j| {
-            copied_index_scores[j] = .{
-                .index_name = try alloc.dupe(u8, is.index_name),
-                .score = is.score,
-            };
-            scores_initialized += 1;
-        }
+        // Map keys borrow the input for the duration of fuse(). Transfer
+        // the score buffer, including owned names, to exactly one hit.
+        const id = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(id);
         hits[i] = .{
-            .doc_id = try alloc.dupe(u8, entry.key_ptr.*),
+            .doc_id = id,
             .score = entry.value_ptr.score,
-            .index_scores = copied_index_scores,
+            .index_scores = try entry.value_ptr.index_scores.toOwnedSlice(alloc),
             .index_count = entry.value_ptr.index_count,
         };
         i += 1;
@@ -581,4 +579,27 @@ test "fusion empty results" {
     defer freeHits(alloc, hits);
 
     try std.testing.expectEqual(@as(usize, 0), hits.len);
+}
+
+test "fusion transfers ranks and weighted contributions across allocation failures" {
+    const Fixture = struct {
+        fn run(alloc: Allocator, strategy: FusionStrategy) !void {
+            const results = [_]RankedResult{
+                .{ .index_name = "body", .hits = &.{ .{ .doc_id = "a", .score = 1 }, .{ .doc_id = "b", .score = 0.5 } } },
+                .{ .index_name = "frames", .hits = &.{.{ .doc_id = "b", .score = 0.9 }} },
+            };
+            const hits = try fuse(alloc, &results, .{ .strategy = strategy, .rank_constant = 2, .weights = &.{.{ .name = "frames", .weight = 0.5 }} });
+            defer freeHits(alloc, hits);
+            try std.testing.expectEqual(2, hits.len);
+            const b = if (std.mem.eql(u8, hits[0].doc_id, "b")) hits[0] else hits[1];
+            try std.testing.expectEqual(2, b.index_scores.len);
+            try std.testing.expectEqual(2, b.index_scores[0].rank);
+            try std.testing.expectEqual(1, b.index_scores[1].rank);
+            try std.testing.expectEqualStrings("frames", b.index_scores[1].index_name);
+            try std.testing.expectApproxEqAbs(@as(f64, if (strategy == .rrf) 0.5 / 3.0 else 0.5), b.index_scores[1].contribution, 0.00001);
+            try std.testing.expectApproxEqAbs(b.score, b.index_scores[0].contribution + b.index_scores[1].contribution, 0.00001);
+        }
+    };
+    for ([_]FusionStrategy{ .rrf, .rsf }) |strategy|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{strategy});
 }

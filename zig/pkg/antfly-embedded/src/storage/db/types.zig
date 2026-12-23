@@ -1248,6 +1248,7 @@ pub const DocumentArtifactManifest = struct {
     unsupported_reason: ?[]u8 = null,
     unit_count: usize = 0,
     chunk_count: usize = 0,
+    quality_counts: ?QualitySummary = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,
@@ -1555,6 +1556,10 @@ pub const TextQuery = union(enum) {
 pub const DenseKnnQuery = struct {
     vector: []const f32,
     k: u32 = 10,
+    /// Exclusive native distances for this list. Null inherits the legacy
+    /// request-wide option, which public callers cannot mix with local bounds.
+    min_distance: ?f32 = null,
+    max_distance: ?f32 = null,
 };
 
 pub const SparseKnnQuery = struct {
@@ -1729,6 +1734,12 @@ pub const LookupOptions = struct {
     /// Private metadata-coordinator probe. Public HTTP lookup parsing must
     /// never populate this field; it exposes no row data.
     row_policy_receipt: ?RowPolicyReceipt = null,
+    /// Resolved credential filter; evaluated on the full visible document before field projection.
+    credential_filter_json: []const u8 = "",
+    /// Permit another active voter to serve the same ReadIndex lookup when
+    /// the preferred remote is unavailable. Local coordinator option only.
+    /// Never set on mutation, lock or maintenance requests.
+    retry_remote_read_index: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
@@ -1847,6 +1858,29 @@ pub const ColumnarScanStats = struct {
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
+    // Internal admission for a scoped, approximate document candidate page.
+    // The prefix is derived by the owner from the signed tenant claim.
+    pub const TenantVector = struct {
+        index: []const u8,
+        vector: []const f32,
+        k: u16,
+
+        pub fn digest(self: TenantVector) [32]u8 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update("antfly/tenant-vector/1");
+            var raw: [4]u8 = undefined;
+            std.mem.writeInt(u32, &raw, @intCast(self.index.len), .big);
+            h.update(&raw);
+            h.update(self.index);
+            std.mem.writeInt(u32, &raw, self.k, .big);
+            h.update(&raw);
+            for (self.vector) |v| {
+                std.mem.writeInt(u32, &raw, @bitCast(v), .big);
+                h.update(&raw);
+            }
+            return h.finalResult();
+        }
+    };
     pub const ExpressionEquality = @import("../relational_index.zig").ExpressionEqualityHint;
     pub const Bound = struct { values: []const std.json.Value, inclusive: bool = true };
     pub const Condition = struct {
@@ -1865,6 +1899,7 @@ pub const RelationalRowQuery = struct {
         memory_bytes: usize = 32 * 1024 * 1024,
     };
     text_filter: ?TextFilter = null,
+    tenant_vector: ?TenantVector = null,
     /// Private mutation preparation: exposed RETURNING postimages must pass
     /// the same owner-side SELECT policy and mandatory filter as a read.
     /// Ordinary write normalization deliberately does not require visibility.
@@ -2050,10 +2085,53 @@ pub const DocumentArtifactReprocessShardResume = struct {
     limit: u32 = 0,
 };
 
-pub const ArtifactReprocessSelection = enum { all, incomplete };
+pub const ReviewReason = enum(u3) {
+    footer_only,
+    uncovered_text_regions,
+    identifier_disagreement,
+    identifier_unverified,
+    low_confidence,
+    garbled_text,
+    redaction_marker,
+    table_fragment,
+    pub fn mask(items: []const ReviewReason) u8 {
+        var result: u8 = 0;
+        for (items) |item| result |= @as(u8, 1) << @backingInt(item);
+        return result;
+    }
+    pub fn matches(reason: ReviewReason, bits: u8) bool {
+        return bits == 0 or bits & (@as(u8, 1) << @backingInt(reason)) != 0;
+    }
+};
+pub const QualitySummary = struct {
+    version: u8 = 1,
+    accepted: usize = 0,
+    recovered: usize = 0,
+    needs_review: usize = 0,
+    unresolved: usize = 0,
+    failed: usize = 0,
+    unknown: usize = 0,
+    retryable_pages: usize = 0,
+    partial_reviews: usize = 0,
+    by_reason: [8]usize = @splat(0),
+    pub fn selected(self: @This(), bits: u8) usize {
+        if (self.version != 1) return 0;
+        if (bits == 0) return self.retryable_pages;
+        var n: usize = 0;
+        for (self.by_reason, 0..) |count, i| if (ReviewReason.matches(@fromBackingInt(@intCast(i)), bits)) {
+            n +|= count;
+        };
+        return n;
+    }
+};
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    // Internal owner-wire flag. Both bounds carry the same nonempty ID so
+    // dropping the flag can only narrow the selection to an empty range.
+    exact: bool = false,
     selection: ArtifactReprocessSelection = .all,
+    reasons: []const ReviewReason = &.{},
     from_key: []const u8 = "",
     to_key: []const u8 = "",
     limit: u32 = 100,
@@ -2067,7 +2145,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else true;
+            const emit = if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -2103,7 +2181,14 @@ pub const DocumentArtifactReprocessShardCursor = struct {
     }
 };
 
+pub const ReviewPreview = struct {
+    documents: usize = 0,
+    pages: usize = 0,
+    reused_ocr_pages: usize = 0,
+    unknown_documents: usize = 0,
+};
 pub const DocumentArtifactTableReprocessResult = struct {
+    review_preview: ?ReviewPreview = null,
     scanned: usize = 0,
     reprocessed: usize = 0,
     skipped: usize = 0,
@@ -2943,6 +3028,7 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     @setEvalBranchQuota(100_000);
     comptime auditHierarchyChildrenSearchRequestFields();
     const children = req.hierarchy_children orelse return !req.hierarchy_parent_admitted;
+    if (children.unit_artifact_name) |name| if (name.len == 0 or children.artifact_name != null) return false;
     if (children.literal_hint) |hint| if (children.artifact_name == null or !hint.valid()) return false;
     if (req.hierarchy_parent_admitted and children.artifact_name == null) return false;
     if (children.parent_level != .source or children.level != .unit) return false;
@@ -3047,6 +3133,18 @@ pub fn canonicalGroupedMatchSelectionRequest(req: SearchRequest) SearchRequest {
     return selection;
 }
 
+pub fn projectsPassageText(req: SearchRequest) bool {
+    const options = req.highlight orelse return false;
+    if (!req.hierarchy_grouped_matches) return false;
+    if (options.fields.len > 0 and !hasPassageField(options.fields)) return false;
+    if (req.hierarchy_match_include_all_fields) return !req.defer_stored_projection or req.include_all_fields or hasPassageField(req.fields);
+    return hasPassageField(req.hierarchy_match_fields);
+}
+fn hasPassageField(fields: []const []const u8) bool {
+    for (fields) |field| if (std.mem.eql(u8, field, "text")) return true;
+    return false;
+}
+
 /// Build a bounded grouped-match request. `parent_filter` may contain one
 /// source for local expansion or the complete globally selected page for a
 /// distributed batch expansion.
@@ -3077,6 +3175,8 @@ pub fn canonicalGroupedMatchDescendantRequest(
     parent_filter: []const []const u8,
 ) SearchRequest {
     var match_req = canonicalGroupedMatchExpansionRequest(req, parent_filter);
+    // Compute positional evidence once, on the final projected passages.
+    match_req.highlight = null;
     match_req.return_mode = .chunk;
     match_req.max_chunks_per_parent = 0;
     match_req.hierarchy_grouped_matches = false;
@@ -3182,6 +3282,9 @@ pub const MemberLiteralHint = struct {
     }
 };
 pub const HierarchyChildrenRequest = struct {
+    /// Optional scope for ordered extraction units. artifact_name selects
+    /// the distinct member scan with its own cursor and admission rules.
+    unit_artifact_name: ?[]const u8 = null,
     literal_hint: ?MemberLiteralHint = null,
     artifact_name: ?[]const u8 = null,
     parent_id: []const u8 = "",
@@ -3823,10 +3926,8 @@ pub fn cloneIndexScores(alloc: Allocator, scores: []const fusion_mod.IndexScore)
         alloc.free(cloned);
     }
     for (scores, 0..) |score, i| {
-        cloned[i] = .{
-            .index_name = try alloc.dupe(u8, score.index_name),
-            .score = score.score,
-        };
+        cloned[i] = score;
+        cloned[i].index_name = try alloc.dupe(u8, score.index_name);
         initialized += 1;
     }
     return cloned;
@@ -3838,6 +3939,7 @@ pub fn freeIndexScores(alloc: Allocator, scores: []fusion_mod.IndexScore) void {
 }
 
 pub const ChunkHit = struct {
+    highlights: []HighlightedField = &.{},
     id: []u8,
     score: ?f32 = null,
     distance: ?f32 = null,
@@ -3849,6 +3951,7 @@ pub const ChunkHit = struct {
     pub fn clone(self: ChunkHit, alloc: Allocator) !ChunkHit {
         var cloned: ChunkHit = .{ .id = try alloc.dupe(u8, self.id) };
         errdefer cloned.deinit(alloc);
+        cloned.highlights = try cloneHighlights(alloc, self.highlights);
         cloned.score = self.score;
         cloned.distance = self.distance;
         cloned.stored_data = if (self.stored_data) |data| try alloc.dupe(u8, data) else null;
@@ -3859,6 +3962,7 @@ pub const ChunkHit = struct {
     }
 
     pub fn deinit(self: *ChunkHit, alloc: Allocator) void {
+        freeHighlights(alloc, self.highlights);
         alloc.free(self.id);
         if (self.stored_data) |data| alloc.free(data);
         if (self.ancestor_source_data) |data| alloc.free(data);
@@ -5753,6 +5857,27 @@ pub const DBIndexStats = struct {
     /// from generic backfill because public coverage normalization may clear
     /// stale replay activity once external artifacts are complete.
     dense_vector_projection_pending: bool = false,
+    /// Owner status JSON omits null fields. An absent watermark means
+    /// unknown, distinct from a proven sequence of zero.
+    dense_posting_frontier: ?struct {
+        durable: u64,
+        applied: u64,
+        searchable: ?u64 = null,
+        consolidated: ?u64 = null,
+        // Checkpoint coverage alone does not establish physical compaction.
+        // These gauges belong to the same pinned generation as applied.
+        layout: ?struct {
+            segments: u64,
+            overlay_depth: u64,
+            debt_leaves: u64,
+            debt_chunks: u64,
+            debt_runs: u64,
+            // Optional for older owners. A false scan proof means unverified,
+            // including a generation that maintenance has not visited yet.
+            checkpoint_generation: ?u64 = null,
+            scan_verified: ?bool = null,
+        } = null,
+    } = null,
     /// Durable native-storage rollout state. Authority is published only after
     /// both the HBC generation and its shared exact-vector projection validate
     /// at one source boundary; mixed-shard aggregation reports the least
@@ -6882,4 +7007,26 @@ test "rerank orders parse, list present stages and place the graph metric blend"
     const text = try order.writeAlloc(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
+}
+
+test "posting frontier survives owner JSON omission of unknown watermarks" {
+    const alloc = std.testing.allocator;
+    const Frontier = @typeInfo(@FieldType(DBIndexStats, "dense_posting_frontier")).optional.child;
+    for ([_]?u64{ null, 0, 7 }) |searchable| {
+        for ([_]?u64{ null, 0, 4 }) |consolidated| {
+            const observation: Frontier = .{
+                .durable = 9,
+                .applied = 7,
+                .searchable = searchable,
+                .consolidated = consolidated,
+            };
+            const wire = try std.json.Stringify.valueAlloc(alloc, observation, .{ .emit_null_optional_fields = false });
+            defer alloc.free(wire);
+            var decoded = try std.json.parseFromSlice(Frontier, alloc, wire, .{});
+            defer decoded.deinit();
+            try std.testing.expectEqualDeep(observation, decoded.value);
+        }
+    }
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"applied\":7}", .{}));
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"durable\":9}", .{}));
 }

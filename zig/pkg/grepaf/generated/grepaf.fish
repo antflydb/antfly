@@ -1,9 +1,10 @@
-complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth sources doctor decision-doctor skill cache workspace'
+complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth source sources doctor decision-doctor skill cache workspace'
 complete -c grepaf -n '__fish_seen_subcommand_from cache' -a clear
 complete -c grepaf -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from serve' -a serve
 complete -c grepaf -l after-context -r
 complete -c grepaf -l agent -r -f -a 'codex claude-code opencode'
 complete -c grepaf -l all-artifacts
+complete -c grepaf -l allow-incomplete
 complete -c grepaf -l allow-live
 complete -c grepaf -l answer
 complete -c grepaf -l artifact -r

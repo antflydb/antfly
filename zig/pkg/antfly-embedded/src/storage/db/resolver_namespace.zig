@@ -38,7 +38,23 @@ pub const Namespace = struct {
 };
 pub const Namespaces = struct { version: u32 = 1, namespaces: []const Namespace = &.{} };
 
+// Durable routing stops at the first varying component. The exact check
+// below additionally validates the domain encoded in a concrete key.
+pub fn routePrefix(template: []const u8) []const u8 {
+    const first = std.mem.indexOf(u8, template, "{{") orelse template.len;
+    if (@import("resolver_domain.zig").isShared(template))
+        return template[0 .. std.mem.indexOf(u8, template, "{domain}/") orelse first];
+    return template[0..first];
+}
+
 pub fn keyInNamespace(template: []const u8, key: []const u8) bool {
+    const domains = @import("resolver_domain.zig");
+    if (domains.isShared(template)) {
+        const prefix = (domains.templatePrefix(template) catch return false) orelse return false;
+        domains.require(prefix, key) catch return false;
+        return true;
+    }
+    if (domains.isShared(key)) return false;
     const first = std.mem.indexOf(u8, template, "{{") orelse return std.mem.eql(u8, template, key);
     const last = std.mem.lastIndexOf(u8, template, "}}") orelse return false;
     const prefix = template[0..first];

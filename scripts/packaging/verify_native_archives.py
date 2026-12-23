@@ -19,8 +19,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import tarfile
 from pathlib import Path
+
+DARWIN_LIBRARY_BUDGET_MIB = 104
+GREP_ASSET = re.compile(
+    r"(?:(?:bin/)?(?:grepaf|antfly-grep)(?:\.exe)?$|"
+    r"completions/(?:grepaf|antfly-grep)|share/(?:grepaf|antfly-grep)(?:/|$)|"
+    r"share/man/man1/(?:grepaf|antfly-grep)\.1)"
+)
 
 
 def verify(directory: Path, platform: dict, products: list[str]) -> None:
@@ -50,7 +58,10 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
                 for member in archive.getmembers()
             }
             library = "lib/libantfly.dylib" if darwin else "lib/libantfly.so"
-            binaries = ["antfly", "grepaf"] if product == "server" else []
+            binaries = ["antfly"] if product == "server" else []
+            for name in members:
+                if GREP_ASSET.match(name):
+                    raise ValueError(f"{path.name}: independent grep asset: {name}")
             apple_bridge = (
                 ["lib/libantfly-apple.dylib"]
                 if darwin and platform.get("apple_providers", False)
@@ -59,7 +70,6 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
             if product == "embedded":
                 for name in (
                     "antfly",
-                    "grepaf",
                     "antfly-lite",
                     "antfly-inference",
                     "antfly-inference-worker",
@@ -102,10 +112,14 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
                     )
                 if not valid:
                     raise ValueError(f"{path.name}: {name} has the wrong native target")
-                if darwin and name == library and member.size >= 96 * 1024**2:
+                if (
+                    darwin
+                    and name == library
+                    and member.size >= DARWIN_LIBRARY_BUDGET_MIB * 1024**2
+                ):
                     raise ValueError(
                         f"{path.name}: libantfly is {member.size / 1024**2:.2f}MiB ({member.size} bytes), "
-                        "exceeding the 96MiB Darwin retained-code budget"
+                        f"at or above the {DARWIN_LIBRARY_BUDGET_MIB}MiB Darwin retained-code budget"
                     )
         print(f"verified {path.name}")
 

@@ -157,6 +157,135 @@ pub fn sortApproxResultsByDistance(items: []search_results.ApproxSearchResult) v
     }.lessThan);
 }
 
+/// Reuse the ID and position buffers between vector batches. Sorting full
+/// candidates repeatedly also moves their optional projection descriptors.
+/// Keep original positions in the low bits through four stable byte passes,
+/// then apply the permutation once. Neither scratch slice is live on entry.
+pub fn sortRerankCandidates(items: []search_results.ApproxSearchResult, ids: []u64, positions: []usize, compact: bool) void {
+    if (!compact or @bitSizeOf(usize) != 64 or items.len < 128 or items.len > std.math.maxInt(u32) or ids.len < items.len or positions.len < items.len)
+        return sortApproxResultsByDistance(items);
+    var src = ids[0..items.len];
+    var dst: []u64 = positions[0..items.len];
+    var diff: u32 = 0;
+    var previous: u32 = 0;
+    var ordered = true;
+    for (items, 0..) |item, i| {
+        // Keep the comparison sort's NaN behavior. +/-0 are equal and
+        // therefore share a key before the vector ID tie break.
+        if (std.math.isNan(item.distance)) return sortApproxResultsByDistance(items);
+        const bits: u32 = if (item.distance == 0) 0 else @bitCast(item.distance);
+        const key = bits ^ (if (bits >> 31 != 0) @as(u32, 0xffffffff) else @as(u32, 0x80000000));
+        if (i != 0) {
+            diff |= previous ^ key;
+            if (key < previous or (key == previous and item.vector_id < items[i - 1].vector_id)) ordered = false;
+        }
+        src[i] = (@as(u64, key) << 32) | i;
+        previous = key;
+    }
+    if (ordered) return;
+    inline for (0..4) |pass| {
+        const shift = 32 + 8 * pass;
+        if ((diff >> (8 * pass)) & 255 != 0) {
+            var cursor: [256]usize = @splat(0);
+            for (src) |v| cursor[(v >> shift) & 255] += 1;
+            var offset: usize = 0;
+            for (&cursor) |*slot| {
+                const count = slot.*;
+                slot.* = offset;
+                offset += count;
+            }
+            for (src) |v| {
+                const slot = &cursor[(v >> shift) & 255];
+                dst[slot.*] = v;
+                slot.* += 1;
+            }
+            std.mem.swap([]u64, &src, &dst);
+        }
+    }
+    var start: usize = 0;
+    while (start < src.len) {
+        var end = start + 1;
+        while (end < src.len and src[start] >> 32 == src[end] >> 32) : (end += 1) {}
+        if (end > start + 1) std.mem.sort(u64, src[start..end], items, struct {
+            fn less(rows: []const search_results.ApproxSearchResult, a: u64, b: u64) bool {
+                return rows[@as(u32, @truncate(a))].vector_id < rows[@as(u32, @truncate(b))].vector_id;
+            }
+        }.less);
+        start = end;
+    }
+    for (src, 0..) |v, i| {
+        if (@as(u32, @truncate(v)) == i) continue;
+        const saved = items[i];
+        var j = i;
+        while (true) {
+            const from: u32 = @truncate(src[j]);
+            src[j] = j;
+            if (from == i) break;
+            items[j] = items[from];
+            j = from;
+        }
+        items[j] = saved;
+    }
+}
+
+test "compact rerank preserves complete candidate order" {
+    var prng = std.Random.DefaultPrng.init(32891);
+    const rnd = prng.random();
+    var original: [1025]search_results.ApproxSearchResult = undefined;
+    var ids: [original.len]u64 = undefined;
+    var positions: [original.len]usize = undefined;
+    for ([_]usize{ 0, 1, 127, 128, 129, 900, 1025 }) |n| {
+        for (0..6) |kind| {
+            for (original[0..n], 0..) |*item, i| {
+                item.* = .{
+                    .distance = switch (kind) {
+                        0 => rnd.float(f32) * 20 - 10,
+                        1 => if (i % 2 == 0) -0.0 else 0.0,
+                        2 => if (i % 4 == 0) std.math.inf(f32) else if (i % 5 == 0) -std.math.inf(f32) else @floatFromInt(i % 9),
+                        3 => @floatFromInt(n - i),
+                        4 => @floatFromInt(i),
+                        else => @bitCast(@as(u32, 0x3f800000) + rnd.uintLessThan(u32, 128)),
+                    },
+                    .vector_id = rnd.uintLessThan(u64, 47),
+                    .error_bound = @floatFromInt(i),
+                    .source_scored = i % 3 == 0,
+                    .projection = if (i % 2 == 0) .{ .values = &.{ 1, 2 }, .scale = 1, .error_norm = 1, .decoded_norm_lower_bound = 0, .checksum = @intCast(i) } else null,
+                };
+            }
+            var candidate = original;
+            sortApproxResultsByDistance(original[0..n]);
+            sortRerankCandidates(candidate[0..n], &ids, &positions, true);
+            try std.testing.expectEqualDeep(original[0..n], candidate[0..n]);
+        }
+    }
+}
+
+test "compact rerank respects the comparison fallback and scratch boundaries" {
+    var original: [256]search_results.ApproxSearchResult = undefined;
+    var ids: [original.len]u64 = undefined;
+    var positions: [original.len]usize = undefined;
+    for (0..4) |mode| {
+        for (&original, 0..) |*item, i| {
+            item.* = .{
+                .vector_id = std.math.maxInt(u64) - i,
+                .distance = if (mode == 0 and i == 127) std.math.nan(f32) else @floatFromInt(i % 17),
+            };
+        }
+        var candidate = original;
+        @memset(&ids, 55);
+        @memset(&positions, 11);
+        sortApproxResultsByDistance(&original);
+        sortRerankCandidates(&candidate, if (mode == 1) ids[0..255] else &ids, if (mode == 2) positions[0..255] else &positions, mode != 3);
+        for (&candidate, &original) |actual, expected| {
+            try std.testing.expectEqual(expected.vector_id, actual.vector_id);
+            try std.testing.expectEqual(@as(u32, @bitCast(expected.distance)), @as(u32, @bitCast(actual.distance)));
+        }
+        // A NaN can be discovered after writing a prefix of keys.
+        if (mode != 0) for (ids) |id| try std.testing.expectEqual(55, id);
+        for (positions) |v| try std.testing.expectEqual(11, v);
+    }
+}
+
 pub fn sortSearchResultsByDistance(items: []search_results.SearchResult) void {
     std.mem.sort(search_results.SearchResult, items, {}, struct {
         fn lessThan(_: void, a: search_results.SearchResult, b: search_results.SearchResult) bool {
