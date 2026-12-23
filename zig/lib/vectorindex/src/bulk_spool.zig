@@ -120,8 +120,10 @@ pub const Spool = struct {
         defer a.free(buffer);
         const key = try a.alloc(u8, std.math.maxInt(u16));
         defer a.free(key);
+        defer std.crypto.secureZero(u8, key);
         const vector = try a.alloc(f32, self.dims);
         defer a.free(vector);
+        defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(vector));
         var input = try self.openInput(partition, buffer);
         defer input.close();
         for (0..partition.count) |i| {
@@ -156,6 +158,12 @@ const Sample = struct {
     ids: []u64,
     vectors: []f32,
     random: std.Random.DefaultPrng,
+
+    fn deinit(self: *Sample) void {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.ids));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.vectors));
+        self.arena.deinit();
+    }
 };
 
 pub const Output = struct {
@@ -255,7 +263,7 @@ pub const Output = struct {
             }
             try writer.finish();
             self.partition.sample_count = count;
-            sample.arena.deinit();
+            sample.deinit();
             self.sample = null;
         }
         self.writer.close();
@@ -266,7 +274,7 @@ pub const Output = struct {
         self.writer.close();
         if (self.identity_census) |census| census.deinit();
         self.identity_census = null;
-        if (self.sample) |*sample| sample.arena.deinit();
+        if (self.sample) |*sample| sample.deinit();
         self.sample = null;
         self.owner.remove(self.partition);
     }
@@ -284,7 +292,10 @@ pub fn read(reader: anytype, key: []u8, vector: []f32) !Row {
     const id = std.mem.readInt(u64, header[0..8], .little);
     const len = std.mem.readInt(u16, header[8..10], .little);
     if (len > key.len) return error.BulkSpoolKeyTooLong;
+    // A later vector frame or checksum may fail after returning the key.
+    errdefer std.crypto.secureZero(u8, key[0..len]);
     try reader.readSliceAll(key[0..len]);
+    errdefer std.crypto.secureZero(u8, std.mem.sliceAsBytes(vector));
     try reader.readSliceAll(std.mem.sliceAsBytes(vector));
     var checksum = Crc32.init();
     checksum.update(&header);
@@ -297,12 +308,29 @@ pub fn read(reader: anytype, key: []u8, vector: []f32) !Row {
 pub fn readSample(reader: *Spool.Input, vector: []f32) !u64 {
     var header: [8]u8 = undefined;
     try reader.readSliceAll(&header);
+    errdefer std.crypto.secureZero(u8, std.mem.sliceAsBytes(vector));
     try reader.readSliceAll(std.mem.sliceAsBytes(vector));
     var checksum = Crc32.init();
     checksum.update(&header);
     checksum.update(std.mem.sliceAsBytes(vector));
     if (try reader.takeInt(u32, .little) != checksum.final()) return error.CorruptBulkSpool;
     return std.mem.readInt(u64, &header, .little);
+}
+
+test "spooled bulk row failure erases key and vector after a damaged checksum" {
+    var data: [10 + 3 + 4 + 4]u8 = @splat(42);
+    std.mem.writeInt(u16, data[8..10], 3, .little);
+    const checksum = Crc32.hash(data[0..17]);
+    std.mem.writeInt(u32, data[17..21], checksum ^ 1, .little);
+    var input: Spool.Input = .{ .memory = .fixed(&data) };
+    var key: [4]u8 = @splat(9);
+    var vector: [1]f32 = undefined;
+    try std.testing.expectError(error.CorruptBulkSpool, read(&input, &key, &vector));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 9 }, &key);
+    try std.testing.expectEqual(@as(f32, 0), vector[0]);
+    input = .{ .memory = .fixed(data[0..12]) };
+    try std.testing.expectError(error.EndOfStream, readSample(&input, &vector));
+    try std.testing.expectEqual(@as(f32, 0), vector[0]);
 }
 
 test "spooled bulk partitions and samples seal ranges and reject replay across attempts" {

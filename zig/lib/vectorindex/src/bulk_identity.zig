@@ -55,6 +55,7 @@ pub const Census = struct {
         const a = self.a;
         self.files.deinit();
         self.runs.deinit(a);
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.values));
         a.free(self.values);
         a.destroy(self);
     }
@@ -124,6 +125,7 @@ pub const Census = struct {
         defer for (readers[0..opened]) |*reader| reader.close();
         var remaining: [fan_in]usize = undefined;
         var values: [fan_in]u64 = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&values));
         var heap = std.PriorityQueue(usize, *[fan_in]u64, less).initContext(&values);
         defer heap.deinit(self.a);
         try heap.ensureTotalCapacity(self.a, inputs.len);

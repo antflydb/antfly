@@ -12121,6 +12121,7 @@ fn buildSpoolSubtree(
     var canonical: ?[]u8 = null;
     defer if (canonical) |bytes| {
         spool.canonical = null;
+        std.crypto.secureZero(u8, bytes);
         self.alloc.free(bytes);
     };
     const encoded_bytes = std.math.add(u64, std.math.mul(u64, partition.count, @as(u64, self.config.dims) * 4 + 14) catch return error.InvalidBulkSpoolCount, partition.metadata_bytes) catch return error.InvalidBulkSpoolCount;
@@ -12156,7 +12157,7 @@ fn buildSpoolSubtree(
 }
 
 fn buildSpoolLeaf(self: anytype, txn: anytype, spool: *bulk_spool.Spool, partition: bulk_spool.Spool.Partition, options: SpoolBuildOptions, parent_id: u64) !BuiltBulkNode {
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;
@@ -12204,7 +12205,7 @@ fn partitionBulkSpool(
 ) !void {
     const clustering_started = kmeans.monotonicNs();
     defer self.write_profile.bulk_build_leaf_cluster_ns += kmeans.monotonicNs() -| clustering_started;
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;
@@ -12267,7 +12268,7 @@ fn routeBulkSpool(
     balanced: bool,
     options: SpoolBuildOptions,
 ) anyerror!void {
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;

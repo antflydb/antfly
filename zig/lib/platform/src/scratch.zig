@@ -18,6 +18,63 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 
+/// Borrow a stable allocator for the lifetime of a scratch arena. Wipe whole
+/// chunks when the arena releases them, including data from earlier logical
+/// frees and temporary copies. Only in-place growth can preserve that promise.
+pub fn erasingArena(backing: *const A) std.heap.ArenaAllocator {
+    const Chunks = struct {
+        fn child(ptr: *anyopaque) A {
+            const allocator: *const A = @ptrCast(@alignCast(ptr));
+            return allocator.*;
+        }
+        fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return child(ptr).rawAlloc(len, alignment, ra);
+        }
+        fn resize(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+            return len >= bytes.len and child(ptr).rawResize(bytes, alignment, len, ra);
+        }
+        fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            std.crypto.secureZero(u8, bytes);
+            child(ptr).rawFree(bytes, alignment, ra);
+        }
+    };
+    return .init(.{ .ptr = @constCast(backing), .vtable = &.{
+        .alloc = Chunks.alloc,
+        .resize = Chunks.resize,
+        .remap = A.noRemap,
+        .free = Chunks.free,
+    } });
+}
+
+test "scratch arena erases every chunk before returning it to the parent" {
+    const Probe = struct {
+        releases: usize = 0,
+        clean: bool = true,
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.clean = self.clean and std.mem.allEqual(u8, bytes, 0);
+            self.releases += 1;
+            std.testing.allocator.rawFree(bytes, alignment, ra);
+        }
+    };
+    var probe = Probe{};
+    const parent = A{ .ptr = &probe, .vtable = &.{ .alloc = Probe.alloc, .resize = A.noResize, .remap = A.noRemap, .free = Probe.free } };
+    {
+        var arena = erasingArena(&parent);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const key = try a.dupe(u8, "private-key");
+        const matrix = try a.alloc(u8, 64 * 1024);
+        @memset(matrix, 42);
+        a.free(key);
+    }
+    try std.testing.expect(probe.releases >= 2);
+    try std.testing.expect(probe.clean);
+}
+
 /// One disposable key per logical scratch file. The owner must advance
 /// the version on every rewrite, including reuse after truncation. Offset
 /// selects the nonce and version selects the key. Both come from process memory.
@@ -102,6 +159,18 @@ pub const Files = struct {
         block: usize,
         length: u64 = 0,
         ready: bool = false,
+        // A failed generation must stay unavailable to every open reader,
+        // even one that still has authenticated bytes in its local buffer.
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn invalidate(self: *Entry) error{AuthenticationFailed} {
+            self.failed.store(true, .release);
+            return error.AuthenticationFailed;
+        }
+
+        fn check(self: *const Entry) !void {
+            if (self.failed.load(.acquire)) return error.AuthenticationFailed;
+        }
 
         fn physical(self: *const Entry, offset: u64) !u64 {
             const blocks = try std.math.divCeil(u64, offset, self.block);
@@ -144,9 +213,10 @@ pub const Files = struct {
         return .{ .entry = entry, .file = file, .io = self.io, .wire = wire, .interface = .{ .buffer = wire[0..entry.block], .vtable = &Writer.Frames.vtable } };
     }
 
-    fn lookup(self: *const Files, name: []const u8) !*const Entry {
+    fn lookup(self: *const Files, name: []const u8) !*Entry {
         const entry = self.files.get(name) orelse return error.FileNotFound;
         if (!entry.ready) return error.FileNotFound;
+        try entry.check();
         return entry;
     }
 
@@ -157,9 +227,12 @@ pub const Files = struct {
     pub fn open(self: *const Files, name: []const u8, buffer: []u8) !Reader {
         const entry = try self.lookup(name);
         if (buffer.len < entry.block + ScratchKey.tag_len) return error.NoSpaceLeft;
-        const file = try self.dir.openFile(self.io, name, .{});
+        const file = self.dir.openFile(self.io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return entry.invalidate(),
+            else => return err,
+        };
         errdefer file.close(self.io);
-        if (try file.length(self.io) != try entry.physical(entry.length)) return error.AuthenticationFailed;
+        if (try file.length(self.io) != try entry.physical(entry.length)) return entry.invalidate();
         return .{ .entry = entry, .file = file, .io = self.io, .wire = buffer[0 .. entry.block + ScratchKey.tag_len] };
     }
 
@@ -212,7 +285,7 @@ pub const Files = struct {
     pub const Reader = struct {
         file: std.Io.File,
         io: std.Io,
-        entry: *const Entry,
+        entry: *Entry,
         wire: []u8,
         pos: u64 = 0,
         pending: []const u8 = &.{},
@@ -227,12 +300,24 @@ pub const Files = struct {
             const skip: usize = @intCast(self.pos % self.entry.block);
             const start = self.pos - skip;
             const n: usize = @intCast(@min(self.entry.block, self.entry.length - start));
-            const plain = try self.entry.key.readFrame(self.file, self.io, try self.entry.physical(start), start, 0, n, self.wire, error.AuthenticationFailed);
+            const plain = self.entry.key.readFrame(self.file, self.io, try self.entry.physical(start), start, 0, n, self.wire, error.AuthenticationFailed) catch |err| switch (err) {
+                error.AuthenticationFailed => return self.entry.invalidate(),
+                else => return err,
+            };
             self.pending = plain[skip..];
         }
 
         pub fn readSliceAll(self: *Reader, out: []u8) !void {
             var dest = out;
+            errdefer {
+                const copied = out.len - dest.len;
+                self.pos -= copied;
+                std.crypto.secureZero(u8, out[0..copied]);
+                std.crypto.secureZero(u8, self.wire);
+                self.pending = &.{};
+            }
+            try self.entry.check();
+            if (self.pos > self.entry.length or out.len > self.entry.length - self.pos) return error.EndOfStream;
             while (dest.len != 0) {
                 if (self.pending.len == 0) try self.fill();
                 const n = @min(dest.len, self.pending.len);
@@ -241,6 +326,7 @@ pub const Files = struct {
                 self.pos += n;
                 dest = dest[n..];
             }
+            try self.entry.check();
         }
     };
 };
@@ -951,6 +1037,61 @@ test "sequential scratch authenticates a range spanning full blocks and a short 
         try file.writePositionalAll(io, &wire, 0);
     }
     try std.testing.expectError(error.AuthenticationFailed, files.readFileRangeAlloc(a, "range", 6, data.len - 6));
+}
+
+test "sequential scratch invalidates cached readers and erases partial output" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{ .a = std.testing.allocator, .io = io, .dir = tmp.dir };
+    defer files.deinit();
+    const data = "abcdefghABCDEFGHend";
+    var buf: [8 + ScratchKey.tag_len]u8 = undefined;
+    for (0..3) |failure| {
+        {
+            var writer = try files.create("range", &buf);
+            defer writer.close();
+            try writer.interface.writeAll(data);
+            try writer.finish();
+        }
+        {
+            var cached_buf: [buf.len]u8 = undefined;
+            var cached = try files.open("range", &cached_buf);
+            defer cached.close();
+            var sample: [data.len]u8 = @splat(9);
+            try cached.readSliceAll(sample[0..1]);
+            try std.testing.expectError(error.EndOfStream, cached.readSliceAll(&sample));
+            try cached.readSliceAll(sample[1..2]);
+            try std.testing.expectEqualStrings("ab", sample[0..2]);
+            if (failure == 0) {
+                var damaged = try files.open("range", &buf);
+                defer damaged.close();
+                const file = try tmp.dir.openFile(io, "range", .{ .mode = .read_write });
+                defer file.close(io);
+                var tag: [1]u8 = undefined;
+                try std.testing.expectEqual(1, try file.readPositionalAll(io, &tag, buf.len * 2 - 1));
+                tag[0] ^= 1;
+                try file.writePositionalAll(io, &tag, buf.len * 2 - 1);
+                try std.testing.expectError(error.AuthenticationFailed, damaged.readSliceAll(&sample));
+                try std.testing.expectEqual(0, damaged.pos);
+                try std.testing.expect(std.mem.allEqual(u8, sample[0..8], 0));
+                try std.testing.expect(std.mem.allEqual(u8, sample[8..], 9));
+                try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+            } else {
+                if (failure == 1) {
+                    const file = try tmp.dir.openFile(io, "range", .{ .mode = .read_write });
+                    defer file.close(io);
+                    try file.setLength(io, 1);
+                } else try tmp.dir.deleteFile(io, "range");
+                try std.testing.expectError(error.AuthenticationFailed, files.open("range", &buf));
+            }
+            try std.testing.expectError(error.AuthenticationFailed, cached.readSliceAll(sample[0..1]));
+            try std.testing.expect(std.mem.allEqual(u8, &cached_buf, 0));
+            try std.testing.expectError(error.AuthenticationFailed, files.fileSize("range"));
+            try std.testing.expectError(error.AuthenticationFailed, files.open("range", &buf));
+        }
+        files.remove("range");
+    }
 }
 
 test "temporary scratch binds matching offsets to independent files and owns the logical end" {
