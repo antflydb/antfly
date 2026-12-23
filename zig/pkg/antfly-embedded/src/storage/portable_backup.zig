@@ -23,6 +23,7 @@ const backup_bundle = @import("backup_bundle.zig");
 const internal_keys = @import("internal_keys.zig");
 const docstore_mod = @import("docstore.zig");
 const doc_identity = @import("db/doc_identity.zig");
+const dense_counters = @import("db/dense_artifact_counters.zig");
 const relational_store = @import("db/relational/rows/store.zig");
 const relational_row_codec = @import("db/algebraic/relational_row_codec.zig");
 const table_catalog = @import("db/table_catalog.zig");
@@ -1030,12 +1031,13 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     defer deinitKeyValueBatch(alloc, &resolution_batch);
     var resolution_batch_bytes: usize = 0;
 
-    // Embeddings keyed by index name
-    var emb_batches = std.StringHashMapUnmanaged(EmbeddingBatch).empty;
+    // An index can retain vectors from a previous configuration. A compact
+    // batch has one width for every entry, so key it by both stream and width.
+    var emb_batches: EmbeddingBatches = .empty;
     defer {
         var it = emb_batches.iterator();
         while (it.next()) |entry| {
-            alloc.free(entry.key_ptr.*);
+            alloc.free(entry.key_ptr.artifact_name);
             entry.value_ptr.deinit(alloc);
         }
         emb_batches.deinit(alloc);
@@ -1524,16 +1526,10 @@ const Counts = struct {
     edges: u64 = 0,
 };
 
-const EmbeddingBatch = struct {
-    entries: std.ArrayListUnmanaged(backup_codec.EmbeddingEntry),
-    dimension: u16,
+const EmbeddingBatches = std.HashMapUnmanaged(dense_counters.DenseArtifactTargetKey, EmbeddingBatch, dense_counters.DenseArtifactTargetKeyContext, 80);
 
-    fn init() EmbeddingBatch {
-        return .{
-            .entries = .empty,
-            .dimension = 0,
-        };
-    }
+const EmbeddingBatch = struct {
+    entries: std.ArrayListUnmanaged(backup_codec.EmbeddingEntry) = .empty,
 
     pub fn deinit(self: *EmbeddingBatch, alloc: Allocator) void {
         for (self.entries.items) |e| {
@@ -1582,7 +1578,7 @@ const EdgeBatch = struct {
 fn flushDerivedBatches(
     alloc: Allocator,
     out: *PortableOutput,
-    dense: *std.StringHashMapUnmanaged(EmbeddingBatch),
+    dense: *EmbeddingBatches,
     sparse: *std.StringHashMapUnmanaged(SparseBatch),
     edges: *std.StringHashMapUnmanaged(EdgeBatch),
     counts: *Counts,
@@ -1591,16 +1587,17 @@ fn flushDerivedBatches(
     while (dense_it.next()) |entry| {
         const batch = entry.value_ptr;
         if (batch.entries.items.len == 0) continue;
-        const encoded = try backup_codec.encodeEmbeddingBatch(alloc, entry.key_ptr.*, batch.dimension, batch.entries.items);
+        const encoded = try backup_codec.encodeEmbeddingBatch(alloc, entry.key_ptr.artifact_name, @intCast(entry.key_ptr.dims), batch.entries.items);
         defer alloc.free(encoded);
         try out.writeBlock(.embedding_batch, encoded);
         counts.embeddings += batch.entries.items.len;
-        for (batch.entries.items) |item| {
-            alloc.free(item.doc_key);
-            alloc.free(item.vector);
-        }
-        batch.entries.clearRetainingCapacity();
+        batch.deinit(alloc);
+        batch.* = .{};
     }
+    // Do not retain per-dimension buffers across archive blocks.
+    var keys = dense.keyIterator();
+    while (keys.next()) |key| alloc.free(key.artifact_name);
+    dense.clearRetainingCapacity();
 
     var sparse_it = sparse.iterator();
     while (sparse_it.next()) |entry| {
@@ -1992,7 +1989,7 @@ fn portableBaseVectorAlloc(alloc: Allocator, key: []const u8, value: []const u8)
 
 fn collectEmbedding(
     alloc: Allocator,
-    batches: *std.StringHashMapUnmanaged(EmbeddingBatch),
+    batches: *EmbeddingBatches,
     sparse_batches: *std.StringHashMapUnmanaged(SparseBatch),
     key: []const u8,
     value: []const u8,
@@ -2017,12 +2014,12 @@ fn collectEmbedding(
         }
         try appendDenseEmbedding(alloc, batches, parsed_key.artifact_name, parsed_key.doc_key, vector);
         return true;
-    } else |_| {}
+    } else |err| if (err == error.OutOfMemory) return err;
 
     if (enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, value)) |sparse| {
         try appendSparseEmbedding(alloc, sparse_batches, parsed_key.artifact_name, parsed_key.doc_key, sparse);
         return true;
-    } else |_| {}
+    } else |err| if (err == error.OutOfMemory) return err;
 
     {
         // Legacy imported portable data used JSON: {"dims": N, "vector": [...]}.
@@ -2033,7 +2030,10 @@ fn collectEmbedding(
         const json_parsed = std.json.parseFromSlice(EmbPayload, alloc, value, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
-        }) catch return true; // retain ordinary backup's malformed-record behavior
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return true, // retain ordinary backup's malformed-record behavior
+        };
         defer json_parsed.deinit();
         if (json_parsed.value.vector.len > std.math.maxInt(u16)) return false;
         const vector = try alloc.dupe(f32, json_parsed.value.vector);
@@ -2044,20 +2044,19 @@ fn collectEmbedding(
 
 fn appendDenseEmbedding(
     alloc: Allocator,
-    batches: *std.StringHashMapUnmanaged(EmbeddingBatch),
+    batches: *EmbeddingBatches,
     index_name: []const u8,
     doc_key: []const u8,
     vector: []f32,
 ) !void {
     errdefer alloc.free(vector);
 
-    const idx_name = try alloc.dupe(u8, index_name);
-    const gop = try batches.getOrPut(alloc, idx_name);
+    const key = dense_counters.DenseArtifactTargetKey{ .artifact_name = index_name, .dims = @intCast(vector.len) };
+    const gop = try batches.getOrPut(alloc, key);
     if (!gop.found_existing) {
-        gop.value_ptr.* = EmbeddingBatch.init();
-        gop.value_ptr.dimension = @intCast(vector.len);
-    } else {
-        alloc.free(idx_name);
+        errdefer _ = batches.remove(key);
+        gop.key_ptr.artifact_name = try alloc.dupe(u8, index_name);
+        gop.value_ptr.* = .{};
     }
 
     const owned_doc_key = try alloc.dupe(u8, doc_key);
@@ -2079,12 +2078,11 @@ fn appendSparseEmbedding(
     var owned_sparse = sparse;
     errdefer owned_sparse.deinit(alloc);
 
-    const idx_name = try alloc.dupe(u8, index_name);
-    const gop = try batches.getOrPut(alloc, idx_name);
+    const gop = try batches.getOrPut(alloc, index_name);
     if (!gop.found_existing) {
+        errdefer _ = batches.remove(index_name);
+        gop.key_ptr.* = try alloc.dupe(u8, index_name);
         gop.value_ptr.* = SparseBatch.init();
-    } else {
-        alloc.free(idx_name);
     }
 
     const owned_doc_key = try alloc.dupe(u8, doc_key);
@@ -3244,18 +3242,124 @@ pub fn validateCompleteDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !v
 }
 
 pub fn validateCompleteDatabaseImageWithCohort(alloc: Allocator, store: *DocStore, cohort: ?CohortProof) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false, null);
 }
 pub fn validateCompleteSourceCopyImage(alloc: Allocator, store: *DocStore, proof: SourceCopyProof) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false, null);
 }
 /// Complete embedded images retain all local constraint owners and namespace
 /// identities together. They need no table-transfer proof, but must pass the
 /// same primary identity coverage and public/compiled schema checks.
 pub fn validateCompleteEmbeddedDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true, null);
 }
-fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, cohort: ?CohortProof, source_copy: ?SourceCopyProof, embedded_database: bool) !void {
+
+pub const ImportImage = union(enum) {
+    portable: ?CohortProof,
+    embedded,
+};
+
+/// Counter metadata is local to an index generation. Count the actual
+/// imported embeddings before any workers can mutate the staging store,
+/// including an explicit zero for streams with no compatible vectors.
+const ImportedDenseTargets = struct {
+    alloc: Allocator,
+    catalog: dense_counters.DenseArtifactCounterCatalog = .{},
+    counts: []u64 = &.{},
+
+    fn init(alloc: Allocator, store: *DocStore) !@This() {
+        var targets: @This() = .{ .alloc = alloc };
+        errdefer targets.deinit();
+        var txn = try store.beginProbeTxn();
+        defer txn.abort();
+        const raw = txn.get("\x00\x00__metadata__:indexes") catch |err| switch (err) {
+            error.NotFound => return targets,
+            else => return err,
+        };
+        const configs = try index_manager.deserializeCatalog(alloc, raw);
+        defer db_types.freeIndexConfigs(alloc, configs);
+        try targets.catalog.addConfigs(alloc, configs);
+        targets.counts = try alloc.alloc(u64, targets.catalog.targets.items.len);
+        @memset(targets.counts, 0);
+        return targets;
+    }
+
+    fn deinit(self: *@This()) void {
+        self.catalog.deinit(self.alloc);
+        self.alloc.free(self.counts);
+    }
+
+    fn observe(raw: *anyopaque, key: []const u8, value: []const u8) !void {
+        if (!@import("artifact_payload.zig").isEmbeddingKey(key)) return;
+        const dims = enrichment_artifact_codec.decodeDenseEmbeddingDims(value) catch return;
+        if (dims == 0) return;
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (try internal_keys.artifactNameView(key)) |name| {
+            self.count(name, dims);
+            return;
+        }
+        var identity = (try artifact_ids.decodeEmbeddingArtifactIdentityAlloc(self.alloc, key)) orelse return;
+        defer identity.deinit(self.alloc);
+        self.count(identity.embedding_name, dims);
+    }
+
+    fn count(self: *@This(), name: []const u8, dims: u32) void {
+        for (self.catalog.targetsFor(name, dims)) |i| self.counts[i] += 1;
+    }
+
+    fn persist(self: *@This(), store: *DocStore) !void {
+        if (self.counts.len == 0) return;
+        var batch = try store.beginWriteBatch();
+        errdefer batch.abort();
+        for (self.catalog.targets.items, self.counts) |target, total| {
+            const key = try dense_counters.denseArtifactTargetCounterKeyAlloc(self.alloc, target.index_name);
+            defer self.alloc.free(key);
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, total, .little);
+            try batch.put(key, &encoded);
+        }
+        try batch.commit();
+    }
+};
+
+/// Prepare an unpublished store and return the new journal's next sequence.
+/// A portable image preserves document incarnations but omits the source
+/// journal. Start the destination journal after all of those incarnations,
+/// including tombstones. Otherwise publication can reject its own first
+/// replay as older than a restored row, and deletion can predate creation.
+pub fn prepareDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportImage) !u64 {
+    var targets = try ImportedDenseTargets.init(alloc, store);
+    defer targets.deinit();
+    const observer: ?doc_identity.ArtifactObserver = if (targets.counts.len == 0) null else .{
+        .context = &targets,
+        .visit = ImportedDenseTargets.observe,
+    };
+    const last = switch (image) {
+        .embedded => try validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true, observer),
+        .portable => |cohort| validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false, observer) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBackupRequest,
+        },
+    };
+    // The next append must itself be able to persist its successor.
+    if (last >= std.math.maxInt(u64) - 1) return error.InvalidBackupRequest;
+    try targets.persist(store);
+    return last + 1;
+}
+
+pub fn finishDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportImage) !void {
+    const floor = try prepareDatabaseImport(alloc, store, image);
+    if (floor > 1) try store.ensureReplayNextSequenceAtLeast(floor);
+}
+
+fn validateCompleteDatabaseImageWithProofs(
+    alloc: Allocator,
+    store: *DocStore,
+    cohort: ?CohortProof,
+    source_copy: ?SourceCopyProof,
+    embedded_database: bool,
+    observer: ?doc_identity.ArtifactObserver,
+) !u64 {
     const raw_source = store.get(alloc, source_copy_proof_key) catch |err| switch (err) {
         error.NotFound => null,
         else => return err,
@@ -3272,7 +3376,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
     if (cohort) |proof| {
         if (!std.mem.eql(u8, raw_proof orelse return error.BackupIntegrityFailure, &try proof.encode())) return error.BackupIntegrityFailure;
     } else if (raw_proof != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    try doc_identity.validatePrimaryDocumentCoverageAlloc(alloc, store);
+    const generation = try doc_identity.validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store, observer);
 
     const runtime_schema = try storage_schema.loadSchema(store, alloc);
     defer if (runtime_schema) |schema| storage_schema.freeSchema(alloc, schema);
@@ -3308,6 +3412,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
             if (!schemas_match) return error.InvalidBackupRequest;
         }
     }
+    return generation;
 }
 
 /// Visits the verified logical portable blocks of either AFB1 or AFB2. This is

@@ -2335,7 +2335,7 @@ const PortableImportStage = struct {
         try doc_identity.reassignNamespaceAlloc(alloc, &self.store, namespace);
     }
 
-    fn publish(self: *PortableImportStage, target: *docstore_mod.DocStore) !void {
+    fn publish(self: *PortableImportStage, target: *docstore_mod.DocStore, replay_floor: u64) !void {
         // The target is fenced and pristine. A durable marker makes the
         // bounded sequence of commits one recoverable publication unit: open
         // rolls back publishing markers and preserves committed markers.
@@ -2351,7 +2351,7 @@ const PortableImportStage = struct {
         // batch can be flushed or published independently.
         target.sync(true) catch |publish_err| return self.rollbackOrFence(target, publish_err);
 
-        self.publishMarkedGeneration(target) catch |publish_err| {
+        self.publishMarkedGeneration(target, replay_floor) catch |publish_err| {
             return self.rollbackOrFence(target, publish_err);
         };
     }
@@ -2384,7 +2384,7 @@ const PortableImportStage = struct {
         return publish_err;
     }
 
-    fn publishMarkedGeneration(self: *PortableImportStage, target: *docstore_mod.DocStore) !void {
+    fn publishMarkedGeneration(self: *PortableImportStage, target: *docstore_mod.DocStore, replay_floor: u64) !void {
         try @import("../artifact_footprint.zig").invalidate(target);
         try target.beginBulkIngestSession();
         var bulk_active = true;
@@ -2445,6 +2445,10 @@ const PortableImportStage = struct {
         try state.flush();
         try target.finishBulkIngestSessionWithOptions(.{ .compact = false });
         bulk_active = false;
+        // Seed only the destination's own journal under the publication
+        // fence. A failed sync can leave a gap, just like a failed write,
+        // but no replay entry or source-local journal is imported.
+        if (replay_floor > 1) try ensureReplayFloor(target, replay_floor);
         // Preserve rollback authority until the generation and its committed
         // marker cross the forced durability boundary together. If that sync
         // fails, rollback can still restore routing and identity metadata from
@@ -31361,7 +31365,7 @@ pub const DB = struct {
         if (std.mem.eql(u8, phase, "drain_async")) {
             std.log.info("restore runtime repair phase=drain_async", .{});
             if (self.core.hasGeneratedEnrichmentTargets()) {
-                try self.runRestoreRepairDrainAsync();
+                try self.runRestoreRepairDrainAsync(repair_options.cancel_check);
                 // This is the only asynchronous restore phase that can apply
                 // newly generated dense vectors. Retire caches at that exact
                 // mutation boundary instead of after every restore quantum.
@@ -44463,6 +44467,9 @@ pub const DB = struct {
         /// Empty selects all indexes; foreground curation selects its graph.
         index_names: []const []const u8 = &.{},
         wait_for_enrichment_retries: bool = false,
+        // Observe restore cancellation between foreground passes without
+        // imposing a request deadline or changing provider requirements.
+        restore_cancel: ?types.RepairCancelCheck = null,
         cancellation: types.CancellationToken = .none,
         max_windows_per_index: usize = 0,
         /// Background owners yield after their sampled replay cut instead of
@@ -44723,6 +44730,7 @@ pub const DB = struct {
 
     fn runEnrichmentUntilForDrain(self: *DB, sequence: u64, options: ReplayDrainOptions) !void {
         while (true) {
+            if (options.restore_cancel) |check| if (check.requested()) return error.Canceled;
             const outcome = if (!options.follow_new_targets)
                 self.runEnrichmentUntilWithVisibilityDeadline(sequence, options.cancellation, options.deadline_ns)
             else if (options.unbounded_enrichment_wait and options.cancellation.ptr == null)
@@ -46371,7 +46379,7 @@ pub const DB = struct {
         self.quarantine_recovery.stop(self.backend_runtime);
     }
 
-    fn runRestoreRepairDrainAsync(self: *DB) !void {
+    fn runRestoreRepairDrainAsync(self: *DB, cancel: ?types.RepairCancelCheck) !void {
         // Generated enrichment replay is asynchronous with respect to the
         // replay append performed by the preceding repair phase. The restore
         // completion marker is also the query-readiness barrier, so drain all
@@ -46394,7 +46402,9 @@ pub const DB = struct {
         try self.drainReplayStagesUntilStableWithOptions(.{
             .truncate_replay = false,
             .wait_for_enrichment_retries = true,
+            .restore_cancel = cancel,
         });
+        if (cancel) |check| if (check.requested()) return error.Canceled;
         if (self.enrichment_runtime) |runtime| {
             const after = runtime.stats();
             std.log.info("restore runtime repair enrichment drain complete path={s} applied={d} target={d} processed={d} skipped={d} errors={d}", .{
@@ -51410,6 +51420,7 @@ pub const DB = struct {
         alloc: Allocator,
         runtime_alloc: Allocator,
         identity_summary: ?doc_identity.VisibilitySummary,
+        replay_sequence: u64,
         schema: ?schema_mod.TableSchema,
         schema_replacement: schema_registry_mod.Registry.PreparedReplacement,
         relational_indexes: ?@import("relational/indexes/catalog.zig").WriteSnapshot,
@@ -51442,7 +51453,11 @@ pub const DB = struct {
     ) !PreparedPortableRuntimeMetadata {
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
         errdefer row_policy_lease.release();
-        const identity_summary = try doc_identity.visibilitySummaryFromStore(source_store);
+        const identity_summary, const replay_sequence = blk: {
+            var read = try source_store.beginProbeTxn();
+            defer read.abort();
+            break :blk .{ try doc_identity.readVisibilitySummaryTxn(&read), try source_store.lastReplaySequenceFromTxn(&read, 0) };
+        };
         const restored_schema = try schema_mod.loadSchema(source_store, self.alloc);
         var restored_schema_owned = true;
         defer if (restored_schema_owned) if (restored_schema) |schema| schema_mod.freeSchema(self.alloc, schema);
@@ -51497,6 +51512,7 @@ pub const DB = struct {
             .alloc = self.alloc,
             .runtime_alloc = self.runtime_alloc,
             .identity_summary = identity_summary,
+            .replay_sequence = replay_sequence,
             .schema = restored_schema,
             .schema_replacement = schema_replacement,
             .relational_indexes = restored_indexes,
@@ -51577,6 +51593,17 @@ pub const DB = struct {
         try self.core.loadIndexesForRestore();
     }
 
+    /// The bound table restore imports a file into a private store and
+    /// preserves the archive namespace. Load its complete catalog before
+    /// enumerating rebuild targets, just as an unpublished Lite import does.
+    pub fn loadPortableStagingCatalog(self: *DB) !void {
+        if (self.open_mode != .writer_no_replay) return error.UnsupportedOperation;
+        lockApply(self);
+        defer self.core.unlockApply();
+        const identity = (try doc_identity.loadNamespaceFromStore(self.core.store)) orelse self.core.identity_namespace;
+        try self.refreshPortableImportedGenerationLocked(identity);
+    }
+
     /// Imports directly into a disposable, unpublished DB generation. Portable
     /// blocks are already bounded to small store transactions, so this avoids
     /// both an archive-sized pending transaction and an equally large scratch
@@ -51598,10 +51625,7 @@ pub const DB = struct {
             .unpublished_staging = true,
             .detach_uncoordinated_cohort = true,
         });
-        portable_backup.validateCompleteDatabaseImageAlloc(alloc, self.core.store) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
+        try portable_backup.finishDatabaseImport(alloc, self.core.store, .{ .portable = null });
         try doc_identity.reassignNamespaceAlloc(alloc, self.core.store, target_identity);
         try self.refreshPortableImportedGenerationLocked(target_identity);
     }
@@ -51635,7 +51659,7 @@ pub const DB = struct {
             }
         }
         if (entries.items.len != 0) try self.core.store.putBatch(entries.items, &.{});
-        try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, self.core.store);
+        try portable_backup.finishDatabaseImport(alloc, self.core.store, .embedded);
         // An untouched default table has no persisted identity rows. Its
         // identity is still part of the database manifest and must be admitted
         // before the restored runtime can create its first document.
@@ -52820,10 +52844,7 @@ pub const DB = struct {
             .detach_uncoordinated_cohort = true,
             .cancellation = options.cancellation,
         });
-        portable_backup.validateCompleteDatabaseImageAlloc(alloc, self.core.store) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
+        try portable_backup.finishDatabaseImport(alloc, self.core.store, .{ .portable = null });
     }
 
     pub fn importPortableFileIntoUnpublishedEmpty(
@@ -52857,10 +52878,7 @@ pub const DB = struct {
             .prefer_existing_identity_namespace = true,
             .unpublished_staging = true,
         });
-        portable_backup.validateCompleteDatabaseImageWithCohort(alloc, self.core.store, cohort) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
+        try portable_backup.finishDatabaseImport(alloc, self.core.store, .{ .portable = cohort });
         try doc_identity.reassignNamespaceAlloc(alloc, self.core.store, target_identity);
         try self.refreshPortableImportedGenerationLocked(target_identity);
     }
@@ -52887,6 +52905,10 @@ pub const DB = struct {
         var publication_fenced = true;
         defer if (publication_fenced) self.core.store.finishPortableImportPublication();
         const publication = try adopt(context);
+        // The live DocStore can have primed its counters before the staged
+        // file replaced its backend. Publish the adopted replay cut as well.
+        if (prepared_runtime.replay_sequence != 0)
+            self.core.store.observeExternalReplayCommit(prepared_runtime.replay_sequence);
         self.applyPreparedPortableRuntimeMetadataLocked(prepared_runtime);
         // The durable generation and its schema now agree. Lock-free point
         // reads may resume; index-bearing operations remain behind the
@@ -52920,10 +52942,7 @@ pub const DB = struct {
         if (self.open_mode == .status_only or self.open_mode == .query_readonly) return error.UnsupportedOperation;
         var stage = try PortableImportStage.init(alloc, self.core.path, backup, .{});
         defer stage.deinit();
-        portable_backup.validateCompleteDatabaseImageAlloc(alloc, &stage.store) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
+        const replay_floor = try portable_backup.prepareDatabaseImport(alloc, &stage.store, .{ .portable = null });
         try stage.reassignIdentityNamespace(alloc, target_identity);
         var prepared = try self.preparePortableRuntimeMetadata(&stage.store, target_identity);
         defer prepared.deinit();
@@ -52937,7 +52956,7 @@ pub const DB = struct {
         );
         var publication_fenced = true;
         defer if (publication_fenced) self.core.store.finishPortableImportPublication();
-        try stage.publish(self.core.store);
+        try stage.publish(self.core.store, replay_floor);
 
         self.applyPreparedPortableRuntimeMetadataLocked(&prepared);
         self.core.store.finishPortableImportPublication();
@@ -89083,6 +89102,175 @@ test "db relational semantic no-op refreshes authoritative row timestamp" {
     const visible = (try db.get(alloc, "row:refresh")) orelse return error.TestExpectedEqual;
     defer alloc.free(visible);
     try std.testing.expectEqualStrings(value, visible);
+}
+
+test "db portable restore derives dense counts by shared stream and dimensions" {
+    const a = std.testing.allocator;
+    var portable = std.ArrayList(u8).empty;
+    defer portable.deinit(a);
+    const opts: OpenOptions = .{ .start_index_workers = false, .start_optional_runtimes = false };
+    {
+        var tmp = try TestDirectory.init("restore-dense-source");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        for ([_][]const u8{ "first", "second" }) |name| {
+            try db.addIndex(.{
+                .name = name,
+                .kind = .dense_vector,
+                .config_json = "{\"field\":\"embedding\",\"dims\":2,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"shared\"}}",
+            });
+        }
+        try db.addIndex(.{
+            .name = "empty",
+            .kind = .dense_vector,
+            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+        });
+        try db.batch(.{ .writes = &.{ .{ .key = "a\x00b", .value = "{}" }, .{ .key = "c", .value = "{}" } } });
+        const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "a\x00b", "shared");
+        defer a.free(key);
+        const other = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "c", "shared");
+        defer a.free(other);
+        // An import cannot trust the source's generation-local zero counters.
+        try putDenseEmbeddingArtifactForTest(&db, a, key, null, &.{ 1, 0 });
+        try putDenseEmbeddingArtifactForTest(&db, a, other, null, &.{ 0, 1, 0 });
+        try portable_backup.exportPortable(a, db.core.store, &portable);
+    }
+    for ([_]bool{ false, true }) |staged| {
+        var tmp = try TestDirectory.init("restore-dense-target");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        if (staged)
+            try db.importPortableIntoUnpublishedEmpty(a, portable.items, doc_identity.default_namespace)
+        else
+            try db.importPortableIntoEmpty(a, portable.items, doc_identity.default_namespace);
+        const other = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "c", "shared");
+        defer a.free(other);
+        const restored = try db.core.store.get(a, other);
+        defer a.free(restored);
+        try std.testing.expectEqual(3, try enrichment_artifact_codec.decodeDenseEmbeddingDims(restored));
+        for ([_][]const u8{ "first", "second", "empty" }, [_]u64{ 1, 1, 0 }) |name, count| {
+            try std.testing.expectEqual(@as(?u64, count), try DB.loadDenseArtifactTargetCounter(a, db.core.store, name));
+        }
+    }
+}
+
+test "db portable restore starts replay after imported document generations" {
+    const a = std.testing.allocator;
+    var portable = std.ArrayList(u8).empty;
+    defer portable.deinit(a);
+    var last: u64 = 0;
+    {
+        var tmp = try TestDirectory.init("restore-source");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), .{ .start_index_workers = false });
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{}" }} });
+        try ensureReplayFloor(db.core.store, 7);
+        try db.batch(.{ .writes = &.{.{ .key = "late", .value = "{\"url\":\"data:text/plain;base64,YWxwaGE=\"}" }} });
+        try db.batch(.{ .deletes = &.{"old"} });
+        const stats = try doc_identity.fullStatsFromStore(db.core.store);
+        try std.testing.expect(stats.max_created_generation >= 7);
+        try std.testing.expect(stats.max_deleted_generation > stats.max_created_generation);
+        last = stats.max_deleted_generation;
+        // Legacy backups have no visibility summary. The validated states
+        // themselves must bound replay even on those images.
+        try db.core.store.delete(&internal_keys.identity_visibility_summary_key);
+        try portable_backup.exportPortable(a, db.core.store, &portable);
+    }
+
+    for ([_]bool{ false, true }) |staged| {
+        var tmp = try TestDirectory.init("restore-replay");
+        defer tmp.cleanup();
+        const opts: OpenOptions = .{
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .enrichment = .{ .owner_id = "restore", .enable_without_producers = true },
+        };
+        {
+            var db = try DB.open(a, tmp.path(), opts);
+            defer db.close();
+            // Prime both counters, as an already open destination would.
+            try std.testing.expectEqual(@as(u64, 1), db.core.nextDerivedAppendSequence());
+            try std.testing.expectEqual(@as(u64, 0), db.core.nextDerivedSequence());
+            if (staged)
+                try db.importPortableIntoUnpublishedEmpty(a, portable.items, doc_identity.default_namespace)
+            else
+                try db.importPortableIntoEmpty(a, portable.items, doc_identity.default_namespace);
+            try std.testing.expectEqual(last, db.core.nextDerivedSequence());
+            try std.testing.expect(db.core.nextDerivedAppendSequence() > last);
+        }
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try std.testing.expectEqual(last, db.core.nextDerivedSequence());
+        try db.addEnrichment(.{
+            .name = "units",
+            .kind = .asset,
+            .field = "url",
+            .content_type = "application/json",
+            .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+        });
+        try std.testing.expectEqual(@as(usize, 1), try db.replayGeneratedEnrichmentsFromStoredDocs(a));
+        try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+        var manifest = (try db.getDocumentArtifactManifest(a, "late", "units")) orelse return error.TestUnexpectedResult;
+        defer manifest.deinit(a);
+        try std.testing.expectEqual(@as(u64, 1), manifest.generation);
+    }
+}
+
+test "db portable restore cancellation leaves the enrichment drain resumable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try TestDirectory.init("restore-cancel");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .owner_id = "restore", .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"url\":\"data:text/plain;base64,YWxwaGE=\"}" }}, .sync_level = .write });
+    try DB.markRestorePrimaryRestoredForPathWithArtifact(a, tmp.path(), "snapshot", "file:///backup", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "snapshots/test", 7);
+    try db.updateRestoreRuntimeRepairPhaseWithIo(a, io, "drain_async", false);
+
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn requested(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.polls += 1;
+            return self.polls > 1;
+        }
+    };
+    var probe = Probe{};
+    const runtime = db.enrichment_runtime.?;
+    runtime.retrying = true;
+    runtime.next_retry_at_ms = runtime.clock.nowRealtimeMs() + 60_000;
+    try std.testing.expectError(error.Canceled, db.repairRestoreRuntimeStateStepIfNeededWithIoAndRepairOptions(a, io, .{
+        .cancel_check = .{ .ptr = &probe, .is_requested = Probe.requested },
+    }));
+    {
+        var state = (try DB.readRestoreStateForPathWithIo(a, io, tmp.path())) orelse return error.TestUnexpectedResult;
+        defer state.deinit(a);
+        try std.testing.expectEqualStrings("drain_async", state.phase);
+        try std.testing.expect(!state.runtime_repair_complete);
+    }
+    try std.testing.expect(runtime.stats().applied_sequence < db.core.nextEnrichmentSequence());
+    try std.testing.expect(runtime.stats().retrying);
+    runtime.retrying = false;
+    runtime.next_retry_at_ms = 0;
+    try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
+    var manifest = (try db.getDocumentArtifactManifest(a, "doc", "units")) orelse return error.TestUnexpectedResult;
+    defer manifest.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), manifest.generation);
 }
 
 test "db portable relational restore refreshes open runtime before returning" {

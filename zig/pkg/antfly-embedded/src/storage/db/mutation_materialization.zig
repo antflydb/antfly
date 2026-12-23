@@ -33,6 +33,7 @@ const asset_producer_mod = @import("enrichment/asset_producer.zig");
 const backend_types = @import("../backend_types.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
+const dense_counters = @import("dense_artifact_counters.zig");
 const change_journal_mod = @import("derived/change_journal.zig");
 const chunk_artifact_mod = @import("../../chunking/chunk.zig");
 const chunker_mod = if (builtin.os.tag == .freestanding or builtin.is_test or build_options.bench_minimal_deps)
@@ -225,172 +226,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64 = 0,
         };
 
-        pub const DenseArtifactCounterCatalog = struct {
-            targets: std.ArrayListUnmanaged(DenseArtifactCounterTarget) = .empty,
-            by_artifact: std.HashMapUnmanaged(DenseArtifactTargetKey, std.ArrayListUnmanaged(usize), DenseArtifactTargetKeyContext, 80) = .empty,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                var values = self.by_artifact.valueIterator();
-                while (values.next()) |indices| indices.deinit(alloc);
-                self.by_artifact.deinit(alloc);
-                for (self.targets.items) |*target| target.deinit(alloc);
-                self.targets.deinit(alloc);
-                self.* = .{};
-            }
-
-            fn indexTarget(self: *const @This(), index_name: []const u8) ?usize {
-                for (self.targets.items, 0..) |target, i| {
-                    if (std.mem.eql(u8, target.index_name, index_name)) return i;
-                }
-                return null;
-            }
-
-            fn add(
-                self: *@This(),
-                alloc: Allocator,
-                index_name: []const u8,
-                artifact_name: []const u8,
-                dims: u32,
-            ) !void {
-                if (self.indexTarget(index_name)) |target_idx| {
-                    const target = &self.targets.items[target_idx];
-                    for (target.artifact_names.items) |configured| {
-                        if (std.mem.eql(u8, configured, artifact_name)) return;
-                    }
-                    const owned_name = try alloc.dupe(u8, artifact_name);
-                    errdefer alloc.free(owned_name);
-                    try target.artifact_names.append(alloc, owned_name);
-                    const key: DenseArtifactTargetKey = .{ .artifact_name = owned_name, .dims = dims };
-                    var entry = try self.by_artifact.getOrPut(alloc, key);
-                    if (!entry.found_existing) entry.value_ptr.* = .empty;
-                    try entry.value_ptr.append(alloc, target_idx);
-                    return;
-                }
-                var owned_index_name: ?[]u8 = try alloc.dupe(u8, index_name);
-                errdefer if (owned_index_name) |value| alloc.free(value);
-                var owned_artifact_name: ?[]u8 = try alloc.dupe(u8, artifact_name);
-                errdefer if (owned_artifact_name) |value| alloc.free(value);
-                var artifact_names = std.ArrayListUnmanaged([]u8).empty;
-                errdefer artifact_names.deinit(alloc);
-                try artifact_names.append(alloc, owned_artifact_name.?);
-                try self.targets.append(alloc, .{
-                    .index_name = owned_index_name.?,
-                    .artifact_names = artifact_names,
-                    .dims = dims,
-                });
-                artifact_names = .empty;
-                owned_index_name = null;
-                owned_artifact_name = null;
-                var keep_target = false;
-                errdefer if (!keep_target) {
-                    var removed = self.targets.pop().?;
-                    removed.deinit(alloc);
-                };
-
-                const target_idx = self.targets.items.len - 1;
-                const target = &self.targets.items[target_idx];
-                const key: DenseArtifactTargetKey = .{
-                    .artifact_name = target.artifact_names.items[0],
-                    .dims = target.dims,
-                };
-                var entry = try self.by_artifact.getOrPut(alloc, key);
-                if (!entry.found_existing) entry.value_ptr.* = .empty;
-                errdefer if (!entry.found_existing) {
-                    entry.value_ptr.deinit(alloc);
-                    _ = self.by_artifact.remove(key);
-                };
-                try entry.value_ptr.append(alloc, target_idx);
-                keep_target = true;
-            }
-
-            fn init(
-                alloc: Allocator,
-                index_manager: *const index_manager_mod.IndexManager,
-            ) !DenseArtifactCounterCatalog {
-                var catalog: DenseArtifactCounterCatalog = .{};
-                errdefer catalog.deinit(alloc);
-
-                for (index_manager.dense_indexes.items) |*entry| {
-                    const artifact_backed = entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0;
-                    if (!artifact_backed) continue;
-                    if (entry.embedding_names.len > 0) {
-                        for (entry.embedding_names) |artifact_name| try catalog.add(alloc, entry.config.name, artifact_name, entry.dims);
-                    } else {
-                        try catalog.add(alloc, entry.config.name, denseArtifactNameForEntry(entry), entry.dims);
-                    }
-                }
-                for (index_manager.status_only_index_configs) |cfg| {
-                    if (cfg.kind != .dense_vector or catalog.indexTarget(cfg.name) != null) continue;
-                    const requires_coverage = index_manager_mod.denseConfigRequiresArtifactCoverage(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        // Invalid/unsupported quarantined configs are deliberately
-                        // isolated from healthy indexes. They cannot have a valid
-                        // counter target and must not make unrelated writes fail.
-                        else => continue,
-                    };
-                    if (!requires_coverage) continue;
-                    const artifact_names = index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    defer {
-                        for (artifact_names) |name| alloc.free(name);
-                        alloc.free(artifact_names);
-                    }
-                    const dims = index_manager_mod.denseConfigDimensions(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    for (artifact_names) |artifact_name| try catalog.add(alloc, cfg.name, artifact_name, dims);
-                }
-                return catalog;
-            }
-
-            fn targetsFor(
-                self: *const @This(),
-                artifact_name: []const u8,
-                dims: u32,
-            ) []const usize {
-                const indices = self.by_artifact.get(.{
-                    .artifact_name = artifact_name,
-                    .dims = dims,
-                }) orelse return &.{};
-                return indices.items;
-            }
-        };
-
-        pub const DenseArtifactCounterTarget = struct {
-            index_name: []u8,
-            artifact_names: std.ArrayListUnmanaged([]u8) = .empty,
-            dims: u32,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                alloc.free(self.index_name);
-                for (self.artifact_names.items) |name| alloc.free(name);
-                self.artifact_names.deinit(alloc);
-                self.* = undefined;
-            }
-        };
-
-        pub const DenseArtifactTargetKey = struct {
-            artifact_name: []const u8,
-            dims: u32,
-        };
-
-        pub const DenseArtifactTargetKeyContext = struct {
-            pub fn hash(_: @This(), key: DenseArtifactTargetKey) u64 {
-                var hasher = std.hash.Wyhash.init(0);
-                const artifact_name_len: u64 = @intCast(key.artifact_name.len);
-                hasher.update(std.mem.asBytes(&artifact_name_len));
-                hasher.update(key.artifact_name);
-                hasher.update(std.mem.asBytes(&key.dims));
-                return hasher.final();
-            }
-
-            pub fn eql(_: @This(), lhs: DenseArtifactTargetKey, rhs: DenseArtifactTargetKey) bool {
-                return lhs.dims == rhs.dims and std.mem.eql(u8, lhs.artifact_name, rhs.artifact_name);
-            }
-        };
+        pub const DenseArtifactCounterCatalog = dense_counters.DenseArtifactCounterCatalog;
+        pub const DenseArtifactCounterTarget = dense_counters.DenseArtifactCounterTarget;
+        pub const DenseArtifactTargetKey = dense_counters.DenseArtifactTargetKey;
+        pub const DenseArtifactTargetKeyContext = dense_counters.DenseArtifactTargetKeyContext;
 
         pub const FinalDenseArtifactMutation = union(enum) {
             deleted,
@@ -723,13 +562,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
         }
 
-        pub fn denseArtifactNameForEntry(entry: anytype) []const u8 {
-            return entry.embedding_name orelse entry.config.name;
-        }
-
-        pub fn denseArtifactTargetCounterKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_target_counter_prefix, index_name });
-        }
+        pub const denseArtifactNameForEntry = dense_counters.denseArtifactNameForEntry;
+        pub const denseArtifactTargetCounterKeyAlloc = dense_counters.denseArtifactTargetCounterKeyAlloc;
 
         pub fn denseRepairWriteBackpressured(self: anytype) bool {
             if (!S.ownerField(self, "async_context").*.index_repair_replay_pinned.load(.acquire)) return false;
@@ -743,7 +577,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
 
-        pub const dense_artifact_target_counter_prefix = "\x00\x00__metadata__:dense_artifact_target_count:";
+        pub const dense_artifact_target_counter_prefix = dense_counters.dense_artifact_target_counter_prefix;
 
         pub fn derivedCoverageAppliesToIndex(self: anytype, kind: types.IndexKind, index_name: []const u8) bool {
             return switch (kind) {
