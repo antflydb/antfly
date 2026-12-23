@@ -324,8 +324,6 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
         } else if (kind == .chunk) {
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", name);
             defer alloc.free(prefix);
-            const record_prefix = try std.mem.concat(alloc, u8, &.{ prefix, &.{internal_keys.chunk_record_kind} });
-            defer alloc.free(record_prefix);
             const Collect = struct {
                 alloc: Allocator,
                 out: *std.ArrayListUnmanaged(u8),
@@ -345,7 +343,9 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
             };
             try out.append(alloc, '[');
             var collect = Collect{ .alloc = alloc, .out = &out, .start = start };
-            try reader.scanPrefix(alloc, record_prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+            // Unit-backed chunks have a unit ID before the chunk ordinal.
+            // Scan the named stream once and filter its records in key order.
+            try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
             if (out.items.len - start >= ctx.max_max_bytes) return error.ContextBudgetExceeded;
             try out.append(alloc, ']');
         }

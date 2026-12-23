@@ -136490,7 +136490,10 @@ test "db completed chunked managed admission uses physical artifact count" {
     };
     const repair_id = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
     try drainManagedAdmissionSourceReplayForTest(&db, alloc, repair_id);
-    try awaitManagedAdmissionPublicationForTest(&db, alloc, repair_id);
+    // Chunk batches can finish after the first clean publication. Native
+    // WAL commits advance the serving snapshot without rewriting its count
+    // sidecar. Check the latest serving generation against the durable target.
+    try waitForNativeDenseReadyForTest(&db, cfg.name);
 
     const active = db.core.index_manager.denseIndex(cfg.name) orelse return error.TestUnexpectedResult;
     const physical_count = active.index.stats().active_count;
@@ -136498,6 +136501,7 @@ test "db completed chunked managed admission uses physical artifact count" {
     const artifact_count = (try DB.loadDenseArtifactTargetCounter(alloc, db.core.store, cfg.name)) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(artifact_count, physical_count);
+    try std.testing.expectEqual(@as(?u64, artifact_count), active.index.servingActiveCountForCheckpoint());
     const publication_stats = try db.runtimeStatusStatsConsistent(alloc);
     defer types.freeDBStats(alloc, publication_stats);
     const publication_index = blk: {
@@ -136506,6 +136510,7 @@ test "db completed chunked managed admission uses physical artifact count" {
         }
         return error.TestUnexpectedResult;
     };
+    try std.testing.expect(publication_index.serving_snapshot_ready);
     try std.testing.expect(publication_index.publication_target_ready);
     try std.testing.expectEqual(physical_count, publication_index.publication_target_count);
     const calls_before_replay = counting.calls;
@@ -183596,6 +183601,19 @@ test "db context sources include the tail of long chunk streams" {
     const values = try context_reader_mod.Adapter(DB).artifacts(&db, a, "doc", &.{"chunks"});
     try std.testing.expect(std.mem.endsWith(u8, values, ",42]}"));
     try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, values, ","));
+
+    // Extracted units and their windows are members of the same logical
+    // stream. Keep embedded vectors and other producers out of the result.
+    const page = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "pages", "chunks", "page:01", 0);
+    try db.core.store.putBatch(&.{
+        .{ .key = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "pages", "chunks", "page:02", 0), .value = "second" },
+        .{ .key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, page, "vec"), .value = "99" },
+        .{ .key = try internal_keys.mediaWindowKeyAlloc(a, page, 1), .value = "window" },
+        .{ .key = page, .value = "first" },
+        .{ .key = try internal_keys.chunkArtifactKeyAlloc(a, "pages", "chunks_other", 0), .value = "other" },
+    }, &.{});
+    const units = try context_reader_mod.Adapter(DB).artifacts(&db, a, "pages", &.{"chunks"});
+    try std.testing.expectEqualStrings("{\"chunks\":[\"first\",\"window\",\"second\"]}", units);
 
     // The resolver owns a row arena. Parsing thousands of structured
     // payloads must not leave every chunk's parse tree in that arena.
