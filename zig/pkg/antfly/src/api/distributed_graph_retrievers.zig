@@ -64,7 +64,13 @@ pub const AcrossGroupsFanout = struct {
         table_name: []const u8,
         consistency: raft_mod.ReadConsistency,
     ) !db_mod.types.SearchResult {
-        return self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+        // These callbacks run on the coordinator. A ranked union, membership
+        // lookup or hydration pass may outlive its grant while shards reply.
+        if (req.derived_release) |release| try release.revalidate();
+        var result = try self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+        errdefer result.deinit();
+        if (req.derived_release) |release| try release.revalidate();
+        return result;
     }
 };
 
@@ -688,5 +694,36 @@ test "artifact graph expansion shares authorization with ranked lists and final 
         baseComponentRequest(parent, 10),
     }) |child| {
         try fixture.expectInherited(parent, child, &revoked, parent.filter_query_json);
+    }
+}
+
+test "artifact graph expansion checks live access around ranked and hydration fanout" {
+    const Probe = struct {
+        calls: usize = 0,
+        revoked: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.Forbidden;
+        }
+
+        fn dispatch(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: []const u64, _: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency) !db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.revoked = true;
+            const hits = try alloc.alloc(db_mod.types.SearchHit, 1);
+            errdefer alloc.free(hits);
+            hits[0] = .{ .id = try alloc.dupe(u8, "visible") };
+            return .{ .alloc = alloc, .hits = hits, .total_hits = 1 };
+        }
+    };
+    var probe = Probe{};
+    const parent = db_mod.types.SearchRequest{ .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check) };
+    const fanout = AcrossGroupsFanout{ .ctx = &probe, .func = Probe.dispatch };
+    for ([_]db_mod.types.SearchRequest{ unionRequest(parent), baseComponentRequest(parent, 1) }) |req| {
+        probe = .{};
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
     }
 }

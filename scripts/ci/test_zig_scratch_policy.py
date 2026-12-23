@@ -693,6 +693,23 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("request.verifyPq(verifier)", admit)
 
+    def test_native_boot_submissions_require_hybrid_proofs_before_proposal(self):
+        root = ROOT / "antfly/src/metadata"
+        service = (root / "sql/relation_lifecycle/boot_service.zig").read_text()
+        for name in ("submit", "submitStandalone"):
+            flow = function_flow(service, name)
+            self.assertLess(
+                flow.index("Request.parseSubmission("),
+                flow.index("sqlRelationBootPreflightJson("),
+            )
+        store = (root / "storage/apply_store.zig").read_text()
+        replay = function_flow(store, "applySqlRelationBootTxn")
+        self.assertIn("Request.parse(", replay)
+        self.assertLess(
+            replay.index("request.verifyBootPq(verifier)"),
+            replay.index("stageSqlBindingProofTxn("),
+        )
+
     def test_consensus_receipts_require_shared_hybrid_proofs(self):
         root = ROOT / "antfly/src"
         for module, family, failure in (
@@ -864,6 +881,14 @@ class HybridProofPolicy(unittest.TestCase):
                 self.assertNotIn(".nodeBaseUri(", flow)
                 self.assertIn("." + resolver + "(", flow)
                 self.assertIn(".owner_store_id", flow)
+
+        owner = function_flow((api / "table_router.zig").read_text(), "nativeOwnerUri")
+        self.assertNotIn(".nodeBaseUri(", owner)
+        self.assertIn("catalog.adminSnapshotWithBudget(self.budget.clock)", owner)
+        self.assertIn(
+            "metadata_api.nativeOwnerDataUri(alloc,snapshot.stores,node_id,store_id)",
+            owner,
+        )
 
     def test_store_root_cli_always_prepares_hybrid_enrollment(self):
         root = ROOT / "antfly/src"
@@ -2471,7 +2496,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertLess(guard, attempt.index("executeSingleCrossRange("))
         self.assertEqual(attempt.count("returnresults"), 1)
-        self.assertTrue(attempt.endswith("trygrants.revalidate(alloc);returnresults;"))
+        check = "if(req.derived_release)|release|tryrelease.revalidate();"
+        self.assertTrue(
+            attempt.endswith("trygrants.revalidate(alloc);" + check + "returnresults;")
+        )
+
+        retrievers = (
+            ROOT / "antfly/src/api/distributed_graph_retrievers.zig"
+        ).read_text()
+        dispatch = function_flow(
+            retrievers.split("pub const AcrossGroupsFanout", 1)[1], "call"
+        )
+        before, after = dispatch.split("tryself.func(")
+        self.assertIn(check, before)
+        self.assertIn("errdeferresult.deinit();" + check + "returnresult;", after)
 
     def test_ranked_source_evidence_stays_on_the_trusted_host_path(self):
         # Only the routed host can attest to the physical index generations.

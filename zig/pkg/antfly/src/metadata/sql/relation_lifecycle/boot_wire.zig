@@ -256,6 +256,19 @@ pub const Request = struct {
         result.signature = try root.sign(&try self.digest());
         return result;
     }
+    /// Live submissions must include both layers before proposal, even on
+    /// older metadata groups. Preflight verifies them against enrollment.
+    /// Replay uses parse and the policy recorded at the original log position.
+    pub fn parseSubmission(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
+        var parsed = try parse(a, bytes);
+        errdefer parsed.deinit();
+        if (parsed.value.boot_mldsa87 == null) return error.Forbidden;
+        if (parsed.value.bindingProof()) |proof| {
+            if (proof.version != 2 or parsed.value.sql_binding_mldsa87 == null) return error.Forbidden;
+        }
+        return parsed;
+    }
+
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidSqlRelationPersistence;
         var parsed = try std.json.parseFromSlice(Request, a, bytes, .{});
@@ -277,6 +290,13 @@ test "SQL relation boot proof binds actual process action reporter root and clea
         .command = .{ .claim = .{ .node_id = 9, .instance = @splat(1), .expected_generation = 0, .expected_instance = null } },
     }).sign(root);
     try request.verify();
+    const a = std.testing.allocator;
+    const historical = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(historical);
+    var replay = try Request.parse(a, historical);
+    defer replay.deinit();
+    try replay.value.verifyBootPq(null);
+    try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, historical));
     var changed = request;
     changed.native_instance = @splat(2);
     try std.testing.expectError(error.InvalidSqlRelationPersistence, changed.verify());

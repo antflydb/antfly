@@ -6705,7 +6705,10 @@ The distributed graph coordinator keeps the admitted logical and physical
 target names, document admission requirement, row filter and projected
 artifact audiences for the duration of one attempt. The graph retained
 memory budget covers these copies. Before returning the named results,
-it rechecks each admitted target and projection. A changed binding,
+it rechecks each admitted target and projection, then confirms the
+original source grant after the last traversal. Ranked union, membership
+and hydration requests check that grant before dispatch and again on
+return. Revocation discards the response before fusion. A changed binding,
 predicate or producer audience discards the assembled results. For local
 database users and API keys with a bound user instance, target and
 producer checks compare the request predicate to the current credential's
@@ -11379,7 +11382,11 @@ even when the current generation has already been rewrapped. Secondary
 indexes that inherit a primary key need no separate envelope. For example,
 `table-db/indexes/<name>/wal/wal.protection` requires the owning
 `table-db/directory.key`. A staged index must resolve to its own staged
-table key. Other stores named `wal` still require their local envelope. A scan
+table key. Even without a WAL marker, retained text segments, graph stores,
+manifests and temporary publications require the physical table envelope.
+[Secondary index rules](../scripts/recovery/index_controls.py) apply to
+both local retirement and mounted restore verification. Other stores
+named `wal` still require their local envelope. A scan
 cannot prove a whole directory was never removed. Reconcile it with the
 planned voter inventory before retirement.
 
@@ -13297,6 +13304,19 @@ continuing. Preserve the state directory on an interrupted run. A retry
 reconciles the last durable cursor with the native operation. These checks
 assume exclusive maintenance access and cannot detect a rollback of the
 entire state directory between runs.
+
+Managed operations and rolling recovery share the [checkpoint publisher](../scripts/recovery/evidence.py).
+It checks the staged file and parent directory after sync, before publishing.
+A rolling report creates a new name. A managed operation can replace its
+locked cursor only after confirming the prior generation.
+
+The [offline fleet tests](../scripts/test_managed_lifecycle.py) pair a
+current Lite member with a released v0.3.10 document or relational export.
+They resume after a lost migration reply with the plaintext source removed,
+rotate in batches, verify recovery, reclaim the predecessor and reopen
+with only the replacement table keys. The relational case checks redacted
+and authorized reads of all 1,025 rows. This exercise covers mounted
+directories under exclusive maintenance access.
 
 ```sh
 mkdir -m 700 rotation-state
@@ -16191,6 +16211,21 @@ rejected substitution of a different physical root. Withholding the pinned
 ML-DSA-87 checkpoint stopped startup with `StoreRootEnrollmentChanged`.
 The failure observer checked that no replacement appeared before cleanup.
 
+Standalone, Raft and QuePaxa SQL boot submissions require an ML-DSA-87
+countersignature on the process action. An accompanying initialized or
+adopted binding also requires its own countersignature. Metadata verifies
+both against enrollment before publication. Retained commands replay under
+the policy at their original log position. Remote native routes select a
+healthy data endpoint using both the captured node and store IDs, even if
+a session issuer shares the node.
+
+The stripped Debug CLI `1d121779f547` passed ten [local process tests](e2e/antfly/test_sql_boot_enrollment.py).
+Standalone recovery retained the enrolled verifier and refused a missing
+signer. Both Raft and QuePaxa preserved the pin across metadata failover
+and owner restart. The encrypted APFS cases also exercised foreign keys
+across distinct owners and an enrolled replacement voter on each backend.
+These results cover the local fixtures only.
+
 Upgrade native data owners to restore capability 6 before activating
 decoder 343. When an owner with an enrolled ML-DSA-87 key publishes
 a native foreign-key parent or source receipt, metadata requires a
@@ -17313,7 +17348,12 @@ Rolling plans with backup recovery require a pinned drill for every
 retained S3 version. The verifier compares the recovery role, provider
 metadata, stream, ciphers and managed table generations with the separate
 inventory audit. Pinned S3 reports replace generic observations for those
-versions. Local tests used simulated AWS responses and real encrypted
+versions. The audit pins configured key mounts and resolved keyrings
+before listing versions and checks them again after download. Each
+download must be a regular file of the pinned length with one link.
+Local Lite recovery pins the source length and resolves the file keyring
+before copying. Truncation, growth and changes to the key mount invalidate
+the drill. Local tests used simulated AWS responses and real encrypted
 Lite and managed archives. Hosted AWS recovery remains unqualified.
 
 Each retained engine key in the dependency manifest names its required

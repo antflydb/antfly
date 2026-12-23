@@ -2378,6 +2378,9 @@ fn executeCrossRangeOnce(
         initialized += 1;
     }
     try grants.revalidate(alloc);
+    // A single traversal has no next dispatch to catch a revoked root
+    // before the fusion coordinator consumes its reached identities.
+    if (req.derived_release) |release| try release.revalidate();
     return results;
 }
 
@@ -15242,6 +15245,11 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     ;
     try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, filtered_retriever, "near", "", &ranked_hits, .read_index));
     try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    var guarded_fused = fused;
+    guarded_fused.derived_release = guarded.derived_release;
+    try std.testing.expectError(error.Forbidden, executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", guarded_fused, base, retriever, "near", "", &ranked_hits, .read_index));
+    try std.testing.expect(probe.seen[0] and !probe.seen[1]);
+    probe = .{};
     var reached = try executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, retriever, "near", "", &ranked_hits, .read_index);
     defer reached.deinit(alloc);
     try std.testing.expect(probe.seen[0] and !probe.seen[1]);

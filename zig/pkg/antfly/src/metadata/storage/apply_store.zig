@@ -96663,7 +96663,11 @@ test "SQL native runtime reports preserve catalog projection and publication pro
                 .command = if (proof.kind == .initialized) .{ .initialized = proof } else .{ .adopted = proof },
             };
             {
-                const legacy = try std.json.Stringify.valueAlloc(alloc, try input.sign(signer), .{});
+                var legacy_binding = try input.sign(signer);
+                const legacy = try std.json.Stringify.valueAlloc(alloc, legacy_binding, .{});
+                try legacy_binding.countersignBoot(signing_key);
+                const mixed = try std.json.Stringify.valueAlloc(alloc, legacy_binding, .{});
+                try std.testing.expectError(error.Forbidden, sql_relation_boot_wire.Request.parseSubmission(alloc, mixed));
                 try std.testing.expect(std.mem.indexOf(u8, legacy, "sql_binding_mldsa87") == null);
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, legacy));
                 try input.countersign(signer, signing_key);
@@ -96881,6 +96885,9 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     try retry.countersignBoot(&pq);
     const signed_claim = try std.json.Stringify.valueAlloc(a, retry, .{});
     try std.testing.expectEqual(topology_protocol.sql_binding_pq_version, decoder(signed_claim));
+    var submission = try sql_relation_boot_wire.Request.parseSubmission(a, signed_claim);
+    defer submission.deinit();
+    try submission.value.verifyBootPq(&public);
     _ = try store.sqlRelationBootPreflightJson(a, group, signed_claim);
     try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = signed_claim });
     const restarted = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
