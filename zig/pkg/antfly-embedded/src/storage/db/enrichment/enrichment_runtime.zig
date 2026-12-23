@@ -20174,6 +20174,31 @@ fn groupedAssetText(a: Allocator, raw: []const u8) !std.json.Parsed(GroupedAsset
     };
 }
 
+// Followers still have to replay accepted results. Distinguish a denied
+// assignment from a dispatcher that legitimately operates without tokens.
+// Capture before reading inputs, but require the captured grant only when
+// the receipt checks show that this pass must actually produce something.
+const ProducerWork = union(enum) {
+    granted: ?ordered_publication.WorkToken,
+    observe_only,
+
+    fn capture(dispatcher: ?ordered_publication.Dispatcher) !ProducerWork {
+        const active = dispatcher orelse return .{ .granted = null };
+        const token = active.acquireWork() catch |err| switch (err) {
+            error.ArtifactPublicationPending => return .observe_only,
+            else => return err,
+        };
+        return .{ .granted = token };
+    }
+
+    fn require(self: ProducerWork) !?ordered_publication.WorkToken {
+        return switch (self) {
+            .granted => |token| token,
+            .observe_only => error.ArtifactPublicationPending,
+        };
+    }
+};
+
 fn processAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -20189,7 +20214,8 @@ fn processAsset(
     defer if (raw_owned) if (observed) |value| runtime.alloc.free(value);
     errdefer if (observed) |raw| if (runtime.retry_scheduler) |scheduler|
         scheduler.rememberSource(runtime, requestFailureFingerprint(request), sourceRecordDigest(raw));
-    var context = try captureAssetProducerContext(runtime, request, doc_store_key, observed);
+    const work = try ProducerWork.capture(runtime.artifact_publication_dispatcher);
+    var context = try captureAssetProducerContext(runtime, request, doc_store_key, observed, work);
     var context_owned = true;
     defer if (context_owned) if (context) |*value| value.deinit();
     var prior_input: ?@import("group_prior_input.zig").Input = null;
@@ -20210,18 +20236,19 @@ fn processAsset(
         try finishAcceptedAssetGraph(runtime, request, scope);
         // A selected extraction head and a current acceptance proof make
         // unselected private generations eligible for bounded retirement.
-        if (context) |*token| {
+        if (work == .granted) if (context) |*token| {
             if (token.reads.items.len == 1 and internal_keys.isAssetReprocessReceiptKey(token.reads.items[0].key)) {
                 const generation_scope = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request));
                 defer runtime.alloc.free(generation_scope);
                 pruneOrderedChunkGenerations(runtime, token, generation_scope) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             }
-        }
+        };
         settleAcceptedMediaOutput(runtime, request, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         retireMediaPassForAssetRequest(runtime, request) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         retireIndexDocumentCheckpoint(runtime, request, if (context) |*value| value else null) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         return;
     }
+    _ = try work.require();
     // Accepted provenance already validates the saved causal guards. In
     // particular, an unchanged segment outside a correction's finite horizon
     // must not wait for earlier pending work just to reuse its current output.
@@ -34733,7 +34760,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
     var config: enrichment_catalog.EnrichmentConfig = undefined;
     // Capture the assignment before reading inputs or invoking a chunker.
     // A handoff during provider work must invalidate this exact result.
-    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
+    const work = try ProducerWork.capture(runtime.artifact_publication_dispatcher);
     var input: publication.UnitInput = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -34748,6 +34775,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
             selected.deinit();
             return;
         }
+        selected.token.work_token = try work.require();
         // Stale jobs and already accepted results need no chunker settings.
         // Deserialize only once execution is actually required.
         const catalogs = plan.plan().artifact_catalogs orelse return error.ArtifactCatalogDrift;
@@ -34757,7 +34785,6 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
         } else return error.ArtifactCatalogDrift;
         break :capture selected;
     };
-    input.token.work_token = work;
     defer input.deinit();
     var desired: []chunker_mod.Chunk = &.{};
     defer chunker_mod.freeChunks(alloc, desired);
@@ -34919,10 +34946,7 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
     var dispatcher = runtime.artifact_publication_dispatcher;
     // Graph planning reads a fresh accepted asset image. A captured token
     // follows that particular plan through queue admission and ordered apply.
-    const work = if (dispatcher) |*active| blk: {
-        active.work_token = try active.acquireWork();
-        break :blk active.work_token;
-    } else null;
+    const work = try ProducerWork.capture(dispatcher);
     var budget = if (runtime.config.resource_manager orelse runtime.index_manager.resource_manager) |manager|
         runtime.media_window_capture.budget(manager, runtime.alloc)
     else
@@ -34944,8 +34968,10 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
             return publicationAdmissionOutcome(runtime, owner);
         return err;
     };
-    if (!ordered and work != null) return error.ArtifactPublicationPending;
-    if (!ordered or encoded.items.len == 0) return ordered;
+    if (ordered and encoded.items.len == 0) return true;
+    const grant = try work.require();
+    if (!ordered) return if (grant != null) error.ArtifactPublicationPending else false;
+    if (dispatcher) |*active| active.work_token = grant;
     const publisher = dispatcher orelse return error.ArtifactCatalogDrift;
     for (encoded.items) |item| runtime.publication_flights.submit(runtime, publisher, item.flight, item.bytes, null) catch |err|
         return FailureScope.assetPublicationFailure(failure_scope, err);
@@ -37710,7 +37736,7 @@ const OrderedChunkVectorProgress = enum { materialize, pending, complete };
 fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, limits: @import("../artifact_stream_census.zig").Limits, publication: ProducerPublicationOptions) !OrderedChunkVectorProgress {
     const progress = @import("../artifact_stream_progress.zig");
     var optional_dispatcher = runtime.artifact_publication_dispatcher;
-    if (optional_dispatcher) |*active| active.work_token = try active.acquireWork();
+    const work = try ProducerWork.capture(optional_dispatcher);
     var encoded: ?[]u8 = null;
     defer if (encoded) |bytes| alloc.free(bytes);
     var namespace: ordered_publication.Namespace = undefined;
@@ -37743,6 +37769,7 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
             return .complete;
         };
         defer prepared.deinit();
+        if (optional_dispatcher) |*active| active.work_token = try work.require();
         const command = try progress.commandFor(&prepared, request, plan.plan(), limits);
         namespace = command.namespace;
         encoded = try encodeOrderedPublication(alloc, command, publication);
@@ -38358,7 +38385,7 @@ fn publicationAdmissionOutcome(runtime: *EnrichmentRuntime, owner: ?u64) anyerro
 }
 
 fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch, submission: ProducerPublicationOptions) !bool {
-    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
+    const work = try ProducerWork.capture(runtime.artifact_publication_dispatcher);
     var staged_vectors = MediaPassVectorCache{ .allocator = alloc };
     defer staged_vectors.deinit();
     // Capture once, outside any storage snapshot. Every accepted member must
@@ -38521,7 +38548,6 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                     input.deinit();
                     return error.OnlineMergeArtifactTailsUnsupported;
                 }
-                input.token.work_token = work;
                 input.token.execution_identity = execution_revision;
                 input.token.execution_bound = true;
                 var input_owned = true;
@@ -38558,6 +38584,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                 }
                 // Publishing changes this document's census witness. Such a
                 // pass may drive work, but cannot also certify completion.
+                input.token.work_token = try work.require();
                 publishing = true;
                 if (dense != null and !cursor.member_has_windows) input.old_window_outputs = &.{};
                 const text = if (input.value) |value| try chunkPayloadTextAlloc(input.token.arena.allocator(), value, request.source_field) else null;
@@ -39519,10 +39546,7 @@ fn materializeProducerInput(ctx: *anyopaque, alloc: Allocator, key: []const u8, 
     return manager.materializeStoredValueAlloc(alloc, key, raw);
 }
 
-fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: ?[]const u8) !?@import("../artifact_producer_context.zig").Token {
-    // The assignment follows the result through provider work and retries.
-    // Capture it before taking a storage or apply lease.
-    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
+fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: ?[]const u8, work: ProducerWork) !?@import("../artifact_producer_context.zig").Token {
     if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
     defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
     var read = try runtime.store.beginProbe();
@@ -39533,13 +39557,15 @@ fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_
     defer runtime.alloc.free(source_owner);
     try intent_guard.check(&read, source_owner);
     if (try ordered_publication.authority(&read) == null) {
-        if (work != null) return error.ArtifactPublicationPending;
+        if (try work.require() != null) return error.ArtifactPublicationPending;
         return null;
     }
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     var captured = try @import("../artifact_asset_publication.zig").capture(runtime.alloc, &read, request, plan.plan(), source_key, logical_input, .{ .ptr = runtime.index_manager, .materialize = materializeProducerInput });
-    if (captured) |*token| token.work_token = work;
+    if (work == .granted) {
+        if (captured) |*token| token.work_token = work.granted;
+    }
     return captured;
 }
 
@@ -41284,7 +41310,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         retain_payload: bool,
         accepted: bool,
     };
-    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
+    const work = try ProducerWork.capture(runtime.artifact_publication_dispatcher);
     var captured: Captured = blk: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -41341,14 +41367,16 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         const persist = try shouldStoreChunkArtifacts(runtime.alloc, request, has_text);
         break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
     };
-    captured.token.work_token = work;
     defer captured.token.deinit();
     if (captured.accepted) {
         if (try runtime.publication_flights.reconcile(runtime, logicalRequestFingerprint(request)))
             return error.ArtifactPublicationPending;
+        if (work == .observe_only) return true;
+        captured.token.work_token = try work.require();
         try pruneOrderedChunkGenerations(runtime, &captured.token, captured.manifest_key);
         return true;
     }
+    captured.token.work_token = try work.require();
     // Provider calls hold no storage snapshot or apply lock. Reusing a cached
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
@@ -51966,8 +51994,10 @@ fn TestChunkWorkFence(comptime Harness: type) type {
         work_generation: u8 = 1,
         stale_submissions: usize = 0,
         handoff: bool = false,
+        assigned: bool = true,
         fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.assigned) return @import("kernel_error_identity").statusFromError(error.NotLeader);
             token.* = @splat(self.work_generation);
             if (self.handoff) {
                 self.work_generation += 1;
@@ -52130,6 +52160,12 @@ test "ordered artifact inventory unit chunk callback reconstructs publishes and 
     try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, AllocationCheck.run, .{ runtime, request, unit_key });
     harness.calls = 1;
     try std.testing.expectError(error.ArtifactPublicationPending, publishOrderedUnitChunks(runtime, request, "chunks", unit_key));
+    // A follower cannot compute a missing result. Once ordered apply
+    // installs it the same follower can consume the receipt without
+    // another publication, even while the assignment stays remote.
+    fence.assigned = false;
+    try std.testing.expectError(error.ArtifactPublicationPending, publishOrderedUnitChunks(runtime, request, "chunks", unit_key));
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
     try harness.apply(&db, 6);
     const manifest_key = try manifest.scopedKeyAlloc(alloc, "doc", "chunks", "page-1");
     defer alloc.free(manifest_key);
@@ -52151,6 +52187,7 @@ test "ordered artifact inventory unit chunk callback reconstructs publishes and 
     }
     try publishOrderedUnitChunks(runtime, request, "chunks", unit_key);
     try std.testing.expectEqual(@as(usize, 2), harness.calls);
+    fence.assigned = true;
     // A later v6 parent publication invalidates the old child's source proof.
     // The same callback replaces it and then idempotently reuses acceptance.
     const migrated = try documentUnitPayloadAlloc(alloc, "doc", "units", unit, unit_fingerprint, "input", "text/plain", .{ .range_id = "units-0" });
