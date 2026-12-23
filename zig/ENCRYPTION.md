@@ -7463,8 +7463,9 @@ encrypted archive recovery, interrupted restore, protected SQL, key
 rotation and cold reads of graph, sparse, vector and LEANN indexes.
 
 On macOS arm64, a local wheel built from the PR sources with the release
-wheel writer and stripped Debug library `060eb0af9c5c` passed 58 tests.
-The wheel SHA-256 starts with `5065a6ff12ae`. This run did not exercise
+wheel writer and stripped Debug library `bae0b6dbf47f` passed 59 tests,
+including read-only hosted directory export. The wheel SHA-256 starts
+with `61792ae46ff5`. This run did not exercise
 a published artifact, Linux or a ReleaseFast build.
 
 #### Installed Node packages
@@ -7495,6 +7496,23 @@ library `060eb0af9c5c`. The binding and platform tarball SHA-256 prefixes
 were `26a8828f978f` and `7be779b311ba`. The Linux x86-64 packaging job
 runs this check before sealing its snapshot. Registry installation and
 other host platforms need separate evidence.
+
+#### Packaged Rust and Python recovery
+
+The [Cargo recovery check](../scripts/packaging/check_embedded_cargo.py)
+links an offline Rust consumer built from both candidate crates to the
+native library in the Python wheel. Python exports a Lite file containing
+a multi-frame document and a relational row. Rust rejects an incorrect
+digest, an incorrect key and a corrupted archive before importing into
+a new encrypted directory. A fresh hosted reader verifies ownership
+and re-exports the data without a background scheduler. Python restores
+it under another file key and checks the complete payload after reopening.
+Each transfer removes the source database and its key before recovery.
+
+The macOS arm64 check passed using local 0.4.0 crates from `6c2ee3deca`
+and a rebuilt wheel with stripped Debug library `bae0b6dbf47f`.
+The release workflow repeats the check on Linux x86-64 before uploading
+the Cargo snapshot. Published registry packages need separate evidence.
 
 #### Managed SQL enrollment
 
@@ -8324,6 +8342,12 @@ branches under `OR`. This keeps the key restrictions in expressions like
 with no usable key restriction spans the entire keyspace. Contradictory
 branches contribute no keys. Sparse lists can still scan intervening rows.
 SQL evaluates the full predicate before applying the result limit.
+Managed primary-key scans can reduce `_id IS NOT DISTINCT FROM value`
+to a point lookup, or an empty scan for a null value. Boolean tests
+that require a definite true or false result can reuse the inner key
+bounds. Tests that also accept unknown retain the full residual check
+and do not narrow the scan on that basis.
+
 A positive `starts_with(_id, prefix)` or `strpos(_id, prefix) = 1` with a
 literal or bound parameter also narrows the scan. Other positions and the
 zero returned for a missing substring impose no bounds. The upper bound
@@ -8380,7 +8404,15 @@ including values the requested path skips. Stripped Debug CLI
 protected JSONB value on one side and a protected path on the other,
 including grant revocation.
 
-For text arrays, `string_to_array`, `array_to_string`, `array_position`,
+JSON operators `->` and `->>` require grants on both the source and the
+selector, including when a lookup returns SQL NULL. The six-process
+[managed range test](e2e/antfly/test_managed_enrollment.py) passed
+with stripped Debug CLI `f51e69b74549` on macOS arm64. It exercised
+prepared JSON and array left joins, revoked grants on both sides,
+null-safe key lookups across a split and data leader failover.
+
+For text arrays, `array_cat`, `array_append`, `array_prepend`,
+`string_to_array`, `array_to_string`, `array_position`,
 `array_positions`, `array_replace`, `array_remove`, `cardinality`,
 `array_length`, `array_lower`, `array_upper` and `array_ndims` check every
 input, including private delimiters, null markers and search terms.
@@ -10210,6 +10242,15 @@ text and binary values with one-byte fragments in the symmetric session
 key and integrity-protected data packets. Both rejected damaged ciphertext
 with SQLSTATE `39000`. Antfly charges the SQL work budget while measuring
 the packet and checks for cancellation during reassembly.
+On decryption, saved PostgreSQL option strings may include `bf`,
+`blowfish`, `3des`, `cast5` or `twofish` for either cipher option and
+`compress-algo=3`. These are read hints only. The authenticated AES
+packet determines which algorithms run. Writers reject these settings
+and readers reject actual unsupported packet algorithms. Stripped Debug
+CLI `f51e69b74549` passed bidirectional Pgwire checks against PostgreSQL
+18.7 with compressed text and binary messages using AES-256 and wrapped
+session keys.
+
 After verifying OpenPGP integrity, Antfly accepts ZIP, ZLIB and
 algorithm-zero containers. Algorithm zero carries an uncompressed
 literal packet. After authenticating the message, the reader concatenates
@@ -11034,6 +11075,14 @@ the backend together
 with its transfer authority through export, restore and audit.
 Binding requires synchronous writes and a single keyring. Only provisioning can create a missing enrollment. Recovery
 requires an existing enrollment and retained copies open read-only.
+The shared enrollment check requires regular files for both
+`directory.key` and `wal.protection`. Only provisioning can resume a
+key-only publication. Recovery and retained reads reject incomplete
+pairs and symlinks. A retained plaintext journal with neither file can
+still open for migration or historical reads. Local checks passed for
+Raft WAL checkpoint recovery and decoder admission, and for a cold
+restart of encrypted QuePaxa relational replicas with stripped Debug
+CLI `f51e69b74549`.
 Raft snapshot rotation parses the canonical WAL owner. QuePaxa binds
 the incarnation, application, group, epoch and node under separate WAL,
 history and metadata prefixes. Checkpoint transfer requires a nonzero

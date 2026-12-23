@@ -1295,7 +1295,20 @@ pub const Context = struct {
         fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
                 .call => return if (negative) .{} else prefixCall(ctx, expr, null, .eq),
-                .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
+                .unary => |unary| return switch (unary.op) {
+                    .not => collectScalar(ctx, unary.operand, !negative),
+                    // Only unwrap tests that require one definite truth value.
+                    // IS NOT FALSE, for example, also accepts NULL rows.
+                    .is_true, .is_not_true => if (negative == (unary.op == .is_not_true))
+                        collectScalar(ctx, unary.operand, false)
+                    else
+                        .{},
+                    .is_false, .is_not_false => if (negative == (unary.op == .is_not_false))
+                        collectScalar(ctx, unary.operand, true)
+                    else
+                        .{},
+                    else => .{},
+                },
                 .in_list => |list| {
                     if (list.negated != negative) return .{};
                     const direct = list.operand.* == .column and std.mem.eql(u8, list.operand.column, "_id");
@@ -1323,6 +1336,13 @@ pub const Context = struct {
                     if (literal.* != .literal) return .{};
                     const direct = column.* == .column and std.mem.eql(u8, column.column, "_id");
                     if (direct and pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
+                    // Managed primary keys cannot be NULL. A null-safe
+                    // equality with NULL therefore cannot select any key.
+                    // Do not assume the same for a function of the key.
+                    if (direct and (pair.op == .is_not_distinct or pair.op == .is_distinct)) {
+                        if ((pair.op == .is_distinct) != negative) return .{};
+                        return comparison(ctx, .eq, literal.literal);
+                    }
                     const op: ast.Comparison = switch (pair.op) {
                         .eq => .eq,
                         .neq => .neq,
@@ -7775,6 +7795,10 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE '1' < substr(_id, 1, 1) AND $1 >= substr(_id, 1, 1) LIMIT 1",
         "SELECT _id FROM things WHERE NOT (left(_id, 1) < $1 OR left(_id, 1) >= '3') LIMIT 1",
         "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1",
+        "SELECT _id FROM things WHERE starts_with(_id, $1) IS TRUE LIMIT 1",
+        "SELECT _id FROM things WHERE NOT (starts_with(_id, $1) IS NOT TRUE) LIMIT 1",
+        "SELECT _id FROM things WHERE (left(_id, 1) <> $1) IS FALSE LIMIT 1",
+        "SELECT _id FROM things WHERE NOT ((left(_id, 1) <> $1) IS NOT FALSE) LIMIT 1",
         "SELECT _id FROM things WHERE left(_id, 1) IN ($1, '23', NULL) LIMIT 1",
         "SELECT _id FROM things WHERE split_part(_id, ':', 1) IN ($1, $1) LIMIT 1",
         "SELECT _id FROM things WHERE left(_id, 1) = $1 LIMIT 1",
@@ -7840,6 +7864,8 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     }
     for ([_][]const u8{
         "SELECT _id FROM things WHERE left(_id, 1) = '23'",
+        "SELECT _id FROM things WHERE _id IS NOT DISTINCT FROM NULL",
+        "SELECT _id FROM things WHERE NOT (NULL IS DISTINCT FROM _id)",
         "SELECT _id FROM things WHERE left(_id, 1) IN ('23', '45')",
         "SELECT _id FROM things WHERE substr(_id, 1, 1) = ''",
         "SELECT _id FROM things WHERE _id > '5' AND _id <= '5'",
@@ -7863,6 +7889,8 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE left(_id, 2) = '2'",
         "SELECT _id FROM things WHERE left(_id, 2) IN ('2', NULL, '2')",
         "SELECT _id FROM things WHERE substring(_id, 1, 2) = '2'",
+        "SELECT _id FROM things WHERE _id IS NOT DISTINCT FROM '2'",
+        "SELECT _id FROM things WHERE NOT ('2' IS DISTINCT FROM _id)",
     }, 0..) |sql, index| {
         var prepared = try compiler.compile(a, sql, .{});
         defer prepared.deinit();
@@ -7879,6 +7907,10 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
         "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
         "SELECT _id FROM things WHERE NOT starts_with(_id, '2')",
+        "SELECT _id FROM things WHERE _id IS DISTINCT FROM '2'",
+        "SELECT _id FROM things WHERE NOT (_id IS NOT DISTINCT FROM '2')",
+        "SELECT _id FROM things WHERE (_id = '2' OR NULL) IS NOT FALSE",
+        "SELECT _id FROM things WHERE (_id <> '2' AND NULL) IS NOT TRUE",
         "SELECT _id FROM things WHERE left(_id, 1) NOT IN ('2', '5')",
         "SELECT _id FROM things WHERE split_part(_id, ':', 2) IN ('2', '')",
         "SELECT _id FROM things WHERE left(_id, 1) <> '2'",

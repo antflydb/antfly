@@ -73,11 +73,14 @@ const ScalarInputs = struct {
     // walk. Keep the allowlist closed when the SQL engine grows new calls.
     const row_functions = std.StaticStringMap(local.sql_scalar.Function).initComptime(.{
         .{ "abs", .abs },
+        .{ "array_append", .array_append },
+        .{ "array_cat", .array_cat },
         .{ "array_length", .array_length },
         .{ "array_lower", .array_lower },
         .{ "array_ndims", .array_ndims },
         .{ "array_position", .array_position },
         .{ "array_positions", .array_positions },
+        .{ "array_prepend", .array_prepend },
         .{ "array_remove", .array_remove },
         .{ "array_replace", .array_replace },
         .{ "array_to_string", .array_to_string },
@@ -219,7 +222,12 @@ const ScalarInputs = struct {
                     try visit(inputs, pair.left, allow_aggregate, depth - 1);
                     try visit(inputs, pair.right, allow_aggregate, depth - 1);
                 },
-                else => return error.Forbidden,
+                // A JSON key or array subscript can be computed from a
+                // different protected input, even when the result is NULL.
+                .json_get, .json_text => {
+                    try visit(inputs, pair.left, false, depth - 1);
+                    try visit(inputs, pair.right, false, depth - 1);
+                },
             },
             .unary => |term| switch (term.op) {
                 .positive,
@@ -1830,6 +1838,14 @@ test "managed array plans bind private delimiters, null markers and lookup argum
     try ScalarInputs.visitProjection(inputs, &position);
     try std.testing.expect(selected.count() == 5 and !selected.isSet(5));
     try std.testing.expect(!directAggregate(&position));
+    selected = .empty;
+    const append: Scalar = .{ .call = .{ .name = "array_append", .args = &.{ &split, &needle } } };
+    const prepend: Scalar = .{ .call = .{ .name = "array_prepend", .args = &.{ &start, &split } } };
+    const cat: Scalar = .{ .call = .{ .name = "array_cat", .args = &.{ &prepend, &append } } };
+    try ScalarInputs.visitProjection(inputs, &cat);
+    try std.testing.expect(selected.count() == 5 and !selected.isSet(5));
+    const invalid: Scalar = .{ .call = .{ .name = "array_cat", .args = &.{&append} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
     const malformed: Scalar = .{ .call = .{ .name = "string_to_array", .args = parts[0..1] } };
     const nested: Scalar = .{ .call = .{ .name = "cardinality", .args = &.{&malformed} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
@@ -1856,6 +1872,11 @@ test "managed JSONB binds object keys, unselected values and dynamic paths" {
     try ScalarInputs.visitProjection(inputs, &extract);
     try std.testing.expect(selected.count() == 6 and !selected.isSet(6));
     try std.testing.expect(!directAggregate(&extract));
+    selected = .empty;
+    const lookup: Scalar = .{ .binary = .{ .op = .json_get, .left = &object, .right = &path } };
+    const text: Scalar = .{ .binary = .{ .op = .json_text, .left = &lookup, .right = &child } };
+    try ScalarInputs.visitProjection(inputs, &text);
+    try std.testing.expect(selected.count() == 6 and !selected.isSet(6));
     const odd: Scalar = .{ .call = .{ .name = "jsonb_build_object", .args = fields[0..3] } };
     const nested: Scalar = .{ .call = .{ .name = "jsonb_typeof", .args = &.{&odd} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));

@@ -1464,6 +1464,36 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             write.index("ranges.writePointRowsWithOperation("),
         )
 
+    def test_journal_enrollment_precedes_recovery_and_plaintext_selection(self):
+        src = ROOT / "antfly/src"
+        for path, function, admission, use in (
+            (
+                "raft/storage/wal_replica_state.zig",
+                "openOwner",
+                "isEnrolled",
+                "requireManagedDirectory",
+            ),
+            ("quepaxa/replica_wal.zig", "readRetained", "isEnrolled", "WAL.open"),
+            (
+                "storage/quepaxa_metadata_migration.zig",
+                "migrateVoter",
+                "isEnrolled",
+                "verifyJournal",
+            ),
+            ("data/quepaxa_history_archives.zig", "audit", "enrollment", "bindJournal"),
+        ):
+            with self.subTest(path=path):
+                flow = function_flow((src / path).read_text(), function)
+                self.assertLess(
+                    flow.index(f"Journal.{admission}("), flow.index(f"{use}(")
+                )
+
+    def test_hosted_backup_does_not_require_scheduler_io(self):
+        src = ROOT / "antfly-embedded/src/capi/database_backup.zig"
+        flow = "".join(token.value for token in tokens(src.read_text()))
+        self.assertNotIn("backend_runtime.io(", flow)
+        self.assertIn("backend_runtime.filesystemIo(", flow)
+
     def test_consensus_owners_share_image_classification(self):
         src = ROOT / "antfly/src"
         for path in (

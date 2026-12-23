@@ -7160,6 +7160,34 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_array_concat():
+            # Both ends of the result depend on independently granted inputs.
+            return reads.execute(
+                "SELECT array_to_string(array_cat("
+                "array_prepend(CASE WHEN r.notes = %s THEN 'p' ELSE 'x' END, "
+                "string_to_array('a', ',')), "
+                "array_append(string_to_array('b', ','), "
+                "CASE WHEN l.notes = %s THEN 'q' ELSE 'y' END)), '-') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_json_operators():
+            # An absent member still discloses the protected selector.
+            return reads.execute(
+                "SELECT (jsonb_build_object('data', jsonb_build_object('tag', "
+                "CASE WHEN r.notes = %s THEN 'lower' ELSE 'other' END)) -> 'data') "
+                "->> (CASE WHEN l.notes = %s THEN 'tag' ELSE 'missing' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_json_path():
             # Both the value and its lookup key depend on the joined rows.
             return reads.execute(
@@ -7643,6 +7671,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
             assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
+            assert protected_array_concat() == [
+                ("p-a-b-q",),
+                ("x-a-b-y",),
+                ("x-a-b-y",),
+            ]
+            assert protected_json_operators() == [("lower",), (None,), (None,)]
             assert protected_json_path() == [("lower",), (None,), (None,)]
             assert protected_tokens() == [(1,), (2,), (2,)]
             assert protected_phonetic() == [("R163", 4), ("S530", 2), ("S530", 2)]
@@ -7863,6 +7897,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_concat,
+            protected_json_operators,
             protected_tokens,
             protected_json_path,
             protected_phonetic,
@@ -7987,6 +8023,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_concat,
+            protected_json_operators,
             protected_tokens,
             protected_json_path,
             protected_phonetic,
@@ -8095,7 +8133,20 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 == expected
             )
 
-        for predicate in ("starts_with(_id, %s)", "strpos(_id, %s) = 1"):
+        for key in ("0-lower", split_key, "z-upper", "missing", None):
+            assert reads.execute(
+                "SELECT _id, visits, notes FROM range_records "
+                "WHERE _id IS NOT DISTINCT FROM %s",
+                (key,),
+                prepare=True,
+            ).fetchall() == [row for row in rows if row[0] == key]
+
+        for predicate in (
+            "starts_with(_id, %s)",
+            "strpos(_id, %s) = 1",
+            "starts_with(_id, %s) IS TRUE",
+            "(strpos(_id, %s) <> 1) IS FALSE",
+        ):
             prefix_query = (
                 "SELECT _id, visits, notes FROM range_records "
                 f"WHERE {predicate} ORDER BY _id"
@@ -8753,6 +8804,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_padding,
             protected_overlay,
             protected_regex,
+            protected_array_concat,
+            protected_json_operators,
             protected_tokens,
             protected_json_path,
             protected_phonetic,
