@@ -2481,6 +2481,9 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+        if (decoded.rows != null or decoded.committed_participant) {
+            if (self.statement_server) |server| server.statement_closes.changed(table);
+        }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(table, rows.req);
         if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(table, .{});
         if (DataServer.trace_statement_rounds) current_apply.invalidation = platform_time.monotonicNs() -| invalidation_start;
@@ -6775,8 +6778,7 @@ pub const DataServer = struct {
     statement_sweeping: std.atomic.Value(bool) = .init(false),
     timeline_recovery_slots: std.atomic.Value(u64) = .init(0),
     // Owned by the sole sweep worker across bounded dispatches.
-    statement_close_deferred: bool = false,
-    statement_retry_ns: std.atomic.Value(u64) = .init(0),
+    statement_closes: @import("statement_close.zig").CloseSchedule = .{},
     dag_activation_cursors: std.AutoHashMapUnmanaged(u64, [32]u8) = .empty,
     graph_cleanup_retry_at_ns: std.atomic.Value(u64) = .init(0),
     graph_cleanup_attempts: std.atomic.Value(u64) = .init(0),
@@ -8087,7 +8089,7 @@ pub const DataServer = struct {
         if (!statementProtocolReady()) return;
         const runtime = self.backend_runtime orelse return;
         if ((self.data_raft == null and self.quepaxa_shards == null) or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
-        if (self.dataRaftMonotonicNs() < self.statement_retry_ns.load(.acquire) or self.statement_sweeping.swap(true, .acq_rel)) return;
+        if (!self.statement_closes.due(self.dataRaftMonotonicNs()) or self.statement_sweeping.swap(true, .acq_rel)) return;
         errdefer self.statement_sweeping.store(false, .release);
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .operation = "runStatementClose", .run = runStatementClose, .deinit = finishStatementClose });
     }
@@ -8108,8 +8110,9 @@ pub const DataServer = struct {
         // Idle closes are independent. A single slow owner must not consume
         // an entire foreground statement deadline before its peers get a turn.
         const operation_ns = 250 * std.time.ns_per_ms;
-        const deadline = self.dataRaftMonotonicNs() +| 100 * std.time.ns_per_ms;
-        self.statement_retry_ns.store(deadline, .release);
+        const dispatch_ns = self.dataRaftMonotonicNs();
+        const deadline = dispatch_ns +| @import("statement_close.zig").CloseSchedule.quantum;
+        self.statement_closes.dispatch(dispatch_ns);
         // One authoritative table projection per contiguous batch. This
         // only supplies candidate routes. Each proposal still takes its own
         // write admission, validates current placement and checks its exact
@@ -8125,16 +8128,11 @@ pub const DataServer = struct {
             // Preserve its independent budget even on a cold directory.
             const lookup_deadline = @import("statement_recovery.zig").operationDeadline(budget.nowNs());
             const visit = try self.statement_sweep.next(self.alloc, catalog, lookup_deadline) orelse {
-                // Skip the long idle pause if a range lost its append
-                // window. Finish visiting peers first so a busy range
-                // cannot starve the rest of the table.
-                const pause: u64 = if (self.statement_close_deferred) 100 * std.time.ns_per_ms else std.time.ns_per_s;
-                self.statement_close_deferred = false;
-                self.statement_retry_ns.store(self.dataRaftMonotonicNs() +| pause, .release);
+                self.statement_closes.finish(self.dataRaftMonotonicNs());
                 return;
             };
             const table = visit.table orelse continue;
-            if (table.statement_timeline == null) continue;
+            if (table.statement_timeline == null or !self.statement_closes.includes(table.name)) continue;
             attempted += 1;
             // A single contended capture must not strand an idle shard for
             // an entire catalog sweep. Reacquire all evidence after releasing
@@ -8149,16 +8147,16 @@ pub const DataServer = struct {
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.
                     error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown => {
-                        self.statement_close_deferred = true;
+                        self.statement_closes.changed(table.name);
                         break;
                     },
                     error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
-                        self.statement_close_deferred = true;
+                        self.statement_closes.changed(table.name);
                         break;
                     },
                     error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {
                         if (attempt == 2 or self.dataRaftMonotonicNs() >= deadline) {
-                            self.statement_close_deferred = true;
+                            self.statement_closes.changed(table.name);
                             break;
                         }
                         try self.sleepDataRaftRetry(std.time.ns_per_ms);
@@ -8891,8 +8889,8 @@ pub const DataServer = struct {
             // All voters propose the same physical boundary per sweep.
             // Exact-prefix admission serializes competing closes without
             // inventing a Raft leader for a mounted group.
-            const second = std.time.ns_per_s;
-            const physical = physical_ns / second * second;
+            const quantum = @import("statement_close.zig").CloseSchedule.quantum;
+            const physical = physical_ns / quantum * quantum;
             if (cut.observed.progress.progress.idleClose(physical) == null) return;
             phase = .append;
             _ = try host.submitStatement(read, cut, .{ .close = physical });
@@ -21502,6 +21500,8 @@ pub const DataServer = struct {
                 },
                 else => return err,
             };
+            if (req.transaction == null or (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed))
+                self.statement_closes.changed(table);
             return;
         }
     }

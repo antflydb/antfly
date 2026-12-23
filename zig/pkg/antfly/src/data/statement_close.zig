@@ -248,7 +248,81 @@ pub fn planClose(fence: *const Fence, before: Proof, binding: visibility.Binding
     return try Stamp.encode(fence, .{ .close = through });
 }
 
+/// Only a scheduling hint. A bit never certifies a timestamp or authorizes
+/// a close. Collisions can cause extra probes, never a skipped dirty table.
+/// The sole sweep worker owns active and periodic_ns across dispatches.
+/// Apply threads only set bits, including during the last visit of a sweep.
+pub const CloseSchedule = struct {
+    pub const quantum = 100 * std.time.ns_per_ms;
+    const all = std.math.maxInt(u64);
+    pending: std.atomic.Value(u64) = .init(0),
+    earliest: std.atomic.Value(u64) = .init(0),
+    wake: std.atomic.Value(u64) = .init(0),
+    active: u64 = 0,
+    periodic_ns: u64 = 0,
+
+    fn bit(table: []const u8) u64 {
+        return @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(0, table)));
+    }
+
+    pub fn changed(self: *CloseSchedule, table: []const u8) void {
+        _ = self.pending.fetchOr(bit(table), .release);
+    }
+
+    pub fn due(self: *const CloseSchedule, now: u64) bool {
+        return now >= self.earliest.load(.acquire) and
+            (now >= self.wake.load(.acquire) or self.pending.load(.acquire) != 0);
+    }
+
+    pub fn dispatch(self: *CloseSchedule, now: u64) void {
+        self.earliest.store(now +| quantum, .release);
+        self.wake.store(now +| quantum, .release);
+        if (self.active != 0) return;
+        const dirty = self.pending.swap(0, .acq_rel);
+        self.active = if (now >= self.periodic_ns) all else dirty;
+    }
+
+    pub fn includes(self: *const CloseSchedule, table: []const u8) bool {
+        return self.active == all or self.active & bit(table) != 0;
+    }
+
+    pub fn finish(self: *CloseSchedule, now: u64) void {
+        if (self.active == all) self.periodic_ns = now +| std.time.ns_per_s;
+        self.active = 0;
+        self.wake.store(self.periodic_ns, .release);
+    }
+};
+
+fn checkCloseSchedule() !void {
+    const tick = CloseSchedule.quantum;
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    try std.testing.expect(schedule.includes("idle"));
+    schedule.finish(0);
+    try std.testing.expect(!schedule.due(tick));
+    for (0..100) |_| schedule.changed("docs");
+    try std.testing.expect(!schedule.due(tick - 1));
+    try std.testing.expect(schedule.due(tick));
+    schedule.dispatch(tick);
+    try std.testing.expect(schedule.includes("docs"));
+    try std.testing.expect(!schedule.includes("idle"));
+    // A write behind the sweep cursor must survive the next bounded slice.
+    schedule.changed("docs");
+    schedule.dispatch(2 * tick);
+    schedule.finish(2 * tick);
+    try std.testing.expect(schedule.due(3 * tick));
+    schedule.dispatch(3 * tick);
+    try std.testing.expect(schedule.includes("docs"));
+    schedule.finish(3 * tick);
+    try std.testing.expect(!schedule.due(4 * tick));
+    // Hot traffic never postpones recovery for a cold table.
+    schedule.changed("docs");
+    schedule.dispatch(std.time.ns_per_s);
+    try std.testing.expect(schedule.includes("idle"));
+}
+
 pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
+    try checkCloseSchedule();
     const realm: [32]u8 = @splat('a');
     const timeline = try Timeline.derive(realm, 1, 3);
     var fence: Fence = .{

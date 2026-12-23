@@ -7137,7 +7137,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         while (true) {
             controls = input;
             if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=load_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-            if (fence_trace) |t| t.enter(.descriptor);
+            if (fence_trace) |t| {
+                t.enter(.descriptor);
+                t.descriptor_source = if (refreshed) .refreshed else if (point != null) .shared else .independent;
+            }
             var descriptor = if (!refreshed and point != null)
                 try self.loadDescriptorFromRoutingSnapshot(self.alloc, group_id, table_name, point.?.*)
             else
@@ -12891,6 +12894,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         last: u64,
         phase: Phase = .route,
         outcome: Outcome = .failed,
+        descriptor_source: enum { none, shared, independent, refreshed } = .none,
         ns: [8]u64 = @splat(0),
 
         fn init() ?FenceTrace {
@@ -12909,10 +12913,11 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn emit(self: *const FenceTrace) void {
             const ns = self.ns;
-            std.debug.print("statement_fence start_ns={d} total_us={d} status={d} phase={d} route={d} prepare={d} owner={d} native={d} retain={d} proof={d} validate={d} descriptor={d}\n", .{
-                self.started, (self.last -| self.started) / 1000, @backingInt(self.outcome), @backingInt(self.phase),
-                ns[0] / 1000, ns[1] / 1000,                       ns[2] / 1000,              ns[3] / 1000,
-                ns[4] / 1000, ns[5] / 1000,                       ns[6] / 1000,              ns[7] / 1000,
+            std.debug.print("statement_fence start_ns={d} total_us={d} status={d} phase={d} route={d} prepare={d} owner={d} native={d} retain={d} proof={d} validate={d} descriptor={d} source={s}\n", .{
+                self.started,                     (self.last -| self.started) / 1000, @backingInt(self.outcome), @backingInt(self.phase),
+                ns[0] / 1000,                     ns[1] / 1000,                       ns[2] / 1000,              ns[3] / 1000,
+                ns[4] / 1000,                     ns[5] / 1000,                       ns[6] / 1000,              ns[7] / 1000,
+                @tagName(self.descriptor_source),
             });
         }
     };
@@ -17610,6 +17615,18 @@ test "owner descriptor admission refreshes stale point captures once before exec
             try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(2).?.revision);
         }
         try std.testing.expectEqual(@as(usize, 2), fixture.captures);
+        if (mode == 0) {
+            const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
+            var facade = coordinator.ProvisionedTableReadSource.init("/unused", source.catalog, read_gate.alreadyReadSafeBarrier());
+            const a = std.testing.allocator;
+            try std.testing.expect(try facade.source().statementDescriptors(a, "docs", .{}) == null);
+            _ = facade.withLocalReadSource(source.readSource());
+            const routed = (try facade.source().statementDescriptors(a, "docs", .{})) orelse return error.MissingStatementDescriptors;
+            defer routed.release(routed.ptr);
+            try std.testing.expectEqual(@as(usize, 3), fixture.captures);
+            var other = facade;
+            try std.testing.expectError(error.TopologyChanged, routed.capture(routed.ptr, &other, a, undefined, 2, "docs", .{}, .stale));
+        }
         try std.testing.expectEqual(@as(usize, if (mode >= 4) 0 else 1), fixture.refreshes);
         try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
         try std.testing.expect(!entry.retired);

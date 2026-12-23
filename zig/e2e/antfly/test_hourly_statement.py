@@ -882,7 +882,9 @@ def test_hourly_admission_timeout_accounting():
 def fence_profile(lines, *, trace_duration_ms):
     fields = "start_ns total_us status phase route prepare owner native retain proof validate descriptor".split()
     pattern = re.compile(
-        "statement_fence " + " ".join(rf"{key}=(\d+)" for key in fields)
+        "statement_fence "
+        + " ".join(rf"{key}=(\d+)" for key in fields)
+        + r"(?: source=(none|shared|independent|refreshed))?"
     )
     bins = {}
     worst = {}
@@ -890,7 +892,8 @@ def fence_profile(lines, *, trace_duration_ms):
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
-        sample = dict(zip(fields, map(int, match.groups()), strict=True))
+        *values, source = match.groups()
+        sample = dict(zip(fields, map(int, values), strict=True))
         total = sample["total_us"]
         residual = total - sum(sample[key] for key in fields[4:])
         if not 0 <= residual < len(fields) - 4 or total > trace_duration_ms * 1000:
@@ -901,6 +904,10 @@ def fence_profile(lines, *, trace_duration_ms):
         ):
             continue
         outcome = ("failed", "busy", "acquired", "behind", "reused")[sample["status"]]
+        if source:
+            bins.setdefault(f"descriptor_{source}", Counter())[
+                (sample["descriptor"] + 999) // 1000
+            ] += 1
         if outcome in ("busy", "failed"):
             stage = fields[4 + sample["phase"]]
             bins.setdefault(f"fence_{outcome}_at_{stage}", Counter())[
@@ -920,7 +927,8 @@ def test_fence_profile_distinguishes_contention_and_rejects_partial_traces():
     tail = " route=11 prepare=41 owner=950 native=0 retain=0 proof=0 validate=0 descriptor=0"
     bins, worst = fence_profile(
         [
-            head + "1 phase=2" + tail,
+            head + "1 phase=2" + tail + " source=shared",
+            head + "1 phase=2" + tail + " source=broken",
             head + "2 phase=6" + tail,
             head + "0 phase=0",
             head + "0 phase=8" + tail,
@@ -933,6 +941,7 @@ def test_fence_profile_distinguishes_contention_and_rejects_partial_traces():
         ],
         trace_duration_ms=100,
     )
+    assert bins["descriptor_shared"] == {0: 1}
     assert bins["fence_failed_at_descriptor"] == {2: 1}
     assert bins["fence_failed_descriptor"] == {1: 1}
     assert bins["fence_busy_owner"] == {1: 1}
@@ -941,6 +950,27 @@ def test_fence_profile_distinguishes_contention_and_rejects_partial_traces():
     assert bins["fence_reused_total"] == {2: 1}
     assert bins["fence_failed_owner"] == {0: 1}
     assert worst["phase"] == 2
+
+
+def alignment_counts(lines):
+    counts = Counter()
+    for line in lines:
+        match = re.fullmatch(
+            r"statement_alignment repins=(\d+) failures=\{[ \d,]+\}", line.strip()
+        )
+        if match:
+            counts[int(match[1])] += 1
+    return counts
+
+
+def test_alignment_counts_preserve_zero_and_ignore_partial_records():
+    assert alignment_counts(
+        [
+            "statement_alignment repins=0 failures={ 0, 0 }",
+            "statement_alignment repins=12 failures={ 0, 1 }",
+            "statement_alignment repins=5 failures={",
+        ]
+    ) == {0: 1, 12: 1}
 
 
 def acquisition_profile(lines, *, trace_duration_ms):
@@ -1992,6 +2022,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 phases = statement_phase_bins(stream, trace_duration_ms=duration)
                 stream.seek(0)
                 phases.update(write_phase_bins(stream, trace_duration_ms=duration))
+                stream.seek(0)
+                repins = alignment_counts(stream)
+                if repins:
+                    print(
+                        f"hourly alignment samples={repins.total()} "
+                        f"repins={sum(n * count for n, count in repins.items())} "
+                        f"p99={percentile_99_ms(repins)} max={max(repins)}"
+                    )
                 stream.seek(0)
                 breakdown, worst = acquisition_profile(
                     stream, trace_duration_ms=duration

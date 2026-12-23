@@ -3915,6 +3915,7 @@ pub const ProvisionedTableReadSource = struct {
         var attempts: usize = 0;
         const profile = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null;
         defer if (profile) {
+            std.debug.print("statement_alignment repins={d} failures={any}\n", .{ turn.alignment_repins, turn.capture_failures });
             const ns = turn.phase_ns;
             std.debug.print("statement_acquire attempts={d} total_us={d} route={d} admit={d} fence={d} pin={d} validate={d} visibility={d} replay={d}\n", .{ attempts, (platform_time.monotonicNs() -| start) / 1000, ns[0] / 1000, ns[1] / 1000, ns[2] / 1000, ns[3] / 1000, ns[4] / 1000, ns[5] / 1000, ns[6] / 1000 });
         };
@@ -5422,6 +5423,40 @@ pub const ProvisionedTableReadSource = struct {
         return self.groupLocalSourceWithFence(fence).openRelationalReadGroupLocal(alloc, group_id, table_name, from_key, to_key, opts, consistency);
     }
 
+    // Hosted execution routes local owners back through this facade. Bind
+    // the child's statement cut to the same facade and preserve both layers'
+    // authorization and standby checks on every capture, including retries.
+    const RoutedDescriptors = struct {
+        allocator: std.mem.Allocator,
+        source: *ProvisionedTableReadSource,
+        child: table_read_source.StatementDescriptors,
+
+        fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_mod.types.ScanOptions) !?table_read_source.StatementDescriptors {
+            const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+            const local = self.local_read_source orelse return null;
+            const child = (try local.statementDescriptors(alloc, table, opts)) orelse return null;
+            errdefer child.release(child.ptr);
+            const batch = try alloc.create(@This());
+            batch.* = .{ .allocator = alloc, .source = self, .child = child };
+            return .{ .ptr = batch, .capture = RoutedDescriptors.capture, .release = RoutedDescriptors.release };
+        }
+
+        fn capture(raw: *anyopaque, ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?table_read_source.StatementReadFence {
+            const batch: *const @This() = @ptrCast(@alignCast(raw));
+            if (ptr != @as(*anyopaque, @ptrCast(batch.source))) return error.TopologyChanged;
+            const self = batch.source;
+            if (self.local_read_source == null) return error.TopologyChanged;
+            try self.ensureHotStandbyReadAllowed(consistency);
+            return self.groupLocalSourceWithFence(fence).tryStatementReadFenceWithDescriptors(alloc, group, table, opts, consistency, batch.child);
+        }
+
+        fn release(raw: *anyopaque) void {
+            const batch: *@This() = @ptrCast(@alignCast(raw));
+            batch.child.release(batch.child.ptr);
+            batch.allocator.destroy(batch);
+        }
+    };
+
     fn tryStatementReadFenceGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?@import("antfly_local_sources").api_table_read_source.StatementReadFence {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
@@ -5568,6 +5603,7 @@ pub const ProvisionedTableReadSource = struct {
             .open_frozen_relational_span = openFrozenRelationalSpan,
             .open_frozen_relational_read_group_local_routed = openFrozenRelationalReadGroupRouted,
             .open_relational_read_group_local_routed = openRelationalReadGroupRouted,
+            .statement_descriptors = RoutedDescriptors.open,
             .try_statement_read_fence_group_local_routed = tryStatementReadFenceGroupRouted,
             .lookup = DistributedReadBoundary(ProvisionedTableReadSource).lookup,
             .scan = DistributedReadBoundary(ProvisionedTableReadSource).scan,

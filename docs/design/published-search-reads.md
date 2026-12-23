@@ -897,6 +897,34 @@ and 20 writes. Host load ranged from 27 to 43 on 14 CPUs.
   `scripts/release/platforms.json`. Repeat on a quiet host before
   inferring production throughput or enabling automatic activation.
 
+### Hosted admission and idle ranges after #2246
+
+- [x] Forward the storage owner's shared descriptor cut through the hosted
+  provisioned source. Verify the facade identity and preserve per-capture
+  standby and privacy checks. The old callback stopped at the facade.
+  The new regression opens through that facade and rejects a foreign owner.
+- [x] Coalesce local Raft apply and successful mounted mutation hints by
+  table into a fixed-size atomic mask. The worker drains hints only at
+  the start of a sweep. A collision can add extra work. Recovery still
+  sweeps all tables periodically even with no hints or after failover.
+  Dispatch at most eight close attempts per 100 ms slice, with the same
+  ownership and completed-prefix validation. No query submits a close.
+  The scheduler carries no visibility authority.
+- [x] 1489 passed all 126 build steps including 72 ranked cohort tests,
+  four contract tests and two owner admission tests. Runs 1490 and
+  1491 repeated 1486/1487 with the same stripped Debug settings,
+  12k rows, 16 shards, four readers, 32 batches, phase tracing and
+  retirement enabled. All 125/132 reads were exact, all 35 decisions
+  retired per run. Acquisition p99 325/297 ms, execution 353/362 ms,
+  materialized mean 297/278 ms, batch p99 474/385 ms. The shared
+  descriptor path recorded 4,888/4,642 attempts with p99 at most 1 ms.
+  Observed 11.94/12.82 reads/s against 4.79/4.20 before the two
+  changes. These diagnostics do not isolate host variance or each change.
+- [ ] Investigate the 2,014/1,777 alignment repins including startup
+  probes and three background recovery read deferrals in 1491.
+  Qualify mounted and multi-server traffic where some leaders receive
+  no local commit hint. Verify overhead under optimized sustained load.
+
 Reproduce from the candidate with clean detached controls. The optional
 release control must match the local origin/v0.3.x ref. Only diagnostics
 can reuse source- and hash-verified binaries.
