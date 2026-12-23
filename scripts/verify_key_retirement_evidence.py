@@ -1477,7 +1477,10 @@ def match_local_inventory(
             raise ValueError("invalid archive or Lite file identity")
         if directory_paths is not None and item["format"] == "directory_key":
             directory_paths[item["ref"]] = item["path"]
-        if item["format"] == "directory_index_control" or "control_ref" in item:
+        if (
+            item["format"] in ("directory_index_control", "directory_index_wal")
+            or "control_ref" in item
+        ):
             controls.append(item)
             members.append(row.copy())
         if item["format"] in (
@@ -1552,7 +1555,7 @@ def match_local_inventory(
         )
     # Replay control membership in inventory order. Never modify the supplied
     # evidence when the local auditor invalidates a control or a linked file.
-    reconcile_index_control_members(controls, members)
+    reconcile_index_control_members(controls, members, inventory_dir)
     if any(row["status"] == UNVERIFIED for row in members):
         raise ValueError("retained index control membership differs from inventory")
     return bindings

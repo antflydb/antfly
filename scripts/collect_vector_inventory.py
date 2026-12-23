@@ -196,6 +196,7 @@ def collect(
         copies[0]["inherited_journal_marker_sha256"] = file_sha256(marker).hex()
     files = native_vector_files(primary)
     linked = {}
+    empty_active = set()
     rows = {}
     for path, identity in sorted(files.items()):
         item = dict(
@@ -215,7 +216,12 @@ def collect(
             continue
         report = _probe(binary, primary, owner, ring, item, "index-control")
         item["sha256"] = report["sha256"]
-        for member, descriptor in checkpoint_members(path, identity, report):
+        for member, descriptor in checkpoint_members(
+            path, identity, report, include_empty_active=True
+        ):
+            if descriptor.get("committed_bytes") == 0:
+                empty_active.add(member)
+                continue
             if member not in files:
                 raise ValueError(f"missing vector checkpoint member: {member}")
             linked[member] = (item["ref"], descriptor)
@@ -228,6 +234,8 @@ def collect(
             if path not in linked:
                 if not path.stat().st_size:
                     continue
+                if path in empty_active:
+                    raise ValueError(f"active vector WAL needs writer recovery: {path}")
                 if retained is None:
                     raise ValueError(
                         f"retained WAL needs independent commit evidence: {path}"

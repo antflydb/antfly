@@ -1792,6 +1792,7 @@ def test_identical_directory_artifacts_across_rewraps(
         "unknown_records",
         "boolean_records",
         "physical_prefix",
+        "active_as_retained",
     ],
 )
 def test_replay_control_against_retained_members(change):
@@ -1879,6 +1880,11 @@ def test_replay_control_against_retained_members(change):
         wal["wal_cipher_counts"] = {"unknown": 1}
     elif change == "physical_prefix":
         wal["checkpoint_prefix"] = 64
+    elif change == "active_as_retained":
+        copies[0]["path"] = "vector-blocks/CURRENT"
+        copies[1]["path"] = "vector-blocks/wal-1.afvw"
+        control["active_extent"]["committed_bytes"] = 0
+        del copies[1]["control_ref"], wal["control_ref"]
     elif change == "boolean_records":
         wal["wal_cipher_counts"] = {"aes256-gcm": True}
     else:
@@ -9589,6 +9595,8 @@ def test_shared_local_mount_rejects_conflicting_commitments(tmp_path, fmt):
         "other_directory",
         "wrong_name",
         "wrong_kind",
+        "relabel_active",
+        "overlapping_active",
         "empty_append",
     ],
 )
@@ -9615,6 +9623,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
             )
         ],
     )
+    if fault == "relabel_active" or (fault == "overlapping_active" and mode == "local"):
+        audit["active_extent"]["committed_bytes"] = 0
     pins = evidence.SnapshotPaths()
     for path in (wal, block, current):
         path.write_bytes(b"authenticated")
@@ -9656,6 +9666,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
                 item["control_ref"] = (
                     "other" if fault == "other_control" else current.name
                 )
+            if fault == "relabel_active" and path == wal:
+                del item["control_ref"]
             row = audit if path == current else {}
             if mode == "local":
                 items.append(item)
@@ -9669,6 +9681,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
         combined.include(pins)
         # An overlapping live scope can use its own reference names.
         other = evidence.SnapshotPaths()
+        if fault == "overlapping_active":
+            audit["active_extent"]["committed_bytes"] = 0
         for path in (wal, block, current):
             item = dict(
                 ref="scope2-" + path.name,
@@ -9678,6 +9692,8 @@ def test_vector_membership_is_bound_to_the_directory(tmp_path, store, fault, mod
             )
             if path != current:
                 item["control_ref"] = "scope2-CURRENT"
+            if fault == "overlapping_active" and path == wal:
+                continue
             other.register(root, item, audit if path == current else {})
         combined.include(other)
         return evidence.verify_mounted_files(

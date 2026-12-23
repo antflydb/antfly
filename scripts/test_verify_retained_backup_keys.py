@@ -1223,6 +1223,8 @@ def test_directory_source_control_requires_original_name(
     [
         ("complete", None),
         ("legacy_posting_checksum", None),
+        ("relabel_active", "index_control_wal_path_mismatch"),
+        ("relabel_sealed", "index_control_wal_path_mismatch"),
         ("empty_active", None),
         ("missing_active", "index_control_extent_mismatch"),
         ("wrong_length", "index_control_extent_mismatch"),
@@ -1270,7 +1272,10 @@ def test_index_control_requires_authenticated_member_inventory(
         "generation": 3 if mode != "invalid_metadata" else 4,
         "committed_bytes": 20,
     }
-    active = {"generation": 4, "committed_bytes": 0 if mode == "empty_active" else 10}
+    active = {
+        "generation": 4,
+        "committed_bytes": 0 if mode in ("empty_active", "relabel_active") else 10,
+    }
     entries = [(3, 21 if mode == "wrong_length" else 20)]
     if mode not in ("empty_active", "missing_active"):
         entries.append((4, 10))
@@ -1280,7 +1285,12 @@ def test_index_control_requires_authenticated_member_inventory(
         entries.append((5, 10))
     wal_copies = {}
     for number, (generation, committed_bytes) in enumerate(entries):
-        segment = tmp_path / f"{number}.log"
+        relabel = (mode, generation) in (("relabel_active", 4), ("relabel_sealed", 3))
+        segment = (
+            retention.wal_member_path(control, kind, generation)
+            if relabel
+            else tmp_path / f"{number}.log"
+        )
         segment.write_bytes(f"wal-{number:04}".encode())
         copy = dict(
             identity,
@@ -1291,7 +1301,7 @@ def test_index_control_requires_authenticated_member_inventory(
             generation=generation,
             committed_bytes=committed_bytes,
         )
-        if mode != "unlinked_extent" or number != 0:
+        if not relabel and (mode != "unlinked_extent" or number != 0):
             copy["control_ref"] = "control"
         copies.append(copy)
         wal_copies[segment] = copy

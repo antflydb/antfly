@@ -90,7 +90,11 @@ def valid_wal_extent(extent, minimum_bytes):
 
 
 def valid_control_segment(segment, sharded):
-    if not isinstance(segment, dict) or type(segment.get("generation")) is not int:
+    if (
+        not isinstance(segment, dict)
+        or "committed_bytes" in segment
+        or type(segment.get("generation")) is not int
+    ):
         return False
     if sharded:
         return (
@@ -147,7 +151,12 @@ def index_control_members(copy, report):
     return dict(active_extent=active, sealed_extents=sealed, segments=segments)
 
 
-def checkpoint_members(path, identity, report):
+def wal_member_path(control, kind, generation):
+    suffix = "afpw" if kind == "hbc_posting" else "afvw"
+    return control.parent / f"wal-{generation}.{suffix}"
+
+
+def checkpoint_members(path, identity, report, *, include_empty_active=False):
     """Resolve authenticated CURRENT members in this physical directory."""
     members = index_control_members(identity, report)
     posting = identity["kind"] == "hbc_posting"
@@ -159,10 +168,9 @@ def checkpoint_members(path, identity, report):
             else f"block-{generation}-{item['shard']}.afvb"
         )
         yield path.parent / filename, item
-    suffix = "afpw" if posting else "afvw"
     for extent in [*members["sealed_extents"], members["active_extent"]]:
-        if extent["committed_bytes"]:
-            yield path.parent / f"wal-{extent['generation']}.{suffix}", extent
+        if include_empty_active or extent["committed_bytes"]:
+            yield wal_member_path(path, identity["kind"], extent["generation"]), extent
 
 
 def validated_index_wal_counts(report):
@@ -187,10 +195,13 @@ class VectorInventory:
         self.members = set()
         self.links = {}
         self.required = {}
+        self.empty_active = set()
 
     def validate(self):
         # Check within each scope before combining overlapping live mounts.
         # A different scope cannot supply a control's missing member.
+        if self.members & self.empty_active:
+            raise ValueError("active vector WAL needs writer recovery")
         for path, control in self.required.items():
             if self.links.get(path) != control:
                 raise ValueError("missing mounted vector checkpoint member")
@@ -206,7 +217,14 @@ class VectorInventory:
         if self.links.setdefault(path, control) != control:
             raise ValueError("conflicting mounted vector membership")
         if identity["format"] == "directory_index_control":
-            for member, _ in checkpoint_members(path, identity, audit):
+            for member, descriptor in checkpoint_members(
+                path, identity, audit, include_empty_active=True
+            ):
+                if descriptor.get("committed_bytes") == 0:
+                    # The append target is reserved by CURRENT even when no
+                    # bytes are committed. It cannot be a historical extent.
+                    self.empty_active.add(member)
+                    continue
                 if self.required.setdefault(member, item["ref"]) != item["ref"]:
                     raise ValueError("conflicting mounted vector controls")
 

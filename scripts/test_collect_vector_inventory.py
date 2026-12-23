@@ -348,7 +348,8 @@ def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "control", "wal", "generation", "unused", "replaced", "duplicate"]
+    "fault",
+    [None, "control", "wal", "active", "generation", "unused", "replaced", "duplicate"],
 )
 def test_retained_extent_requires_approved_historical_control(
     tmp_path, monkeypatch, fault
@@ -386,7 +387,7 @@ def test_retained_extent_requires_approved_historical_control(
     def probe(cli, directory, owner, keys, index, command, path, kind, *args):
         report = dict(kind=kind, sha256=digest(path), envelope_sha256=digest(envelope))
         if command == "index-control":
-            active = dict(generation=9, committed_bytes=0)
+            active = dict(generation=7 if fault == "active" else 9, committed_bytes=0)
             if path == previous or fault == "unused":
                 active = dict(
                     generation=6 if fault == "generation" else 7, committed_bytes=54
@@ -406,7 +407,10 @@ def test_retained_extent_requires_approved_historical_control(
 
     if fault:
         with pytest.raises(
-            ValueError, match="approved digest|does not commit|unused or changed"
+            ValueError,
+            match="writer recovery"
+            if fault == "active"
+            else "approved digest|does not commit|unused or changed",
         ):
             run()
         return

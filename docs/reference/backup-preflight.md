@@ -914,7 +914,17 @@ The collector includes the primary envelope, source maintenance controls,
 vector blocks, HBC segments and committed WALs. It authenticates each
 `CURRENT` and checks the exact length of each nonempty WAL. It refuses
 to infer a commit boundary for a retained WAL without its original control.
-For each such WAL, add
+
+If `CURRENT` names an active generation with later appends, keep its key.
+For a live store, quiesce writes, let the owning writer recover the store,
+then stop it again before collecting a fresh inventory. Writer recovery
+validates commit records and syncs or repairs the tail before publishing
+the recovered extent. A read-only open leaves the checkpoint unchanged.
+For an immutable copy, perform recovery on an isolated writable clone.
+The new inventory covers only that clone. Preserve the original copy
+and its key dependency until independently reconciled or retired.
+
+For a detached WAL from an older generation, add
 `--retained-vector-wal WAL WAL_SHA256 CONTROL CONTROL_SHA256` to the
 standalone, Raft or QuePaxa collector. Use the exact physical WAL path,
 the original archived `CURRENT` and their independently approved SHA-256

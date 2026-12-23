@@ -399,6 +399,7 @@ class SnapshotPaths:
         # silently replace a commitment from an earlier audit.
         inventory.vectors.validate()
         self.vectors.members.update(inventory.vectors.members)
+        self.vectors.empty_active.update(inventory.vectors.empty_active)
         for target, pins in (
             (self.inherited_journals, inventory.inherited_journals),
             (self.envelopes, inventory.envelopes),

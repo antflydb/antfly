@@ -59,6 +59,7 @@ from recovery.index_controls import (
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
     VECTOR_SUFFIXES,
+    wal_member_path,
     VectorInventory,
     native_member,
     SOURCE_CONTROL_NAMES,
@@ -3520,11 +3521,20 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
     return coverage
 
 
-def reconcile_index_control_members(copies, results):
+def reconcile_index_control_members(copies, results, inventory_dir=None):
+    # Fleet replay can run without the original volume. Compare the native
+    # paths lexically within the declared inventory, without dereferencing
+    # paths on the auditor's host.
+    def physical_path(item):
+        return Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
+
     linked = {}
+    physical_wals = {}
     for copy, result in zip(copies, results, strict=True):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
+        if copy["format"] == "directory_index_wal" and "disposition" not in copy:
+            physical_wals.setdefault(physical_path(copy), []).append((copy, result))
 
     identity_fields = (
         "index_name",
@@ -3537,6 +3547,20 @@ def reconcile_index_control_members(copies, results):
         if copy["format"] != "directory_index_control" or "disposition" in copy:
             continue
         members = linked.get(copy["ref"], ())
+        if control["status"] != "unverified" and physical_path(copy).name == "CURRENT":
+            # Even a zero-byte commitment reserves the active filename.
+            # A standalone receipt cannot override its CURRENT binding.
+            for extent in [*control["sealed_extents"], control["active_extent"]]:
+                path = wal_member_path(
+                    physical_path(copy), copy["kind"], extent["generation"]
+                )
+                for entry, result in physical_wals.get(path, ()):
+                    if (
+                        not extent["committed_bytes"]
+                        or entry.get("control_ref") != copy["ref"]
+                    ):
+                        mark_unverified(control, "index_control_wal_path_mismatch")
+                        mark_unverified(result, "index_control_wal_path_mismatch")
         if control["status"] != "unverified":
             expected_wals = {
                 e["generation"]: e["committed_bytes"]
@@ -3848,7 +3872,7 @@ def main(argv=None):
         changed = True
     if changed:
         reconcile_coverage()
-    reconcile_index_control_members(copies, results)
+    reconcile_index_control_members(copies, results, args.inventory.parent)
 
     statuses = {r["status"] for r in results}
     for field in ("repository_coverage", "directory_envelope_coverage"):
