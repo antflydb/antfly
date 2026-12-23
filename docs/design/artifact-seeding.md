@@ -336,6 +336,21 @@ Unit-scoped chunks of an extraction's chunk consumers have no per-write
 bound of their own beyond the 65,536 collection limit: they are recorded per
 unit and published with the units the extraction producer streams.
 
+### Portable backups
+
+AFB2 portable backups retain the accepted seed records, bound vectors and
+extraction inventories needed to reuse these outputs after restore.
+Archives containing a `producer_input_batch` require reader version 10, or 11
+for a cohort protected by a row policy. Upgrade restore readers before
+producing those archives. Older archives remain readable. Recovering inputs
+omitted by an older writer requires a fresh export or resubmitting the seeds.
+
+The destination verifies the source and recipe again on replay. For a
+seeded asset with a local publication receipt, the backup carries a digest
+binding that recipe to its input and output. The destination checks all
+three against the current state before it can issue a local receipt. A
+changed input or altered output takes the normal producer path.
+
 ### Rich document extraction
 
 Besides `{ "text": ... }`, a document extraction seed may carry the

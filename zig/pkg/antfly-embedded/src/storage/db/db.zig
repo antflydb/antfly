@@ -9268,7 +9268,7 @@ pub const DB = struct {
                             const marker = txn.get(marker_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
                             const state_key = try assetStateKeyAlloc(temp, document.id, count.name);
                             const state = txn.get(state_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
-                            break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
+                            break :origin if (seed_records.matchesAssetState(marker, state)) .seeded else .generated;
                         }
                         if (count.chunk) |cfg| {
                             if (try seed_view.currentChunkSeed(temp, txn, document.id, &primary, cfg, count.upstream_text_asset) != null) break :origin .seeded;
@@ -89101,6 +89101,156 @@ test "db relational semantic no-op refreshes authoritative row timestamp" {
     const visible = (try db.get(alloc, "row:refresh")) orelse return error.TestExpectedEqual;
     defer alloc.free(visible);
     try std.testing.expectEqualStrings(value, visible);
+}
+
+test "db portable restore retains caller-supplied chunks and their vectors across edits" {
+    const a = std.testing.allocator;
+    var archive = std.ArrayList(u8).empty;
+    defer archive.deinit(a);
+    var embedder = CountingDenseEmbedder{};
+    const opts: OpenOptions = .{
+        .start_index_workers = false,
+        .enrichment = .{ .owner_id = "worker-a", .dense_embedder = embedder.interface() },
+    };
+    const doc = "doc:a";
+    const seed =
+        \\{"body":"abcdefghijklmno","_chunks":{"body_chunks_v1":[
+        \\  {"_chunk_id":0,"_content":"abcdefghij","_start_char":0,"_end_char":10},
+        \\  {"_chunk_id":1,"_content":"klmno","_start_char":10,"_end_char":15}]},
+        \\ "_artifacts":{"body_dense_v1":{"value":[0,0,1]},"chunk_dense_v1":{"value":[
+        \\  {"chunk_id":0,"vector":[1,0,0]},{"chunk_id":1,"vector":[0,1,0]}]}}}
+    ;
+    const query: types.LookupOptions = .{ .fields = &.{ "_artifacts", "_chunks" }, .include_all_fields = false, .artifact_view = .seed };
+    const expected = source: {
+        var tmp = try TestDirectory.init("restore-seeds");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try addSeedRoundTripTestIndexes(&db);
+        try db.batch(.{ .writes = &.{.{ .key = doc, .value = seed }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(0, embedder.calls);
+        var view = (try db.lookup(a, doc, query)).?;
+        defer view.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, view.json, "chunk_dense_v1") != null);
+        try portable_backup.exportPortable(a, db.core.store, &archive);
+        break :source try a.dupe(u8, view.json);
+    };
+    defer a.free(expected);
+    try portable_backup.validatePortable(a, archive.items);
+    for ([_]bool{ true, false }) |staged| {
+        var tmp = try TestDirectory.init("restore-seeds-target");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        if (staged)
+            try db.importPortableIntoUnpublishedEmpty(a, archive.items, doc_identity.default_namespace)
+        else
+            try db.importPortableIntoEmpty(a, archive.items, doc_identity.default_namespace);
+        for ([_]bool{ false, true }) |edit| {
+            if (edit) {
+                try db.batch(.{ .writes = &.{.{ .key = doc, .value = "{\"title\":\"edited\",\"body\":\"abcdefghijklmno\"}" }}, .sync_level = .write });
+                try db.runUntilIdle();
+            }
+            var view = (try db.lookup(a, doc, query)).?;
+            defer view.deinit(a);
+            try std.testing.expectEqualStrings(expected, view.json);
+            try std.testing.expectEqual(0, embedder.calls);
+            try std.testing.expectEqual(@as(?u64, 2), try DB.loadDenseArtifactTargetCounter(a, db.core.store, "dv_chunks"));
+        }
+    }
+}
+
+test "db portable restore retains caller-supplied asset and extraction inputs on replay" {
+    const a = std.testing.allocator;
+    var archive = std.ArrayList(u8).empty;
+    defer archive.deinit(a);
+    var fake = TestAssetProducer{};
+    var dense = CountingDenseEmbedder{};
+    var sparse = CountingSparseEmbedder{};
+    const opts: OpenOptions = .{
+        .start_index_workers = false,
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .asset_producer = fake.producer(),
+            .dense_embedder = dense.interface(),
+            .sparse_embedder = sparse.interface(),
+        },
+    };
+    const seed =
+        \\{"body":"memo","url":"https://example.invalid/report.pdf","_artifacts":{
+        \\ "summary":{"value":"accepted summary"},
+        \\ "extracted":{"value":{"units":[{"text":"Quarterly revenue grew.","page_number":1}]}},
+        \\ "passages_dense":{"value":[{"parent_unit_id":"page:000001","chunk_id":0,"vector":[1,0,0]}]},
+        \\ "passages_sparse":{"value":[{"parent_unit_id":"page:000001","chunk_id":0,"indices":[1,2],"values":[0.5,0.5]}]}}}
+    ;
+    const query: types.LookupOptions = .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed };
+    const expected = source: {
+        var tmp = try TestDirectory.init("restore-seed-assets");
+        defer tmp.cleanup();
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+        try db.addEnrichment(.{ .name = "extracted", .kind = .asset, .template = "{{url}}", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" });
+        try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "extracted", .field = "text", .chunk_size = 64, .chunk_overlap = 0 });
+        try db.addEnrichment(.{ .name = "passages_dense", .kind = .embedding, .field = "text", .source_artifact_name = "passages", .expected_dims = 3 });
+        try db.addIndex(.{ .name = "passages_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"passages_dense\"}" });
+        try db.addEnrichment(.{ .name = "passages_sparse", .kind = .embedding, .field = "text", .source_artifact_name = "passages" });
+        try db.addIndex(.{ .name = "passages_terms", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"embedding_name\":\"passages_sparse\"}" });
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seed }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(0, fake.calls + dense.calls + sparse.calls);
+        var view = (try db.lookup(a, "doc:a", query)).?;
+        defer view.deinit(a);
+        for ([_][]const u8{ "accepted summary", "Quarterly revenue", "passages_dense", "passages_sparse" }) |field| {
+            try std.testing.expect(std.mem.indexOf(u8, view.json, field) != null);
+        }
+        try portable_backup.exportPortable(a, db.core.store, &archive);
+        break :source try a.dupe(u8, view.json);
+    };
+    defer a.free(expected);
+    const asset_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc:a", "asset", "summary");
+    defer a.free(asset_key);
+    const receipt_key = try @import("artifact_local_publication.zig").key(a, asset_key);
+    defer a.free(receipt_key);
+    var tmp = try TestDirectory.init("restore-seed-assets-target");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), opts);
+    defer db.close();
+    try db.importPortableIntoUnpublishedEmpty(a, archive.items, doc_identity.default_namespace);
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, receipt_key));
+    for ([_]bool{ false, true }) |edit| {
+        if (edit) {
+            const changed = "{\"body\":\"memo\",\"url\":\"https://example.invalid/report.pdf\",\"title\":\"edited\"}";
+            try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = changed }}, .sync_level = .write });
+            try db.runUntilIdle();
+        }
+        var view = (try db.lookup(a, "doc:a", query)).?;
+        defer view.deinit(a);
+        try std.testing.expectEqualStrings(expected, view.json);
+        try std.testing.expectEqual(0, fake.calls + dense.calls + sparse.calls);
+        const origins = try db.artifactOriginCountsJson(a, "", 10);
+        defer a.free(origins);
+        try std.testing.expect(std.mem.indexOf(u8, origins, "\"name\":\"summary\",\"kind\":\"asset\",\"seeded\":1") != null);
+    }
+    const receipt = try db.core.store.get(a, receipt_key);
+    defer a.free(receipt);
+    try std.testing.expectEqual(96, receipt.len);
+
+    // Without a local receipt, altered output must fail its seed binding.
+    // A change to the declared source must likewise invoke the producer.
+    try db.core.store.putBatch(&.{.{ .key = asset_key, .value = "changed output" }}, &.{receipt_key});
+    for ([_][]const u8{ "memo", "new input" }, 1..) |body, i| {
+        const changed = try std.fmt.allocPrint(a, "{{\"body\":\"{s}\",\"url\":\"https://example.invalid/report.pdf\",\"edit\":{d}}}", .{ body, i });
+        defer a.free(changed);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = changed }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(i, fake.calls);
+        try std.testing.expectEqual(0, dense.calls + sparse.calls);
+        const generated = try std.mem.concat(a, u8, &.{ "generator:", body });
+        defer a.free(generated);
+        try expectStoredAssetForTest(a, &db, "doc:a", "summary", generated);
+    }
 }
 
 test "db portable restore derives dense counts by shared stream and dimensions" {

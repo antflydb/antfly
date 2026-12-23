@@ -134,8 +134,12 @@ pub fn requireCompatible(a: A, txn: anytype, artifact: []const u8, definition: [
     return requireCompatibleDigests(a, txn, artifact, definition, legacy, expected[32..64].*, expected[64..96].*);
 }
 
+pub fn readReceipt(a: A, read: anytype, artifact: []const u8) !?[]const u8 {
+    return keys.readDocumentMetadata(a, read, prefix, compact_prefix, artifact) catch |err| if (err == error.NotFound) return null else return err;
+}
+
 pub fn requireCompatibleDigests(a: A, txn: anytype, artifact: []const u8, definition: [32]u8, legacy: ?[32]u8, parent: [32]u8, output: [32]u8) !void {
-    const actual = keys.readDocumentMetadata(a, txn, prefix, compact_prefix, artifact) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+    const actual = try readReceipt(a, txn, artifact) orelse return error.ArtifactPublicationPending;
     if (actual.len != 96) return error.EnrichmentSourceChanged;
     if (!std.mem.eql(u8, actual[32..64], &parent) or !std.mem.eql(u8, actual[64..96], &output)) return error.EnrichmentSourceChanged;
     if (std.mem.eql(u8, actual[0..32], &definition)) return;
