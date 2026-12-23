@@ -8418,13 +8418,16 @@ A positive `starts_with(_id, prefix)` or `strpos(_id, prefix) = 1` with a
 literal or bound parameter also narrows the scan. Other positions and the
 zero returned for a missing substring impose no bounds. The upper bound
 uses the byte successor of at most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
-For a positive `_id LIKE $1`, the planner decodes default backslash
-escapes and uses the literal prefix before the first unescaped `%` or
-`_`. For example, the pattern `org\_%` restricts reads to keys starting
-with `org_`. A pattern with no unescaped wildcard can use a point read.
+For a positive `_id LIKE $1`, the planner decodes the default backslash
+escape or a single Unicode character supplied by `ESCAPE`. An empty
+escape disables quoting. The planner uses the literal prefix before
+the first unescaped `%` or `_`. For example, the pattern `org\_%`
+restricts reads to keys starting with `org_`. A pattern with no unescaped wildcard can use a point read.
 The original pattern still runs before LIMIT. Leading wildcards, negation,
-case folding, explicit ESCAPE clauses, malformed patterns and patterns
-over 1,024 bytes disable this optimization.
+case folding, row-dependent escapes, malformed patterns and patterns
+over 1,024 bytes disable this optimization. Managed reads and joins bind
+the escape expression to its source grants even when both the input
+and the pattern are public.
 
 Equality on `left(_id, n)`, `substr(_id, 1, n)` or `substring(_id, 1, n)`
 uses the UTF-8 character count of the comparison string for a positive
@@ -8482,6 +8485,18 @@ For text arrays, `array_cat`, `array_append`, `array_prepend`,
 `array_positions`, `array_replace`, `array_remove`, `cardinality`,
 `array_length`, `array_lower`, `array_upper` and `array_ndims` check every
 input, including private delimiters, null markers and search terms.
+Managed subscripts check each index expression. Array comparisons and
+patterns using `ANY`, `SOME` or `ALL` require grants for the search value
+and the array, including when no element matches.
+
+On macOS arm64, stripped Debug CLI `bca0082d80e3` passed the six-process
+[managed range test](e2e/antfly/test_managed_enrollment.py). Prepared
+joins used private columns on opposite sides for a pattern and its
+escape, array subscripts, `= SOME`, `<> ALL` and `ILIKE ANY`. The test
+revoked each side’s access independently. It also checked empty, Unicode
+and NULL escape parameters on a split table. The planner test separately
+checked the requested bounds, point reads and invalid escape errors.
+
 Phonetic comparisons with `soundex` and `difference` check the source
 columns even when the result contains only a code or score. Planning
 and grant checks share a compile-time lookup by function name length.
@@ -10479,6 +10494,10 @@ accepts paired one-dimensional ASCII header arrays. A colon followed by
 a space separates the key from its value. That sequence is valid in a
 value and raises SQLSTATE `22023` in a key. `dearmor(text)`
 validates the CRC-24 checksum and returns the original `bytea`.
+It accepts a vertical tab or form feed immediately before the checksum
+marker and in trailing whitespace. Neither is valid inside a Base64
+quartet or the checksum. Stripped Debug CLI `bca0082d80e3` matched
+PostgreSQL 18.7 over pgwire on three valid and four malformed examples.
 Use `pgp_sym_decrypt(dearmor(value), password)` to authenticate and
 decrypt an armored encrypted message. The ASCII armor checksum detects
 format corruption. The OpenPGP message carries the integrity protection.
@@ -11132,7 +11151,18 @@ passed with replica-wide plaintext marker scans.
 #### Shared replica protection
 
 Raft and QuePaxa use the same [journal binding](pkg/antfly/src/storage/replica_protection.zig)
-for encrypted LSM logs. The shared table scope binds the root incarnation,
+for encrypted LSM logs. Catalog-controlled Raft replicas resolve the
+WAL owner and apply scope together for initial placement, checkpoint
+staging, verification and retirement. Staging reuses that resolution
+when seeding the WAL and passes the same wrapping key pin to both
+stores. Local [QuePaxa recovery tests](e2e/antfly/test_backup_restore.py)
+passed on macOS arm64 with stripped Debug CLI `bca0082d80e3` for document
+and relational data-key rotation, including relational restore failover
+and cold restarts. The same binary passed the [Raft quorum rotation
+test](e2e/antfly/test_managed_enrollment.py), which withholds a voter’s
+readiness acknowledgment before allowing rotation to proceed.
+
+The shared table scope binds the root incarnation,
 group, frozen import and associated change journal. Enrollment and
 recovery discovery share a canonical decimal group ID parser. Alternate
 spellings such as `group-07` cannot acquire the `group-7` key binding.
