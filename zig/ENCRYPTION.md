@@ -6029,9 +6029,28 @@ withheld from the row-filtered reader. Package tests also verified that
 filter-query and Cypher producers apply the declarer's row policy before
 sending inputs to the generator.
 
-Descendants can inherit exact row evidence from an unordered live filter
-query when the producer captured every match and bound each source-row
-image. The owner checks the recorded member count and digest before
+Descendants can inherit exact row evidence from a live filter query
+when the producer captured every match and bound each source-row image.
+For ordered filters, the resolver counts distinct matches through the
+last page and compares that count to the number of rows retained. An
+ordered result at its limit can qualify only if every match survived.
+The membership digest binds the limit and rows in result order. The
+publication fingerprint includes the bound query identity and evidence
+so that identical rendered bytes cannot carry forward a stronger grant.
+The verifier rejects repeated keys, changed limits and historical ordered
+manifests that lack this evidence. Truncated results still require
+unfiltered source access. This rule applies to ordered primary fields.
+Full-text and vector rankings still need corpus-wide authorization.
+
+Stripped Debug CLI `d5628810e226` passed ten local cases. A two-row
+ordered filter propagated grants to its descendant across restart in a
+directory, on encrypted Raft and on encrypted APFS. With the same two
+winners and a third lower-priority match, the filtered reader could no
+longer retrieve the artifact. Other cases checked unordered queries,
+graph withholding and source identity after portable restore. Focused
+storage tests exercised both ordered and unordered restore bindings.
+
+The owner checks the recorded member count and digest before
 extending the proof. Point projections and dependency reports also
 require complete row evidence before serving query-derived artifacts
 under a source row filter. Graph results, ranked results, and historical

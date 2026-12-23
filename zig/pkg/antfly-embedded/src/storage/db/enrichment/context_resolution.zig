@@ -482,8 +482,9 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                 });
             },
             .query, .graph, .search => {
+                var exhaustive = false;
                 const members = switch (source.kind) {
-                    .query => try resolveQuery(&work, reader, bound, limits, &tuples),
+                    .query => try resolveQuery(&work, reader, bound, limits, &tuples, &exhaustive),
                     .graph => try resolveGraph(&work, reader, bound, &tuples),
                     .search => try resolveSearch(&work, reader, bound, attest_ranked),
                     .document => unreachable,
@@ -504,8 +505,11 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                     .table_id = table_identity,
                     .query_identity = bound.query_identity,
                     .member_count = @intCast(members.len),
-                    .membership = store.membershipDigest(inputs.items[start..]),
-                    .complete = source.kind != .search,
+                    .membership = if (source.order_by != null and exhaustive and capture_row_images)
+                        store.exhaustiveOrderedMembership(inputs.items[start..], source.max_documents)
+                    else
+                        store.membershipDigest(inputs.items[start..]),
+                    .complete = source.kind != .search and (source.order_by == null or exhaustive),
                 });
                 resolved[i] = .{ .bound = bound, .members = members, .ordered = source.kind != .query or source.order_by != null };
             },
@@ -557,6 +561,21 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         rendered.fingerprint = hash.finalResult();
     }
     if (capture_row_images) {
+        // The same visible top-N may have come from a larger match set.
+        // Reusing a previous output must never reuse its stronger proof.
+        var query_index: usize = 0;
+        for (bindings.items) |binding| {
+            if (binding.source.kind == .document) continue;
+            const query = queries.items[query_index];
+            query_index += 1;
+            if (binding.source.order_by == null or !query.complete) continue;
+            var order_hash = std.crypto.hash.sha2.Sha256.init(.{});
+            order_hash.update("antfly-context-ordered-evidence-v1\x00");
+            order_hash.update(&rendered.fingerprint);
+            order_hash.update(&query.query_identity);
+            order_hash.update(&query.membership);
+            rendered.fingerprint = order_hash.finalResult();
+        }
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly-context-row-images-v1\x00");
         hash.update(&rendered.fingerprint);
@@ -797,7 +816,7 @@ const TopN = struct {
 /// Bounded candidate scan with exact verification. Unordered results larger
 /// than `max_documents` fail; ordered results keep the declared top-N and
 /// record its boundary in the dependent's subscription value.
-fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple)) ![]ctx.ConsumedInput {
+fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), exhaustive: *bool) ![]ctx.ConsumedInput {
     const source = bound.source;
     const a = work.scratch;
     const alloc = work.alloc;
@@ -852,6 +871,9 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                 last.key = &.{};
             }
         }
+        // seen contains every distinct match, even those evicted from
+        // the heap. Only compare counts after the final exhausted page.
+        if (source.order_by != null) exhaustive.* = seen.count() == top.queue.count();
     }
     if (source.order_by != null) return top.finish(work, bound, tuples);
     std.mem.sort(ctx.ConsumedInput, members.items, {}, struct {
@@ -1566,6 +1588,33 @@ test "context projections and order boundaries preserve valid numbers beyond f64
     try testing.expectEqualStrings("a", result.inputs[0].key);
     try testing.expect(std.mem.indexOf(u8, result.rendered.json, "\"at\":1e400") != null);
     try testing.expect(std.mem.indexOf(u8, result.tuples[0].residual, "\"v\":1e400") != null);
+}
+
+test "ordered filter evidence distinguishes identical top results after an overflow page" {
+    const a = testing.allocator;
+    var config = try ctx.parsePublicJson(a,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"desc"}},"fields":["title"],"max_documents":2}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(a, &config, "{}");
+    defer bindings.deinit();
+    var tables = MemoryTables{ .alloc = a };
+    defer tables.deinit();
+    try tables.put("own", "a", "{\"org\":\"o\",\"at\":2,\"title\":\"A\"}");
+    try tables.put("own", "b", "{\"org\":\"o\",\"at\":3,\"title\":\"B\"}");
+    const limits: Limits = .{ .page_rows = 1, .capture_document_rows = true };
+    var full = try resolveAlloc(a, tables.reader(""), &bindings, limits);
+    defer full.deinit(a);
+    try testing.expectEqualStrings("b", full.inputs[0].key);
+    try testing.expect(full.queries[0].complete);
+    try testing.expectEqual(store.exhaustiveOrderedMembership(full.inputs, 2), full.queries[0].membership);
+    try tables.put("own", "c", "{\"org\":\"o\",\"at\":1,\"title\":\"C\"}");
+    var truncated = try resolveAlloc(a, tables.reader(""), &bindings, limits);
+    defer truncated.deinit(a);
+    try testing.expectEqualStrings(full.rendered.json, truncated.rendered.json);
+    try testing.expect(!truncated.queries[0].complete);
+    try testing.expectEqual(store.membershipDigest(truncated.inputs), truncated.queries[0].membership);
+    try testing.expect(!std.mem.eql(u8, &full.rendered.fingerprint, &truncated.rendered.fingerprint));
 }
 
 test "ordered context releases partial pages and ranks on allocation failure" {

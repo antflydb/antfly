@@ -696,7 +696,9 @@ def test_context_asset_point_projection_requires_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("source_kind", ["document", "graph", "query"])
+@pytest.mark.parametrize(
+    "source_kind", ["document", "graph", "query", "ordered", "truncated"]
+)
 def test_artifact_row_filter_checks_bound_source_image(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -714,6 +716,8 @@ def test_artifact_row_filter_checks_bound_source_image(
         "layout": "first",
         "id": "source:1",
     }
+    ordered = source_kind in ("ordered", "truncated")
+    exhaustive = source_kind not in ("graph", "truncated")
     if source_kind == "graph":
         api.post(
             "/tables/row_sources/indexes/links",
@@ -746,7 +750,8 @@ def test_artifact_row_filter_checks_bound_source_image(
             "fields": ["title"],
         }
         source_reference = "start:1"
-    elif source_kind == "query":
+    elif source_kind == "query" or ordered:
+        source["priority"] = 1
         api.batch_write(
             "row_sources",
             {
@@ -756,6 +761,7 @@ def test_artifact_row_filter_checks_bound_source_image(
                         **source,
                         "id": "source:2",
                         "title": "second match",
+                        "priority": 2,
                         "visibility": "restricted",
                     },
                 }
@@ -768,6 +774,24 @@ def test_artifact_row_filter_checks_bound_source_image(
             },
             "fields": ["title"],
         }
+        if ordered:
+            binding["query"]["order_by"] = {"field": "priority", "order": "desc"}
+            binding["max_documents"] = 2
+            if source_kind == "truncated":
+                # The same two winners now omit one lower-priority match.
+                api.batch_write(
+                    "row_sources",
+                    {
+                        "inserts": {
+                            "source:3": {
+                                **source,
+                                "id": "source:3",
+                                "priority": 0,
+                                "title": "omitted-source-title-444",
+                            }
+                        }
+                    },
+                )
         source_reference = "one"
     else:
         api.batch_write("row_sources", {"inserts": {"source:1": source}})
@@ -849,7 +873,12 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert warmup is not None
     original = publish("row publication")
     assert original is not None
-    assert len(original["inputs"]) == (3 if source_kind == "query" else 2)
+    assert len(original["inputs"]) == (3 if source_kind == "query" or ordered else 2)
+    if ordered:
+        assert [
+            r["key"] for r in original["inputs"] if r["key"].startswith("source:")
+        ] == ["source:2", "source:1"]
+        assert original["queries"][0]["complete"] is exhaustive
     first_input = next(item for item in original["inputs"] if item["key"] == "source:1")
     assert first_input["row_digest"].startswith("sha256:")
     private_params = {
@@ -896,7 +925,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert row_response.status_code == 200, row_response.text
     captured = row_response.json()
     assert captured["capture"]["complete"]
-    if source_kind in ("document", "query"):
+    if exhaustive:
         assert captured["rows"] is not None, captured
         assert {
             (row["table_id"], row["key"]): row["row_digest"] for row in captured["rows"]
@@ -905,7 +934,7 @@ def test_artifact_row_filter_checks_bound_source_image(
             for item in original["inputs"]
         }
     else:
-        # Visible graph members omit adjacency and traversal inputs.
+        # Graph and truncated inputs cannot prove complete membership.
         assert captured["rows"] is None
     ordinary = requests.get(
         owner_url, headers=headers, params=capture_params("artifact_inputs"), timeout=5
@@ -927,7 +956,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert not hidden_impact["dependents"]
     assert not hidden_impact["complete"]
     assert "other:1" not in json.dumps(hidden_impact)
-    expects_scoped_access = source_kind != "graph"
+    expects_scoped_access = exhaustive
     _as(api, "row_reader", "row_reader")
     impact = api.post(impact_path, {"key": "source:1"})
     matching_impact = any(
@@ -1017,7 +1046,7 @@ def test_artifact_row_filter_checks_bound_source_image(
         ), api._server.debug_logs()
         return _artifact_row_manifest(descendant_owner, key, "digest")
 
-    if source_kind == "graph":
+    if not exhaustive:
         descendant = publish_descendant("descendant:1", "graph descendant")
         assert descendant is None or not descendant.get("inherited_rows"), descendant
         base = "/tables/row_descendants/documents/descendant%3A1"
@@ -1131,7 +1160,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     missing_grant = api.request_raw("GET", descendant_report_path)
     assert missing_grant.status_code in (403, 404), missing_grant.text
 
-    if source_kind in ("graph", "query"):
+    if source_kind in ("ordered", "query"):
         api._server.restart()
         _as(api, "row_downstream_reader", "row_downstream_reader")
 
@@ -4040,6 +4069,17 @@ def test_lineage_wait_loses_admission_across_regrant(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_restore_binds_ordered_artifact_source(
+    auth_api,  # noqa: F811 - imported pytest fixture
+    tmp_path,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    _exercise_restore_binding(
+        auth_api, echo_generator, tmp_path, "portable", False, ordered=True
+    )
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("skip_source", [False, True], ids=["complete", "skipped"])
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_restore_binds_artifact_source(
@@ -4088,7 +4128,15 @@ def test_replicated_restore_binds_artifact_source(
 
 
 def _exercise_restore_binding(
-    api, generator, repository, backup_format, skip_source, cluster=None, shards=1
+    api,
+    generator,
+    repository,
+    backup_format,
+    skip_source,
+    cluster=None,
+    shards=1,
+    *,
+    ordered=False,
 ):
     from conftest import (
         E2E_BACKUP_CONNECTION,
@@ -4131,16 +4179,19 @@ def _exercise_restore_binding(
             # and index definitions that share its publication barrier.
             wait_for_index(table, "full_text_index_v0")
     original = api.get(f"/tables/{source}")["table_id"]
+    related_query = {
+        "table": source,
+        "filter_query": {"field": "org", "term": {"$source": "/org"}},
+    }
+    if ordered:
+        related_query["order_by"] = {"field": "title", "order": "desc"}
     api.put(
         f"/tables/{output}/artifacts/brief/enrichment",
         _enrichment(
             generator,
             {
                 "related": {
-                    "query": {
-                        "table": source,
-                        "filter_query": {"field": "org", "term": {"$source": "/org"}},
-                    },
+                    "query": related_query,
                     "fields": ["title"],
                     "max_documents": 10,
                 }

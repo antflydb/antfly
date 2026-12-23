@@ -838,7 +838,8 @@ pub fn directDocumentRows(manifest: std.json.ObjectMap, frontier: std.json.Objec
 /// Qualify a producer whose complete set of inputs can be authorized by row.
 /// The caller has already joined the manifest to the output and declaration.
 /// Unordered live queries either consume every match or fail in the resolver.
-/// Ranked, ordered, and traversal sources require different evidence.
+/// Ordered filters additionally require proof that the resolver retained
+/// every match. Rankings and traversals require other evidence.
 pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, frontier: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64) !?[]BoundSourceRow {
     for (declaration.sources) |source| {
         if (source.kind == .query) break;
@@ -865,6 +866,7 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
         remaining: usize = 0,
         membership: Sha256 = Sha256.init(.{}),
         last_key: ?[]const u8 = null,
+        ordered_keys: std.StringHashMapUnmanaged(void) = .empty,
     };
     var own_buf: [max_server_table_identity_len]u8 = undefined;
     const own = formatServerTableIdentity(&own_buf, own_table_id);
@@ -878,7 +880,9 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
         proof.* = .{ .table = if (source.table_id.len == 0) own else source.table_id };
         if (parseServerTableIdentity(proof.table) == null or !frontier.contains(proof.table)) return null;
         if (source.kind == .document) proof.remaining = 1;
+        if (source.order_by != null) proof.membership = orderedMembershipHasher(source.max_documents);
     }
+    defer for (proofs[0..declaration.sources.len]) |*proof| proof.ordered_keys.deinit(a);
     for (frontier.keys(), frontier.values()) |table, position| {
         if (position != .string) return error.InvalidDependencyState;
         for (proofs[0..declaration.sources.len]) |proof| {
@@ -916,7 +920,13 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
         key_bytes +|= key.len;
         if (key_bytes > max_inherited_row_key_bytes) return null;
         if (proof.expected != null) {
-            if (proof.last_key) |last| if (!std.mem.lessThan(u8, last, key)) return null;
+            if (declaration.sources[index].order_by != null) {
+                // Rank order is independent of key order. Still require a
+                // distinct, bounded set of keys for this source.
+                if ((try proof.ordered_keys.getOrPut(a, key)).found_existing) return null;
+            } else if (proof.last_key) |last| {
+                if (!std.mem.lessThan(u8, last, key)) return null;
+            }
             const revision = parseRevision(try proofString(input.object, "revision")) orelse return error.InvalidDependencyState;
             hashMembershipEntry(&proof.membership, key, revision);
             proof.last_key = key;
@@ -936,7 +946,7 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
 }
 
 pub fn supportsExactFilterQuery(source: ctx.Source) bool {
-    return source.kind == .query and source.isLive() and source.order_by == null and source.artifact_names.len == 0;
+    return source.kind == .query and source.isLive() and source.artifact_names.len == 0;
 }
 
 fn proofString(object: std.json.ObjectMap, field: []const u8) ![]const u8 {
@@ -954,6 +964,11 @@ fn manifestSourceIndex(object: std.json.ObjectMap, sources: []const ctx.Source) 
 }
 
 test "restore remaps complete filter-query lineage only for the original bound predicate" {
+    try checkFilterRestore(false);
+    try checkFilterRestore(true);
+}
+
+fn checkFilterRestore(ordered: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -962,6 +977,7 @@ test "restore remaps complete filter-query lineage only for the original bound p
     , "");
     defer source.deinit();
     @constCast(&source.sources[0]).table_id = "srv:10";
+    if (ordered) @constCast(&source.sources[0]).order_by = .{ .field = "priority", .descending = true };
     const source_json = try source.canonicalJsonAlloc(a);
     var target = try ctx.parseStoredJson(a, source_json);
     defer target.deinit();
@@ -987,7 +1003,7 @@ test "restore remaps complete filter-query lineage only for the original bound p
     const output = "archived artifact";
     var output_digest: Digest = undefined;
     Sha256.hash(output, &output_digest, .{});
-    const query = ManifestQuery{ .source = "matches", .table_id = "srv:10", .query_identity = original_id, .member_count = members.len, .membership = membershipDigest(&inputs) };
+    const query = ManifestQuery{ .source = "matches", .table_id = "srv:10", .query_identity = original_id, .member_count = members.len, .membership = if (ordered) exhaustiveOrderedMembership(&inputs, source.sources[0].max_documents) else membershipDigest(&inputs) };
     var manifest: Manifest = .{
         .version = 2,
         .generation = 1,
@@ -1042,6 +1058,45 @@ test "restore remaps complete filter-query lineage only for the original bound p
     const state = (try loadState(a, reader, null, "doc", "brief")).?;
     try testing.expectEqual(Freshness.stale, state.freshness);
     try testing.expectEqual(@as(usize, 0), state.tuples.len);
+}
+
+test "artifact producer row evidence requires exhaustive ordered proofs and unique keys" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const declaration: ctx.Config = .{ .arena = undefined, .refresh = .{}, .sources = &.{
+        .{ .name = "q", .kind = .query, .table_id = "srv:2", .order_by = .{ .field = "priority" }, .max_documents = 2 },
+    } };
+    var inputs = [_]ManifestInput{
+        .{ .source = "q", .table_id = "srv:2", .key = "b", .revision = @splat(1), .row_digest = @splat(4) },
+        .{ .source = "q", .table_id = "srv:2", .key = "a", .revision = @splat(2), .row_digest = @splat(5) },
+    };
+    const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"srv:2\":\"1\"}", .{});
+    for (0..5) |case| {
+        if (case == 4) inputs[1].key = "b";
+        const query: ManifestQuery = .{
+            .source = "q",
+            .table_id = "srv:2",
+            .query_identity = @splat(7),
+            .member_count = 2,
+            .complete = case != 3,
+            .membership = if (case == 1) membershipDigest(&inputs) else exhaustiveOrderedMembership(&inputs, if (case == 2) 3 else 2),
+        };
+        const encoded = try encodeManifestAlloc(a, .{
+            .version = 1,
+            .generation = 1,
+            .input_fingerprint = @splat(1),
+            .config_digest = declaration.digest(),
+            .output_digest = @splat(8),
+            .published_at_ms = 1,
+            .inputs = &inputs,
+            .queries = &.{query},
+        });
+        var manifest = try decodeManifestAlloc(a, encoded);
+        defer manifest.deinit();
+        const rows = try exactProducerRowsAlloc(a, manifest.value().object, frontier.object, &declaration, 1);
+        try testing.expectEqual(case == 0, rows != null);
+    }
 }
 
 test "artifact producer row evidence verifies exhaustive query membership" {
@@ -1112,7 +1167,7 @@ pub const ManifestQuery = struct {
     table_id: []const u8,
     query_identity: Digest,
     member_count: u32,
-    /// Membership fingerprint over sorted (key, revision) pairs.
+    /// Membership fingerprint over (key, revision) pairs in result order.
     membership: Digest,
     complete: bool = true,
 };
@@ -1620,6 +1675,24 @@ pub fn publicationAudienceQualified(alloc: Allocator, reader: Reader, artifact: 
         if (value.len != 0) return error.InvalidDependencyState;
     }
     return true;
+}
+
+// Older ordered manifests set complete even for a truncated result.
+// Bind the scan outcome to a separate domain and the limit, which is
+// intentionally absent from the subscription spec digest.
+fn orderedMembershipHasher(limit: u32) Sha256 {
+    var h = Sha256.init(.{});
+    h.update("antfly-context-exhaustive-order-v1\x00");
+    var encoded: [4]u8 = undefined;
+    std.mem.writeInt(u32, &encoded, limit, .little);
+    h.update(&encoded);
+    return h;
+}
+
+pub fn exhaustiveOrderedMembership(members: []const ManifestInput, limit: u32) Digest {
+    var h = orderedMembershipHasher(limit);
+    for (members) |m| hashMembershipEntry(&h, m.key, m.revision);
+    return h.finalResult();
 }
 
 pub fn membershipDigest(members: []const ManifestInput) Digest {
