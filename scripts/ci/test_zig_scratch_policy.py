@@ -3466,6 +3466,17 @@ class ScratchPolicy(unittest.TestCase):
                 ("publish", "renameAbsolute"),
             ],
         )
+        publish = function_flow(writer, "publish")
+        self.assertLess(
+            publish.index("tryentry.checkPath(owner.io,self.temp);"),
+            publish.index("tryowner.host.storage().renameAbsolute("),
+        )
+        for method in ("size", "rename"):
+            self.assertIn("tryentry.checkPath(", function_flow(lsm, method))
+        self.assertIn("tryself.open(", function_flow(lsm, "syncFile"))
+        opened = function_flow(lsm, "open")
+        self.assertIn(".follow_symlinks=false", opened)
+        self.assertIn("tryentry.validate(tryfile.stat(self.io));", opened)
         runs = (embedded / "postings_run.zig").read_text()
         native = runs[runs.index("const NativeRun = struct") :]
         self.assertEqual(

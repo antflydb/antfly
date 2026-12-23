@@ -36,7 +36,21 @@ pub const ScratchStorage = struct {
     const Entry = struct {
         state: artifact.Spool.State,
         length: usize,
+        inode: std.Io.File.INode,
         poisoned: bool = false,
+
+        fn validate(self: *Entry, stat: std.Io.File.Stat) !void {
+            if (stat.kind != .file or stat.inode != self.inode or stat.nlink != 1 or
+                stat.size != artifact.wireLength(self.length)) return self.poison();
+        }
+
+        fn checkPath(self: *Entry, io: std.Io, path: []const u8) !void {
+            const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return self.poison(),
+                else => return err,
+            };
+            try self.validate(stat);
+        }
 
         fn poison(self: *Entry) error{AuthenticationFailed} {
             self.poisoned = true;
@@ -94,12 +108,12 @@ pub const ScratchStorage = struct {
     // The expected length comes exclusively from this process. A missing
     // enrolled file must never fall through to an older remote generation.
     fn open(self: *ScratchStorage, path: []const u8, entry: *Entry, writable: bool) !std.Io.File {
-        const file = std.Io.Dir.cwd().openFile(self.io, path, .{ .mode = if (writable) .read_write else .read_only }) catch |err| switch (err) {
-            error.FileNotFound => return entry.poison(),
+        const file = std.Io.Dir.cwd().openFile(self.io, path, .{ .mode = if (writable) .read_write else .read_only, .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+            error.FileNotFound, error.SymLinkLoop, error.IsDir => return entry.poison(),
             else => return err,
         };
         errdefer file.close(self.io);
-        if (try file.length(self.io) != artifact.wireLength(entry.length)) return entry.poison();
+        try entry.validate(try file.stat(self.io));
         return file;
     }
 
@@ -149,7 +163,9 @@ pub const ScratchStorage = struct {
         const self = from(raw);
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return (try self.lookup(path)).length;
+        const entry = try self.lookup(path);
+        try entry.checkPath(self.io, path);
+        return entry.length;
     }
 
     fn append(raw: *anyopaque, path: []const u8, bytes: []const u8, sync: bool) !void {
@@ -189,6 +205,7 @@ pub const ScratchStorage = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         const entry = try self.lookup(old);
+        try entry.checkPath(self.io, old);
         if (std.mem.eql(u8, old, new)) return;
         const name = try self.a.dupe(u8, new);
         errdefer self.a.free(name);
@@ -219,7 +236,12 @@ pub const ScratchStorage = struct {
         try from(raw).host.storage().createDirPath(path);
     }
     fn syncFile(raw: *anyopaque, path: []const u8) !void {
-        try from(raw).host.storage().syncFileContentsAbsolute(path);
+        const self = from(raw);
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const file = try self.open(path, try self.lookup(path), true);
+        defer file.close(self.io);
+        try file.sync(self.io);
     }
     fn syncParent(raw: *anyopaque, path: []const u8) !void {
         try from(raw).host.storage().syncParentAbsolute(path);
@@ -333,11 +355,12 @@ const Writer = struct {
         const owner = self.owner;
         const entry = try owner.a.create(ScratchStorage.Entry);
         errdefer owner.a.destroy(entry);
-        entry.* = .{ .length = self.length, .state = undefined };
+        entry.* = .{ .length = self.length, .state = undefined, .inode = (try self.file.stat(owner.io)).inode };
         try self.run.sealForPublication(self.file, owner.io, self.length, &entry.state);
         errdefer entry.state.deinit(owner.a);
         if (sync) try self.file.sync(owner.io);
         try owner.files.ensureUnusedCapacity(owner.a, 1);
+        try entry.checkPath(owner.io, self.temp);
         try owner.host.storage().renameAbsolute(self.temp, self.path);
         owner.forget(self.path);
         owner.files.putAssumeCapacity(self.path, entry);
@@ -468,4 +491,55 @@ test "scratch storage seals atomic patches, protects appends and retires keys wi
     try std.testing.expectError(error.AuthenticationFailed, fs.readFileRangeInto(a, path, 0, sample[0..3]));
     try fs.deleteTree(root);
     try std.testing.expectError(error.FileNotFound, fs.fileSize(path));
+}
+
+test "scratch storage rejects same-byte replacements across metadata and data operations" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "file" });
+    defer a.free(path);
+    const dst = try std.fs.path.join(a, &.{ root, "destination" });
+    defer a.free(dst);
+    const owner = try ScratchStorage.init(a, io);
+    defer owner.deinit();
+    const fs = owner.storage();
+    try fs.writeFileAbsolute(dst, "keep");
+    // Sealing the open descriptor must not authorize a different path
+    // to replace an already published file of the same logical size.
+    {
+        const staged = try Writer.create(owner, a, dst);
+        defer staged.destroy();
+        try Writer.appendSlice(staged, "next");
+        const name = std.fs.path.basename(staged.temp);
+        try tmp.dir.rename(name, tmp.dir, "detached", io);
+        const sealed = try tmp.dir.readFileAlloc(io, "destination", a, .limited(128));
+        defer a.free(sealed);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = sealed });
+        try std.testing.expectError(error.AuthenticationFailed, staged.publish(true));
+        const current = try fs.readFileAlloc(a, dst, 128);
+        defer a.free(current);
+        try std.testing.expectEqualStrings("keep", current);
+    }
+    inline for (0..5) |operation| {
+        try fs.writeFileAbsolute(path, "private");
+        const sealed = try tmp.dir.readFileAlloc(io, "file", a, .limited(128));
+        defer a.free(sealed);
+        try tmp.dir.rename("file", tmp.dir, "original", io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = sealed });
+        switch (operation) {
+            0 => try std.testing.expectError(error.AuthenticationFailed, fs.fileSize(path)),
+            1 => try std.testing.expectError(error.AuthenticationFailed, fs.renameAbsolute(path, dst)),
+            2 => try std.testing.expectError(error.AuthenticationFailed, fs.syncFileContentsAbsolute(path)),
+            3 => try std.testing.expectError(error.AuthenticationFailed, fs.appendFileAbsolute(a, path, "tail", false)),
+            4 => try std.testing.expectError(error.AuthenticationFailed, fs.readFileAlloc(a, path, 128)),
+            else => unreachable,
+        }
+        try tmp.dir.rename("original", tmp.dir, "file", io);
+        try std.testing.expectError(error.AuthenticationFailed, fs.fileSize(path));
+        try std.testing.expectEqual(4, try fs.fileSize(dst));
+    }
 }

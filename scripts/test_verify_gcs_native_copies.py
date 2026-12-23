@@ -425,6 +425,42 @@ def test_spool_rejects_damaged_scratch_before_delivery(tmp_path, monkeypatch, da
     assert scratch.closed
 
 
+@pytest.mark.parametrize("damage", ["truncated", "changed"])
+@pytest.mark.parametrize("operation", ["read", "readinto"])
+def test_spool_failure_retires_cached_blocks_and_clears_partial_reads(
+    tmp_path, monkeypatch, damage, operation
+):
+    scratch = spool.tempfile.TemporaryFile(dir=tmp_path)
+    monkeypatch.setattr(spool.tempfile, "TemporaryFile", lambda **kwargs: scratch)
+    data = b"a" * spool.BLOCK + b"tail"
+    with spool.encrypted_spool(tmp_path, len(data), [data]) as reader:
+        assert reader.read(1) == b"a"
+        if damage == "truncated":
+            scratch.truncate(spool.BLOCK + spool.TAG)
+        else:
+            scratch.seek(-1, io.SEEK_END)
+            last = scratch.read(1)[0]
+            scratch.seek(-1, io.SEEK_END)
+            scratch.write(bytes([last ^ 1]))
+            scratch.flush()
+        out = bytearray(b"!" * len(data))
+        with pytest.raises(ValueError, match="recovery spool"):
+            if operation == "read":
+                reader.read(len(data))
+            else:
+                reader.readinto(out)
+        if operation == "readinto":
+            assert out == bytes(spool.BLOCK - 1) + b"!" * 5
+        assert reader.closed
+        for retry in (
+            lambda: reader.seek(0),
+            lambda: reader.read(1),
+            lambda: reader.readinto(out),
+        ):
+            with pytest.raises(ValueError):
+                retry()
+
+
 @pytest.mark.parametrize("chunks", [[b"x"], [b"xyz"], [b"xy", b"z"]])
 def test_spool_checks_length_before_open(tmp_path, chunks):
     with pytest.raises(ValueError, match="recovery download"):

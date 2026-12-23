@@ -15782,10 +15782,14 @@ the generation for all readers, including those with buffered frames.
 Spooled HBC builds erase temporary keys, samples, vectors and arena chunks
 on release. Failed row checksums clear the affected output buffers.
 
-For LSM scratch, a missing file, unexpected length or failed authentication
-invalidates the generation across leases. Reads, appends and renames then fail until the
-caller publishes a fresh generation. A caller requesting an out-of-bounds
-range leaves the generation usable.
+LSM scratch records the inode of the sealed descriptor and checks the staging
+path before publication. Size queries and renames check the path. Reads,
+appends and syncs check the opened descriptor without following a final
+symlink. A missing file, inode change, extra hard link, unexpected length
+or failed authentication invalidates the generation across leases until
+the caller publishes a fresh generation. An out-of-bounds range leaves
+the generation usable. Keep the scratch directory private. These checks
+do not make path lookup and rename one atomic operation.
 
 The distributed graph coordinator rechecks the live derived grant before
 each named traversal. It rechecks previously used foreign tables, row filters
@@ -17158,6 +17162,10 @@ The [recovery spool](../scripts/recovery/spool.py) protects the local ZIP
 scratch file with independently authenticated blocks under a per-download
 key. Only a complete download matching the pinned length and SHA-256
 reaches the ZIP parser. The spool cannot be resumed after process exit.
+The volume and ZIP readers share a single authenticated block cache per
+download. A failed block read closes that reader, drops its cached block
+and clears any prefix already written by the current `readinto` call.
+Earlier reads that have already returned remain the caller’s responsibility.
 Local [native-copy tests](../scripts/test_verify_gcs_native_copies.py)
 checked raw scratch bytes, seeks across block boundaries, reordered and
 truncated blocks, and failure without the encryption library. A synthetic
