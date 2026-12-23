@@ -16,6 +16,7 @@
 """Flag direct scratch writers and storage key envelope bypasses for review."""
 
 import ast
+import re
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -1470,6 +1471,57 @@ class HybridProofPolicy(unittest.TestCase):
                 flow.index("subscriptionProofVerifierTxn("), flow.index(".verifyPq(")
             )
 
+    def test_historical_store_root_families_keep_their_enrollment_floor(self):
+        # Uniqueness of domains and the presence of exactly one policy do
+        # not catch two valid policies trading places. Such a change would
+        # reinterpret retained records at an intermediate decoder version.
+        root = ROOT / "antfly/src/metadata"
+        source = (root / "store_root_attestation.zig").read_text()
+        domains = function_flow(source, "domains")
+        expected = {
+            "fk_generation": "fk_generation",
+            "index_owner": "index_publication",
+            "logical_collection": "logical_collection",
+            "managed_file": "managed_file",
+            "native_restore": "native_restore",
+            **{
+                f"logical_capture_{kind}": "logical_capture"
+                for kind in (
+                    "abort_fence",
+                    "capacity",
+                    "observation",
+                    "outbox",
+                    "owner",
+                    "terminal",
+                )
+            },
+            **{
+                f"schema_{kind}": "schema_validation"
+                for kind in (
+                    "bootstrap",
+                    "native",
+                    "preparation",
+                    "raft",
+                    "snapshot_parent",
+                )
+            },
+            "source_apply": "group_floor.replication_receipts",
+            "source_physical_ack": "group_floor.replication_receipts",
+        }
+        arms = re.findall(r"\.(\w+)=>\.\{([^{}]+)\}", domains)
+        self.assertCountEqual([name for name, _ in arms], expected)
+        for family, fields in arms:
+            with self.subTest(family=family):
+                policies = re.findall(r"\.policy=\.(\w+)", fields)
+                floors = re.findall(r"\.group_floor=\.(\w+)", fields)
+                self.assertEqual(
+                    policies + ["group_floor." + floor for floor in floors],
+                    [expected[family]],
+                )
+        proof = function_flow(source, "ProofFor")
+        self.assertIn("pubconsthybrid_policy=domains.policy;", proof)
+        self.assertIn("pubconstgroup_floor=domains.group_floor;", proof)
+
     def test_enrollment_and_catalog_admission_share_proof_versions(self):
         root = ROOT / "antfly/src"
         registry = "metadata/hybrid_proof.zig"
@@ -1486,26 +1538,58 @@ class HybridProofPolicy(unittest.TestCase):
         versions = {
             name for owner, name in operations(source, fields) if owner == "version"
         }
-        self.assertTrue(
-            {
-                "replication_bootstrap_mldsa87_version",
-                "replication_receipts_mldsa87_version",
-                "initial_child_mldsa87_version",
-                "native_restore_manifest_required_version",
-                "native_restore_mldsa87_version",
-                "managed_file_installation_pq_version",
-                "initial_fk_retirement_pq_version",
-                "sql_binding_pq_version",
-                "index_ack_pq_version",
-                "fk_generation_pq_version",
-                "native_initial_child_version",
-                "logical_collection_pq_version",
-                "schema_validation_pq_version",
-                "logical_capture_pq_version",
-                "native_reporter_pq_version",
-            }
-            <= versions
+        # Keep the actual historical thresholds independent of the current
+        # registry. A set of referenced protocol names alone misses swaps.
+        protocol = "".join(
+            token.value
+            for token in tokens((root / "metadata/topology_protocol.zig").read_text())
         )
+        for key, bindings in (
+            (
+                "Policy",
+                {
+                    "native_restore": ("native_restore_mldsa87_version", 304),
+                    "managed_file": ("managed_file_installation_pq_version", 338),
+                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 339),
+                    "sql_binding": ("sql_binding_pq_version", 340),
+                    "index_publication": ("index_ack_pq_version", 341),
+                    "fk_generation": ("fk_generation_pq_version", 343),
+                    "native_initial_child": ("native_initial_child_version", 346),
+                    "logical_collection": ("logical_collection_pq_version", 348),
+                    "logical_capture": ("logical_capture_pq_version", 349),
+                    "schema_validation": ("schema_validation_pq_version", 350),
+                    "native_reporter": ("native_reporter_pq_version", 354),
+                },
+            ),
+            (
+                "GroupFloor",
+                {
+                    "replication_bootstrap": (
+                        "replication_bootstrap_mldsa87_version",
+                        305,
+                    ),
+                    "initial_child": ("initial_child_mldsa87_version", 320),
+                    "signed_manifest": (
+                        "native_restore_manifest_required_version",
+                        321,
+                    ),
+                    "replication_receipts": (
+                        "replication_receipts_mldsa87_version",
+                        342,
+                    ),
+                },
+            ),
+        ):
+            flow = function_flow(
+                source[source.index(f"pub const {key} = enum") :], "version"
+            )
+            self.assertCountEqual(
+                re.findall(r"\.(\w+)=>protocol\.(\w+)", flow),
+                [(name, field) for name, (field, _) in bindings.items()],
+            )
+            for field, version in bindings.values():
+                self.assertIn(field, versions)
+                self.assertIn(f"pubconst{field}:u16={version};", protocol)
         floor_fields = {
             "pqRequiredKey",
             "pq_required_marker",

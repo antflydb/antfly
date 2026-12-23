@@ -30,6 +30,7 @@ import json
 import os
 import re
 import stat
+from copy import deepcopy
 from pathlib import Path
 
 from .evidence import (
@@ -163,6 +164,54 @@ def _validate_member(state, initial):
         )
 
 
+def _validate_checkpoint(state, initial):
+    """Apply the same binding and shape checks before publication and on resume."""
+    _require(
+        state.get("plan_sha256") == initial["plan_sha256"], "lifecycle plan changed"
+    )
+    _require(state.get("store") == initial.get("store"), "lifecycle store changed")
+    _require(
+        type(state.get("version")) is int
+        and state["version"] == initial["version"]
+        and state.get("operation") == initial["operation"],
+        "invalid lifecycle checkpoint version or operation",
+    )
+    if initial["operation"] != "fleet":
+        _validate_member(state, initial)
+
+
+_TRANSITIONS = {
+    "migrate": {"planned": {"planned", "staged"}, "staged": {"complete"}},
+    "rotate": {
+        "planned": {"planned", "copying", "cancelling", "complete"},
+        "copying": {"copying", "cancelling", "complete"},
+        "cancelling": {"cancelling", "cancelled"},
+    },
+    "recover": {"planned": {"planned", "complete"}},
+    "retire": {
+        "planned": {"planned", "verified"},
+        "verified": {"verified", "reclaiming"},
+        "reclaiming": {"complete"},
+    },
+}
+
+
+def _validate_transition(previous, progress):
+    """Preserve the last resumable cursor on stale or contradictory progress."""
+    phase, target = previous["phase"], progress["phase"]
+    allowed = _TRANSITIONS[previous["operation"]].get(phase, ())
+    _require(target in allowed, "invalid lifecycle checkpoint transition")
+    if phase == "staged":
+        _require(progress["file_id"] == previous["file_id"], "staged file changed")
+    if phase == "copying" and target in {"copying", "complete"}:
+        minimum = previous["rows"] + int(target == "copying")
+        _require(progress["rows"] >= minimum, "rotation progress regressed")
+    elif phase != "planned" or target == "cancelling":
+        _require(
+            progress.get("rows") == previous.get("rows"), "checkpoint rows changed"
+        )
+
+
 def _load(path, secret, initial, *, directory=None):
     if directory is not None:
         _check_directory(path, directory)
@@ -185,18 +234,7 @@ def _load(path, secret, initial, *, directory=None):
             and hmac.compare_digest(tag, _tag(state, secret)),
             "unauthenticated lifecycle checkpoint",
         )
-        _require(
-            state.get("plan_sha256") == initial["plan_sha256"], "lifecycle plan changed"
-        )
-        _require(state.get("store") == initial.get("store"), "lifecycle store changed")
-        _require(
-            type(state.get("version")) is int
-            and state["version"] == initial["version"]
-            and state.get("operation") == initial["operation"],
-            "invalid lifecycle checkpoint version or operation",
-        )
-        if initial["operation"] != "fleet":
-            _validate_member(state, initial)
+        _validate_checkpoint(state, initial)
         if directory is not None:
             # A lost reply may have left a synced file with an unsynced rename.
             # Confirm that rename before resuming any side effect.
@@ -330,6 +368,9 @@ class LockedCheckpoint:
     def save(self, progress, *, before_publish=None):
         _require(not self.dry_run, "cannot publish dry-run checkpoint")
         self.check()
+        _validate_checkpoint(progress, self.initial)
+        if self.initial["operation"] != "fleet":
+            _validate_transition(self.state, progress)
         self.generation = _save(
             self.path,
             self.directory,
@@ -623,6 +664,10 @@ def advance(
     checkpoint_pin=None,
 ):
     """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
+    # The caller may retain and edit the plan while opening a table or
+    # checking the fleet. Execute exactly the nested schema and key IDs pinned
+    # by the durable intent, including across blocking native calls.
+    plan = deepcopy(plan)
     kind = _validate(plan)
     _require(
         type(cancel) is bool and (not cancel or kind == "rotate"),

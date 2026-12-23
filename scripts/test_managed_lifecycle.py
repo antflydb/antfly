@@ -2007,3 +2007,106 @@ def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed)
         advance(db, plan, path, operator_secret=secret, reclaim=True)["phase"]
         == "complete"
     )
+
+
+@pytest.mark.parametrize(
+    "fault", ["plan", "store", "operation", "phase", "rows", "regression", "terminal"]
+)
+def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "rotation"
+    initial = lifecycle._initial(rotation(), "rotate", "left")
+    state = dict(initial, phase="copying", rows=4)
+    if fault == "terminal":
+        state.update(phase="complete", file_id="cc" * 16)
+    path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
+    path.chmod(0o600)
+    old = path.stat(), path.read_bytes()
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
+        invalid = dict(initial, phase="copying", rows=6)
+        invalid.update(
+            {
+                "plan": dict(plan_sha256="ff" * 32),
+                "store": dict(store="aa" * 32),
+                "operation": dict(operation="migrate"),
+                "phase": dict(phase="staged"),
+                "rows": dict(rows=True),
+                "regression": dict(rows=2),
+                "terminal": {},
+            }[fault]
+        )
+        with pytest.raises(ValueError):
+            cursor.save(invalid)
+        assert path.read_bytes() == old[1]
+        assert os.path.samestat(path.stat(), old[0])
+        assert (
+            lifecycle.LockedCheckpoint(path, directory, secret, initial).state == state
+        )
+        if fault != "terminal":
+            assert cursor.save(dict(state, rows=6))["rows"] == 6
+    finally:
+        os.close(directory)
+
+
+def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
+    db = Mock()
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        source="source",
+        source_sha256="ea" * 32,
+        schema={"managed_encryption": {"field_key_id": "approved"}},
+    )
+    path = tmp_path / "migration"
+    secret = secrets.token_bytes(32)
+    approved = advance(db, plan, path, operator_secret=secret, dry_run=True)
+
+    def reopen(name):
+        plan["schema"]["managed_encryption"]["field_key_id"] = "different"
+
+    db.protected_table.side_effect = reopen
+    db.migrate_plaintext_table.return_value = dict(
+        source_sha256=plan["source_sha256"], file_id="cc" * 16, rows=2
+    )
+    result = advance(db, plan, path, operator_secret=secret)
+    assert result["plan_sha256"] == approved["plan_sha256"]
+    assert db.migrate_plaintext_table.call_args.args[1] == {
+        "managed_encryption": {"field_key_id": "approved"}
+    }
+
+
+@pytest.mark.parametrize(
+    "operation,phase,target",
+    [
+        ("retire", "planned", "reclaiming"),
+        ("retire", "verified", "complete"),
+        ("retire", "reclaiming", "verified"),
+        ("recover", "complete", "planned"),
+        ("migrate", "planned", "complete"),
+        ("rotate", "copying", "cancelled"),
+        ("rotate", "cancelling", "complete"),
+    ],
+)
+def test_member_cannot_skip_or_reverse_durable_intent(operation, phase, target):
+    from recovery import lifecycle
+
+    with pytest.raises(ValueError, match="checkpoint transition"):
+        lifecycle._validate_transition(
+            dict(operation=operation, phase=phase), dict(phase=target)
+        )
+
+
+@pytest.mark.parametrize("change", [dict(file_id="cc" * 16), dict(rows=1)])
+def test_staged_migration_must_preserve_file_and_count(change):
+    from recovery import lifecycle
+
+    staged = dict(operation="migrate", phase="staged", file_id="bb" * 16, rows=0)
+    complete = dict(staged, phase="complete")
+    lifecycle._validate_transition(staged, complete)
+    with pytest.raises(ValueError, match="changed"):
+        lifecycle._validate_transition(staged, dict(complete, **change))

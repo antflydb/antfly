@@ -51,6 +51,8 @@ def test_query_builder_revocation_across_tool_turns(
     permissions = f"/auth/v1/users/{reader}/permissions"
     calls = []
     revoke_on = None
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    credential = None
 
     def reply(payload):
         turn = "submit_query" if calls else "describe_table"
@@ -67,7 +69,9 @@ def test_query_builder_revocation_across_tool_turns(
                     "full_text_search": {"match": marker, "field": "title"}
                 }
             }
-        if turn == revoke_on:
+        if turn == revoke_on and credential is not None:
+            api.delete(f"{keys}/{credential['key_id']}")
+        elif turn == revoke_on:
             result = api.request_raw(
                 "DELETE", f"{permissions}?resource={table}&resourceType=table"
             )
@@ -97,7 +101,12 @@ def test_query_builder_revocation_across_tool_turns(
         calls.clear()
         response = requests.post(
             api.url + "/agents/query-builder",
-            auth=(reader, reader),
+            auth=(reader, reader) if credential is None else None,
+            headers=(
+                {"Authorization": f"Bearer {credential['encoded']}"}
+                if credential is not None
+                else {}
+            ),
             json={
                 "table": table,
                 "schema_fields": ["title"],
@@ -133,4 +142,23 @@ def test_query_builder_revocation_across_tool_turns(
         assert marker not in denied.text and table not in denied.text
         assert "query_request" not in denied.text
         revoke_on = None
+        check_allowed()
+
+    # Withdraw just the credential during tool selection or final submission.
+    # The owner's unchanged access must not authorize another tool turn or
+    # release the generated query. A retry must never reach the generator.
+    for count, turn in enumerate(turns, start=1):
+        credential = api.post(keys, {"name": f"plan-{turn}"})
+        check_allowed()
+        revoke_on = turn
+        denied = run()
+        assert denied.status_code in (401, 403), denied.text
+        assert calls == turns[:count]
+        assert marker not in denied.text and table not in denied.text
+        assert "query_request" not in denied.text
+        revoke_on = None
+        retry = run()
+        assert retry.status_code == 401, retry.text
+        assert calls == []
+        credential = None
         check_allowed()
