@@ -815,6 +815,27 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
 
+    def test_index_delivery_requires_activation_for_new_evidence(self):
+        source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        for operation, changed in (
+            ("Acceptance", "prepared.changed"),
+            ("Completion", "prepared.source_bytes!=null"),
+        ):
+            flow = function_flow(source, "validateRelationalIndexSource" + operation)
+            self.assertIn(
+                "if("
+                + changed
+                + ")_=tryself.requireTopologyActivationTxn(&txn,group,ProofPolicy.index_publication.version());",
+                flow,
+            )
+        standby = function_flow(source, "verifyStandbyIndexProofTxn")
+        retry = standby.index("if(std.mem.eql(u8,prior,raw))return;")
+        required = standby.index(
+            "if(!hybrid)returnerror.InvalidMetadataHAEffect;", retry
+        )
+        self.assertIn("requiredOwnerVerifierTxn(", standby[required:])
+        self.assertIn("requireVerifier(public)", standby[required:])
+
     def test_initial_fk_cleanup_requires_authenticated_discovery(self):
         root = ROOT / "antfly/src/data"
         source = (root / "fk_retirement_worker.zig").read_text()
@@ -1923,6 +1944,44 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "tryrelease.confirm(request);",
             guard[right : guard.index("returnjson;", right)],
         )
+
+    def test_derived_decisions_recheck_each_dispatch_window(self):
+        root = ROOT / "antfly-embedded/src/functions"
+        query = (root / "query_eval.zig").read_text()
+        self.assertIn(
+            ".derived_release=req.derived_release,",
+            "".join(t.value for t in tokens(query)),
+        )
+        runtime = (root / "runtime.zig").read_text()
+        batch = runtime.split("fn evaluateOrdinaryCore(", 1)[1].split(
+            "fn evaluateWithCascades(", 1
+        )[0]
+        windows = "".join(t.value for t in tokens(batch)).split(
+            "tryself.checkRelease();"
+        )
+        # Fast embedding and generation paths bypass the worker pool.
+        self.assertEqual(len(windows), 7)
+        for dispatch, body in zip(
+            ("batchPartial(", "generateBatchPartial(", "group.await("), windows[1::2]
+        ):
+            self.assertIn(dispatch, body)
+        self.assertIn(
+            "if (self.release_failure) |err| return err;",
+            runtime.split("fn evaluateCore(", 1)[1].split(
+                "fn evaluateOrdinaryCore(", 1
+            )[0],
+        )
+
+    def test_restore_graph_progress_inherits_mounted_storage(self):
+        db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
+        mount = "self.core.primary_store_owner.storageMount()"
+        persist = function_flow(db, "updateRestoreGraphOwnershipCursorWithIo")
+        resume = function_flow(
+            db, "repairRestoreRuntimeStateStepIfNeededWithIoAndRepairOptions"
+        )
+        self.assertIn(f"state.encodeGraphCursor(alloc,{mount},cursor)", persist)
+        self.assertIn(f"state.openGraphCursor(alloc,{mount})", resume)
+        self.assertNotIn("hexToBytesAlloc(alloc,state.graph_ownership_cursor)", resume)
 
     def test_graph_grants_reach_delivery_with_fresh_catalog_resolution(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()

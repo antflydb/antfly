@@ -7155,7 +7155,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try hybrid.countersign(root, &pq);
                 var fresh = authority;
                 fresh.witness = .{ .preparation = hybrid };
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
+                try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, fresh.authorize(&txn, head, permission_owner, .begin));
                 activation.version = ProofPolicy.schema_validation.version();
                 try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
                 // A retained classical preparation remains valid, but cannot
@@ -7623,7 +7623,23 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version - 1, .incarnation = identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
         var key_buf: [160]u8 = undefined;
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
+        const owner = ack.signed.receipt.owner;
+        const classical = try ack.storedProof();
+        var buf: [160]u8 = undefined;
+        const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
+        // A root awaiting enrollment cannot submit fresh evidence on an
+        // activated cluster. Previously stored bytes can still be replayed.
+        activation.version = topology_protocol.index_ack_pq_version;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed));
+        try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
+        try txn.put(key, classical.slice());
+        try store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice());
+        try txn.delete(key);
+        activation.version -= 1;
+        try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+        try store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed);
+        try store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice());
         try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, upgrade, .{}));
         // This one enrollment negotiates three independent protocol cuts.
         // A newer decoder on the caller cannot advance a durable grant.
@@ -7641,14 +7657,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expect(try store.indexProofVerifierTxn(&txn, group, identity) == null);
         }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
-        const owner = ack.signed.receipt.owner;
         if (owner.authority == .raft) {
             try std.testing.expect(try store.raftIndexSigningViewTxn(&txn, group, identity.metadata_incarnation, owner, reporter, null) == null);
         } else {
             try std.testing.expect(try store.nativeIndexAckSigningViewTxn(&txn, group, identity.metadata_incarnation, ack.table_id) == null);
         }
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexOwnerAckTxn(&txn, group, bytes));
-        const classical = try ack.storedProof();
         var hybrid = ack.*;
         try hybrid.countersign(a, &pq);
         const encoded = try std.json.Stringify.valueAlloc(a, hybrid, .{});
@@ -7669,8 +7683,6 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexOwnerAckTxn(&txn, group, bytes));
         try store.ackRelationalIndexPublicationTxn(&txn, group, bytes);
         const prepared = try store.prepareRelationalIndexOwnerAckTxn(&txn, group, encoded);
-        var buf: [160]u8 = undefined;
-        const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
         try store.verifyStandbyIndexProofTxn(&txn, group, key, prepared.proof_bytes.slice());
         try prepared.stage(&txn, group);
         try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
@@ -8482,7 +8494,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 defer alloc.free(entries);
                 try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
             }
-            try clone.validateRelationalIndexSourceCompletion(group, bytes);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceCompletion(group, bytes));
             {
                 var read = try clone.store.beginReadTxn();
                 defer read.abort();
@@ -8544,6 +8556,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 103, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 103, .entries_bytes = entries });
+            try clone.validateRelationalIndexSourceCompletion(group, bytes);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(reply);
             var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
@@ -9780,10 +9793,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var clone = try ApplyStore.init(alloc, .{ .root_dir = path });
             defer clone.deinit();
             try std.testing.expect(try clone.snapshotBuilder().installSnapshot(alloc, group, 100, initial));
-            try clone.validateRelationalIndexSourceAcceptance(group, bytes);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceAcceptance(group, bytes));
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 101, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 101, .entries_bytes = entries });
+            try clone.validateRelationalIndexSourceAcceptance(group, bytes);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, query);
             defer alloc.free(reply);
             var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
@@ -34165,20 +34179,27 @@ pub const ApplyStore = struct {
         }
         if (try stagingGet(txn, key)) |prior| {
             if (std.mem.eql(u8, prior, raw)) return;
-            if (!hybrid and std.mem.startsWith(u8, prior, index_publication.StoredProof.hybrid_magic)) return error.InvalidMetadataHAEffect;
         }
+        if (!hybrid) return error.InvalidMetadataHAEffect;
         const retained = try index_publication.StoredProof.decode(self.alloc, raw);
         const receipt = retained.signed.receipt;
         var buf: [160]u8 = undefined;
         if (!std.mem.eql(u8, key, try index_publication.proofKey(&buf, group, receipt.owner.namespace.table_id, receipt.owner.ordinal, receipt.action))) return error.InvalidMetadataHAEffect;
-        const public = try self.indexProofVerifierTxn(txn, group, retained.signed.proof.identity);
+        const public = try self.requiredOwnerVerifierTxn(txn, group, retained.signed.proof.identity, .index_publication);
         try retained.signed.requireVerifier(public);
     }
 
     /// Resolve the signer hint and admission policy from the same enrollment.
     /// Fetch the borrowed verifier last. Further txn reads can invalidate it.
     fn indexProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
-        return self.negotiatedRootVerifierTxn(txn, group, identity, .index_publication);
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        const minimum = if (enrolled.pq_key_id != null) topology_protocol.pq_store_root_version else topology_protocol.index_publication_head_version;
+        const activation = try self.requireTopologyActivationTxn(txn, group, minimum);
+        // The cut applies to every owner, including those awaiting enrollment.
+        // Only replay before the cut may resolve a classical verifier.
+        const policy = ProofPolicy.index_publication;
+        const decision = try policy.negotiate(activation.version, true, if (policy.active(activation.version)) .hybrid else .classical);
+        return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
     fn prepareRelationalIndexOwnerAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !IndexOwnerAck {
@@ -34676,12 +34697,18 @@ pub const ApplyStore = struct {
         defer txn.abort();
         var prepared = try self.parseRelationalIndexSourceAcceptanceTxn(&txn, group, bytes);
         defer prepared.deinit();
+        // A retry with no journal change adds no evidence. Only ordered
+        // replay may introduce historical evidence under an older cut.
+        if (prepared.changed) _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
     }
     pub fn validateRelationalIndexSourceCompletion(self: *ApplyStore, group: u64, bytes: []const u8) !void {
         var txn = try self.beginIndexedReportRead(group);
         defer txn.abort();
         var prepared = try self.parseRelationalIndexSourceCompletionTxn(&txn, group, bytes);
         defer prepared.deinit();
+        // Exact retries have no new evidence. Only ordered replay may
+        // introduce historical evidence under an older protocol cut.
+        if (prepared.source_bytes != null) _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
     }
     fn parseRelationalIndexSourceCompletionTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !index_delivery.PreparedCompletion {
         if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication;

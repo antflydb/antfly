@@ -15146,6 +15146,31 @@ classes, mount key references, run isolated restore drills and coordinate
 migration or rotation one voter at a time. Quorum health and successful Antfly
 verification gate the next voter.
 
+### Local recovery and authorization checks
+
+On a protected primary, graph ownership repair seals its resume key using
+the mounted journal and binds it to the restore source and group. A primary
+without derived index protection still seals this key. Both focused graph
+restore tests passed, including tampering and bounded replay. The plaintext
+cursor remains available for plaintext stores.
+
+The decision coordinator rechecks a derived grant around each worker window,
+named embedding batch and generated batch. Revocation stops cascade fallback
+and partial results. The 112 decision and provider tests passed using local
+mock servers. These checks cannot recall inputs a provider already received.
+
+New relational index source acceptance and completion require the activated
+ML-DSA-87 protocol. Standby replay can retain an identical prior record.
+The stripped Debug publication and policy suites passed 87 and 49 tests
+respectively. This covers the index activation boundary and historical
+fixture replay. Other proof families require their own qualification.
+
+The offline managed lifecycle test reopened the database between stages,
+simulated lost replies and reclaimed a local predecessor after verification.
+The fleet test used an encrypted primary and separate named table keyrings.
+Joint consensus checks used synthetic restart evidence. Hosted restores,
+live membership transitions and provider identities require separate drills.
+
 ### Remaining Antfly work
 
 The combined Raft and QuePaxa branch has packaged evidence for encrypted
