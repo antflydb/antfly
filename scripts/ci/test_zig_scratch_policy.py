@@ -854,6 +854,113 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
 
+    def test_retained_verifier_requires_the_historical_key_for_hybrid_records(self):
+        root = ROOT / "antfly/src/metadata"
+        source = (root / "hybrid_proof.zig").read_text()
+        retained = function_flow(source, "retainedVerifier")
+        # Only the absence of a signature permits a classical historical row.
+        # A missing enrollment or changed verifier cannot select that path.
+        self.assertIn("if(!hybrid)returnnull;", retained)
+        self.assertEqual(retained.count("returnnull;"), 1)
+        self.assertIn(
+            "returnlookupVerifier(reader,group,identity)catch|err|switch(err){"
+            "error.NotFound,error.StoreRootEnrollmentChanged=>returnerror.InvalidCatalogRecord,",
+            retained,
+        )
+        lookup = function_flow(source, "lookupVerifier")
+        self.assertIn(
+            "identity.pq_key_idorelsereturnerror.StoreRootEnrollmentChanged", lookup
+        )
+        self.assertIn(
+            "enrollment.pqKey(&buf,group,identity.store_id,identity.root_incarnation)",
+            lookup,
+        )
+        self.assertIn("returnenrolledKey(id,raw);", lookup)
+
+        # These two readers split the enrollment and verifier lookups. Review
+        # any new use of the lower-level helper outside retainedRootVerifier.
+        direct = []
+        for path in root.rglob("*.zig"):
+            text = path.read_text()
+            if "retainedVerifier" in text:
+                direct.extend(
+                    (path.relative_to(root).as_posix(), owner)
+                    for owner, _ in operations(text, {"retainedVerifier"})
+                )
+        self.assertCountEqual(
+            direct,
+            [
+                ("relational_index/delivery_journal.zig", "requireEnrollment"),
+                ("relational_index/publication.zig", "verifyOwned"),
+            ],
+        )
+
+    def test_retained_index_receipts_keep_the_pq_floor_across_root_changes(self):
+        source = (
+            ROOT / "antfly/src/metadata/relational_index/publication.zig"
+        ).read_text()
+        flow = function_flow(source, "verifyOwned")
+        # Reset only between owners. A new physical root in the same owner's
+        # receipt chain must inherit the previous stage's signature floor.
+        self.assertEqual(flow.count("hybrid_required="), 2)
+        self.assertLess(
+            flow.index("for(prepared.owners,"), flow.index("varhybrid_required=false;")
+        )
+        self.assertLess(
+            flow.index("varhybrid_required=false;"), flow.index("for(owner.receipts,")
+        )
+        self.assertIn(
+            "constsigned=retained.signed;"
+            "if(hybrid_requiredandsigned.mldsa87==null)returnerror.InvalidCatalogRecord;"
+            "hybrid_required=signed.mldsa87!=null;",
+            flow,
+        )
+        self.assertIn(
+            "if(cached_enrollment==nullor!cached_enrollment.?.matchesClaim(signed.proof.identity)){"
+            "cached_enrollment=tryhybrid_proof.retainedEnrollment(a,txn,group,signed.proof.identity,1024);}"
+            "constverifier=tryhybrid_proof.retainedVerifier(txn,group,cached_enrollment.?,signed.mldsa87!=null);"
+            "signed.requireVerifier(verifier)catchreturnerror.InvalidCatalogRecord;",
+            flow,
+        )
+
+    def test_retained_index_deliveries_verify_each_original_signer(self):
+        root = ROOT / "antfly/src/metadata/relational_index"
+        publication = function_flow(
+            (root / "publication.zig").read_text(), "verifyOwned"
+        )
+        self.assertIn('try@import("delivery_journal.zig").verifyOwner(', publication)
+        source = (root / "delivery_journal.zig").read_text()
+        check = function_flow(source, "requireEnrollment")
+        self.assertIn(
+            "constidentity=tryhybrid_proof.retainedEnrollment(alloc,reader,group,proof.identity,1024);"
+            "constpublic=tryhybrid_proof.retainedVerifier(reader,group,identity,encoded!=null);"
+            "hybrid_proof.requireVerifier(encoded,public)catchreturnerror.InvalidCatalogRecord;",
+            check,
+        )
+        owner = function_flow(source, "verifyOwner")
+        for record, field in (
+            ("complete", "consumption_mldsa87"),
+            ("record.signed.value", "closure_mldsa87"),
+            ("part.target", "claim_mldsa87"),
+        ):
+            self.assertIn(
+                f"tryrequireEnrollment(alloc,reader,group,{record}.proof,incarnation,{record}.{field});",
+                owner,
+            )
+        frozen = function_flow(source, "frozenTargetForRecovery")
+        # The dispatch lookup can recycle the buffer containing the historical
+        # signature. Its bytes must survive through the subsequent key lookup.
+        self.assertLess(
+            frozen.index(
+                "if(complete.consumption_mldsa87)|encoded|tryalloc.dupe(u8,encoded)elsenull"
+            ),
+            frozen.index("publication.readDispatch("),
+        )
+        self.assertIn(
+            "tryrequireEnrollment(alloc,reader,group,complete.proof,incarnation,signature);",
+            frozen,
+        )
+
     def test_index_delivery_requires_activation_for_new_evidence(self):
         source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
         for operation, changed in (
