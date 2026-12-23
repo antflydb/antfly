@@ -232,12 +232,13 @@ pub fn namespace(a: A, dir: S) !S {
     return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
 }
 
-const Meta = struct { issuer: S, ranked: bool = false, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0 };
+const Meta = struct { issuer: S, ranked: bool = false, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0, indexed_from: ?u64 = null, detached_head: u64 = 0, detached_tail: u64 = 0 };
 const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
+const Detached = struct { gid: S, writer: S, epoch: u64, revision: u64, remaining: usize };
 const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bool };
 // The group external ID is immutable. Roster-only links need no group
 // read until a policy changes. Older links fall back to full resolution.
-const Link = struct { group: S, writer: S, external_id: S = "", enrolled: u64 = 0 };
+const Link = struct { group: S, writer: S, external_id: S = "", enrolled: u64 = 0, epoch: u64 = 0 };
 const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
 const Record = struct { user: User, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
@@ -359,7 +360,45 @@ pub fn Catalog(comptime Tx: type) type {
         // An edge's enrollment revision remains unchanged when other members
         // in that partition change. The count includes pending retirements.
         const Edge = struct { uid: S, enrolled: u64 };
-        const Retired = std.StringHashMapUnmanaged(u64);
+        // Epoch zero preserves the original partition keys. Subsequent
+        // generations occupy disjoint ranges, even during repeated resets.
+        fn partition(self: Self, suffix: S, epoch: u64) !S {
+            if (epoch == 0) return suffix;
+            return std.fmt.allocPrint(self.a, "v{d}:{s}", .{ epoch, suffix });
+        }
+        fn rosterEpoch(self: Self, suffix: S) !u64 {
+            return try self.get(u64, "roster-epoch", suffix) orelse 0;
+        }
+
+        // Merge ordered index entries with just the keys in this
+        // projection. Seek over gaps instead of walking a directory backlog.
+        fn intersect(self: Self, comptime Value: type, tag: S, keys: []S) !std.StringHashMapUnmanaged(Value) {
+            var found: std.StringHashMapUnmanaged(Value) = .empty;
+            if (keys.len == 0) return found;
+            std.mem.sort(S, keys, {}, groupLess);
+            const prefix = try self.key(tag, "");
+            var c = try self.tx.openCursor();
+            defer c.close();
+            var i: usize = 0;
+            var item = try c.seekAtOrAfter(try self.key(tag, keys[0]));
+            while (item) |row| {
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                const suffix = row.key[prefix.len..];
+                while (i < keys.len and groupLess({}, keys[i], suffix)) i += 1;
+                if (i == keys.len) break;
+                if (eq(keys[i], suffix)) {
+                    const value = if (Value == Policy)
+                        try Policy.read(row.value)
+                    else
+                        std.fmt.parseInt(u64, row.value, 10) catch return error.Corrupt;
+                    try found.put(self.a, keys[i], value);
+                    while (i < keys.len and eq(keys[i], suffix)) i += 1;
+                    if (i == keys.len) break;
+                    item = try c.next();
+                } else item = try c.seekAtOrAfter(try self.key(tag, keys[i]));
+            }
+            return found;
+        }
         const Parts = std.StringHashMapUnmanaged(std.ArrayList(Edge));
         fn partKey(self: Self, suffix: S, prefix: S) !S {
             return std.mem.concat(self.a, u8, &.{ suffix, prefix });
@@ -368,63 +407,48 @@ pub fn Catalog(comptime Tx: type) type {
             if (edges.len == 0) return self.del("roster-part", key_suffix);
             try self.put("roster-part", key_suffix, edges);
         }
-        fn roster(self: Self, gid: S, writer: S) ![]S {
-            var cache: ?Retired = null;
-            return self.visibleRoster(gid, writer, &cache);
-        }
-        fn retirements(self: Self, cache: *?Retired) !void {
-            if (self.meta.retired_head == self.meta.retired_tail) return;
-            if (cache.* == null) {
-                const prefix = try self.key("retired", "");
-                var retired: Retired = .empty;
-                var cursor = try self.tx.openCursor();
-                defer cursor.close();
-                cursor.setKeysOnly();
-                var item = try cursor.seekAtOrAfter(prefix);
-                while (item) |row| : (item = try cursor.next()) {
-                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
-                    if (row.key.len != prefix.len + 21 + 32) return error.Corrupt;
-                    const uid = row.key[prefix.len + 21 ..];
-                    const revision = try std.fmt.parseInt(u64, row.key[prefix.len..][0..20], 10);
-                    // Fixed width decimal keys sort in revision order.
-                    try retired.put(self.a, try self.a.dupe(u8, uid), revision);
-                }
-                cache.* = retired;
-            }
-        }
-        fn visibleRoster(self: Self, gid: S, writer: S, cache: *?Retired) ![]S {
+        fn visibleRoster(self: Self, gid: S, writer: S) ![]S {
             const suffix = try std.mem.concat(self.a, u8, &.{ gid, writer });
-            try self.retirements(cache);
+            var out: std.ArrayList(S) = .empty;
+            var stamps: std.ArrayList(u64) = .empty;
+            const pending = self.meta.retired_head != self.meta.retired_tail;
             if (try self.get(usize, "roster-count", suffix)) |count| {
-                const prefix = try self.key("roster-part", suffix);
+                const prefix = try self.key("roster-part", try self.partition(suffix, try self.rosterEpoch(suffix)));
                 var cursor = try self.tx.openCursor();
                 defer cursor.close();
                 var item = try cursor.seekAtOrAfter(prefix);
-                var out: std.ArrayList(S) = .empty;
-                var seen: usize = 0;
                 while (item) |row| : (item = try cursor.next()) {
                     if (!std.mem.startsWith(u8, row.key, prefix)) break;
                     const edges = try decode([]Edge, self.a, row.value);
-                    seen += edges.len;
                     for (edges) |edge| {
-                        if (cache.*) |retired| if ((retired.get(edge.uid) orelse 0) > edge.enrolled) continue;
                         try out.append(self.a, edge.uid);
+                        if (pending) try stamps.append(self.a, edge.enrolled);
                     }
                 }
-                if (seen != count) return error.Corrupt;
-                return out.items;
+                if (out.items.len != count) return error.Corrupt;
+            } else {
+                const members = try self.get([]S, "roster", suffix) orelse return &.{};
+                if (!pending) return members;
+                out = .fromOwnedSlice(members);
+                const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
+                try stamps.appendNTimes(self.a, stamp, members.len);
             }
-            // Existing single-record rosters migrate on their first edit.
-            const members = try self.get([]S, "roster", suffix) orelse return &.{};
-            const retired = cache.* orelse return members;
-            const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
-            var count: usize = 0;
-            for (members) |uid| {
-                if ((retired.get(uid) orelse 0) > stamp) continue;
-                members[count] = uid;
-                count += 1;
+            if (!pending or out.items.len == 0) return out.items;
+            const retired = try self.intersect(u64, "retired-user", try self.a.dupe(S, out.items));
+            const legacy = self.meta.retired_head < (self.meta.indexed_from orelse self.meta.retired_tail);
+            var kept: usize = 0;
+            for (out.items, stamps.items) |uid, enrolled| {
+                if ((retired.get(uid) orelse 0) > enrolled) continue;
+                // Pre-index queue entries can be checked against each
+                // candidate's authoritative activity, without scanning jobs.
+                if (legacy) {
+                    const user = try self.loadUser(uid);
+                    if (!user.user.active or user.active_since > enrolled) continue;
+                }
+                out.items[kept] = uid;
+                kept += 1;
             }
-            return members[0..count];
+            return out.items[0..kept];
         }
         fn loadUser(self: Self, uid: S) !Record {
             if (!id(uid)) return error.Invalid;
@@ -455,42 +479,41 @@ pub fn Catalog(comptime Tx: type) type {
             return std.mem.lessThan(u8, left, right);
         }
         fn changedPolicies(self: Self, links: []const Link) !PolicySet {
-            var matches: PolicySet = .empty;
             var candidates: std.ArrayList(S) = .empty;
             for (links) |link| {
                 if (link.external_id.len == 0 or link.enrolled < self.meta.last_group_policy)
                     try candidates.append(self.a, link.group);
             }
-            if (candidates.items.len == 0) return matches;
-            std.mem.sort(S, candidates.items, {}, groupLess);
-            const prefix = try self.key("group-policy", "");
-            var cursor = try self.tx.openCursor();
-            defer cursor.close();
-            // Read the stamp directly from the index. Advance sequentially
-            // on dense intersections, seeking only across unrelated ranges.
-            var i: usize = 0;
-            var item = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i]));
-            while (item) |row| {
-                if (!std.mem.startsWith(u8, row.key, prefix)) break;
-                const gid = row.key[prefix.len..];
-                if (!id(gid)) return error.Corrupt;
-                while (i < candidates.items.len and groupLess({}, candidates.items[i], gid)) i += 1;
-                if (i == candidates.items.len) break;
-                if (eq(candidates.items[i], gid)) {
-                    try matches.put(self.a, candidates.items[i], try Policy.read(row.value));
-                    while (i < candidates.items.len and eq(candidates.items[i], gid)) i += 1;
-                    if (i == candidates.items.len) break;
-                    item = try cursor.next();
-                } else item = try cursor.seekAtOrAfter(try self.key("group-policy", candidates.items[i]));
-            }
-            return matches;
+            return self.intersect(Policy, "group-policy", candidates.items);
         }
 
+        // A detached generation stops contributing immediately. Fold its
+        // revision into the user both here and during physical cleanup.
+        fn activeLinks(self: Self, rec: *Record) !void {
+            if (self.meta.detached_head == self.meta.detached_tail or rec.links.len == 0) return;
+            const keys = try self.a.alloc(S, rec.links.len);
+            for (rec.links, keys) |link, *k| k.* = try self.partition(try std.mem.concat(self.a, u8, &.{ link.group, link.writer }), link.epoch);
+            const detached = try self.intersect(u64, "detached", try self.a.dupe(S, keys));
+            var kept: usize = 0;
+            for (rec.links, keys) |link, k| {
+                if (detached.get(k)) |stamp| {
+                    rec.revision = @max(rec.revision, stamp);
+                    continue;
+                }
+                rec.links[kept] = link;
+                kept += 1;
+            }
+            rec.links = rec.links[0..kept];
+        }
         // Every stamp is drawn from the same monotonic directory sequence.
         // Removing a membership stamps its user, so the former maximum cannot
         // return after removal. Group policy writes never fan out to members.
         pub fn effectiveRevision(self: Self, uid: S) !u64 {
-            const rec = try self.loadUser(uid);
+            return self.accountRevision(try self.loadUser(uid));
+        }
+        fn accountRevision(self: Self, record: Record) !u64 {
+            var rec = record;
+            try self.activeLinks(&rec);
             if (!rec.user.active) return error.Missing;
             const policies = try self.changedPolicies(rec.links);
             var rev = rec.revision;
@@ -503,12 +526,18 @@ pub fn Catalog(comptime Tx: type) type {
             }
             return rev;
         }
+        pub fn checkAccount(self: Self, uid: S, generation: S, revision: S) !void {
+            const rec = try self.loadUser(uid);
+            if (!rec.user.active or !eq(generation, try decimal(self.a, rec.generation)) or
+                !eq(revision, try decimal(self.a, try self.accountRevision(rec)))) return error.Conflict;
+        }
         pub fn resolve(self: Self, external: ?External, uid: ?S, now: i64) !Resolved {
             const principal = if (external) |e| blk: {
                 if (!eq(self.meta.issuer, e.issuer)) return error.Missing;
                 break :blk try self.index("subject", e.subject) orelse return error.Missing;
             } else uid orelse return error.Invalid;
-            const rec = try self.loadUser(principal);
+            var rec = try self.loadUser(principal);
+            try self.activeLinks(&rec);
             if (!rec.user.active or (external != null and !external.?.eql(rec.user.identity))) return error.Missing;
             var effective = Effective{};
             try effective.add(self.a, rec.grants, now);
@@ -673,7 +702,6 @@ pub fn Catalog(comptime Tx: type) type {
                     }
                 }
             }
-            var cache: ?Retired = null;
             // Encode at most a page plus one candidate. A short page still
             // reports the full match count, so offset + items.len resumes it.
             var out: std.Io.Writer.Allocating = .init(a);
@@ -686,7 +714,7 @@ pub fn Catalog(comptime Tx: type) type {
                     try std.json.Stringify.value((try self.loadUser(uid)).user, .{}, stream);
                 } else {
                     const g = try self.loadGroup(uid);
-                    const item = T{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = if (q.omit_members) &.{} else try self.visibleRoster(uid, writer.authority, &cache) };
+                    const item = T{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = if (q.omit_members) &.{} else try self.visibleRoster(uid, writer.authority) };
                     try std.json.Stringify.value(item, .{}, stream);
                 }
                 if (stream.end + 2 > 4 * 1024 * 1024) {
@@ -712,8 +740,17 @@ pub fn Catalog(comptime Tx: type) type {
         fn storeGroup(self: Self, g: Group) !void {
             try self.put("group", g.id, g);
         }
-        fn replaceRoster(self: Self, g: *Group, writer: S, members: Strings, observed: ?u64) !void {
-            const old = try self.roster(g.id, writer);
+        fn replaceRoster(self: *Self, g: *Group, writer: S, members: Strings, observed: ?u64) !void {
+            if (members.len == 0) return self.detachRoster(g, writer);
+            const suffix = try std.mem.concat(self.a, u8, &.{ g.id, writer });
+            // A replacement that shrinks a large roster can otherwise
+            // exceed the transaction budget even with a small input.
+            if ((try self.get(usize, "roster-count", suffix) orelse 0) > members.len + 1024) {
+                const prior = try self.rosterEpoch(suffix);
+                try self.detachRoster(g, writer);
+                return self.patchRoster(g, writer, members, &.{}, observed, prior);
+            }
+            const old = try self.visibleRoster(g.id, writer);
             var next: std.StringHashMapUnmanaged(bool) = .empty;
             for (members) |uid| {
                 if (!id(uid) or next.contains(uid)) return error.Invalid;
@@ -729,17 +766,19 @@ pub fn Catalog(comptime Tx: type) type {
             for (members) |uid| if (!next.get(uid).?) {
                 try additions.append(self.a, uid);
             };
-            try self.patchRoster(g, writer, additions.items, removals.items, observed);
+            try self.patchRoster(g, writer, additions.items, removals.items, observed, null);
         }
 
-        fn patchRoster(self: Self, g: *Group, writer: S, additions: Strings, removals: Strings, observed: ?u64) !void {
+        fn patchRoster(self: Self, g: *Group, writer: S, additions: Strings, removals: Strings, observed: ?u64, carry_epoch: ?u64) !void {
             const a = self.a;
             const suffix = try std.mem.concat(a, u8, &.{ g.id, writer });
+            const epoch = try self.rosterEpoch(suffix);
+            const base = try self.partition(suffix, epoch);
             var parts: Parts = .empty;
             const existing = try self.get(usize, "roster-count", suffix);
             var count: usize = existing orelse 0;
             if (existing == null and has(g.writers, writer)) {
-                const old = try self.roster(g.id, writer);
+                const old = try self.visibleRoster(g.id, writer);
                 for (old) |uid| {
                     const entry = try parts.getOrPut(a, uid[0..2]);
                     if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -760,7 +799,7 @@ pub fn Catalog(comptime Tx: type) type {
                     if (!entry.found_existing) {
                         entry.value_ptr.* = .empty;
                         if (existing != null) {
-                            const part = try self.partKey(suffix, uid[0..2]);
+                            const part = try self.partKey(base, uid[0..2]);
                             if (try self.get([]Edge, "roster-part", part)) |edges| entry.value_ptr.* = .fromOwnedSlice(edges);
                         }
                     }
@@ -790,7 +829,9 @@ pub fn Catalog(comptime Tx: type) type {
                 var found: ?usize = null;
                 for (rec.links, 0..) |link, i| {
                     if (eq(link.writer, writer) and eq(link.group, g.id)) {
-                        found = i;
+                        if (link.epoch == epoch or link.epoch == carry_epoch) {
+                            found = i;
+                        } else if (adding) remove(&rec.links, i);
                         break;
                     }
                 }
@@ -800,12 +841,21 @@ pub fn Catalog(comptime Tx: type) type {
                     const enrolled = if (found) |i| rec.links[i].enrolled else self.meta.revision;
                     try parts.getPtr(uid[0..2]).?.append(a, .{ .uid = uid, .enrolled = enrolled });
                     count += 1;
-                    if (found != null) continue;
+                    if (found) |i| {
+                        // An atomic shrink moves retained links into the new
+                        // generation without changing effective membership.
+                        if (rec.links[i].epoch != epoch) {
+                            rec.links[i].epoch = epoch;
+                            try self.put("user", uid, rec);
+                        }
+                        continue;
+                    }
                     try append(a, &rec.links, .{
                         .writer = writer,
                         .group = g.id,
                         .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
                         .enrolled = self.meta.revision,
+                        .epoch = epoch,
                     });
                 } else remove(&rec.links, found orelse continue);
                 rec.revision = self.meta.revision;
@@ -813,13 +863,94 @@ pub fn Catalog(comptime Tx: type) type {
             }
             iter = parts.iterator();
             while (iter.next()) |part| {
-                try self.writePart(try self.partKey(suffix, part.key_ptr.*), part.value_ptr.items);
+                try self.writePart(try self.partKey(base, part.key_ptr.*), part.value_ptr.items);
             }
             if (count != 0) {
                 if (!has(g.writers, writer)) try append(a, &g.writers, writer);
                 if (existing != count) try self.put("roster-count", suffix, count);
             } else if (has(g.writers, writer)) try self.dropRoster(g, writer, suffix);
         }
+        // Switch only this writer's generation. No member record is read
+        // on the clear/delete path, regardless of the roster's size.
+        fn detachRoster(self: *Self, g: *Group, writer: S) !void {
+            if (!has(g.writers, writer)) return;
+            const a = self.a;
+            const suffix = try std.mem.concat(a, u8, &.{ g.id, writer });
+            if (try self.get(usize, "roster-count", suffix) == null)
+                try self.patchRoster(g, writer, &.{}, &.{}, null, null); // one-time legacy split
+            const count = try self.get(usize, "roster-count", suffix) orelse return;
+            const epoch = try self.rosterEpoch(suffix);
+            const base = try self.partition(suffix, epoch);
+            const slot = try decimal(a, self.meta.detached_tail);
+            self.meta.detached_tail = try std.math.add(u64, self.meta.detached_tail, 1);
+            try self.put("detach-job", slot, Detached{ .gid = g.id, .writer = writer, .epoch = epoch, .revision = self.meta.revision, .remaining = count });
+            try self.put("detached", base, self.meta.revision);
+            try self.put("roster-epoch", suffix, self.meta.revision);
+            try self.dropRoster(g, writer, suffix);
+        }
+
+        fn collectDetached(self: *Self) !usize {
+            if (self.meta.detached_head == self.meta.detached_tail) return 0;
+            const a = self.a;
+            const slot = try decimal(a, self.meta.detached_head);
+            var job = try self.get(Detached, "detach-job", slot) orelse return error.Corrupt;
+            const suffix = try std.mem.concat(a, u8, &.{ job.gid, job.writer });
+            const base = try self.partition(suffix, job.epoch);
+            const prefix = try self.key("roster-part", base);
+            // First capture a bounded batch from an immutable range. Close
+            // the cursor before editing the transaction's write set.
+            const Part = struct { key_suffix: S, edges: []Edge, take: usize };
+            var parts: std.ArrayList(Part) = .empty;
+            var count: usize = 0;
+            {
+                var c = try self.tx.openCursor();
+                defer c.close();
+                var item = try c.seekAtOrAfter(prefix);
+                while (item) |row| : (item = try c.next()) {
+                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                    const edges = try decode([]Edge, a, row.value);
+                    const take = @min(64 - count, edges.len);
+                    if (take == 0) return error.Corrupt;
+                    try parts.append(a, .{ .key_suffix = try self.partKey(base, row.key[prefix.len..]), .edges = edges, .take = take });
+                    count += take;
+                    if (count == 64) break;
+                }
+            }
+            if (count == 0 or count > job.remaining) return error.Corrupt;
+            // A member with many other links can have a large record. Bound
+            // the aggregate rewrite size too, always making forward progress.
+            var rewritten: usize = 0;
+            count = 0;
+            for (parts.items) |part| {
+                var taken: usize = 0;
+                for (part.edges[0..part.take]) |edge| {
+                    taken += 1;
+                    var rec = try self.loadUser(edge.uid);
+                    for (rec.links, 0..) |link, i| {
+                        if (link.epoch == job.epoch and eq(link.group, job.gid) and eq(link.writer, job.writer)) {
+                            remove(&rec.links, i);
+                            rec.revision = @max(rec.revision, job.revision);
+                            const data = try encode(a, rec);
+                            rewritten += data.len;
+                            try self.tx.put(try self.key("user", edge.uid), data);
+                            break;
+                        }
+                    }
+                    if (rewritten >= 1 << 20) break;
+                }
+                count += taken;
+                try self.writePart(part.key_suffix, part.edges[taken..]);
+                if (rewritten >= 1 << 20) break;
+            }
+            job.remaining -= count;
+            if (job.remaining == 0) {
+                try self.del("detached", base);
+                try self.del("detach-job", slot);
+                self.meta.detached_head += 1;
+            } else try self.put("detach-job", slot, job);
+            return count;
+        }
+
         fn dropRoster(self: Self, g: *Group, writer: S, suffix: S) !void {
             for (g.writers, 0..) |other, i| {
                 if (eq(writer, other)) {
@@ -845,8 +976,9 @@ pub fn Catalog(comptime Tx: type) type {
                 const count = @min(job.links.len, limit - processed);
                 for (job.links[0..count]) |link| {
                     const suffix = try std.mem.concat(self.a, u8, &.{ link.group, link.writer });
+                    if (try self.rosterEpoch(suffix) != link.epoch) continue;
                     if (try self.get(usize, "roster-count", suffix)) |total| {
-                        const part = try self.partKey(suffix, job.uid[0..2]);
+                        const part = try self.partKey(try self.partition(suffix, link.epoch), job.uid[0..2]);
                         var edges = try self.get([]Edge, "roster-part", part) orelse continue;
                         for (edges, 0..) |edge, i| {
                             if (eq(edge.uid, job.uid) and edge.enrolled < job.revision) {
@@ -888,12 +1020,18 @@ pub fn Catalog(comptime Tx: type) type {
                 job.links = job.links[count..];
                 if (job.links.len == 0) {
                     try self.del("cleanup", slot);
-                    if (job.last) try self.del("retired", try self.retirementKey(job.revision, job.uid));
+                    if (job.last) {
+                        if (self.meta.retired_head < (self.meta.indexed_from orelse self.meta.retired_tail))
+                            try self.del("retired", try self.retirementKey(job.revision, job.uid))
+                        else if ((try self.get(u64, "retired-user", job.uid) orelse 0) == job.revision)
+                            try self.del("retired-user", job.uid);
+                    }
                     self.meta.retired_head += 1;
                 } else try self.put("cleanup", slot, job);
             }
+            processed += try self.collectDetached();
             if (processed != 0) try self.put("meta", "", self.meta);
-            return .{ .changed = processed != 0, .body = try encode(self.a, .{ .processed = processed, .more = self.meta.retired_head != self.meta.retired_tail }) };
+            return .{ .changed = processed != 0, .body = try encode(self.a, .{ .processed = processed, .more = self.meta.retired_head != self.meta.retired_tail or self.meta.detached_head != self.meta.detached_tail }) };
         }
 
         fn lifecycle(self: *Self, rec: *Record, event: model.Account.Change) !void {
@@ -908,6 +1046,7 @@ pub fn Catalog(comptime Tx: type) type {
             if (!updated.active and rec.links.len != 0) {
                 // Persist only references. Small chunks also bound the bytes
                 // a maintenance transaction must copy for a high fan-out user.
+                if (self.meta.indexed_from == null) self.meta.indexed_from = self.meta.retired_tail;
                 var links = rec.links;
                 while (links.len != 0) {
                     const slot = try decimal(self.a, self.meta.retired_tail);
@@ -916,7 +1055,7 @@ pub fn Catalog(comptime Tx: type) type {
                     try self.put("cleanup", slot, Retirement{ .uid = rec.user.id, .revision = self.meta.revision, .links = links[0..count], .last = count == links.len });
                     links = links[count..];
                 }
-                try self.put("retired", try self.retirementKey(self.meta.revision, rec.user.id), true);
+                try self.put("retired-user", rec.user.id, self.meta.revision);
                 rec.links = &.{};
             }
         }
@@ -1047,7 +1186,7 @@ pub fn Catalog(comptime Tx: type) type {
                             try self.indexDisplay("group-display", name_, entry.id, true);
                         }
                     }
-                    try self.patchRoster(&entry, w.authority, patch.add, patch.remove, observed);
+                    try self.patchRoster(&entry, w.authority, patch.add, patch.remove, observed, null);
                     try self.storeGroup(entry);
                 },
                 .replace_roles => assign: {
@@ -1100,7 +1239,7 @@ pub fn Catalog(comptime Tx: type) type {
                         var g = try self.loadGroup(cmd.id);
                         if (!eq(g.owner, w.authority)) return error.Forbidden;
                         for (g.writers) |other| {
-                            if (!eq(other, w.authority) and (try self.roster(g.id, other)).len != 0) return error.Conflict;
+                            if (!eq(other, w.authority) and (try self.visibleRoster(g.id, other)).len != 0) return error.Conflict;
                         }
                         try self.replaceRoster(&g, w.authority, &.{}, null);
                         try self.del("external", try digest(a, g.external_id));

@@ -268,3 +268,59 @@ func TestNativeMembershipPatchIsBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestSCIMGroupProjection(t *testing.T) {
+	group := strings.Repeat("a", 32)
+	a, b, c := strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)
+	const rename = `{"Operations":[{"op":"replace","path":"displayName","value":"Updated"}]}`
+	edit := fmt.Sprintf(`{"Operations":[{"op":"remove","path":"members","value":[{"value":%q}]},{"op":"add","path":"members","value":[{"value":%q},{"value":%q}]}]}`, a, b, c)
+	for _, tc := range []struct {
+		query, body           string
+		status, reads, writes int
+		display               string
+		members               []Member
+	}{
+		{"attributes=displayName", rename, 200, 0, 1, "Updated", nil},
+		{"attributes=displayName", edit, 200, 0, 1, "Old", nil},
+		{"attributes=members", edit, 200, 1, 1, "", []Member{{b}, {c}}},
+		{"attributes=members.value", edit, 200, 1, 1, "", []Member{{b}, {c}}},
+		{"attributes=members", `{"Operations":[{"op":"remove","path":"members"}]}`, 200, 0, 1, "", nil},
+		{"attributes=members&excludedAttributes=externalId", edit, 400, 0, 0, "", nil},
+		{"excludedAttributes=members", edit, 204, 0, 1, "", nil},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			var reads, writes atomic.Int32
+			d := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					row := nativeResource{ID: group, ExternalID: "foo", DisplayName: "Old"}
+					if r.URL.Query().Get("members") != "false" {
+						if int(reads.Add(1)) > tc.reads || writes.Load() != 0 {
+							w.WriteHeader(413)
+							return
+						}
+						row.Members = []string{a, b}
+					}
+					send(w, 200, nativePage{Revision: "9", Total: 1, Items: []nativeResource{row}})
+					return
+				}
+				writes.Add(1)
+				send(w, 200, map[string]string{"revision": "10", "id": group})
+			}))
+			defer d.Close()
+			h := scimHandler{store: &nativeStore{base: d.URL + "/", client: d.Client()}, token: sha256.Sum256([]byte("fixture")), audit: slog.Default()}
+			req := httptest.NewRequest("PATCH", "/scim/v2/Groups/"+group+"?"+tc.query, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer fixture")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status || int(reads.Load()) != tc.reads || int(writes.Load()) != tc.writes {
+				t.Fatal(rec.Code, reads.Load(), writes.Load(), rec.Body.String())
+			}
+			if tc.status == 200 {
+				var out Resource
+				if json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Display != tc.display || out.External != "" || out.ID != group || !slices.Equal(out.Members, tc.members) {
+					t.Fatal(rec.Body.String())
+				}
+			}
+		})
+	}
+}

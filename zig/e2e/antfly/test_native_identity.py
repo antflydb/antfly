@@ -373,6 +373,40 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             revision = result["revision"]
             return result
 
+        # Updating each reverse link at once would exceed the replicated
+        # metadata transaction limit. Exercise both roster retirement paths.
+        members = []
+        for offset in range(256, 18 * 256, 256):
+            members.extend(
+                mutate(
+                    op="create_users",
+                    users=[_profile(offset + i) for i in range(256)],
+                )["ids"]
+            )
+        for name in ("deleted", "cleared"):
+            profile = {"external_id": name, "display_name": name}
+            large = mutate(op="put_group", members=[], **profile)["id"]
+            for start in range(0, len(members), 768):
+                mutate(op="patch_members", id=large, add=members[start : start + 768])
+            if name == "deleted":
+                mutate(op="remove_group", id=large)
+            else:
+                mutate(op="put_group", id=large, members=[], **profile)
+                mutate(op="patch_members", id=large, add=members[:1])
+
+        def membership(node, index):
+            r = requests.post(
+                node + "/resolve",
+                headers=headers,
+                json=_profile(256 + index)["identity"],
+                timeout=15,
+            )
+            assert r.ok, r.text
+            data = r.json()
+            assert data["group_external_ids"] == (["cleared"] if index == 0 else [])
+            return data["authorization_revision"]
+
+        enrolled, removed = membership(api, 0), membership(api, 1)
         retired = mutate(op="create_users", users=[_profile(i) for i in range(9)])[
             "ids"
         ]
@@ -389,6 +423,8 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
         current = cluster.metadata_leader_id(timeout_s=45)
         assert current and current != leader
         new = endpoint(current)
+        assert membership(new, 0) == enrolled
+        assert membership(new, 1) == removed
         for expected in [8, 1, 0]:
             page = requests.get(
                 new + "/resources/groups",
@@ -400,7 +436,22 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             assert page["items"][0]["members"] == []
             assert requests.post(
                 new + "/maintenance", headers=headers, json={}, timeout=15
-            ).json() == {"processed": expected, "more": expected == 8}
+            ).json() == {"processed": expected + 64, "more": True}
+        remaining = 2 * len(members) - 3 * 64
+        while remaining > 0:
+            batch = requests.post(
+                new + "/maintenance", headers=headers, json={}, timeout=15
+            ).json()
+            assert 0 < batch["processed"] <= 64
+            remaining -= batch["processed"]
+            assert batch["more"] == (remaining > 0)
+        assert remaining == 0
+        assert membership(new, 0) == enrolled
+        assert membership(new, 1) == removed
+        roster = requests.get(
+            new + "/resources/groups", params={"id": large}, headers=headers, timeout=15
+        ).json()
+        assert roster["items"][0]["members"] == members[:1]
         assert (
             requests.post(
                 new + "/provision", headers=headers, json=change, timeout=15

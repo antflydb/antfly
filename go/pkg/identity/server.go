@@ -428,7 +428,21 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := RandomID()
-	d, err := s.credentials.RotateRefresh(r.Context(), digest(r.PostFormValue("refresh_token")), digest(next), time.Now())
+	key := digest(r.PostFormValue("refresh_token"))
+	var d Device
+	var err error
+	var user Identity
+	var token string
+	store, checked := s.credentials.(CheckedRefreshStore)
+	if checked {
+		err = store.RotateRefreshChecked(r.Context(), key, digest(next), time.Now(), func(ctx context.Context, device Device) (Identity, error) {
+			var prepareErr error
+			user, token, prepareErr = s.prepareToken(ctx, device, true)
+			return user, prepareErr
+		})
+	} else {
+		d, err = s.credentials.RotateRefresh(r.Context(), key, digest(next), time.Now())
+	}
 	if err != nil {
 		if errors.Is(err, ErrReplay) {
 			s.audit.Warn("refresh replay revoked login")
@@ -440,11 +454,14 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 		failure(w, "invalid_grant")
 		return
 	}
+	if checked {
+		s.sendToken(w, user, token, next, true)
+		return
+	}
 	s.issue(w, r, d, next, true)
 }
 
 func (s *Service) issue(w http.ResponseWriter, r *http.Request, d Device, next string, refreshing bool) {
-	issued := time.Now()
 	if next != "" {
 		// Clean up an initial or rotated grant if account resolution or signing fails.
 		defer func() {
@@ -455,24 +472,43 @@ func (s *Service) issue(w http.ResponseWriter, r *http.Request, d Device, next s
 			}
 		}()
 	}
-	user, _, ok := s.resolve(r.Context(), d)
-	if !ok || d.Subject == "" || d.UserID == "" || !issued.Before(d.Expires) || (refreshing && issued.Add(Lifetime).After(d.Expires)) {
-		if refreshing {
+	user, token, err := s.prepareToken(r.Context(), d, refreshing)
+	if err != nil {
+		switch {
+		case err != ErrInvalidGrant:
+			failure(w, "temporarily_unavailable")
+		case refreshing:
 			failure(w, "invalid_grant")
-		} else {
+		default:
 			failure(w, "access_denied")
 		}
 		return
 	}
+	refresh := next
+	next = ""
+	s.sendToken(w, user, token, refresh, refreshing)
+}
+
+func (s *Service) prepareToken(ctx context.Context, d Device, refreshing bool) (Identity, string, error) {
+	user, _, err := s.resolveChecked(ctx, d)
+	if err != nil {
+		return Identity{}, "", err
+	}
+	issued := time.Now()
+	if d.Subject == "" || d.UserID == "" || !issued.Before(d.Expires) || (refreshing && issued.Add(Lifetime).After(d.Expires)) {
+		return Identity{}, "", ErrInvalidGrant
+	}
 	token, err := s.issuer.Issue(user, client, issued)
 	if err != nil || token == "" || len(token) > 4096 {
-		failure(w, "access_denied")
-		return
+		return Identity{}, "", ErrUnavailable
 	}
+	return user, token, nil
+}
+
+func (s *Service) sendToken(w http.ResponseWriter, user Identity, token, next string, refreshing bool) {
 	reply := map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": int(Lifetime.Seconds())}
 	if next != "" {
 		reply["refresh_token"] = next
-		next = ""
 	}
 	s.audit.Info("issued database access token", "id", user.Subject, "refresh", refreshing)
 	send(w, 200, reply)

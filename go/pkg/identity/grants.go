@@ -38,6 +38,10 @@ type refreshRecord struct {
 	Used                    bool
 }
 
+func (g refreshRecord) device() Device {
+	return Device{Subject: g.Subject, UserID: g.UserID, Version: g.Version, Expires: g.Until}
+}
+
 type ledger struct {
 	Binding string
 	Replays map[string]time.Time
@@ -214,7 +218,15 @@ func (s *grantStore) issue(d Device, key string, now time.Time) error {
 }
 
 func (s *grantStore) RevokeRefresh(ctx context.Context, key string, now time.Time) error {
-	_, err := s.exchange(ctx, key, "", now)
+	_, err := s.exchange(ctx, key, "", now, nil)
+	return err
+}
+
+func (s *grantStore) RotateRefreshChecked(ctx context.Context, old, next string, now time.Time, prepare RefreshPreparer) error {
+	if !validDigest(next) || prepare == nil {
+		return ErrInvalidGrant
+	}
+	_, err := s.exchange(ctx, old, next, now, prepare)
 	return err
 }
 
@@ -222,10 +234,10 @@ func (s *grantStore) RotateRefresh(ctx context.Context, key, replacement string,
 	if !validDigest(replacement) {
 		return Device{}, ErrInvalidGrant
 	}
-	return s.exchange(ctx, key, replacement, now)
+	return s.exchange(ctx, key, replacement, now, nil)
 }
 
-func (s *grantStore) exchange(ctx context.Context, key, replacement string, now time.Time) (Device, error) {
+func (s *grantStore) exchange(ctx context.Context, key, replacement string, now time.Time, prepare RefreshPreparer) (Device, error) {
 	if ctx.Err() != nil {
 		return Device{}, ErrUnavailable
 	}
@@ -233,20 +245,49 @@ func (s *grantStore) exchange(ctx context.Context, key, replacement string, now 
 		return Device{}, ErrInvalidGrant
 	}
 	revoke := replacement == ""
+	// Do not hold the ledger lock across a directory or signer call.
+	// Check the exact same record under the write lock before publishing.
+	var observed refreshRecord
+	var rejected bool
+	if prepare != nil {
+		s.mu.Lock()
+		observed = s.data.Refresh[key]
+		broken := s.broken
+		s.mu.Unlock()
+		if broken {
+			return Device{}, ErrUnavailable
+		}
+		if !observed.Until.After(now) {
+			return Device{}, ErrInvalidGrant
+		}
+		if !observed.Used {
+			_, err := prepare(ctx, observed.device())
+			if err != nil && !errors.Is(err, ErrInvalidGrant) {
+				return Device{}, err
+			}
+			rejected = err != nil
+		}
+	}
 	var device Device
 	err := s.update(now, func(l *ledger) (bool, error) {
 		g, ok := l.Refresh[key]
 		if !ok {
 			return false, ErrInvalidGrant
 		}
-		if g.Used || revoke {
+		if prepare != nil && !g.Used && g != observed {
+			return false, ErrInvalidGrant
+		}
+		if g.Used || revoke || rejected {
 			maps.DeleteFunc(l.Refresh, func(_ string, r refreshRecord) bool { return r.Family == g.Family })
 			if revoke {
 				return true, nil
 			}
+			if !g.Used {
+				return true, ErrInvalidGrant
+			}
 			return true, ErrReplay
 		}
-		device = Device{Subject: g.Subject, UserID: g.UserID, Version: g.Version, Expires: g.Until}
+		device = g.device()
 		if _, exists := l.Refresh[replacement]; exists {
 			return false, ErrInvalidGrant
 		}

@@ -82,9 +82,31 @@ func (m *memorySessions) Update(ctx context.Context, update func(map[string]*Dev
 // SCIM IDs, explicit local assignments and approved SSO values have disjoint
 // namespaces. They can independently map to the same database role.
 func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool) {
-	user, version, ok := s.dir.Lookup(ctx, d.Subject)
-	if !ok || user.Subject == "" || (d.UserID != "" && (d.UserID != user.Subject || d.Version != version)) {
-		return Identity{}, 0, false
+	user, generation, err := s.resolveChecked(ctx, d)
+	return user, generation, err == nil
+}
+
+func (s *Service) resolveChecked(ctx context.Context, d Device) (Identity, uint64, error) {
+	var user Identity
+	var version uint64
+	if dir, ok := s.dir.(CheckedDirectoryLookup); ok {
+		var err error
+		user, version, err = dir.LookupChecked(ctx, d.Subject)
+		if err != nil {
+			return Identity{}, 0, err
+		}
+	} else {
+		var found bool
+		user, version, found = s.dir.Lookup(ctx, d.Subject)
+		if ctx.Err() != nil {
+			return Identity{}, 0, ErrUnavailable
+		}
+		if !found {
+			return Identity{}, 0, ErrInvalidGrant
+		}
+	}
+	if user.Subject == "" || (d.UserID != "" && (d.UserID != user.Subject || d.Version != version)) {
+		return Identity{}, 0, ErrInvalidGrant
 	}
 	// Only the issuer's own assignments travel in a managed access token.
 	// The database resolves native groups, roles and attributes at admission.
@@ -94,7 +116,7 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 		groups = slices.Clone(user.Groups)
 		for _, v := range groups {
 			if reservedGroup(v) {
-				return Identity{}, 0, false
+				return Identity{}, 0, ErrInvalidGrant
 			}
 		}
 		for _, role := range user.Roles {
@@ -116,7 +138,10 @@ func (s *Service) resolve(ctx context.Context, d Device) (Identity, uint64, bool
 	}
 	slices.Sort(groups)
 	user.Groups = slices.Compact(groups)
-	return user, version, (hasCatalogGrant || len(user.Groups) > 0) && len(user.Groups) <= 256
+	if (!hasCatalogGrant && len(user.Groups) == 0) || len(user.Groups) > 256 {
+		return Identity{}, 0, ErrInvalidGrant
+	}
+	return user, version, nil
 }
 
 func reservedGroup(s string) bool {

@@ -314,6 +314,11 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         user_name: row.userId,
         active: false,
       });
+      // A newer disable can observe an absent user and finish without
+      // advancing the native revision. Recheck the outbox once creation
+      // has made the disabled account visible. Further writes are fenced
+      // by that account's resource revision.
+      if (!(await database().findOne({ model, where }))) return;
       rev = created.revision;
       user = { id: created.id, identity: identity(row.userId), active: false };
     }

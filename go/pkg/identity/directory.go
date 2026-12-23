@@ -155,6 +155,40 @@ func scimFailure(w http.ResponseWriter, err error) {
 	}
 }
 
+// id and schemas are always returned. Decide which fields we need before
+// reading a group so metadata requests never materialize its roster.
+type projection struct {
+	include bool
+	fields  map[string]bool
+}
+
+func (p projection) wants(name string) bool {
+	return p.include == p.fields[name]
+}
+
+func (p projection) project(item Resource, schemas []string) Resource {
+	item.Schemas = schemas
+	if !p.wants("externalid") {
+		item.External = ""
+	}
+	if !p.wants("username") {
+		item.Name = ""
+	}
+	if !p.wants("displayname") {
+		item.Display = ""
+	}
+	if !p.wants("active") {
+		item.Active = nil
+	}
+	if !p.wants("members") {
+		item.Members = nil
+	}
+	if !p.wants("region") {
+		item.Region = ""
+	}
+	return item
+}
+
 func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/scim+json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -177,16 +211,52 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	change := DirectoryChange{Kind: ResourceKind(kind), ID: id}
 	schemas := []string{schema + strings.TrimSuffix(kind, "s")}
 	var err error
-	omitMembers := false
-	if change.Kind == Groups {
-		for _, attr := range strings.Split(r.URL.Query().Get("excludedAttributes"), ",") {
-			if strings.EqualFold(strings.TrimSpace(attr), "members") {
-				omitMembers = true
+	query := r.URL.Query()
+	attrs := projection{include: query.Has("attributes")}
+	values := query["excludedAttributes"]
+	if attrs.include {
+		if query.Has("excludedAttributes") {
+			scimError(w, 400)
+			return
+		}
+		values = query["attributes"]
+	}
+	if len(values) > 0 {
+		attrs.fields = make(map[string]bool)
+		for _, value := range values {
+			for _, field := range strings.Split(value, ",") {
+				name := strings.ToLower(strings.TrimSpace(field))
+				name = strings.TrimPrefix(name, strings.ToLower(schemas[0])+":")
+				if name == "members.value" {
+					name = "members"
+				}
+				attrs.fields[name] = true
 			}
 		}
 	}
+	omitMembers := change.Kind == Groups && !attrs.wants("members")
+	groups, patchable := d.store.(MembershipStore)
+	patchable = patchable && change.Kind == Groups
+	var ops []operation
+	var delta MembershipChange
+	var replace bool
+	if r.Method == "PATCH" {
+		ops, err = decodePatch(r)
+		if id == "" || err != nil {
+			invalidBody(w, err)
+			return
+		}
+		if patchable {
+			delta, replace, err = membershipDelta(ops)
+			if err != nil {
+				scimFailure(w, err)
+				return
+			}
+		}
+	}
+	echoMembers := r.Method == "PATCH" && attrs.include && !omitMembers && !replace
 	if id != "" {
-		if groups, ok := d.store.(MembershipStore); ok && change.Kind == Groups && (omitMembers || r.Method != "GET") {
+		if patchable && (omitMembers || (r.Method != "GET" && !echoMembers)) {
 			change.Resource, change.Revision, err = groups.ReadGroupMetadata(ctx, id)
 		} else {
 			change.Resource, change.Revision, err = d.store.Read(ctx, change.Kind, id)
@@ -199,13 +269,8 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := 200
 	switch r.Method {
 	case "GET":
-		query := r.URL.Query()
 		if id != "" {
-			change.Resource.Schemas = schemas
-			if omitMembers {
-				change.Resource.Members = nil
-			}
-			send(w, 200, change.Resource)
+			send(w, 200, attrs.project(change.Resource, schemas))
 			return
 		}
 		field, wanted, _, err := EqualityFilter(query.Get("filter"))
@@ -234,7 +299,7 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for i := range page {
-			page[i].Schemas = schemas
+			page[i] = attrs.project(page[i], schemas)
 		}
 		if page == nil {
 			page = []Resource{}
@@ -259,38 +324,26 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		change.Resource = in
 	case "PATCH":
-		ops, err := decodePatch(r)
-		if id == "" || err != nil {
-			invalidBody(w, err)
-			return
-		}
-		if groups, ok := d.store.(MembershipStore); ok && change.Kind == Groups {
-			delta, replace, err := membershipDelta(ops)
-			if err != nil {
+		if patchable && !replace {
+			// Compute the response from the conditional write's input. No
+			// read after commit can fail or include a subsequent mutation.
+			if echoMembers {
+				change.Resource.Members = delta.projectMembers(change.Resource.Members)
+			}
+			if delta.DisplayName != nil {
+				change.Resource.Display = *delta.DisplayName
+			}
+			if err = groups.PatchMembers(ctx, id, change.Revision, delta); err != nil {
 				scimFailure(w, err)
 				return
 			}
-			if !replace {
-				if err = groups.PatchMembers(ctx, id, change.Revision, delta); err != nil {
-					scimFailure(w, err)
-					return
-				}
-				d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
-				// SCIM permits a bodyless PATCH response unless the caller
-				// requests attributes. Avoid reading the roster to echo it.
-				if !r.URL.Query().Has("attributes") {
-					w.WriteHeader(http.StatusNoContent)
-					return
-				}
-				item, _, err := d.store.Read(ctx, Groups, id)
-				if err != nil {
-					scimFailure(w, err)
-					return
-				}
-				item.Schemas = schemas
-				send(w, 200, item)
+			d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
+			if !attrs.include {
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			send(w, 200, attrs.project(change.Resource, schemas))
+			return
 		}
 		for _, op := range ops {
 			if !apply(&change.Resource, change.Kind == Groups, op) {
@@ -316,7 +369,7 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		scimFailure(w, err)
 		return
 	}
-	item.Schemas = schemas
+	item = attrs.project(item, schemas)
 	d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", item.ID)
 	send(w, status, item)
 }
@@ -560,6 +613,31 @@ func membershipDelta(ops []operation) (MembershipChange, bool, error) {
 		}
 	}
 	return delta, false, nil
+}
+
+// Apply a folded delta in one pass even for a request with many operations.
+func (d MembershipChange) projectMembers(members []Member) []Member {
+	edits := make(map[string]bool, len(d.Add)+len(d.Remove))
+	for _, id := range d.Add {
+		edits[id] = true
+	}
+	for _, id := range d.Remove {
+		edits[id] = false
+	}
+	out := members[:0]
+	for _, member := range members {
+		add, changed := edits[member.Value]
+		if !changed || add {
+			out = append(out, member)
+		}
+		delete(edits, member.Value)
+	}
+	for _, id := range d.Add {
+		if edits[id] {
+			out = append(out, Member{Value: id})
+		}
+	}
+	return out
 }
 
 func apply(res *Resource, group bool, o operation) bool {

@@ -22,6 +22,60 @@ import (
 	"github.com/go-jose/go-jose/v4"
 )
 
+func TestCheckedRefreshPreparesOutsideFileLockAndRechecksGrant(t *testing.T) {
+	store, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	now := time.Now()
+	login := Device{UserID: "account", Subject: "upstream", Version: 2, Expires: now.Add(time.Minute)}
+	key, next := digest(RandomID()), digest(RandomID())
+	if err := store.issue(login, key, now); err != nil {
+		t.Fatal(err)
+	}
+	outage := func(context.Context, Device) (Identity, error) { return Identity{}, ErrUnavailable }
+	if err := store.RotateRefreshChecked(t.Context(), key, next, now, outage); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+
+	// The failed preparation did not consume the grant. A logout that
+	// completes during the second preparation must still win.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- store.RotateRefreshChecked(t.Context(), key, next, now, func(context.Context, Device) (Identity, error) {
+			close(started)
+			<-release
+			return Identity{}, nil
+		})
+	}()
+	select {
+	case err := <-result:
+		t.Fatal("grant was consumed", err)
+	case <-started:
+	}
+	revoked := make(chan error, 1)
+	go func() { revoked <- store.RevokeRefresh(t.Context(), key, now) }()
+	select {
+	case err := <-revoked:
+		close(release)
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("signer blocked logout")
+	}
+	if err := <-result; !errors.Is(err, ErrInvalidGrant) {
+		t.Fatal("stale rotation", err)
+	}
+	if _, err := store.RotateRefresh(t.Context(), next, digest(RandomID()), now); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatal("unexpected successor", err)
+	}
+}
+
 func TestRestartAndRefreshReplay(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "grants")
 	s, err := openGrants(path, "issuer")

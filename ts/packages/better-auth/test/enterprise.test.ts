@@ -573,3 +573,93 @@ it("prioritizes deactivation past the batch boundary with bounded independent de
     database.close();
   }
 });
+
+it("leaves a delayed first creation inactive after a newer SCIM disable completes", async () => {
+  const database = new DatabaseSync(":memory:");
+  let start!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let created = false;
+  const operations: string[] = [];
+  const transport: typeof fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const user = { id: "c".repeat(32), identity: { issuer, subject: "newuser" }, active: false };
+    if (req.method === "GET")
+      return Response.json({ revision: String(operations.length), items: created ? [user] : [] });
+    const { change } = (await req.json()) as { change: { op: string; active?: boolean } };
+    if (change.op === "put_user") {
+      expect(change.active).toBe(false);
+      start();
+      await released;
+      created = true;
+    }
+    operations.push(change.op);
+    return Response.json({ id: user.id, revision: String(operations.length) });
+  };
+  const config = {
+    origin: "https://native.example",
+    directory,
+    issuer,
+    audience,
+    organizationId: "org",
+    scope: "database",
+    isMember: async () => true,
+    sessionToken: secret(),
+    scim: { token: secret(), connectionId: "directory", groups: {} },
+    fetch: transport,
+  };
+  const first = antflyEnterprise(config);
+  const second = antflyEnterprise(config);
+  try {
+    const plugins = [
+      jwt({ jwks: { keyPairConfig: { alg: "RS256" } } }),
+      oauthProvider({
+        loginPage: "/login",
+        consentPage: "/consent",
+        resources: [audience],
+        scopes: ["database"],
+      }),
+    ];
+    const options = {
+      database,
+      secret: secret(),
+      baseURL: issuer,
+      plugins: [first.plugin, ...plugins],
+    };
+    await (await getMigrations(options)).runMigrations();
+    const ctx = await betterAuth(options).$context;
+    await betterAuth({ ...options, plugins: [second.plugin, ...plugins] }).$context;
+    const stage = (active: boolean) =>
+      ctx.adapter.transaction((db) =>
+        first.scim.projection.reconcileUser(
+          {
+            provisioningDomainId: "org",
+            userId: "newuser",
+            active,
+            sources: [{ connectionId: "directory" }],
+            grants: [],
+          },
+          { database: db }
+        )
+      );
+    await stage(true);
+    const pending = first.flush();
+    await started;
+    await stage(false);
+    await second.flush("newuser");
+    release();
+    await pending;
+    expect(operations).toEqual(["put_user"]);
+    expect(
+      database.prepare("SELECT pending,active FROM antflyIdentityProjection").get()
+    ).toMatchObject({ pending: 0, active: 0 });
+  } finally {
+    release();
+    database.close();
+  }
+});

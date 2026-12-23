@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ type credentialChange struct {
 }
 
 type credentialTx struct {
+	account map[string]string
 	store   *nativeStore
 	ctx     context.Context
 	changes map[string]credentialChange
@@ -103,7 +105,11 @@ func (s *nativeStore) transact(ctx context.Context, change func(*credentialTx) e
 			entries = append(entries, e)
 		}
 		var result struct{ Committed bool }
-		err := s.call(ctx, "PUT", "credentials", map[string]any{"entries": entries}, &result)
+		request := map[string]any{"entries": entries}
+		if t.account != nil {
+			request["account"] = t.account
+		}
+		err := s.call(ctx, "PUT", "credentials", request, &result)
 		if err == ErrConflict {
 			select {
 			case <-ctx.Done():
@@ -353,22 +359,30 @@ func (s *nativeStore) ConsumeAssertion(ctx context.Context, key string, until ti
 	})
 }
 
+func (s *nativeStore) RotateRefreshChecked(ctx context.Context, old, next string, now time.Time, prepare RefreshPreparer) error {
+	if !validDigest(next) || prepare == nil {
+		return ErrInvalidGrant
+	}
+	_, err := s.exchange(ctx, old, next, now, prepare)
+	return err
+}
+
 func (s *nativeStore) RotateRefresh(ctx context.Context, old, next string, now time.Time) (Device, error) {
 	if !validDigest(next) {
 		return Device{}, ErrInvalidGrant
 	}
-	return s.exchange(ctx, old, next, now)
+	return s.exchange(ctx, old, next, now, nil)
 }
 
 func (s *nativeStore) RevokeRefresh(ctx context.Context, key string, now time.Time) error {
-	_, err := s.exchange(ctx, key, "", now)
+	_, err := s.exchange(ctx, key, "", now, nil)
 	return err
 }
 
 // Only the current digest in a live family is redeemable. Keep spent
 // references until the absolute deadline so replay can retire every successor
 // with a single conditional delete, even across replicas.
-func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.Time) (Device, error) {
+func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.Time, prepare RefreshPreparer) (Device, error) {
 	if !validDigest(key) {
 		return Device{}, ErrInvalidGrant
 	}
@@ -399,13 +413,25 @@ func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.T
 		if err := t.absent("refresh:"+next, ErrInvalidGrant); err != nil {
 			return err
 		}
+		result = g.device()
+		if prepare != nil {
+			id, err := prepare(t.ctx, result)
+			if errors.Is(err, ErrInvalidGrant) {
+				t.remove(family)
+				t.outcome = ErrInvalidGrant
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			t.account = map[string]string{"id": id.Subject, "credential_generation": id.CredentialGeneration, "authorization_revision": id.AuthorizationRevision}
+		}
 		if err := t.save(family, next, g.Until); err != nil {
 			return err
 		}
 		if err := t.save("refresh:"+next, g, g.Until); err != nil {
 			return err
 		}
-		result = Device{Subject: g.Subject, UserID: g.UserID, Version: g.Version, Expires: g.Until}
 		return nil
 	})
 	if err != nil {

@@ -23,7 +23,11 @@ const S = []const u8;
 const scope = "scope:0000000000000000000000000000000000000000000000000000000000000000";
 const Entry = struct { version: S = "", sealed: S = "", expires_unix: i64 = 0 };
 const Change = struct { key: S, expected_version: S, version: S = "", sealed: S = "", expires_unix: i64 = 0, observe: bool = false };
-const Request = struct { entries: []const Change = &.{}, collect: bool = false };
+pub const Request = struct {
+    entries: []const Change = &.{},
+    collect: bool = false,
+    account: ?struct { id: S, credential_generation: S, authorization_revision: S } = null,
+};
 
 fn valid(key: S) bool {
     if (eq(key, scope)) return true;
@@ -77,8 +81,15 @@ fn collect(a: A, tx: anytype, root: S, now: i64) !usize {
     return keys.items.len;
 }
 pub fn update(a: A, tx: anytype, dir: catalog.Directory, raw: S, now: i64) !catalog.Catalog(@TypeOf(tx.*)).Result {
+    return updateRequest(a, tx, dir, try catalog.decode(Request, a, raw), now);
+}
+pub fn updateRequest(a: A, tx: anytype, dir: catalog.Directory, req: Request, now: i64) !catalog.Catalog(@TypeOf(tx.*)).Result {
     const root = try catalog.namespace(a, dir.directory);
-    const req = try catalog.decode(Request, a, raw);
+    if (req.account) |guard| {
+        if (req.collect) return error.Invalid;
+        const state = try catalog.Catalog(@TypeOf(tx.*)).init(a, tx, dir);
+        state.checkAccount(guard.id, guard.credential_generation, guard.authorization_revision) catch |err| return if (err == error.Missing) error.Conflict else err;
+    }
     if (req.collect) {
         if (req.entries.len != 0) return error.Invalid;
         const n = try collect(a, tx, root, now);

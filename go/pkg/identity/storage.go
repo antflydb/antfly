@@ -28,6 +28,23 @@ type DirectoryLookup interface {
 	Lookup(ctx context.Context, subject string) (Identity, uint64, bool)
 }
 
+// CheckedDirectoryLookup distinguishes a confirmed missing or inactive account
+// (ErrInvalidGrant) from a transient lookup failure (ErrUnavailable).
+type CheckedDirectoryLookup interface {
+	LookupChecked(context.Context, string) (Identity, uint64, error)
+}
+
+// RefreshPreparer resolves the account and signs an unpublished response.
+// A store may call it again on a definite write conflict.
+type RefreshPreparer func(context.Context, Device) (Identity, error)
+
+// CheckedRefreshStore prepares issuance before consuming a one-time grant.
+// ErrInvalidGrant retires the family. Other preparation errors abort rotation.
+// The caller must publish the prepared response only after a successful commit.
+type CheckedRefreshStore interface {
+	RotateRefreshChecked(ctx context.Context, oldKey, newKey string, now time.Time, prepare RefreshPreparer) error
+}
+
 type ResourceKind string
 
 const (

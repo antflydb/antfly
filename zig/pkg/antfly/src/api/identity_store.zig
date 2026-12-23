@@ -146,7 +146,10 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     }
     // Local LSM batches publish atomically but lack Raft's read-set CAS.
     // Acquire before opening the snapshot and hold through commit or abort.
-    // Credential and catalog keys are disjoint.
+    // Guarded refreshes read the account in the same snapshot as the
+    // credential write. Take locks in credential then catalog order.
+    const request = if (credentials) try catalog.decode(ledger.Request, a, raw) else ledger.Request{};
+    if (request.account != null) try writer.require("identity.resolve");
     const runtime = config.runtimeFor(cfg.directory);
     const mutex = if (credentials) &runtime.credential_writer else &runtime.catalog_writer;
     // Every catalog mutation advances a shared sequence. Also queue writers
@@ -155,11 +158,14 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     const io = server.embedding_provider_runtime.io;
     if (serialize) mutex.lockUncancelable(io);
     defer if (serialize) mutex.unlock(io);
+    const guard_lock = request.account != null and server.cfg.deployment_mode == .standalone;
+    if (guard_lock) runtime.catalog_writer.lockUncancelable(io);
+    defer if (guard_lock) runtime.catalog_writer.unlock(io);
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
     const result = if (credentials)
-        try ledger.update(a, &txn, cfg, raw, now)
+        try ledger.updateRequest(a, &txn, cfg, request, now)
     else blk: {
         var state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
         if (action == .maintenance) break :blk try state.collect();

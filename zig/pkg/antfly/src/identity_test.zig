@@ -159,6 +159,110 @@ test "credential expiry collection is bounded, isolated and keeps the scope" {
     try std.testing.expect(std.mem.indexOf(u8, try ledger.read(a, &tx, dir, scope, 77), first) != null);
 }
 
+const identityCommand = struct {
+    fn date(value: S) ?i64 {
+        return if (model.eq(value, "deadline")) 20 else null;
+    }
+    fn apply(st: *Catalog(TestTx), writer: Writer, change: anytype) !S {
+        const rev = try model.decimal(st.a, st.meta.revision);
+        const op = (try model.digest(st.a, rev))[0..32];
+        const req = try model.encode(st.a, .{ .operation_id = op, .expected_revision = rev, .change = change });
+        const res = try st.apply(writer, req, 1, date);
+        return (try model.decode(struct { id: S, revision: S }, st.a, res.body)).id;
+    }
+}.apply;
+
+test "large roster shrink retains unchanged sessions and removes members in bounded batches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    const State = Catalog(TestTx);
+    var state = try State.init(a, &tx, dir);
+    const run = identityCommand;
+    var ids: [1026]S = undefined;
+    for (&ids, 0..) |*uid, i| {
+        uid.* = (try model.digest(a, try model.decimal(a, i)))[0..32];
+        const key = try std.mem.concat(a, u8, &.{ state.root, "user:", uid.* });
+        try tx.put(key, try model.encode(a, .{ .user = .{ .id = uid.*, .identity = .{ .issuer = "realm", .subject = uid.* }, .user_name = uid.*, .active = true }, .revision = 1 }));
+    }
+    const gid = try run(&state, w, .{ .op = "put_group", .external_id = "people", .display_name = "People", .members = ids[0..] });
+    const before = try state.effectiveRevision(ids[0]);
+    tx.segment_reads = 0;
+    tx.advances = 0;
+    _ = try run(&state, w, .{ .op = "put_group", .id = gid, .external_id = "people", .display_name = "People", .members = .{ids[0]} });
+    try std.testing.expectEqual(0, tx.segment_reads);
+    try std.testing.expectEqual(0, tx.advances);
+    const removed = try state.effectiveRevision(ids[1]);
+    try std.testing.expect(removed > before);
+    try std.testing.expectEqual(before, try state.effectiveRevision(ids[0]));
+    try std.testing.expectEqual(0, (try state.resolve(null, ids[1], 1)).groups.len);
+    var remaining: usize = ids.len;
+    while (remaining != 0) {
+        state = try State.init(a, &tx, dir);
+        const batch = try state.collect();
+        const n = @min(remaining, 64);
+        remaining -= n;
+        try std.testing.expectEqualStrings(try model.encode(a, .{ .processed = n, .more = remaining != 0 }), batch.body);
+    }
+    try std.testing.expectEqual(removed, try state.effectiveRevision(ids[1]));
+    try std.testing.expectEqual(before, try state.effectiveRevision(ids[0]));
+    try std.testing.expectEqualStrings(gid, (try state.resolve(null, ids[0], 1)).groups[0]);
+}
+
+test "cleared generations fence credential writes and preserve new memberships across cleanup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    const State = Catalog(TestTx);
+    var state = try State.init(a, &tx, dir);
+    const run = identityCommand;
+    const uid = try run(&state, w, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .active = true });
+    const other = try run(&state, w, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "t" }, .user_name = "v", .active = true });
+    const gid = try run(&state, w, .{ .op = "put_group", .external_id = "people", .display_name = "People", .members = .{ uid, other } });
+    const before = try state.resolve(null, uid, 1);
+    const ledger = @import("usermgr/identity_credentials.zig");
+    const scope = "scope:0000000000000000000000000000000000000000000000000000000000000000";
+    const init = try model.encode(a, .{ .account = .{ .id = uid, .credential_generation = before.credential_generation, .authorization_revision = before.authorization_revision }, .entries = .{.{ .key = scope, .expected_version = "", .version = first, .sealed = first ++ first }} });
+    const clear = .{ .op = "put_group", .id = gid, .external_id = "people", .display_name = "People", .members = [_]S{} };
+    const add = .{ .op = "patch_members", .id = gid, .add = .{uid} };
+    tx.segment_reads = 0;
+    tx.advances = 0;
+    _ = try run(&state, w, clear);
+    try std.testing.expectEqual(0, tx.segment_reads);
+    try std.testing.expectEqual(0, tx.advances);
+    try std.testing.expectError(error.Conflict, ledger.update(a, &tx, dir, init, 1));
+    const removed = try state.effectiveRevision(other);
+    try std.testing.expectEqual(state.meta.revision, removed);
+    try std.testing.expectEqual(0, (try state.resolve(null, uid, 1)).groups.len);
+    _ = try run(&state, w, clear);
+    _ = try run(&state, w, add);
+    _ = try run(&state, w, clear);
+    _ = try run(&state, w, add);
+    const enrolled = try state.resolve(null, uid, 1);
+    const guarded = try model.encode(a, .{ .account = .{ .id = uid, .credential_generation = enrolled.credential_generation, .authorization_revision = enrolled.authorization_revision }, .entries = .{.{ .key = scope, .expected_version = "", .version = first, .sealed = first ++ first }} });
+    _ = try ledger.update(a, &tx, dir, guarded, 1);
+    for (0..2) |_| {
+        state = try State.init(a, &tx, dir);
+        try std.testing.expect((try state.collect()).changed);
+        try std.testing.expectEqual(removed, try state.effectiveRevision(other));
+        const current = try state.resolve(null, uid, 1);
+        try std.testing.expectEqualStrings(enrolled.authorization_revision, current.authorization_revision);
+        try std.testing.expectEqualStrings(gid, current.groups[0]);
+    }
+    try std.testing.expect(!(try state.collect()).changed);
+    _ = try run(&state, w, .{ .op = "remove_group", .id = gid });
+    try std.testing.expectEqual(0, (try state.resolve(null, uid, 1)).groups.len);
+    const after = try state.effectiveRevision(uid);
+    try std.testing.expect((try state.collect()).changed);
+    try std.testing.expectEqual(after, try state.effectiveRevision(uid));
+}
+
 test "offboarding never reads rosters, reactivation cannot revive stale contributions and cleanup respects reprovisioning" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -168,18 +272,7 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
     const State = Catalog(TestTx);
     var state = try State.init(a, &tx, dir);
-    const run = struct {
-        fn date(value: S) ?i64 {
-            return if (model.eq(value, "deadline")) 20 else null;
-        }
-        fn apply(st: *State, writer: Writer, change: anytype) !S {
-            const rev = try model.decimal(st.a, st.meta.revision);
-            const op = (try model.digest(st.a, rev))[0..32];
-            const req = try model.encode(st.a, .{ .operation_id = op, .expected_revision = rev, .change = change });
-            const res = try st.apply(writer, req, 1, date);
-            return (try model.decode(struct { id: S, revision: S }, st.a, res.body)).id;
-        }
-    }.apply;
+    const run = identityCommand;
     const uid = try run(&state, w, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .active = true });
     var gid: S = "";
     for (0..130) |i| {

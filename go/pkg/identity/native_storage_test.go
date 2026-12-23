@@ -4,13 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+type testRefreshIssuer struct{ TokenIssuer }
+
+func (testRefreshIssuer) Issue(id Identity, _ string, _ time.Time) (string, error) {
+	return "signed-" + id.AuthorizationRevision, nil
+}
 
 func TestNativeCredentialReplicas(t *testing.T) {
 	ctx := t.Context()
@@ -19,26 +27,51 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	token := RandomID()
 	directory := digest(RandomID())[:32]
 	failed := false
-	// The fake implements only the sealed CAS endpoint. Directory and JWT
-	// interop use a real server in the native runtime tests.
+	userID := digest("user")[:32]
+	revision := ""
+	guarded := 0
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/identity/v1/directories/"+directory+"/credentials" || r.Header.Get("Authorization") != "Bearer "+token {
+		if r.Header.Get("Authorization") != "Bearer "+token {
 			w.WriteHeader(401)
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if r.URL.Path == "/identity/v1/directories/"+directory+"/resolve" {
+			if revision == "" {
+				w.WriteHeader(503)
+				return
+			}
+			send(w, 200, map[string]any{"user": nativeResource{ID: userID, Identity: external{"saml:test", "subject"}, Active: new(true)}, "roles": []string{"reader"}, "authorization_revision": revision, "credential_generation": "4"})
+			return
+		}
+		if r.URL.Path != "/identity/v1/directories/"+directory+"/credentials" {
+			w.WriteHeader(404)
+			return
+		}
 		switch r.Method {
 		case "GET":
 			send(w, 200, records[r.URL.Query().Get("key")])
 		case "PUT":
 			var in struct {
+				Account map[string]string
 				Entries []credentialChange
 				Collect bool
 			}
 			if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Entries) == 0 && !in.Collect {
 				w.WriteHeader(400)
 				return
+			}
+			if in.Account != nil {
+				guarded++
+				if in.Account["id"] != userID || in.Account["authorization_revision"] != revision || in.Account["credential_generation"] != "4" {
+					t.Error("wrong account guard", in.Account)
+				}
+				if guarded == 1 {
+					revision = "6"
+					w.WriteHeader(409)
+					return
+				}
 			}
 			for _, e := range in.Entries {
 				if records[e.Key].Version != e.Expected {
@@ -97,15 +130,44 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	if d.PKCE != challenge.PKCE {
 		t.Fatal("lost browser challenge")
 	}
-	d.Subject, d.UserID, d.Version = "subject", "user", 4
+	d.Subject, d.UserID, d.Version = "subject", userID, 4
 	check(first.ApproveDevice(ctx, key, d))
-	initial := digest(RandomID())
+	raw := RandomID()
+	initial := digest(raw)
 	if _, err := second.RedeemDevice(ctx, key, initial, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := first.RedeemDevice(ctx, key, digest(RandomID()), time.Now()); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatal("second redemption", err)
 	}
+	service := Service{dir: first, credentials: first, issuer: testRefreshIssuer{}, audit: slog.Default()}
+	refresh := func() map[string]string {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/token", nil)
+		req.PostForm = url.Values{"refresh_token": {raw}}
+		service.refresh(rec, req)
+		var body struct {
+			Error   string
+			Access  string `json:"access_token"`
+			Refresh string `json:"refresh_token"`
+		}
+		check(json.Unmarshal(rec.Body.Bytes(), &body))
+		return map[string]string{"error": body.Error, "access": body.Access, "refresh": body.Refresh}
+	}
+	if res := refresh(); res["error"] != "temporarily_unavailable" || res["refresh"] != "" {
+		t.Fatal("outage", res)
+	}
+	mu.Lock()
+	revision = "5"
+	mu.Unlock()
+	res := refresh()
+	mu.Lock()
+	attempts := guarded
+	mu.Unlock()
+	if res["access"] != "signed-6" || res["refresh"] == "" || attempts != 2 {
+		t.Fatal("refresh did not retry from a fresh account", res, attempts)
+	}
+	initial = digest(res["refresh"])
 	successors := []string{digest(RandomID()), digest(RandomID())}
 	var results [2]error
 	var wg sync.WaitGroup

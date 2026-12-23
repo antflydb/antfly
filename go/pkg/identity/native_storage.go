@@ -158,6 +158,11 @@ type nativePage struct {
 }
 
 func (s *nativeStore) Lookup(ctx context.Context, subject string) (Identity, uint64, bool) {
+	user, generation, err := s.LookupChecked(ctx, subject)
+	return user, generation, err == nil
+}
+
+func (s *nativeStore) LookupChecked(ctx context.Context, subject string) (Identity, uint64, error) {
 	var r struct {
 		User       nativeResource
 		Groups     []string `json:"group_external_ids"`
@@ -166,14 +171,23 @@ func (s *nativeStore) Lookup(ctx context.Context, subject string) (Identity, uin
 		Generation string `json:"credential_generation"`
 	}
 	who := external{s.realm, subject}
-	if subject == "" || s.call(ctx, "POST", "resolve", who, &r) != nil ||
-		r.User.Identity != who || !nativeID(r.User.ID) || r.User.Active == nil || !*r.User.Active {
-		return Identity{}, 0, false
+	if subject == "" {
+		return Identity{}, 0, ErrInvalidGrant
+	}
+	err := s.call(ctx, "POST", "resolve", who, &r)
+	if err == ErrNotFound {
+		return Identity{}, 0, ErrInvalidGrant
+	}
+	if err != nil || r.User.Identity != who || !nativeID(r.User.ID) || r.User.Active == nil {
+		return Identity{}, 0, ErrUnavailable
+	}
+	if !*r.User.Active {
+		return Identity{}, 0, ErrInvalidGrant
 	}
 	generation, err := strconv.ParseUint(r.Generation, 10, 64)
 	revision, revErr := strconv.ParseUint(r.Revision, 10, 64)
 	if err != nil || revErr != nil || generation == 0 || revision == 0 {
-		return Identity{}, 0, false
+		return Identity{}, 0, ErrUnavailable
 	}
 	attrs := map[string]string{}
 	if r.User.Region != "" {
@@ -183,7 +197,7 @@ func (s *nativeStore) Lookup(ctx context.Context, subject string) (Identity, uin
 	return Identity{
 		Subject: r.User.ID, Groups: r.Groups, Roles: r.Roles, Attributes: attrs,
 		Directory: s.directory, AuthorizationRevision: r.Revision, CredentialGeneration: r.Generation,
-	}, generation, true
+	}, generation, nil
 }
 
 func (s *nativeStore) page(ctx context.Context, q DirectoryQuery, id string) ([]Resource, int, uint64, error) {
@@ -335,7 +349,7 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		return Resource{}, err
 	}
 	r.ID = id
-	if c.Kind == Users && r.Active != nil && !*r.Active {
+	if (c.Kind == Users && r.Active != nil && !*r.Active) || (c.Kind == Groups && c.ID != "") {
 		// Coalesce hints. The durable queue also survives an issuer restart.
 		select {
 		case s.cleanup <- struct{}{}:
