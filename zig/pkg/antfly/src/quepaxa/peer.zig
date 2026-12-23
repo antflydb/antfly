@@ -1517,19 +1517,12 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
-            // Match the read_probe handler under the same lock. The local
-            // observation needs no wire frame and counts as just one vote.
-            if (voter == self.log.local) {
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
-                return self.log.readUpperBound();
-            }
             var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
             defer got.response.deinit(self.alloc);
             return got.message.read_bound;
         }
 
-        /// Query one member, authenticating remote probes on the wire. Its
+        /// Query one member using the normal authenticated read probe. Its
         /// response is a liveness hint, never a quorum proof.
         pub fn probeVoter(self: *Self, node: u64) !u64 {
             const voter = std.mem.indexOfScalar(u64, &self.log.config.members, node) orelse return error.UnknownVoter;
