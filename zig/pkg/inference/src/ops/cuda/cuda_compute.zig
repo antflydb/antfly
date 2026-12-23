@@ -12303,8 +12303,9 @@ fn logGemma4Memory(self: *CudaCompute) void {
 /// line above: primary storage, BF16 mirror, tensor-core pack, Q8_1 mirror.
 fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_budget.zig").Budget.Snapshot) void {
     const Role = enum { lookup_table, token_table_and_head, dense_projection, routed_expert, other };
-    var totals: [@typeInfo(Role).@"enum".fields.len][4]u64 = @splat(@splat(0));
-    var counts: [@typeInfo(Role).@"enum".fields.len]u32 = @splat(0);
+    const roles = @typeInfo(Role).@"enum".field_names;
+    var totals: [roles.len][4]u64 = @splat(@splat(0));
+    var counts: [roles.len]u32 = @splat(0);
     var entries = self.resident_weights.iterator();
     while (entries.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -12332,9 +12333,9 @@ fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_
                 name, @tagName(tensor.dtype), tensor.quant_type != null, tensor.buffer.len, tensor.owns_buffer, tensor.buffer.borrowed, tensor.bf16_mirror.len, tensor.q8_1_mirror.len,
             });
     }
-    inline for (@typeInfo(Role).@"enum".fields, 0..) |field, index| if (counts[index] != 0)
+    inline for (roles, 0..) |role_name, index| if (counts[index] != 0)
         std.log.info("cuda_gemma4_memory_weights role={s} count={d} primary={d} bf16_mirror={d} tensor_core_pack={d} q8_1_mirror={d}", .{
-            field.name, counts[index], totals[index][0], totals[index][1], totals[index][2], totals[index][3],
+            role_name, counts[index], totals[index][0], totals[index][1], totals[index][2], totals[index][3],
         });
     std.log.info("cuda_gemma4_memory_purposes live={any} peak={any} allocations={d} frees={d}", .{ physical.purpose_live, physical.purpose_peak, physical.allocations, physical.frees });
 }
