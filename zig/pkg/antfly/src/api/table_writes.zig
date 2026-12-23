@@ -29149,7 +29149,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         var result = try cached.db.repairArtifactIssuesWithRequestOptions(alloc, req, options);
         errdefer result.deinit(alloc);
         if (result.scanned > 0 and !result.observed_only) {
-            try drainManagedDbBeforeClose(cached.db);
+            // The maintenance owner advances deferred intents and queued
+            // provider retries. Draining here can complete a repair inline
+            // or wait through unrelated backoff before returning its ticket.
+            if (!options.defer_durable_index_repair_execution) try drainManagedDbBeforeClose(cached.db);
             self.invalidateManagedCache(table_name);
         }
         return result;
@@ -30392,8 +30395,12 @@ fn catchUpManagedIndexCreate(
         return .retry;
     }
 
-    const requires_enrichment_replay = try db.core.indexRequiresEnrichmentReplay(index_name);
-    if (requires_enrichment_replay) {
+    // Text and graph admission already ran the durable producer scan. Only
+    // vector consumers need the legacy embedding catch-up below. A physical
+    // index name is not a producer name and can select an unrelated artifact.
+    const embedding = try managedIndexReplayEmbeddingAlloc(alloc, db, index_name);
+    defer if (embedding) |name| alloc.free(name);
+    if (embedding) |name| {
         // A completed managed dense generation already proves source outcome
         // coverage, durable replay convergence, physical artifact cardinality,
         // and a quiet HBC publication boundary. Re-forcing every stored source
@@ -30404,10 +30411,7 @@ fn catchUpManagedIndexCreate(
             return .complete;
         }
         if (db.enrichment_runtime != null) {
-            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(
-                alloc,
-                managedIndexEmbeddingArtifactName(db, index_name),
-            );
+            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(alloc, name);
             // No durable producer record means there is no future output edge
             // to publish. Treat empty and already-covered tables as complete
             // instead of installing a handoff that no worker can settle.
@@ -30432,7 +30436,7 @@ fn catchUpManagedIndexCreate(
         _ = try db.runDenseArtifactRebuildMaintenanceWithProgress(alloc, null, null);
         if (!try drainStandaloneManagedIndexRepairDependencies(db)) return .retry;
     }
-    if (requires_enrichment_replay) {
+    if (embedding != null) {
         const debt_remaining = try repairManagedEmbeddingArtifactsForIndex(alloc, db, index_name);
         if (debt_remaining) try markManagedIndexRepairRequired(alloc, db, index_name);
     }
@@ -30496,10 +30500,21 @@ fn drainManagedIndexReplayUntilConverged(
     return error.ManagedIndexReplayDidNotConverge;
 }
 
-fn managedIndexEmbeddingArtifactName(db: *db_mod.DB, index_name: []const u8) ?[]const u8 {
-    if (db.core.index_manager.denseEmbeddingName(index_name)) |name| return name;
-    if (db.core.index_manager.sparseEmbeddingName(index_name)) |name| return name;
-    return index_name;
+// Capture the kind and the producer in one catalog read. The replay can
+// span many pages and releases the catalog before touching storage.
+fn managedIndexReplayEmbeddingAlloc(alloc: std.mem.Allocator, db: *db_mod.DB, index_name: []const u8) !?[]u8 {
+    const manager = db.core.index_manager;
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    const cfg = manager.get(index_name) orelse return error.IndexNotFound;
+    if (cfg.kind != .dense_vector and cfg.kind != .sparse_vector) return null;
+    if (!try manager.requiresEnrichmentReplay(index_name)) return null;
+    const name = switch (cfg.kind) {
+        .dense_vector => manager.denseEmbeddingName(index_name),
+        .sparse_vector => manager.sparseEmbeddingName(index_name),
+        else => unreachable,
+    };
+    return try alloc.dupe(u8, name orelse index_name);
 }
 
 fn repairManagedEmbeddingArtifactsForIndex(
@@ -64669,6 +64684,10 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.root_generation);
         }
 
+        test "hosted repair defers work without draining replay on a resumed page" {
+            try runHostedRepairObservationFixture(.deferred);
+        }
+
         test "hosted repair observes a real terminal shard without dispatching it" {
             try runHostedRepairObservationFixture(.terminal);
         }
@@ -64677,7 +64696,7 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.parked_documents);
         }
 
-        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents }) !void {
+        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents, deferred }) !void {
             const alloc = std.testing.allocator;
 
             var tmp = std.testing.tmpDir(.{});
@@ -64716,7 +64735,7 @@ fn implementationTests() type {
                             .table_id = 7,
                             .name = "docs",
                             .placement_role = "data",
-                            .indexes_json = if (scenario == .terminal) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
+                            .indexes_json = if (scenario == .terminal or scenario == .deferred) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
                         }})[0..]),
                         .ranges = if (scenario == .parked_documents)
                             @constCast((&[_]metadata_table_manager.RangeRecord{
@@ -64866,6 +64885,46 @@ fn implementationTests() type {
                 return;
             }
 
+            if (scenario == .deferred) {
+                // A parked page reuses the current writer. Disable background
+                // progress so only a foreground drain can consume this write.
+                var runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{
+                    .backend = .manual,
+                    .filesystem_io = std.testing.io,
+                });
+                defer runtime.deinit();
+                defer closeHostedManagedDbCacheForRoot(replica_root_dir);
+                _ = source.withBackendRuntime(runtime.ptr());
+                const cache = try hostedManagedDbCacheForRoot(replica_root_dir);
+                var writer = try source.getOrOpenCachedDbMode(cache, path, 7001, "docs", .default);
+                defer writer.deinit(cache.write_cache.alloc);
+                try writer.db.batch(.{
+                    .writes = &.{.{ .key = "doc", .value = "{\"body\":\"pending\"}" }},
+                    .sync_level = .write,
+                });
+                const target = writer.db.core.nextDerivedSequence();
+                const before = writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker;
+                if (before >= target) return error.ExpectedPendingReplay;
+
+                var dispatched = (try source.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", .{
+                    .target = .index,
+                    .index_name = "text",
+                    .operator_initiated = true,
+                    .force = true,
+                    .repair_job_id = 1,
+                    .repair_job_created_at_ms = 1,
+                    .resume_document_repair = true,
+                }, .{ .defer_durable_index_repair_execution = true })).?;
+                defer dispatched.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, 1), dispatched.in_progress);
+                try std.testing.expectEqual(before, writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker);
+                if (!try writer.db.hasPendingIndexRepairIntents(alloc)) return error.DeferredRepairRanInline;
+
+                try writer.db.runUntilIdle();
+                if ((writer.db.executor.appliedSequence("text") orelse 0) < target) return error.ReplayDidNotAdvance;
+                return;
+            }
+
             if (scenario == .terminal) {
                 const table = source.source();
                 const request: db_mod.types.ArtifactRepairRunRequest = .{
@@ -64888,7 +64947,7 @@ fn implementationTests() type {
                     const checkpoint = writer.db.async_context.index_repair_checkpoint.?;
                     var state = try repair_state.loadAt(alloc, checkpoint);
                     defer state.deinit(alloc);
-                    const existing = state.entries.items[state.findIndex("text").?];
+                    const existing = state.entries.items[state.findIndex("text") orelse return error.DeferredRepairRanInline];
                     const old = existing.intent;
                     var terminal = existing;
                     terminal.intent.phase = .terminal;

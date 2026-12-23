@@ -42,10 +42,12 @@ fn ManagedOwner(comptime Context: type, comptime RuntimeType: type) type {
                 append_ctx: *Context,
                 runtime: *RuntimeType,
                 alloc: Allocator,
+                context_reader: ?*@import("context_source_db_reader.zig").Installed = null,
 
                 fn release(self: *Lifetime) void {
                     if (self.references.fetchSub(1, .acq_rel) != 1) return;
                     self.runtime.deinit();
+                    if (self.context_reader) |reader| reader.release();
                     self.alloc.destroy(self.runtime);
                     self.alloc.destroy(self.append_ctx);
                     self.alloc.destroy(self);

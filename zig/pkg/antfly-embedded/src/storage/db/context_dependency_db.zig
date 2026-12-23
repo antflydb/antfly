@@ -148,7 +148,7 @@ pub fn stageForBatch(
         for (writes) |w| if (isUserDocumentKey(w.key)) {
             // Logical row: document fields plus the generated artifacts read
             // by dependents (unchanged by this write, so read as committed).
-            const next = if (specs.artifact_names.len == 0) w.value else try logicalRowAlloc(rows_arena.allocator(), reader, manager, w.key, w.value, specs.artifact_names);
+            const next = if (specs.artifact_names.len == 0) w.value else try logicalRowAlloc(rows_arena.allocator(), reader, manager, w.key, w.value, &specs);
             try changes.append(alloc, .{ .key = w.key, .next = next });
         };
         for (deletes) |k| if (isUserDocumentKey(k)) try changes.append(alloc, .{ .key = k, .next = null });
@@ -173,24 +173,24 @@ pub fn stageForBatch(
         }
     }
 
-    try owned_keys.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try owned_values.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try store_writes.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try owned_delete_keys.ensureUnusedCapacity(alloc, plan.deletes.items.len);
-    try delete_keys.ensureUnusedCapacity(alloc, plan.deletes.items.len);
-    for (plan.puts.items) |e| {
-        const key = try alloc.dupe(u8, e.key);
-        errdefer alloc.free(key);
-        const value = try alloc.dupe(u8, e.value);
-        owned_keys.appendAssumeCapacity(key);
-        owned_values.appendAssumeCapacity(value);
+    try owned_keys.ensureUnusedCapacity(alloc, plan.puts.count());
+    try owned_values.ensureUnusedCapacity(alloc, plan.puts.count());
+    try store_writes.ensureUnusedCapacity(alloc, plan.puts.count());
+    try owned_delete_keys.ensureUnusedCapacity(alloc, plan.deletes.count());
+    try delete_keys.ensureUnusedCapacity(alloc, plan.deletes.count());
+    // All destinations have capacity. Move the owned mutations into this
+    // batch without a second allocation and copy of every key and value.
+    for (plan.puts.keys(), plan.puts.values()) |key, value| {
+        owned_keys.appendAssumeCapacity(@constCast(key));
+        owned_values.appendAssumeCapacity(@constCast(value));
         store_writes.appendAssumeCapacity(.{ .key = key, .value = value });
     }
-    for (plan.deletes.items) |k| {
-        const key = try alloc.dupe(u8, k);
-        owned_delete_keys.appendAssumeCapacity(key);
+    plan.puts.clearRetainingCapacity();
+    for (plan.deletes.keys()) |key| {
+        owned_delete_keys.appendAssumeCapacity(@constCast(key));
         delete_keys.appendAssumeCapacity(key);
     }
+    plan.deletes.clearRetainingCapacity();
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +213,8 @@ fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: [
     defer arena.deinit();
     if (std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), public, .{})) |value| {
         try ctx.appendCanonicalValue(alloc, out, value);
-    } else |_| {
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
         if (std.unicode.utf8ValidateSlice(public)) try ctx.appendJsonString(alloc, out, public) else try out.appendSlice(alloc, "null");
     }
 }
@@ -277,10 +278,9 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
 }
 
 /// Document JSON plus `_artifacts` (the read artifacts), as one logical row.
-fn logicalRowAlloc(a: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, doc_json: []const u8, names: []const []const u8) ![]const u8 {
-    var row = std.json.parseFromSliceLeaky(std.json.Value, a, doc_json, .{}) catch return doc_json;
-    if (row != .object) return doc_json;
-    const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc_key, names);
+fn logicalRowAlloc(a: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, doc_json: []const u8, specs: *const notices.SourceSpecs) ![]const u8 {
+    var row = try ctx.readShadowRow(a, doc_json, specs.union_fields) orelse return doc_json;
+    const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc_key, specs.artifact_names);
     try row.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
     return std.json.Stringify.valueAlloc(a, row, .{});
 }
@@ -300,54 +300,126 @@ fn appendDerivedEdgesAlloc(a: Allocator, edges: *std.ArrayListUnmanaged(notices.
     }
 }
 
-var marker_counter = std.atomic.Value(usize).init(0);
-
 pub const pending_prefix = "\x00\x00__metadata__:context_dependency:generated_pending:";
-/// A follower's single crash intent (see `markGeneratedPending`).
+/// Each follower keeps a single marker whose value identifies the latest record.
 const follower_marker_key = pending_prefix ++ "follower";
-const reconcile_cursor_key = "\x00\x00__metadata__:context_dependency:reconcile_cursor";
+/// Keep the legacy cursor bytes readable. A missing generation (an
+/// interrupted older build) safely restarts the idempotent scan.
+const PageCursor = struct {
+    key: []const u8,
+    generation_key: []const u8,
+
+    fn resumeAlloc(self: PageCursor, alloc: Allocator, reader: store.Reader, generation: ctx.Digest) !?[]u8 {
+        const cursor = (try reader.get(alloc, self.key)) orelse return null;
+        errdefer alloc.free(cursor);
+        const saved = try reader.get(alloc, self.generation_key);
+        defer if (saved) |raw| alloc.free(raw);
+        if (saved) |raw| if (std.mem.eql(u8, raw, &generation)) return cursor;
+        alloc.free(cursor);
+        return null;
+    }
+
+    fn stage(self: PageCursor, plan: *store.Plan, generation: ctx.Digest, cursor: ?[]const u8) !void {
+        if (cursor) |value| {
+            try plan.put(self.key, value);
+            try plan.put(self.generation_key, &generation);
+        } else {
+            try plan.delete(self.key);
+            try plan.delete(self.generation_key);
+        }
+    }
+};
+
+const meta_prefix = "\x00\x00__metadata__:context_dependency:";
+const reconcile_position = PageCursor{ .key = meta_prefix ++ "reconcile_cursor", .generation_key = meta_prefix ++ "reconcile_generation" };
+const shadow_position = PageCursor{ .key = meta_prefix ++ "shadows_cursor", .generation_key = meta_prefix ++ "shadows_generation" };
 const reconcile_settled_key = "\x00\x00__metadata__:context_dependency:reconcile_settled";
+
+/// Several recovery pages or topology changes can run at the same replay
+/// position. Reserve the next outbox sequence with the page itself. Each
+/// lane uses its own ordinal range (separate from pre-upgrade entries) and
+/// counter so deferred topology and reconcile plans can apply independently.
+pub const MaintenanceOutbox = enum(u32) {
+    reconcile = 0x6800_0000,
+    topology = 0x7800_0000,
+
+    pub fn reserve(lane: MaintenanceOutbox, alloc: Allocator, reader: store.Reader, plan: *store.Plan, floor: u64) !u64 {
+        const key: []const u8 = switch (lane) {
+            .reconcile => meta_prefix ++ "reconcile_outbox",
+            .topology => meta_prefix ++ "topology_outbox",
+        };
+        var sequence = floor;
+        if (try reader.get(alloc, key)) |last| {
+            defer alloc.free(last);
+            if (last.len != 8) return error.InvalidContextDependencyCommand;
+            const previous = std.mem.readInt(u64, last[0..8], .big);
+            sequence = @max(floor, std.math.add(u64, previous, 1) catch return error.ContextBudgetExceeded);
+        }
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, sequence, .big);
+        try plan.put(key, &encoded);
+        return sequence;
+    }
+};
 
 fn readsGenerated(manager: anytype, batch: anytype) bool {
     if (!manager.hasContextDependents() or !manager.contextReadsGenerated()) return false;
     return batch.changed_artifact_keys.len != 0 or batch.deleted_keys.len != 0 or batch.graph_writes.len != 0;
 }
 
-/// Durable intent written before a generated record that may change context
-/// inputs. Cleared when its notices are staged; a leftover marker (crash in
-/// between) triggers a reconcile that compares shadows with current values.
-pub fn markGeneratedPending(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, batch: anytype) !?u64 {
-    if (!readsGenerated(manager, batch)) return null;
-    if (manager.context_replication) |replication| if (!replication.isOwner()) {
-        // A follower never stages these notices (the leader proposes them)
-        // and never reconciles while it follows. It only has to remember
-        // that, if it is promoted, it cannot know whether the old leader
-        // staged every record: one fixed marker says so, and the reconcile
-        // it triggers after promotion settles it. Unique markers per record
-        // would grow without bound on every follower.
-        try primary.put(follower_marker_key, "");
-        return null;
-    };
-    // Unique per marker within the process; addresses vary across processes.
-    const n = marker_counter.fetchAdd(1, .monotonic);
-    const token = std.hash.Wyhash.hash(@intFromPtr(primary) ^ @intFromPtr(&marker_counter), std.mem.asBytes(&n));
-    const key = try std.fmt.allocPrint(alloc, "{s}{x:0>16}", .{ pending_prefix, token });
-    defer alloc.free(key);
-    try primary.put(key, "");
-    return token;
+/// A replica-local crash intent. Include it in the primary write that
+/// publishes the record so a failed admission leaves no marker and a
+/// concurrent reconcile can never observe a marker before its effects.
+pub const GeneratedMarker = struct {
+    key: [pending_prefix.len + 32]u8,
+    follower: bool,
+    edges: bool,
+
+    fn touchesEdges(batch: anytype) bool {
+        if (batch.graph_writes.len != 0) return true;
+        inline for (.{ batch.changed_artifact_keys, batch.deleted_keys }) |keys| for (keys) |key| {
+            if (internal_keys.isGraphEdgeArtifactKey(key)) return true;
+        };
+        return false;
+    }
+
+    pub fn prepare(primary: *docstore_mod.DocStore, manager: anytype, sequence: u64, batch: anytype) ?GeneratedMarker {
+        if (!readsGenerated(manager, batch)) return null;
+        // The durable replay sequence orders new intents after older pages
+        // across restarts. A suffix distinguishes stores merged at equal
+        // sequences without a contended process-wide counter.
+        const token = std.hash.Wyhash.hash(@intFromPtr(primary), std.mem.asBytes(&sequence));
+        var marker: GeneratedMarker = .{ .key = undefined, .follower = manager.contextFollower(), .edges = touchesEdges(batch) };
+        _ = std.fmt.bufPrint(&marker.key, "{s}{x:0>16}{x:0>16}", .{ pending_prefix, sequence, token }) catch unreachable;
+        return marker;
+    }
+
+    pub fn write(self: *const GeneratedMarker) docstore_mod.KVPair {
+        // Followers reconcile on promotion. A distinct value prevents a
+        // previous promotion's settlement from acknowledging a new write.
+        return if (self.follower)
+            .{ .key = follower_marker_key, .value = self.key[pending_prefix.len..] }
+        else
+            .{ .key = &self.key, .value = if (self.edges) "" else "row" };
+    }
+};
+
+/// Only the declaration snapshot needs the apply lease. Planning can
+/// subsequently read storage and even wait for a replicated proposal.
+pub fn captureSources(alloc: Allocator, manager: anytype, apply: anytype) !notices.SourceSpecs {
+    apply.lockShared();
+    defer apply.unlockSharedFrom(@returnAddress());
+    const declared = try manager.contextDeclarationsAlloc(alloc);
+    defer alloc.free(declared);
+    return notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
 }
 
 /// Stage notices for artifacts and generated edges changed by a committed
 /// generated record. Next values are the shadow's document fields with the
 /// current artifacts substituted (an artifact change never changes fields).
-pub fn stageGenerated(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, sequence: u64, batch: anytype, token: ?u64) !void {
-    const t = token orelse return;
-    const declared = try manager.contextDeclarationsAlloc(alloc);
-    defer alloc.free(declared);
-    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
+pub fn stageGenerated(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, apply: anytype, sequence: u64, batch: anytype, marker: []const u8) !void {
+    var specs = try captureSources(alloc, manager, apply);
     defer specs.deinit();
-    const marker = try std.fmt.allocPrint(alloc, "{s}{x:0>16}", .{ pending_prefix, t });
-    defer alloc.free(marker);
     const replicated = manager.context_replication != null;
     const Pass = struct {
         manager: @TypeOf(manager),
@@ -367,7 +439,9 @@ pub fn stageGenerated(alloc: Allocator, primary: *docstore_mod.DocStore, manager
     // Replicated: the leader proposes the shadows and notices so every
     // replica applies the same plan (followers never stage them locally).
     try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run });
-    if (replicated) try primary.putBatch(&.{}, &.{marker});
+    // A collector only queues the proposal. Until it applies a crash or
+    // conflict still needs the intent, which reconciliation will settle.
+    if (replicated and active_collector == null) try primary.putBatch(&.{}, &.{marker});
 }
 
 fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, manager: anytype, specs: *const notices.SourceSpecs, sequence: u64, batch: anytype) !void {
@@ -382,7 +456,10 @@ fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, mana
             try edge_keys.append(a, key);
             continue;
         }
-        const ref = (artifact_ids.decodeArtifactRefAlloc(a, key) catch null) orelse continue;
+        const ref = (artifact_ids.decodeArtifactRefAlloc(a, key) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        }) orelse continue;
         for (specs.artifact_names) |name| if (std.mem.eql(u8, name, ref.name)) {
             try docs.put(a, ref.document_id, {});
             break;
@@ -392,29 +469,81 @@ fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, mana
     for (docs.keys()) |doc| {
         const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc, specs.artifact_names);
         const shadow = try reader.get(a, try notices.shadowKeyAlloc(a, doc));
-        var base: std.json.Value = .{ .object = .empty };
-        if (shadow) |raw| if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {
-            base = std.json.parseFromSliceLeaky(std.json.Value, a, raw[32..], .{}) catch base;
-        };
-        if (shadow == null) {
-            // No shadow yet: take the document itself.
+        var base: std.json.Value = load: {
+            if (shadow) |raw| if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {
+                if (try ctx.readShadowRow(a, raw[32..], specs.union_fields)) |row| break :load row;
+            };
+            // A shadow for a previous declaration cannot supply the newly
+            // consumed fields. Reproject the document under the new spec.
             const doc_key = try internal_keys.documentKeyAlloc(a, doc);
-            if (try reader.get(a, doc_key)) |raw| base = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch base;
-        }
-        if (base != .object) continue;
+            if (try reader.get(a, doc_key)) |raw| {
+                if (try ctx.readShadowRow(a, raw, specs.union_fields)) |row| break :load row;
+            }
+            break :load .{ .object = .empty };
+        };
         try base.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
         try changes.append(a, .{ .key = doc, .next = try std.json.Stringify.valueAlloc(a, base, .{}) });
     }
     const complete = try shadowsComplete(alloc, reader, specs.fields_digest);
-    const staged = try notices.planStageNotices(alloc, reader, plan, specs, manager.context_table_id, sequence, 0x4000_0000, changes.items, complete);
+    const staged = try notices.planStageNotices(alloc, reader, plan, specs, specs.table_id, sequence, 0x4000_0000, changes.items, complete);
     if (specs.generated_edges) {
         var edges = std.ArrayListUnmanaged(notices.EdgeChange).empty;
         defer edges.deinit(alloc);
         try appendDerivedEdgesAlloc(a, &edges, alloc, edge_keys.items);
         for (batch.graph_writes) |e| try edges.append(alloc, .{ .graph_index = e.index_name, .source = e.source, .target = e.target, .edge_type = e.edge_type, .artifact_derived = true });
-        _ = try notices.planStageEdgeNotices(alloc, plan, specs, manager.context_table_id, sequence, staged.next_ordinal, edges.items);
+        _ = try notices.planStageEdgeNotices(alloc, plan, specs, specs.table_id, sequence, staged.next_ordinal, edges.items);
     }
 }
+
+/// Rows projected by a visibility-aware scan. Their shadows cannot be
+/// published against a different primary version, even if no previous
+/// shadow existed (for example, a delete during the initial backfill).
+pub const ScannedPage = struct {
+    snapshot: *docstore_mod.DocStore.Txn,
+    rows: []const notices.RowChange,
+
+    fn checkRows(self: ScannedPage, alloc: Allocator, target: anytype) !void {
+        var key = std.ArrayListUnmanaged(u8).empty;
+        defer key.deinit(alloc);
+        for (self.rows) |row| {
+            key.clearRetainingCapacity();
+            try internal_keys.appendDocumentPrefix(&key, alloc, row.key);
+            try key.append(alloc, internal_keys.primary_kind);
+            const observed = self.snapshot.get(key.items) catch |err| switch (err) {
+                error.NotFound => blk: {
+                    key.items[key.items.len - 1] = internal_keys.relational_row_kind;
+                    break :blk try self.snapshot.get(key.items);
+                },
+                else => return err,
+            };
+            if (@TypeOf(target) == *command_mod.Recorder) {
+                try target.recordRead(key.items, observed);
+            } else {
+                const current = target.get(key.items) catch |err| switch (err) {
+                    error.NotFound => return error.ContextDependencyConflict,
+                    else => return err,
+                };
+                if (!std.mem.eql(u8, observed, current)) return error.ContextDependencyConflict;
+            }
+        }
+    }
+
+    fn nextSequence(txn: anytype) !u64 {
+        const raw = @import("../replay_journal_format.zig").getNextSequence(txn) catch |err| switch (err) {
+            error.NotFound => return 1,
+            else => return err,
+        };
+        return std.mem.readInt(u64, &raw, .little);
+    }
+
+    fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
+        const page: *const ScannedPage = @ptrCast(@alignCast(ptr));
+        // The common local path checks only the replay head. Under write
+        // traffic, unrelated commits must not starve the same page.
+        if (try nextSequence(page.snapshot) == try nextSequence(txn)) return;
+        try page.checkRows(alloc, txn);
+    }
+};
 
 /// One reconcile page after an interrupted generated record: recompute
 /// logical rows (document plus artifacts) and stage exactly the differences
@@ -422,111 +551,128 @@ fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, mana
 /// the pending markers it settles; the markers are cleared once that record
 /// is visible (immediately when the plan committed in this call, otherwise on
 /// the next pass after the deferred proposal applied).
-pub fn reconcilePage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, sequence: u64, rows: []const notices.RowChange, done: bool) !void {
-    const declared = try manager.contextDeclarationsAlloc(alloc);
-    defer alloc.free(declared);
-    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
-    defer specs.deinit();
-    var markers = try pendingMarkersAlloc(alloc, primary);
-    defer markers.deinit(alloc);
+pub fn reconcilePage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, sequence: u64, page: ScannedPage, done: bool, markers: *const PendingMarkers) !void {
     const Pass = struct {
         manager: @TypeOf(manager),
         specs: *const notices.SourceSpecs,
         rows: []const notices.RowChange,
         sequence: u64,
         done: bool,
-        settled: ctx.Digest,
+        markers: *const PendingMarkers,
         fn run(p: *anyopaque, a: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            var changes = std.ArrayListUnmanaged(notices.RowChange).empty;
-            for (self.rows) |row| {
-                const raw = row.next orelse continue;
-                try changes.append(arena.allocator(), .{ .key = row.key, .next = if (self.specs.artifact_names.len == 0) raw else try logicalRowAlloc(arena.allocator(), reader, self.manager, row.key, raw, self.specs.artifact_names) });
+            if (!self.specs.isEmpty()) {
+                const changes = try logicalPage(arena.allocator(), reader, self.manager, self.specs, self.rows);
+                const lane = MaintenanceOutbox.reconcile;
+                const seq = try lane.reserve(a, reader, plan, self.sequence);
+                const complete = try shadowsComplete(a, reader, self.specs.fields_digest);
+                const staged = try notices.planStageNotices(a, reader, plan, self.specs, self.specs.table_id, seq, @backingInt(lane), changes, complete);
+                if (self.done and self.markers.edges and self.specs.generated_edges)
+                    try notices.planRecoverGeneratedEdges(a, plan, self.specs, seq, staged.next_ordinal);
             }
-            if (!self.specs.isEmpty()) _ = try notices.planStageNotices(a, reader, plan, self.specs, self.manager.context_table_id, self.sequence, 0x6000_0000, changes.items, true);
-            if (self.done) {
-                try plan.delete(reconcile_cursor_key);
-                try plan.put(reconcile_settled_key, &self.settled);
-            } else if (self.rows.len != 0) {
-                try plan.put(reconcile_cursor_key, self.rows[self.rows.len - 1].key);
-            }
+            try reconcile_position.stage(plan, self.markers.digest, if (self.done) null else self.rows[self.rows.len - 1].key);
+            if (self.done) try plan.put(reconcile_settled_key, &self.markers.digest);
         }
     };
-    var pass = Pass{ .manager = manager, .specs = &specs, .rows = rows, .sequence = sequence, .done = done, .settled = markers.digest };
-    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run });
-    if (!done) return;
-    // A deferred plan has not applied yet; the next pass settles the markers
-    // once its record is visible (or re-runs the reconcile if it never is).
-    if (active_collector != null) return;
-    try deleteMarkers(primary, markers.keys.items);
+    var pass = Pass{ .manager = manager, .specs = specs, .rows = page.rows, .sequence = sequence, .done = done, .markers = markers };
+    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .page = page });
 }
 
-/// Pending markers are replica-local crash intents (never replicated, so
-/// never part of a replicated read set).
-const PendingMarkers = struct {
+fn logicalPage(a: Allocator, reader: store.Reader, manager: anytype, specs: *const notices.SourceSpecs, rows: []const notices.RowChange) ![]const notices.RowChange {
+    if (specs.artifact_names.len == 0) return rows;
+    const result = try a.alloc(notices.RowChange, rows.len);
+    for (rows, result) |row, *dest| dest.* = .{
+        .key = row.key,
+        .next = if (row.next) |raw| try logicalRowAlloc(a, reader, manager, row.key, raw, specs) else null,
+    };
+    return result;
+}
+
+/// Freeze a bounded set of replica-local crash intents BEFORE scanning the
+/// first document. A changed set starts over. No page can settle an intent
+/// created while earlier documents were already behind the cursor.
+pub const PendingMarkers = struct {
+    const max_markers = 256;
     keys: std.ArrayListUnmanaged([]u8) = .empty,
     digest: ctx.Digest = @splat(0),
+    follower_value: ?[]u8 = null,
+    more: bool = false,
+    edges: bool = false,
+    settled: bool = false,
+    cursor: ?[]u8 = null,
 
-    fn deinit(self: *PendingMarkers, alloc: Allocator) void {
+    pub fn deinit(self: *PendingMarkers, alloc: Allocator) void {
         for (self.keys.items) |k| alloc.free(k);
         self.keys.deinit(alloc);
+        if (self.follower_value) |v| alloc.free(v);
+        if (self.cursor) |k| alloc.free(k);
+    }
+
+    pub fn capture(alloc: Allocator, primary: *docstore_mod.DocStore) !PendingMarkers {
+        var state = try StoreReader.init(primary);
+        defer state.deinit();
+        const reader = state.reader();
+        const Collect = struct {
+            alloc: Allocator,
+            out: PendingMarkers = .{},
+            hash: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+            fn visit(p: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+                const self: *@This() = @ptrCast(@alignCast(p));
+                if (self.out.keys.items.len == max_markers) {
+                    self.out.more = true;
+                    return false;
+                }
+                if (std.mem.eql(u8, key, follower_marker_key)) self.out.follower_value = try self.alloc.dupe(u8, value);
+                // Older markers and the follower's coalesced intent may
+                // cover graph changes. New row-only records can rule it out.
+                if (!std.mem.eql(u8, value, "row")) self.out.edges = true;
+                try self.out.keys.ensureUnusedCapacity(self.alloc, 1);
+                self.out.keys.appendAssumeCapacity(try self.alloc.dupe(u8, key));
+                for ([_][]const u8{ key, value }) |bytes| {
+                    var len: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &len, bytes.len, .little);
+                    self.hash.update(&len);
+                    self.hash.update(bytes);
+                }
+                return true;
+            }
+        };
+        var collect = Collect{ .alloc = alloc };
+        errdefer collect.out.deinit(alloc);
+        try reader.scanPrefix(alloc, pending_prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+        if (collect.out.keys.items.len == 0) return collect.out;
+        collect.hash.final(&collect.out.digest);
+        if (try reader.get(alloc, reconcile_settled_key)) |settled| {
+            defer alloc.free(settled);
+            collect.out.settled = std.mem.eql(u8, settled, &collect.out.digest);
+        }
+        if (!collect.out.settled) collect.out.cursor = try reconcile_position.resumeAlloc(alloc, reader, collect.out.digest);
+        return collect.out;
+    }
+
+    /// Caller holds shared apply while checking the one replaceable marker.
+    /// All other keys are unique to individual committed records.
+    pub fn clear(self: *const PendingMarkers, alloc: Allocator, primary: *docstore_mod.DocStore) !bool {
+        if (self.follower_value) |expected| {
+            var state = try StoreReader.init(primary);
+            defer state.deinit();
+            const current = try state.reader().get(alloc, follower_marker_key) orelse return false;
+            defer alloc.free(current);
+            if (!std.mem.eql(u8, expected, current)) return false;
+        }
+        try primary.putBatch(&.{}, self.keys.items);
+        if (self.more) return false;
+        // Other records may have committed while this page was planned.
+        var scan = try primary.beginCurrentScanTxn();
+        defer scan.abort();
+        var cursor = try scan.openCursor();
+        defer cursor.close();
+        const next = try cursor.seekAtOrAfter(pending_prefix) orelse return true;
+        return !std.mem.startsWith(u8, next.key, pending_prefix);
     }
 };
-
-fn pendingMarkersAlloc(alloc: Allocator, primary: *docstore_mod.DocStore) !PendingMarkers {
-    var reader_state = try StoreReader.init(primary);
-    defer reader_state.deinit();
-    const Collect = struct {
-        alloc: Allocator,
-        out: PendingMarkers = .{},
-        hash: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
-        fn visit(p: *anyopaque, key: []const u8, _: []const u8) anyerror!bool {
-            const self: *@This() = @ptrCast(@alignCast(p));
-            const owned = try self.alloc.dupe(u8, key);
-            errdefer self.alloc.free(owned);
-            try self.out.keys.append(self.alloc, owned);
-            var len: [8]u8 = undefined;
-            std.mem.writeInt(u64, &len, key.len, .little);
-            self.hash.update(&len);
-            self.hash.update(key);
-            return true;
-        }
-    };
-    var collect = Collect{ .alloc = alloc };
-    errdefer collect.out.deinit(alloc);
-    try reader_state.reader().scanPrefix(alloc, pending_prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
-    collect.hash.final(&collect.out.digest);
-    return collect.out;
-}
-
-fn deleteMarkers(primary: *docstore_mod.DocStore, keys: []const []u8) !void {
-    if (keys.len != 0) try primary.putBatch(&.{}, @ptrCast(keys));
-}
-
-/// Clear pending markers whose reconcile has applied: the replicated settle
-/// record matches the current marker set. Returns true when no markers
-/// remain afterwards. New markers written since change the digest, so their
-/// records are reconciled again.
-pub fn settleReconciledMarkers(alloc: Allocator, primary: *docstore_mod.DocStore) !bool {
-    var markers = try pendingMarkersAlloc(alloc, primary);
-    defer markers.deinit(alloc);
-    if (markers.keys.items.len == 0) return true;
-    var reader = try StoreReader.init(primary);
-    defer reader.deinit();
-    const settled = (try reader.reader().get(alloc, reconcile_settled_key)) orelse return false;
-    defer alloc.free(settled);
-    if (!std.mem.eql(u8, settled, &markers.digest)) return false;
-    try deleteMarkers(primary, markers.keys.items);
-    return true;
-}
-
-pub fn reconcileCursorAlloc(alloc: Allocator, primary: *docstore_mod.DocStore) !?[]u8 {
-    var reader = try StoreReader.init(primary);
-    defer reader.deinit();
-    return reader.reader().get(alloc, reconcile_cursor_key);
-}
 
 fn shadowsComplete(alloc: Allocator, reader: store.Reader, fields_digest: ctx.Digest) !bool {
     const raw = (try reader.get(alloc, shadows_complete_key)) orelse return false;
@@ -534,56 +680,38 @@ fn shadowsComplete(alloc: Allocator, reader: store.Reader, fields_digest: ctx.Di
     return raw.len == 32 and std.mem.eql(u8, raw, &fields_digest);
 }
 
-pub fn shadowsCompleteForCurrent(alloc: Allocator, reader: store.Reader, manager: anytype) !bool {
-    const declared = try manager.contextDeclarationsAlloc(alloc);
-    defer alloc.free(declared);
-    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
-    defer specs.deinit();
-    if (specs.isEmpty()) return true;
-    return shadowsComplete(alloc, reader, specs.fields_digest);
+/// Null means the current declarations are already covered.
+pub fn shadowResumeAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, specs: *const notices.SourceSpecs) !?[]u8 {
+    if (specs.isEmpty()) return null;
+    var state = try StoreReader.init(primary);
+    defer state.deinit();
+    if (try shadowsComplete(alloc, state.reader(), specs.fields_digest)) return null;
+    return try shadow_position.resumeAlloc(alloc, state.reader(), specs.fields_digest) orelse &.{};
 }
 
-/// Backfill covering shadows for one page of existing rows.
-pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, rows: []const notices.RowChange) !usize {
-    return backfillShadowPageWithCursor(alloc, primary, manager, rows, null, null, false);
-}
-
-/// One backfill page; `cursor_key`/`cursor` (when given) are written in the
-/// same commit, so a replicated owner advances shadows and cursor together.
-/// With `complete`, the same commit marks shadows complete for the current
-/// field set, so completion can never apply without its final page.
-pub fn backfillShadowPageWithCursor(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, rows: []const notices.RowChange, cursor_key: ?[]const u8, cursor: ?[]const u8, complete: bool) !usize {
-    const declared = try manager.contextDeclarationsAlloc(alloc);
-    defer alloc.free(declared);
-    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
-    defer specs.deinit();
+/// Write the page, its cursor and the covered field digest atomically for
+/// local and replicated owners alike.
+pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, page: ScannedPage, persist_cursor: bool, complete: bool) !usize {
     if (specs.isEmpty()) return 0;
     const Pass = struct {
         manager: @TypeOf(manager),
         specs: *const notices.SourceSpecs,
         rows: []const notices.RowChange,
-        cursor_key: ?[]const u8,
-        cursor: ?[]const u8,
+        persist_cursor: bool,
         complete: bool,
         written: usize = 0,
         fn run(p: *anyopaque, a: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            var logical = std.ArrayListUnmanaged(notices.RowChange).empty;
-            for (self.rows) |row| {
-                const raw = row.next orelse continue;
-                try logical.append(arena.allocator(), .{ .key = row.key, .next = if (self.specs.artifact_names.len == 0) raw else try logicalRowAlloc(arena.allocator(), reader, self.manager, row.key, raw, self.specs.artifact_names) });
-            }
-            self.written = try notices.planBackfillShadows(a, reader, plan, self.specs, logical.items);
-            if (self.cursor_key) |key| {
-                if (self.cursor) |value| try plan.put(key, value) else try plan.delete(key);
-            }
+            const logical = try logicalPage(arena.allocator(), reader, self.manager, self.specs, self.rows);
+            self.written = try notices.planBackfillShadows(a, reader, plan, self.specs, logical);
+            if (self.persist_cursor) try shadow_position.stage(plan, self.specs.fields_digest, if (self.complete) null else self.rows[self.rows.len - 1].key);
             if (self.complete) try plan.put(shadows_complete_key, &self.specs.fields_digest);
         }
     };
-    var pass = Pass{ .manager = manager, .specs = &specs, .rows = rows, .cursor_key = cursor_key, .cursor = cursor, .complete = complete };
-    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run });
+    var pass = Pass{ .manager = manager, .specs = specs, .rows = page.rows, .persist_cursor = persist_cursor, .complete = complete };
+    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .page = page });
     return pass.written;
 }
 
@@ -676,7 +804,7 @@ fn planThreshold() usize {
 }
 
 fn planEffects(plan: *const store.Plan) usize {
-    return plan.puts.items.len + plan.deletes.items.len;
+    return plan.puts.count() + plan.deletes.count();
 }
 
 /// True once planning one more notice might not fit a replicated command:
@@ -741,7 +869,7 @@ pub fn applyNoticesConsuming(
                     // Same sequence keeps the continuation ordered before later
                     // notices. Replicated owners re-deliver to their own inbox.
                     if (self.manager.context_replication != null) {
-                        try plan.putOwned(try command_mod.inboxKeyAlloc(a, cont), try a.dupe(u8, cont));
+                        try plan.putOwnedKey(try command_mod.inboxKeyAlloc(a, cont), cont);
                     } else {
                         var h = std.hash.Wyhash.init(i);
                         h.update(cont);
@@ -909,6 +1037,7 @@ pub const Replication = struct {
 /// run more than once (a stale read set re-plans); `reset_fn` discards the
 /// outputs of a superseded pass.
 pub const Planner = struct {
+    page: ?ScannedPage = null,
     ptr: *anyopaque,
     plan_fn: *const fn (ptr: *anyopaque, alloc: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void,
     reset_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) void = null,
@@ -994,10 +1123,11 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             defer state.deinit();
             var recorder = command_mod.Recorder.init(alloc, state.reader());
             defer recorder.deinit();
+            if (planner.page) |page| try page.checkRows(alloc, &recorder);
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
             try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
-            if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
+            if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
@@ -1014,10 +1144,11 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             defer state.deinit();
             var recorder = command_mod.Recorder.init(alloc, state.reader());
             defer recorder.deinit();
+            if (planner.page) |page| try page.checkRows(alloc, &recorder);
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
             try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
-            if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
+            if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
@@ -1026,7 +1157,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             var check = try StoreReader.init(primary);
             defer check.deinit();
             if (try command_mod.wasApplied(alloc, check.reader(), command)) return;
-            if (attempt + 1 >= max_plan_attempts) return error.ContextDependencyConflict;
+            if (planner.page != null or attempt + 1 >= max_plan_attempts) return error.ContextDependencyConflict;
         }
     }
     manager.lockContextDependencies();
@@ -1040,7 +1171,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
     // follow from (the debounce entries they drain, the notices they apply),
     // so a crash before the caller journals them never loses one.
     if (planner.rebuilds_fn) |rebuilds| try planRebuildIntents(alloc, &plan, rebuilds(planner.ptr));
-    try commitPlan(alloc, primary, &plan);
+    try commitPlan(alloc, primary, &plan, planner.page);
 }
 
 fn planRebuildIntents(alloc: Allocator, plan: *store.Plan, refs: []const enrichment_types.GeneratedEnrichmentRef) !void {
@@ -1053,10 +1184,13 @@ fn planRebuildIntents(alloc: Allocator, plan: *store.Plan, refs: []const enrichm
     }
 }
 
-fn commitPlan(alloc: Allocator, primary: *docstore_mod.DocStore, plan: *const store.Plan) !void {
-    if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
-    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.items.len);
+fn commitPlan(alloc: Allocator, primary: *docstore_mod.DocStore, plan: *const store.Plan, scanned: ?ScannedPage) !void {
+    if (plan.isEmpty()) return;
+    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.count());
     defer alloc.free(writes);
-    for (plan.puts.items, writes) |e, *w| w.* = .{ .key = e.key, .value = e.value };
-    try primary.putBatch(writes, plan.deletes.items);
+    for (plan.puts.keys(), plan.puts.values(), writes) |key, value, *w| w.* = .{ .key = key, .value = value };
+    if (scanned) |page| {
+        var guard = page;
+        _ = try primary.putBatchWithPromotionsReplayAndBuiltWrite(null, writes, plan.deletes.keys(), &.{}, null, null, .{ .ptr = &guard, .validate = ScannedPage.validate });
+    } else try primary.putBatch(writes, plan.deletes.keys());
 }
