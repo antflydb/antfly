@@ -19,6 +19,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const qp = @import("quepaxa");
 const replicas = @import("quepaxa_replica.zig");
 const replica_root = @import("../replication/replica_root.zig");
+const protection = @import("../storage/replica_protection.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
@@ -39,7 +40,7 @@ const TransferAudit = struct {
 
     fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
         if (!image.protected_native) return error.InvalidApplicationSnapshot;
-        const backend = @import("../storage/replica_protection.zig").Backend.quepaxa;
+        const backend = protection.Backend.quepaxa;
         const transfer = try backend.transfer(@import("../storage/wal_runtime.zig").keyringPath) orelse return error.InvalidConfiguration;
         self.scope = transfer.scope;
         var audit = try managed.RetainedTransfer.begin(self.alloc, io, transfer.keyring_path, transfer.scope);
@@ -324,11 +325,9 @@ pub fn Archive(comptime Replica: type) type {
             }
             const wal_dir = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
             defer wal_dir.close(io);
-            const initial = try wal_dir.statFile(io, "directory.key", .{ .follow_symlinks = false });
-            const protection = try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false });
-            if (initial.kind != .file or protection.kind != .file) return error.InvalidHistoryArchiveManifest;
+            const enrolled = try protection.Journal.enrollment(io, wal_dir, .retained) orelse return error.InvalidHistoryArchiveManifest;
             const ring_stat = try std.Io.Dir.cwd().statFile(io, ring, .{});
-            var owner_buf: [192]u8 = undefined;
+            var owner_buf: protection.OwnerBuffer = undefined;
             var options: @import("../storage/wal_runtime.zig").WalOptions = .{ .backend = .lsm };
             try replica_wal.bindJournal(&options, &owner_buf, config, .history, ring, .retained);
             const owner = options.directory_keyring.?.owner;
@@ -344,8 +343,8 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(envelope_path);
             const envelope = try @import("antfly_local_sources").common_backup_files.verifyDirectoryKey(a, io, envelope_path, owner, ring);
             defer a.free(envelope);
-            if (!sameFile(initial, try std.Io.Dir.cwd().statFile(io, envelope_path, .{ .follow_symlinks = false })) or
-                !sameFile(protection, try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false })) or
+            if (!sameFile(enrolled.key, try std.Io.Dir.cwd().statFile(io, envelope_path, .{ .follow_symlinks = false })) or
+                !sameFile(enrolled.marker, try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false })) or
                 !sameFile(ring_stat, try std.Io.Dir.cwd().statFile(io, ring, .{}))) return error.SourceFileChanged;
             const verified = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
             defer verified.deinit();

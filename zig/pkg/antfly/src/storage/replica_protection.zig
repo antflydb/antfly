@@ -299,6 +299,39 @@ pub const Journal = union(enum) {
     quepaxa: QuePaxa,
     history: QuePaxa,
 
+    pub const Enrollment = struct {
+        key: std.Io.File.Stat,
+        marker: std.Io.File.Stat,
+    };
+
+    fn regularFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !?std.Io.File.Stat {
+        const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (st.kind != .file) return error.InvalidReplicaEnrollment;
+        return st;
+    }
+
+    /// Inspect under the replica lock before admitting an existing journal.
+    /// Only provisioning can resume the interval between envelope and marker
+    /// publication. Neither half alone authorizes retained plaintext fallback.
+    /// The LSM open still authenticates both files and admits the manifest.
+    pub fn enrollment(io: std.Io, dir: std.Io.Dir, access: Access) !?Enrollment {
+        const key = try regularFile(io, dir, "directory.key");
+        const marker = try regularFile(io, dir, "wal.protection") orelse {
+            if (key != null and access != .provision) return error.InvalidReplicaEnrollment;
+            return null;
+        };
+        return .{ .key = key orelse return error.InvalidReplicaEnrollment, .marker = marker };
+    }
+
+    pub fn isEnrolled(io: std.Io, path: []const u8, access: Access) !bool {
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        return try enrollment(io, dir, access) != null;
+    }
+
     pub fn forQuePaxa(config: anytype, comptime role: QuePaxa.Role) !Journal {
         const identity = try QuePaxa.fromConfig(config);
         return switch (role) {
@@ -357,6 +390,45 @@ pub const Journal = union(enum) {
         options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = access == .provision };
     }
 };
+
+test "replica protection distinguishes interrupted enrollment from immutable plaintext history" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const modes = [_]Access{ .provision, .recover, .retained };
+    for (modes) |mode| try std.testing.expect(!try Journal.isEnrolled(io, path, mode));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "directory.key", .data = "envelope" });
+    try std.testing.expect(try Journal.enrollment(io, tmp.dir, .provision) == null);
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .recover));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .retained));
+    try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = "tag" });
+    for (modes) |mode| {
+        try std.testing.expect(try Journal.isEnrolled(io, path, mode));
+        const files = (try Journal.enrollment(io, tmp.dir, mode)).?;
+        try std.testing.expectEqual(8, files.key.size);
+        try std.testing.expectEqual(3, files.marker.size);
+    }
+    try tmp.dir.deleteFile(io, "directory.key");
+    for (modes) |mode| try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, mode));
+    try tmp.dir.createDir(io, "directory.key", .default_dir);
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .provision));
+}
+
+test "replica protection rejects dangling and redirected enrollment files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, "missing", "wal.protection", .{});
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .retained));
+    try tmp.dir.deleteFile(io, "wal.protection");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = "tag" });
+    try tmp.dir.symLink(io, "wal.protection", "directory.key", .{});
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .provision));
+}
 
 test "replica protection canonical Raft owner binds snapshot and WAL to little-endian incarnation" {
     const identity: Raft = .{ .root_incarnation = 0x01ab, .group = 42, .node = 3 };

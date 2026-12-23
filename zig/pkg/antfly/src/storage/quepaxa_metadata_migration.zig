@@ -24,7 +24,7 @@ const roots = @import("../replication/replica_root.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const Wal = local.storage_wal.WAL;
 const WalOptions = local.storage_wal.WalOptions;
-const OwnerBuffer = @import("replica_protection.zig").OwnerBuffer;
+const protection = @import("replica_protection.zig");
 
 pub const Kind = enum {
     catalog,
@@ -99,8 +99,8 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     try wal_transition.reconcilePublished();
     try projection_transition.reconcilePublished();
 
-    var wal_owner: OwnerBuffer = undefined;
-    var projection_owner: OwnerBuffer = undefined;
+    var wal_owner: protection.OwnerBuffer = undefined;
+    var projection_owner: protection.OwnerBuffer = undefined;
     // Both verification passes must use the live journal identity without
     // permitting recovery to create a missing WAL.
     const plaintext: WalOptions = .{ .backend = .lsm, .read_only = true };
@@ -111,7 +111,7 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     var metadata_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.metadata_keyring };
     const wal_key: lsm.DirectoryKey = .{ .io = io, .provider = wal_ring.provider(), .owner = retained.directory_keyring.?.owner };
     const projection_key: lsm.DirectoryKey = .{ .io = io, .provider = metadata_ring.provider(), .owner = metadata_owner };
-    const wal_protected = try enrollment.hasEnvelope(io, journal);
+    const wal_protected = try protection.Journal.isEnrolled(io, journal, .retained);
     const projection_protected = try enrollment.hasEnvelope(io, projection);
     const last = try verifyJournal(Log, a, journal, config, if (wal_protected) retained else plaintext);
 

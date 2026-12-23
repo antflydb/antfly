@@ -19,6 +19,7 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const platform_time = @import("antfly_platform").time;
+const Journal = @import("../../storage/replica_protection.zig").Journal;
 const wal_mod = @import("../../storage/wal_runtime.zig");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
@@ -484,7 +485,7 @@ pub const WalReplicaState = struct {
     fn openOwner(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig) !WalReplicaState {
         const managed_wal = cfg.wal.directory_keyring != null;
         if (cfg.managed_row_log and !managed_wal) return error.InvalidReplicaState;
-        if (managed_wal) try @import("../../storage/replica_protection.zig").Journal.validateRaftWriter(&cfg.wal, layout.root_dir);
+        if (managed_wal) try Journal.validateRaftWriter(&cfg.wal, layout.root_dir);
 
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
@@ -514,9 +515,7 @@ pub const WalReplicaState = struct {
         errdefer alloc.free(snapshot_dir);
         var enrolled = false;
         if (managed_wal) {
-            const key_path = try std.fs.path.join(alloc, &.{ wal_dir, "directory.key" });
-            defer alloc.free(key_path);
-            enrolled = if (std.Io.Dir.cwd().statFile(io_impl.io(), key_path, .{ .follow_symlinks = false })) |st| st.kind == .file else |err| if (err == error.FileNotFound) false else return err;
+            enrolled = try Journal.isEnrolled(io_impl.io(), wal_dir, if (cfg.wal.directory_keyring.?.create_if_missing) .provision else .recover);
             if (!enrolled) try snapshot_payload_store.requireManagedDirectory(io_impl.io(), layout.snapshot_dir, false);
             if (std.Io.Dir.cwd().openFile(io_impl.io(), applied_watermark_path, .{})) |f| {
                 f.close(io_impl.io());

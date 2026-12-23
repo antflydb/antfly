@@ -27,14 +27,10 @@ pub fn createArchive(path: [*:0]const u8, config: anytype) !wal.WAL {
 }
 
 pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role) !wal.WAL {
-    const dir = try std.Io.Dir.cwd().openDir(io, std.mem.span(path), .{ .follow_symlinks = false });
-    defer dir.close(io);
     // Archives and retired predecessors created before enrollment are
     // immutable legacy roots. A protected WAL is opened with its own scope.
-    dir.access(io, "wal.protection", .{}) catch |err| switch (err) {
-        error.FileNotFound => return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true }),
-        else => return err,
-    };
+    if (!try protection.Journal.isEnrolled(io, std.mem.span(path), .retained))
+        return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
     return openWithPolicy(path, config, purpose, .retained);
 }
 
@@ -46,8 +42,9 @@ pub fn bindJournal(options: anytype, buffer: *protection.OwnerBuffer, config: an
 fn openWithPolicy(path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access) !wal.WAL {
     var buffer: protection.OwnerBuffer = undefined;
     var options: wal.WalOptions = .{ .backend = .lsm, .read_only = access == .retained };
-    if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path|
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path| {
         try bindJournal(&options, &buffer, config, purpose, keyring_path, access);
+    } else if (access == .retained) return error.LsmDirectoryKeyRequired;
     return wal.WAL.open(path, options);
 }
 
