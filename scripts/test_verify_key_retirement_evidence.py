@@ -11217,7 +11217,8 @@ def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
-def test_managed_live_and_retained_fleet(inventories, tmp_path):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed):
     import secrets
     import managed_lifecycle
 
@@ -11267,6 +11268,8 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
                     ),
                 ),
             )
+            if mixed:
+                db.create_table("public_docs", {})
             t = db.protected_table("reports")
             t.rewrap_key("file", "next", operator_secret=secret)
             return (
@@ -11307,8 +11310,17 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
     checkpoint = tmp_path / "retire.checkpoint"
     proof = ["--reclaimed", str(retire), str(checkpoint)]
 
+    ordinary = ["--ordinary-table", "public_docs"] if mixed else []
+    if mixed:
+        with pytest.raises(ValueError, match="missing from catalog"):
+            managed_lifecycle.run(
+                [*common, "inspect", *ordinary, "--ordinary-table", "unknown"]
+            )
+        with pytest.raises(af.errors.AntflyError):
+            managed_lifecycle.run([*common, "inspect", "--ordinary-table", "reports"])
+
     def publish(*evidence):
-        doc = managed_lifecycle.run([*common, "inspect", *evidence])
+        doc = managed_lifecycle.run([*common, "inspect", *ordinary, *evidence])
         raw = json.dumps(doc).encode()
         receipt.write_bytes(raw)
         local["managed_directories"] = [
@@ -11319,6 +11331,8 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
                 tables=dict(reports=policy),
             )
         ]
+        if mixed:
+            local["managed_directories"][0]["ordinary_tables"] = ["public_docs"]
         return doc
 
     doc = publish()
@@ -11337,6 +11351,36 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
         raw
     ).hexdigest()
     reports["local"]["copies"][0]["expected_sha256"] = sha
+    if mixed:
+        assert check()["status"] == evidence.UNVERIFIED
+        (envelope,) = list((path / "embedded/tables").glob("*/directory.key"))
+        digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
+        inventory["copies"].append(
+            dict(
+                inventory["copies"][0],
+                ref="ordinary",
+                path=str(envelope.relative_to(tmp_path)),
+                owner="ordinary",
+                sha256=digest,
+            )
+        )
+        reports["local"]["copies"].append(
+            dict(
+                reports["local"]["copies"][0],
+                ref="ordinary",
+                object_id="ab" * 16,
+                expected_sha256=digest,
+            )
+        )
+        raw = json.dumps(inventory).encode()
+        inventory_path.write_bytes(raw)
+        local["inventory_sha256"] = reports["local"]["inventory_sha256"] = (
+            hashlib.sha256(raw).hexdigest()
+        )
+        pin = local["managed_directories"][0]
+        del pin["ordinary_tables"]
+        assert check()["status"] == evidence.UNVERIFIED
+        pin["ordinary_tables"] = ["public_docs"]
     result = check()
     assert result["status"] == evidence.DEPENDENCY, result["scopes"]
     old = next(k for k in result["fleet"]["keys"] if k["key"] == "old")

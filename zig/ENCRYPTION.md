@@ -12858,8 +12858,15 @@ and refuses stale success if the successor changed or a reclaimed file
 returned. Cancelled candidates have a separate signed catalog record.
 A candidate still on disk counts against both wrapping keys until cleanup.
 
-Inspection requires a complete set of managed named
-tables, verifies present predecessors and rejects pending migrations, unknown
+For a mixed directory, include both directory mount flags and repeat
+`--ordinary-table NAME` for every ordinary named table. Pin the same names
+in the `ordinary_tables` array alongside `tables` in the fleet entry.
+The inspector opens each ordinary table through the generic table API.
+A protected table cannot be classified as ordinary. Each child directory
+envelope also needs its own local audit row.
+
+Inspection checks the complete named table inventory, verifies present
+predecessors and rejects pending migrations, unknown
 files and unresolved generations. In a v3 or later local fleet scope with
 `fleet_retiring_keys`, add a `managed_directories` array. Each entry contains
 `directory`, `receipt`, its independently approved `sha256`, and `tables`

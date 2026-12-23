@@ -57,6 +57,12 @@ def run(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect")
     inspect.add_argument(
+        "--ordinary-table",
+        action="append",
+        default=[],
+        help="ordinary named table on an encrypted directory mount (repeatable)",
+    )
+    inspect.add_argument(
         "--reclaimed",
         action="append",
         nargs=2,
@@ -126,6 +132,7 @@ def run(argv=None):
                 secret,
                 mount=mount,
                 reclaimed=args.reclaimed,
+                ordinary_tables=args.ordinary_table,
             )
         )
     import antfly_embedded as af

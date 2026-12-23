@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 
 from recovery import lifecycle
+from recovery.archives import managed_table_inventory
 from recovery.evidence import unique_fields
 from recovery.key_dependency import KeyDependency, managed_descriptors, MANAGED_CIPHERS
 from recovery.tenant_backups import identifier
@@ -37,13 +38,23 @@ def validate_pins(pins, base, seen):
     for pin in pins:
         if (
             not isinstance(pin, dict)
-            or pin.keys() != {"directory", "receipt", "sha256", "tables"}
+            or pin.keys() - {"ordinary_tables"}
+            != {"directory", "receipt", "sha256", "tables"}
             or not all(identifier(pin[k]) for k in ("directory", "receipt", "sha256"))
             or not HEX.fullmatch(pin["sha256"])
             or not isinstance(pin["tables"], dict)
             or not pin["tables"]
         ):
             raise ValueError("invalid managed directory pin")
+        _, ordinary = managed_table_inventory(
+            dict(
+                tables=list(pin["tables"]),
+                ordinary_tables=pin.get("ordinary_tables", []),
+            )
+        )
+        if "default" in ordinary or "default" in pin["tables"]:
+            raise ValueError("expected named tables in managed directory")
+        pin["ordinary_tables"] = ordinary
         for key in ("directory", "receipt"):
             path = pin[key] = (base / pin[key]).resolve()
             if path in seen:
@@ -170,13 +181,21 @@ def _collect(name, table, secret, reclaimed):
     )
 
 
-def inspect(directory, options, secret, *, reclaimed=(), mount=None):
+def inspect(
+    directory, options, secret, *, reclaimed=(), mount=None, ordinary_tables=()
+):
     """Run under an external maintenance fence held through fleet verification."""
     import antfly_embedded as af
 
     directory = Path(directory).resolve(strict=True)
     if not (directory / "embedded/tables").is_dir():
         raise ValueError("missing managed directory")
+    if ordinary_tables and (
+        not mount
+        or not mount.get("directory_owner")
+        or not mount.get("directory_keyring")
+    ):
+        raise ValueError("mixed table inventory requires encrypted directory mount")
     _generation(directory)
     store = store_identity(directory, (mount or {}).get("directory_owner"))
     approved = _completed_reclaims(reclaimed, secret, store)
@@ -184,10 +203,23 @@ def inspect(directory, options, secret, *, reclaimed=(), mount=None):
         db.configure_protected_tables(options, signing_secret=secret)
         if db.pending_plaintext_migrations(operator_secret=secret):
             raise ValueError("pending plaintext migration")
+        names = set(db.list_tables()) - {"default"}
+        managed, ordinary = managed_table_inventory(
+            dict(
+                tables=list(names.difference(ordinary_tables)),
+                ordinary_tables=list(ordinary_tables),
+            )
+        )
+        if not set(ordinary) <= names:
+            raise ValueError("ordinary table missing from catalog")
+        # Never classify a failed protected lookup as ordinary. The operator
+        # must enumerate generic handles and each must open under the mount.
+        for name in ordinary:
+            with db.open_table(name):
+                pass
         tables = {
             name: _collect(name, db.protected_table(name), secret, approved)
-            for name in sorted(db.list_tables())
-            if name != "default"
+            for name in managed
         }
     if store != store_identity(directory, (mount or {}).get("directory_owner")):
         raise ValueError("managed store changed during inspection")
@@ -198,6 +230,7 @@ def inspect(directory, options, secret, *, reclaimed=(), mount=None):
         directory=str(directory),
         generation=_generation(directory).digest.hex(),
         tables=tables,
+        ordinary_tables=ordinary,
     )
     list(_components(directory, receipt))
     return receipt
@@ -318,6 +351,7 @@ def reconcile(pins, sources, fleet, inventory_dir, report):
             or doc["version"] != 1
             or doc["directory"] != str(directory)
             or doc["generation"] != generation.digest.hex()
+            or doc["ordinary_tables"] != pin["ordinary_tables"]
             or not isinstance(doc["tables"], dict)
             or {n: r["active"]["policy_id"] for n, r in doc["tables"].items()}
             != pin["tables"]
