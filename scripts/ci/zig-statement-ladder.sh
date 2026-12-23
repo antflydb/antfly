@@ -86,6 +86,7 @@ for required in \
     "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \
     "ordered late publication contention preserves the staged batch before WAL" \
+    "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline bounds resolution scans to one transaction" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \

@@ -12495,11 +12495,12 @@ pub const MetadataHttpService = struct {
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
         try self.ensureLinearizableReadWithContext(request);
         if (!try store.statementSplitMatches(group, expected, budget)) {
-            // A split grows the cover by one. Enforce this before recording
-            // an attempt, without changing replay of existing log entries.
+            // Direct controller admission needs the same complete parent
+            // cover as planned admission. Compare the pre-step generation,
+            // since the expected receipt already includes the reservation.
             if (advance.previous == null) {
-                const current = try store.getTableTransitionFence(group, expected.table);
-                if (current.range_membership.count == 0 or current.range_membership.count >= 4096)
+                const basis = try store.statementSplitBasis(group, expected.table, budget) orelse return error.InvalidTableTransitionFence;
+                if (basis.active or basis.generation != advance.generation or !std.meta.eql(basis.activation, advance.activation))
                     return error.InvalidTableTransitionFence;
             }
             const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .advance_statement_split = advance }, term, null, null, request, true, null);
@@ -24381,6 +24382,12 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         var wrong_name = step.record;
         wrong_name.table_contract.table_name = "other";
         try std.testing.expectError(error.InvalidTableTransitionFence, splitPlanCommand(&svc, wrong_name, 0, request));
+        var stale_basis = step;
+        stale_basis.generation += 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, stale_basis, request));
+        stale_basis = step;
+        stale_basis.activation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, stale_basis, request));
         try svc.advanceStatementSplit(decision_term, step, request);
         try svc.advanceStatementSplit(decision_term, step, request);
         try std.testing.expectError(error.InvalidTableTransitionFence, splitPlanCommand(&svc, step.record, 0, request));

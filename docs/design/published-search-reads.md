@@ -17,7 +17,7 @@ Keep the existing statement transaction as the single owner of readers.
 | No avoidable search failures | 1450 had no public failures or internal apply or read-index timeouts. The 1444 connection refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
 | Bounded readers with writer progress | 1450 retired 1,224 decisions and overlapped 13 commits with one scan. Peak RSS was 2.77 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Run 1450 passed the full ladder. Require an isolated
+- [ ] **Main rollout.** Run 1450 passed the full ladder. Run 1451 was contaminated by competing builds. Require an isolated
   comparison, investigation of write cost and resolution of the
   intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
@@ -627,6 +627,28 @@ never replay an unconfirmed mutation to collect more samples.
   decisions retired, six recovery reads deferred and two topology
   changes occurred during activation. Peak combined RSS was 2,899,920
   KiB and disk 692,708 KiB. These are traced correctness results only.
+
+- [ ] Run 1451 compared upstream `5c36dad8d1` and `463323247c`
+  with fresh untraced binaries using the release command from 1436.
+  Upstream returned a startup 404 and timed out submitting the seed
+  batch at offset 110,000 after 30 s. It never reached timed reads.
+  Off completed 1,200 replacements with 1,120 correct reads, 31 HTTP
+  504s and two 503s. Migrate completed 1,200 with 2,138 correct reads
+  and eleven deferred recovery reads. Both passed both final probes.
+  Off and migrate had write p99s of 594 and 910 ms, respectively.
+  Concurrent compilers appeared in 62 and 107 samples. The reverse
+  pass failed its five-minute idle preflight. **Invalid for timing.**
+  Run the mirrored comparison on an idle host before activation.
+
+- [x] Run 1453 passed 10 statement apply and 16 live metadata
+  worker tests with `zig build antfly-statement-apply-test antfly-statement-frontier-worker-test -Dstatement-timeline=migrate -Dstrip=true -j1`.
+  Resolution and visibility seek the checksummed oldest timestamp
+  within the ordered vote namespace. The cursor test requires this
+  bound and rejects missing, later and mismatched rows. Run 1452
+  initially compared a physical tick to the full logical timestamp.
+  Direct new split reservations now require the planned parent cover
+  and reject stale generation or activation before proposal. Replay
+  and rollback are unchanged. Measure the write cost independently.
 
 #### Native reader boundary
 

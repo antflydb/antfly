@@ -628,10 +628,27 @@ pub fn readReservation(txn: anytype, id: Id) !struct { at: Time, ordinal: ?u32 }
     return .{ .at = t, .ordinal = ordinal };
 }
 
-fn orderedKey(t: Time, id: Id) [debt_prefix.len + 32]u8 {
+fn debtFloor(t: Time) [debt_prefix.len + 16]u8 {
     var buf: [16]u8 = undefined;
     std.mem.writeInt(u128, &buf, @backingInt(t), .big);
-    return debt_prefix ++ buf ++ id;
+    return debt_prefix ++ buf;
+}
+
+fn orderedKey(t: Time, id: Id) [debt_prefix.len + 32]u8 {
+    return debtFloor(t) ++ id;
+}
+
+// The checksummed head and the ordered votes change in one transaction.
+// Votes increase strictly. Start at the persisted lower bound so LSM
+// readers need not merge tombstones for every previously resolved vote.
+// Require an exact timestamp and key/value match before using a successor.
+fn seekOldestDebt(cursor: anytype, oldest: Time) !Id {
+    const floor = debtFloor(oldest);
+    cursor.setUpperBound(&decision_prefix);
+    const row = (try cursor.seekAtOrAfter(&floor)) orelse return error.MissingTimelineVote;
+    if (row.key.len != floor.len + 16 or !std.mem.startsWith(u8, row.key, &floor) or
+        !std.mem.eql(u8, row.key[floor.len..], row.value)) return error.InvalidTimelineRecord;
+    return row.key[floor.len..][0..16].*;
 }
 
 fn requireDrained(txn: anytype) !void {
@@ -942,8 +959,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command, successor: ?*const Su
                 // oldest entry must never make a later vote look safe.
                 var cursor = try txn.openCursor();
                 defer cursor.close();
-                const head = (try cursor.seekAtOrAfter(&debt_prefix)) orelse return error.MissingTimelineVote;
-                if (!std.mem.eql(u8, head.key, &key)) return error.InvalidTimelineRecord;
+                if (!std.meta.eql(try seekOldestDebt(&cursor, t), r.id)) return error.InvalidTimelineRecord;
                 s.oldest = Time.tick(0);
                 if (try cursor.next()) |next| {
                     if (std.mem.startsWith(u8, next.key, &debt_prefix)) {
@@ -1048,16 +1064,13 @@ fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedA
     if (!std.meta.eql(stored, applied)) return error.CloseNotApplied;
     var first: ?Time = null;
     if (s.debts != 0) {
-        const vote = blk: {
+        const id = blk: {
             var cursor = try txn.openCursor();
             defer cursor.close();
-            const row = (try cursor.seekAtOrAfter(&debt_prefix)) orelse return error.MissingTimelineVote;
-            if (row.key.len != debt_prefix.len + 32 or !std.mem.startsWith(u8, row.key, &debt_prefix) or
-                !std.mem.eql(u8, row.key[debt_prefix.len + 16 ..], row.value)) return error.InvalidTimelineRecord;
-            break :blk .{ .id = row.key[debt_prefix.len + 16 ..][0..16].*, .minimum = try decodeTime(row.key[debt_prefix.len..][0..16]) };
+            break :blk try seekOldestDebt(&cursor, s.oldest);
         };
-        if (s.oldest != vote.minimum or try reservation(txn, vote.id) != vote.minimum) return error.InvalidTimelineRecord;
-        first = vote.minimum;
+        if (try reservation(txn, id) != s.oldest) return error.InvalidTimelineRecord;
+        first = s.oldest;
     }
     var spans = history;
     if (primary_span) |span| {
@@ -1122,4 +1135,34 @@ test "docstore statement timeline head upgrade never certifies rows before its r
     tampered[123] ^= 1;
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&tampered, owner));
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(tampered[0..State.legacy_size], owner));
+}
+
+test "docstore statement timeline skips retired votes and rejects a missing head" {
+    const Cursor = struct {
+        const Row = struct { key: []const u8, value: []const u8 };
+        upper: ?[]const u8 = null,
+        row: ?Row,
+        fn setUpperBound(self: *@This(), bound: ?[]const u8) void {
+            self.upper = bound;
+        }
+        fn seekAtOrAfter(self: *@This(), start: []const u8) !?Row {
+            try std.testing.expectEqualSlices(u8, &decision_prefix, self.upper orelse return error.UnboundedScan);
+            // The previous 65,536 timestamps may all still be tombstones.
+            try std.testing.expectEqual(debt_prefix.len + 16, start.len);
+            try std.testing.expectEqual(@backingInt(Time.tick(65537)), std.mem.readInt(u128, start[debt_prefix.len..][0..16], .big));
+            return self.row;
+        }
+    };
+    const id: Id = @splat(7);
+    const oldest = Time.tick(65537);
+    var cursor = Cursor{ .row = null };
+    try std.testing.expectError(error.MissingTimelineVote, seekOldestDebt(&cursor, oldest));
+    const later = orderedKey(Time.tick(65538), id);
+    cursor.row = .{ .key = &later, .value = &id };
+    try std.testing.expectError(error.InvalidTimelineRecord, seekOldestDebt(&cursor, oldest));
+    const head = orderedKey(oldest, id);
+    cursor.row = .{ .key = &head, .value = "wrong" };
+    try std.testing.expectError(error.InvalidTimelineRecord, seekOldestDebt(&cursor, oldest));
+    cursor.row = .{ .key = &head, .value = &id };
+    try std.testing.expectEqual(id, try seekOldestDebt(&cursor, oldest));
 }
