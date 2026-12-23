@@ -14,7 +14,7 @@
 // limitations under the License.
 
 import { createHash, randomBytes } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { scim } from "@better-auth/scim";
@@ -561,9 +561,35 @@ it("prioritizes deactivation past the batch boundary with bounded independent de
         Number(i !== 100)
       );
     }
+    // Both the initial delivery read and the completion check must use
+    // unique key probes even with no ANALYZE statistics.
+    const prepare = database.prepare.bind(database);
+    const plans: string[] = [];
+    database.prepare = (sql) => {
+      if (/select .*antflyIdentityProjection/i.test(sql)) {
+        const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          ...Array(sql.match(/\?/g)?.length ?? 0).fill(1)
+        );
+        plans.push(...rows.map((row) => String(row.detail)));
+      }
+      return prepare(sql);
+    };
+    expect(await bridge.flush("clean")).toBe(0);
+    expect(plans).toHaveLength(2);
+    for (const plan of plans) expect(plan).toMatch(/SEARCH .*\(key=\?\)/);
+    plans.length = 0;
+    const indexes = await readFile(
+      new URL("../migrations/enterprise-delivery-indexes.sql", import.meta.url),
+      "utf8"
+    );
+    database.exec(indexes);
     const run = bridge.flush();
     expect(bridge.flush()).toBe(run);
     await expect(run).rejects.toThrow("delivery pending");
+    database.prepare = prepare;
+    expect(plans.some((plan) => plan.includes("antfly_projection_due"))).toBe(true);
+    expect(plans.some((plan) => plan.includes("antfly_projection_urgent"))).toBe(true);
+    expect(plans.some((plan) => plan.includes("TEMP B-TREE"))).toBe(false);
     expect(starts[0]).toBe("100");
     expect(new Set(starts).size).toBe(100);
     expect(peak).toBeGreaterThan(1);

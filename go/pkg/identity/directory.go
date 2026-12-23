@@ -88,10 +88,18 @@ func (d *Directory) commit(next records) error {
 	return nil
 }
 func (d *Directory) Lookup(ctx context.Context, subject string) (Identity, uint64, bool) {
+	id, version, err := d.LookupChecked(ctx, subject)
+	return id, version, err == nil
+}
+
+func (d *Directory) LookupChecked(ctx context.Context, subject string) (Identity, uint64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.broken || ctx.Err() != nil || subject == "" {
-		return Identity{}, 0, false
+	if d.broken || ctx.Err() != nil {
+		return Identity{}, 0, ErrUnavailable
+	}
+	if subject == "" {
+		return Identity{}, 0, ErrInvalidGrant
 	}
 	for _, u := range d.data.Users {
 		if u.External != subject || u.Active == nil || !*u.Active {
@@ -107,9 +115,9 @@ func (d *Directory) Lookup(ctx context.Context, subject string) (Identity, uint6
 			}
 		}
 		sort.Strings(out.Groups)
-		return out, d.data.Versions[u.ID], true
+		return out, d.data.Versions[u.ID], nil
 	}
-	return Identity{}, 0, false
+	return Identity{}, 0, ErrInvalidGrant
 }
 func send(w http.ResponseWriter, status int, data any) {
 	w.WriteHeader(status)

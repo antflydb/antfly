@@ -53,6 +53,7 @@ SDK_PREFIXES = (
 )
 SDK_FILES = {
     "docs/design/enterprise-identity.openapi.yaml",
+    "scripts/ci/check_identity_contract.py",
     "zig/pkg/antfly/src/api/oauth.zig",
     "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
     "zig/pkg/antfly/src/usermgr/identity_state.zig",

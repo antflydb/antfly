@@ -172,6 +172,60 @@ const identityCommand = struct {
     }
 }.apply;
 
+test "staged rosters publish once and abandon interrupted batches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision", "identity.revoke" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    const State = Catalog(TestTx);
+    var state = try State.init(a, &tx, dir);
+    const gid = try identityCommand(&state, w, .{ .op = "put_group", .external_id = "staff", .display_name = "Staff", .members = &[_]S{} });
+    var ids: [1600]S = undefined;
+    for (&ids, 0..) |*uid, i| {
+        uid.* = (try model.digest(a, try model.decimal(a, i)))[0..32];
+        const key = try std.mem.concat(a, u8, &.{ state.root, "user:", uid.* });
+        try tx.put(key, try model.encode(a, .{ .user = .{ .id = uid.*, .identity = .{ .issuer = "realm", .subject = uid.* }, .user_name = uid.*, .active = true }, .revision = 1 }));
+    }
+    const patch = .{ .op = "patch_members", .id = gid, .add = ids[0..] };
+    try std.testing.expectError(error.NeedsPreparation, identityCommand(&state, w, patch));
+    var interrupted = state.plan.?;
+    state = try State.init(a, &tx, dir);
+    try state.prepareBatch(&interrupted);
+    try std.testing.expect(interrupted.position > 0 and interrupted.position < ids.len);
+    const uid = interrupted.edits[0].uid;
+    try std.testing.expectEqual(0, (try state.resolve(null, uid, 1)).groups.len);
+
+    state = try State.init(a, &tx, dir);
+    try std.testing.expectError(error.NeedsPreparation, identityCommand(&state, w, patch));
+    var plan = state.plan.?;
+    while (plan.position < ids.len) {
+        state = try State.init(a, &tx, dir);
+        try state.prepareBatch(&plan);
+        try std.testing.expectError(error.CatalogContention, state.checkPlan(interrupted));
+        try std.testing.expectEqual(0, (try state.resolve(null, uid, 1)).groups.len);
+    }
+    state = try State.init(a, &tx, dir);
+    try state.checkPlan(plan);
+    state.prepared = &plan;
+    _ = try identityCommand(&state, w, patch);
+    state = try State.init(a, &tx, dir);
+    try std.testing.expectEqual(1, (try state.resolve(null, uid, 1)).groups.len);
+    const remove_all = .{ .op = "patch_members", .id = gid, .remove = ids[0..] };
+    try std.testing.expectError(error.NeedsPreparation, identityCommand(&state, w, remove_all));
+    var removals = state.plan.?;
+    state = try State.init(a, &tx, dir);
+    try state.prepareBatch(&removals);
+    const first_removed = removals.edits[0].uid;
+    try std.testing.expectEqual(1, (try state.resolve(null, first_removed, 1)).groups.len);
+    // An intervening catalog command fences a delayed publisher even if
+    // its staged user records have already reached durable storage.
+    _ = try identityCommand(&state, w, .{ .op = "revoke_credentials", .id = first_removed });
+    try std.testing.expectError(error.CatalogContention, state.prepareBatch(&removals));
+    try std.testing.expectEqual(1, (try state.resolve(null, first_removed, 1)).groups.len);
+}
+
 test "large roster shrink retains unchanged sessions and removes members in bounded batches" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -232,7 +232,7 @@ pub fn namespace(a: A, dir: S) !S {
     return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
 }
 
-const Meta = struct { issuer: S, ranked: bool = false, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0, indexed_from: ?u64 = null, detached_head: u64 = 0, detached_tail: u64 = 0 };
+const Meta = struct { issuer: S, stage_seq: u64 = 0, ranked: bool = false, revision: u64 = 0, users: usize = 0, groups: usize = 0, last_group_policy: u64 = 0, retired_head: u64 = 0, retired_tail: u64 = 0, indexed_from: ?u64 = null, detached_head: u64 = 0, detached_tail: u64 = 0 };
 const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
 const Detached = struct { gid: S, writer: S, epoch: u64, revision: u64, remaining: usize };
 const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bool };
@@ -240,7 +240,24 @@ const Retirement = struct { uid: S, revision: u64, links: []const Link, last: bo
 // read until a policy changes. Older links fall back to full resolution.
 const Link = struct { group: S, writer: S, external_id: S = "", enrolled: u64 = 0, epoch: u64 = 0 };
 const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
-const Record = struct { user: User, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
+// At most one tentative edit per user. A subsequent write folds a published
+// edit into links or discards an abandoned one. Publication uses one durable
+// bit per ticket, independent of the receipt retention window.
+const Staged = struct { ticket: u64, link: Link, remove: bool, revision: u64 };
+const Edit = struct { uid: S, adding: bool, enrolled: u64 = 0 };
+pub const RosterPlan = struct {
+    base: u64,
+    ticket: u64,
+    group: S,
+    writer: S,
+    external_id: S,
+    epoch: u64,
+    carry_epoch: ?u64,
+    observed: ?u64,
+    edits: []Edit,
+    position: usize = 0,
+};
+const Record = struct { user: User, staged: ?Staged = null, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
 const View = struct { id: S, external_id: S, display_name: S, members: Strings };
 const Kind = enum { user, group };
@@ -313,6 +330,8 @@ pub fn Catalog(comptime Tx: type) type {
         tx: *Tx,
         root: S,
         meta: Meta,
+        plan: ?RosterPlan = null,
+        prepared: ?*const RosterPlan = null,
         ranks: std.StringHashMapUnmanaged(*Rank) = .empty,
         pub fn init(a: A, tx: *Tx, dir: Directory) !Self {
             var self = Self{ .a = a, .tx = tx, .root = try namespace(a, dir.directory), .meta = .{ .issuer = dir.issuer, .ranked = true } };
@@ -451,8 +470,33 @@ pub fn Catalog(comptime Tx: type) type {
             return out.items[0..kept];
         }
         fn loadUser(self: Self, uid: S) !Record {
+            return self.readUser(uid, null);
+        }
+        fn readUser(self: Self, uid: S, size: ?*usize) !Record {
             if (!id(uid)) return error.Invalid;
-            return try self.get(Record, "user", uid) orelse error.Missing;
+            const data = try self.raw(try self.key("user", uid)) orelse return error.Missing;
+            if (size) |n| n.* = data.len;
+            var rec = decode(Record, self.a, data) catch return error.Corrupt;
+            if (rec.staged) |edit| {
+                rec.staged = null;
+                const bits = try self.get(u64, "published", try decimal(self.a, edit.ticket / 64)) orelse 0;
+                if (bits & ticketBit(edit.ticket) != 0) try self.installLink(&rec, edit);
+            }
+            return rec;
+        }
+        fn ticketBit(ticket: u64) u64 {
+            return @as(u64, 1) << @truncate(ticket);
+        }
+        fn installLink(self: Self, rec: *Record, edit: Staged) !void {
+            rec.revision = edit.revision;
+            for (rec.links, 0..) |link, i| {
+                if (eq(link.group, edit.link.group) and eq(link.writer, edit.link.writer)) {
+                    if (edit.remove) remove(&rec.links, i) else rec.links[i] = edit.link;
+                    return;
+                }
+            }
+            if (edit.remove) return error.Corrupt;
+            try append(self.a, &rec.links, edit.link);
         }
         fn loadGroup(self: Self, gid: S) !Group {
             if (!id(gid)) return error.Invalid;
@@ -743,9 +787,10 @@ pub fn Catalog(comptime Tx: type) type {
         fn replaceRoster(self: *Self, g: *Group, writer: S, members: Strings, observed: ?u64) !void {
             if (members.len == 0) return self.detachRoster(g, writer);
             const suffix = try std.mem.concat(self.a, u8, &.{ g.id, writer });
-            // A replacement that shrinks a large roster can otherwise
-            // exceed the transaction budget even with a small input.
-            if ((try self.get(usize, "roster-count", suffix) orelse 0) > members.len + 1024) {
+            // Detaching rewrites every retained user. Only do that when
+            // the new roster is smaller than the minimum removal set.
+            const count = try self.get(usize, "roster-count", suffix) orelse 0;
+            if (count > members.len + 1024 and count > 2 * members.len) {
                 const prior = try self.rosterEpoch(suffix);
                 try self.detachRoster(g, writer);
                 return self.patchRoster(g, writer, members, &.{}, observed, prior);
@@ -769,7 +814,59 @@ pub fn Catalog(comptime Tx: type) type {
             try self.patchRoster(g, writer, additions.items, removals.items, observed, null);
         }
 
-        fn patchRoster(self: Self, g: *Group, writer: S, additions: Strings, removals: Strings, observed: ?u64, carry_epoch: ?u64) !void {
+        fn editUser(self: Self, plan: RosterPlan, edit: *Edit, staging: bool) !usize {
+            // Even an unchanged member contributes its observed value to
+            // the replicated read set. Bound both reads and rewrites.
+            var observed_bytes: usize = 0;
+            var rec = self.readUser(edit.uid, &observed_bytes) catch |err| {
+                if (err == error.Missing and !edit.adding) return 0;
+                return if (err == error.Missing) error.Invalid else err;
+            };
+            var prior: ?Link = null;
+            for (rec.links) |link| {
+                if (eq(link.writer, plan.writer) and eq(link.group, plan.group)) {
+                    if (link.epoch == plan.epoch or link.epoch == plan.carry_epoch) prior = link;
+                    break;
+                }
+            }
+            const revision = plan.base + 1;
+            var link = prior orelse Link{ .writer = plan.writer, .group = plan.group, .external_id = plan.external_id, .enrolled = revision };
+            if (edit.adding) {
+                if (plan.observed) |at| if (rec.active_since > at or !rec.user.active) return error.Conflict;
+                if (!rec.user.active) return error.Invalid;
+                edit.enrolled = link.enrolled;
+                if (prior != null and link.epoch == plan.epoch) return observed_bytes;
+                link.epoch = plan.epoch;
+            } else if (prior == null) return observed_bytes;
+            // Migrating a retained link into a new epoch preserves authority.
+            const change_ = Staged{ .ticket = plan.ticket, .link = link, .remove = !edit.adding, .revision = if (edit.adding and prior != null) rec.revision else revision };
+            if (staging) rec.staged = change_ else try self.installLink(&rec, change_);
+            const data = try encode(self.a, rec);
+            try self.tx.put(try self.key("user", edit.uid), data);
+            return @max(observed_bytes, data.len);
+        }
+
+        pub fn checkPlan(self: Self, plan: RosterPlan) !void {
+            if (self.meta.revision != plan.base or self.meta.stage_seq != plan.ticket) return error.CatalogContention;
+        }
+
+        // Each batch observes the catalog fence. A new preparation, a logical
+        // write or a maintenance pass invalidates any interrupted publisher.
+        pub fn prepareBatch(self: *Self, plan: *RosterPlan) !void {
+            try self.checkPlan(plan.*);
+            if (plan.position == 0) {
+                self.meta.stage_seq = try std.math.add(u64, self.meta.stage_seq, 1);
+                plan.ticket = self.meta.stage_seq;
+                try self.put("meta", "", self.meta);
+            }
+            var bytes: usize = 0;
+            const stop = @min(plan.position + 1024, plan.edits.len);
+            while (plan.position < stop and bytes < 2 * 1024 * 1024) : (plan.position += 1) {
+                bytes += try self.editUser(plan.*, &plan.edits[plan.position], true);
+            }
+        }
+
+        fn patchRoster(self: *Self, g: *Group, writer: S, additions: Strings, removals: Strings, observed: ?u64, carry_epoch: ?u64) !void {
             const a = self.a;
             const suffix = try std.mem.concat(a, u8, &.{ g.id, writer });
             const epoch = try self.rosterEpoch(suffix);
@@ -818,48 +915,48 @@ pub fn Catalog(comptime Tx: type) type {
                 count -= edges.items.len - kept;
                 edges.items.len = kept;
             }
-            var it = changes.iterator();
-            while (it.next()) |change_| {
-                const uid = change_.key_ptr.*;
-                const adding = change_.value_ptr.*;
-                var rec = self.loadUser(uid) catch |err| {
-                    if (err == error.Missing and !adding) continue;
-                    return if (err == error.Missing) error.Invalid else err;
+            if (changes.count() != 0) {
+                const prepared = self.prepared;
+                const plan = prepared orelse blk: {
+                    const edits = try a.alloc(Edit, changes.count());
+                    var it = changes.iterator();
+                    for (edits) |*edit| {
+                        const e = it.next().?;
+                        edit.* = .{ .uid = e.key_ptr.*, .adding = e.value_ptr.* };
+                    }
+                    self.plan = .{
+                        .base = self.meta.revision - 1,
+                        .ticket = self.meta.stage_seq,
+                        .group = g.id,
+                        .writer = writer,
+                        .epoch = epoch,
+                        .carry_epoch = carry_epoch,
+                        .observed = observed,
+                        .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
+                        .edits = edits,
+                    };
+                    // Allow for a previous publication read per user, roster
+                    // partitions and indexes within the 4096-key Raft limit.
+                    if (edits.len > 1536) return error.NeedsPreparation;
+                    break :blk &self.plan.?;
                 };
-                var found: ?usize = null;
-                for (rec.links, 0..) |link, i| {
-                    if (eq(link.writer, writer) and eq(link.group, g.id)) {
-                        if (link.epoch == epoch or link.epoch == carry_epoch) {
-                            found = i;
-                        } else if (adding) remove(&rec.links, i);
-                        break;
+                if (prepared != null) {
+                    if (plan.position != plan.edits.len or plan.edits.len != changes.count() or
+                        !eq(plan.group, g.id) or !eq(plan.writer, writer) or plan.epoch != epoch or
+                        plan.carry_epoch != carry_epoch) return error.CatalogContention;
+                    const slot = try decimal(a, plan.ticket / 64);
+                    const bits = try self.get(u64, "published", slot) orelse 0;
+                    try self.put("published", slot, bits | ticketBit(plan.ticket));
+                }
+                for (plan.edits) |*edit| {
+                    if (prepared == null) {
+                        _ = try self.editUser(plan.*, edit, false);
+                    } else if (changes.get(edit.uid) != edit.adding) return error.CatalogContention;
+                    if (edit.adding) {
+                        try parts.getPtr(edit.uid[0..2]).?.append(a, .{ .uid = edit.uid, .enrolled = edit.enrolled });
+                        count += 1;
                     }
                 }
-                if (adding) {
-                    if (observed) |at| if (rec.active_since > at or !rec.user.active) return error.Conflict;
-                    if (!rec.user.active) return error.Invalid;
-                    const enrolled = if (found) |i| rec.links[i].enrolled else self.meta.revision;
-                    try parts.getPtr(uid[0..2]).?.append(a, .{ .uid = uid, .enrolled = enrolled });
-                    count += 1;
-                    if (found) |i| {
-                        // An atomic shrink moves retained links into the new
-                        // generation without changing effective membership.
-                        if (rec.links[i].epoch != epoch) {
-                            rec.links[i].epoch = epoch;
-                            try self.put("user", uid, rec);
-                        }
-                        continue;
-                    }
-                    try append(a, &rec.links, .{
-                        .writer = writer,
-                        .group = g.id,
-                        .external_id = if (g.grants.len == 0 and g.external_id.len <= 96) g.external_id else "",
-                        .enrolled = self.meta.revision,
-                        .epoch = epoch,
-                    });
-                } else remove(&rec.links, found orelse continue);
-                rec.revision = self.meta.revision;
-                try self.put("user", uid, rec);
             }
             iter = parts.iterator();
             while (iter.next()) |part| {
@@ -1030,7 +1127,10 @@ pub fn Catalog(comptime Tx: type) type {
                 } else try self.put("cleanup", slot, job);
             }
             processed += try self.collectDetached();
-            if (processed != 0) try self.put("meta", "", self.meta);
+            if (processed != 0) {
+                self.meta.stage_seq = try std.math.add(u64, self.meta.stage_seq, 1);
+                try self.put("meta", "", self.meta);
+            }
             return .{ .changed = processed != 0, .body = try encode(self.a, .{ .processed = processed, .more = self.meta.retired_head != self.meta.retired_tail or self.meta.detached_head != self.meta.detached_tail }) };
         }
 

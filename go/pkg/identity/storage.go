@@ -34,9 +34,21 @@ type CheckedDirectoryLookup interface {
 	LookupChecked(context.Context, string) (Identity, uint64, error)
 }
 
-// RefreshPreparer resolves the account and signs an unpublished response.
+// TokenPreparer resolves the account and signs an unpublished response.
 // A store may call it again on a definite write conflict.
-type RefreshPreparer func(context.Context, Device) (Identity, error)
+type TokenPreparer func(context.Context, Device) (Identity, error)
+
+// RefreshPreparer remains a source-compatible alias for existing adapters.
+type RefreshPreparer = TokenPreparer
+
+// CheckedDeviceStore commits redemption and first refresh issuance only
+// after preparation succeeds. ErrInvalidGrant from prepare retires the device
+// with ErrDeviceDenied. Temporary failures leave the approval retryable.
+type CheckedDeviceStore interface {
+	RedeemDeviceChecked(ctx context.Context, key, initialRefresh string, now time.Time, prepare TokenPreparer) (Device, error)
+}
+
+var ErrDeviceDenied = errors.New("device authorization denied")
 
 // CheckedRefreshStore prepares issuance before consuming a one-time grant.
 // ErrInvalidGrant retires the family. Other preparation errors abort rotation.

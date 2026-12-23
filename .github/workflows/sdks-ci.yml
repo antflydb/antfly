@@ -301,7 +301,7 @@ jobs:
         run: |
           GOWORK=off go vet ./...
           GOWORK=off go test -race ./...
-          uvx openapi-spec-validator@0.9.0 ../../../docs/design/enterprise-identity.openapi.yaml
+          uv run --no-project --with openapi-spec-validator==0.9.0 python ../../../scripts/ci/check_identity_contract.py
           cd ../../../zig
           zig test pkg/antfly/src/api/oauth.zig
           zig test pkg/antfly/src/identity_test.zig

@@ -132,6 +132,32 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
         )
         assert response.headers["Cache-Control"] == "no-store"
         user = response.json()["items"][0]
+
+        def account_guard():
+            state = requests.post(
+                api + "/resolve", headers=headers, json=user["identity"], timeout=5
+            ).json()
+            return {
+                "id": user["id"],
+                "credential_generation": state["credential_generation"],
+                "authorization_revision": state["authorization_revision"],
+            }
+
+        def guarded_observation(account):
+            entry = {
+                "key": SCOPE,
+                "expected_version": credentials.json()["version"],
+                "observe": True,
+            }
+            return requests.put(
+                api + "/credentials",
+                headers=headers,
+                json={"entries": [entry], "account": account},
+                timeout=5,
+            ).status_code
+
+        guard = account_guard()
+        assert guarded_observation(guard) == 200
         auth = {"Authorization": "Bearer " + token}
         assert (
             requests.get(api + "/credentials", headers=auth, timeout=5).status_code
@@ -224,12 +250,19 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
             assert stale.headers["X-Antfly-Auth-Error"] == "stale_authorization"
             with pytest.raises(psycopg.OperationalError, match="authorization changed"):
                 connect()
+            assert guarded_observation(guard) == 409
+            guard = account_guard()
+            assert guarded_observation(guard) == 200
             change["expected_revision"] = membership["revision"]
             change["change"] = {"op": "revoke_credentials", "id": user["id"]}
             revoked = requests.post(
                 api + "/provision", json=change, headers=headers, timeout=5
             )
             assert revoked.status_code == 200
+            # Isolate generation from the concurrently advanced revision.
+            current = account_guard()
+            current["credential_generation"] = guard["credential_generation"]
+            assert guarded_observation(current) == 409
             assert (
                 requests.post(
                     api + "/provision", json=change, headers=headers, timeout=5
@@ -376,13 +409,38 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
         # Updating each reverse link at once would exceed the replicated
         # metadata transaction limit. Exercise both roster retirement paths.
         members = []
-        for offset in range(256, 18 * 256, 256):
+        for offset in range(256, 25 * 256, 256):
             members.extend(
                 mutate(
                     op="create_users",
                     users=[_profile(offset + i) for i in range(256)],
                 )["ids"]
             )
+        # Publish more reverse links than one Raft transaction can hold.
+        # A 1025-user shrink must retain the other 5119 without rewriting
+        # their revisions. A second replacement stages the larger difference.
+        bulk = {"external_id": "bulk", "display_name": "Bulk"}
+        bulk_id = mutate(op="put_group", members=members, **bulk)["id"]
+
+        def bulk_revision(node, index, present):
+            r = requests.post(
+                node + "/resolve",
+                headers=headers,
+                json=_profile(256 + index)["identity"],
+                timeout=15,
+            )
+            assert r.ok, r.text
+            data = r.json()
+            assert ("bulk" in data["group_external_ids"]) == present
+            return data["authorization_revision"]
+
+        retained = bulk_revision(api, len(members) - 1, True)
+        mutate(op="put_group", id=bulk_id, members=members[1025:], **bulk)
+        bulk_revision(api, 1024, False)
+        assert bulk_revision(api, len(members) - 1, True) == retained
+        mutate(op="put_group", id=bulk_id, members=members[3073:], **bulk)
+        bulk_revision(api, 3072, False)
+        assert bulk_revision(api, len(members) - 1, True) == retained
         for name in ("deleted", "cleared"):
             profile = {"external_id": name, "display_name": name}
             large = mutate(op="put_group", members=[], **profile)["id"]
@@ -406,6 +464,7 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             assert data["group_external_ids"] == (["cleared"] if index == 0 else [])
             return data["authorization_revision"]
 
+        retained = bulk_revision(api, len(members) - 1, True)
         enrolled, removed = membership(api, 0), membership(api, 1)
         retired = mutate(op="create_users", users=[_profile(i) for i in range(9)])[
             "ids"
@@ -423,6 +482,8 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
         current = cluster.metadata_leader_id(timeout_s=45)
         assert current and current != leader
         new = endpoint(current)
+        bulk_revision(new, 3072, False)
+        assert bulk_revision(new, len(members) - 1, True) == retained
         assert membership(new, 0) == enrolled
         assert membership(new, 1) == removed
         for expected in [8, 1, 0]:

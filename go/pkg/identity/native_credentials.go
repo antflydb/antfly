@@ -306,6 +306,28 @@ func transitionTime(now time.Time) time.Time {
 }
 
 func (s *nativeStore) RedeemDevice(ctx context.Context, key, initial string, now time.Time) (Device, error) {
+	return s.redeemDevice(ctx, key, initial, now, nil)
+}
+
+func (s *nativeStore) RedeemDeviceChecked(ctx context.Context, key, initial string, now time.Time, prepare TokenPreparer) (Device, error) {
+	if prepare == nil {
+		return Device{}, ErrInvalidGrant
+	}
+	return s.redeemDevice(ctx, key, initial, now, prepare)
+}
+
+// Re-resolve and re-sign after a definite CAS conflict. The same commit
+// checks the account snapshot and consumes the one-time credential.
+func (t *credentialTx) prepareToken(d Device, prepare TokenPreparer) error {
+	id, err := prepare(t.ctx, d)
+	if err != nil {
+		return err
+	}
+	t.account = map[string]string{"id": id.Subject, "credential_generation": id.CredentialGeneration, "authorization_revision": id.AuthorizationRevision}
+	return nil
+}
+
+func (s *nativeStore) redeemDevice(ctx context.Context, key, initial string, now time.Time, prepare TokenPreparer) (Device, error) {
 	var result Device
 	err := s.transact(ctx, func(t *credentialTx) error {
 		d, err := t.device(key)
@@ -320,6 +342,21 @@ func (s *nativeStore) RedeemDevice(ctx context.Context, key, initial string, now
 		case nil:
 		default:
 			return err
+		}
+		if prepare != nil {
+			err := t.prepareToken(d, prepare)
+			if errors.Is(err, ErrInvalidGrant) {
+				t.remove("device:" + key)
+				t.outcome = ErrDeviceDenied
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			at = transitionTime(now)
+			if !d.Expires.After(at) {
+				return ErrInvalidGrant
+			}
 		}
 		if d.Offline {
 			if !validDigest(initial) || d.UserID == "" {
@@ -415,7 +452,7 @@ func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.T
 		}
 		result = g.device()
 		if prepare != nil {
-			id, err := prepare(t.ctx, result)
+			err := t.prepareToken(result, prepare)
 			if errors.Is(err, ErrInvalidGrant) {
 				t.remove(family)
 				t.outcome = ErrInvalidGrant
@@ -424,7 +461,6 @@ func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.T
 			if err != nil {
 				return err
 			}
-			t.account = map[string]string{"id": id.Subject, "credential_generation": id.CredentialGeneration, "authorization_revision": id.AuthorizationRevision}
 		}
 		if err := t.save(family, next, g.Until); err != nil {
 			return err

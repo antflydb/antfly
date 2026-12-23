@@ -58,7 +58,7 @@ func (cfg NativeConfig) open(ctx context.Context, scope StorageScope, transport 
 		return nil, ErrInvalid
 	}
 	s := &nativeStore{
-		client: &http.Client{Transport: transport, Timeout: 8 * time.Second,
+		client: &http.Client{Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		base: cfg.Origin + "/identity/v1/directories/" + cfg.Directory + "/", token: cfg.ServiceToken,
 		directory: cfg.Directory, realm: scope.Realm, binding: scope.binding(), aead: aead,
@@ -84,7 +84,15 @@ func (s *nativeStore) Close() error {
 var errCatalogContention = fmt.Errorf("%w: native transaction precondition changed", ErrUnavailable)
 var errNativePageSize = fmt.Errorf("%w: oversized native page", ErrUnavailable)
 
+const nativeRequestTimeout = 8 * time.Second
+
 func (s *nativeStore) call(ctx context.Context, method, path string, input, output any) error {
+	// Provisioning sets a single deadline around all definite CAS retries.
+	if path != "provision" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, nativeRequestTimeout)
+		defer cancel()
+	}
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -378,6 +386,15 @@ func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, d
 }
 
 func (s *nativeStore) provision(ctx context.Context, id string, rev uint64, change map[string]any) (string, error) {
+	timeout := nativeRequestTimeout
+	switch change["op"] {
+	case "put_group", "patch_members":
+		// Roster preparation can require multiple Raft commits. Reserve
+		// time for the SCIM response within the server's 30s write limit.
+		timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var result struct{ ID, Revision string }
 	request := map[string]any{
 		"operation_id":      digest(RandomID())[:32],

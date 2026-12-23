@@ -116,7 +116,8 @@ func TestNativeCredentialReplicas(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	key, code := digest(RandomID()), digest(RandomID())
+	rawKey := RandomID()
+	key, code := digest(rawKey), digest(RandomID())
 	challenge := BrowserChallenge{Nonce: RandomID(), PKCE: RandomID(), Browser: RandomID()}
 	check(first.CreateDevice(ctx, key, code, true, time.Now().Add(time.Minute)))
 	check(second.BindBrowser(ctx, code, challenge))
@@ -132,20 +133,13 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	}
 	d.Subject, d.UserID, d.Version = "subject", userID, 4
 	check(first.ApproveDevice(ctx, key, d))
-	raw := RandomID()
-	initial := digest(raw)
-	if _, err := second.RedeemDevice(ctx, key, initial, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := first.RedeemDevice(ctx, key, digest(RandomID()), time.Now()); !errors.Is(err, ErrInvalidGrant) {
-		t.Fatal("second redemption", err)
-	}
-	service := Service{dir: first, credentials: first, issuer: testRefreshIssuer{}, audit: slog.Default()}
-	refresh := func() map[string]string {
+	service := Service{dir: first, credentials: second, issuer: testRefreshIssuer{}, audit: slog.Default()}
+	exchange := func(form url.Values) map[string]string {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/token", nil)
-		req.PostForm = url.Values{"refresh_token": {raw}}
-		service.refresh(rec, req)
+		form.Set("client_id", client)
+		req.PostForm = form
+		service.token(rec, req)
 		var body struct {
 			Error   string
 			Access  string `json:"access_token"`
@@ -153,6 +147,28 @@ func TestNativeCredentialReplicas(t *testing.T) {
 		}
 		check(json.Unmarshal(rec.Body.Bytes(), &body))
 		return map[string]string{"error": body.Error, "access": body.Access, "refresh": body.Refresh}
+	}
+	device := url.Values{"grant_type": {deviceGrant}, "device_code": {rawKey}}
+	if res := exchange(device); res["error"] != "temporarily_unavailable" || res["access"] != "" || res["refresh"] != "" {
+		t.Fatal("device outage", res)
+	}
+	mu.Lock()
+	revision = "5"
+	mu.Unlock()
+	issued := exchange(device)
+	mu.Lock()
+	attempts := guarded
+	guarded, revision = 0, ""
+	mu.Unlock()
+	if issued["access"] != "signed-6" || issued["refresh"] == "" || attempts != 2 {
+		t.Fatal("device did not retry from a fresh account", issued, attempts)
+	}
+	if _, err := first.RedeemDevice(ctx, key, digest(RandomID()), time.Now()); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatal("second redemption", err)
+	}
+	service.credentials = first
+	refresh := func() map[string]string {
+		return exchange(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {issued["refresh"]}})
 	}
 	if res := refresh(); res["error"] != "temporarily_unavailable" || res["refresh"] != "" {
 		t.Fatal("outage", res)
@@ -162,12 +178,12 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	mu.Unlock()
 	res := refresh()
 	mu.Lock()
-	attempts := guarded
+	attempts = guarded
 	mu.Unlock()
 	if res["access"] != "signed-6" || res["refresh"] == "" || attempts != 2 {
 		t.Fatal("refresh did not retry from a fresh account", res, attempts)
 	}
-	initial = digest(res["refresh"])
+	initial := digest(res["refresh"])
 	successors := []string{digest(RandomID()), digest(RandomID())}
 	var results [2]error
 	var wg sync.WaitGroup
@@ -315,5 +331,44 @@ func TestNativeRetryRequiresDefiniteContention(t *testing.T) {
 				t.Fatal("unexpected retry", err, requests)
 			}
 		})
+	}
+}
+
+type deadlineProbe func(*http.Request) (*http.Response, error)
+
+func (f deadlineProbe) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNativeRosterDeadline(t *testing.T) {
+	var deadlines []time.Time
+	transport := deadlineProbe(func(r *http.Request) (*http.Response, error) {
+		until, ok := r.Context().Deadline()
+		if !ok {
+			t.Fatal("unbounded native request")
+		}
+		deadlines = append(deadlines, until)
+		rec := httptest.NewRecorder()
+		if len(deadlines) == 1 {
+			send(rec, 409, map[string]string{"code": "catalog_contention"})
+		} else {
+			send(rec, 503, map[string]string{"code": "unavailable"})
+		}
+		return rec.Result(), nil
+	})
+	s := &nativeStore{base: "https://local.example/", client: &http.Client{Transport: transport}}
+	at := time.Now()
+	_, _ = s.provision(t.Context(), "", 0, map[string]any{"op": "put_group"})
+	if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) || !deadlines[0].After(at.Add(nativeRequestTimeout)) || deadlines[0].After(at.Add(30*time.Second)) {
+		t.Fatal("expected a shared bounded roster deadline", deadlines)
+	}
+	_, _ = s.provision(t.Context(), "", 0, map[string]any{"op": "put_user"})
+	if len(deadlines) != 3 || deadlines[2].After(time.Now().Add(nativeRequestTimeout)) {
+		t.Fatal("ordinary write deadline", deadlines)
+	}
+	caller, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	until, _ := caller.Deadline()
+	_, _ = s.provision(caller, "", 0, map[string]any{"op": "patch_members"})
+	if len(deadlines) != 4 || !deadlines[3].Equal(until) {
+		t.Fatal("ignored upstream deadline", deadlines)
 	}
 }

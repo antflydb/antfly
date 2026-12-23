@@ -43,6 +43,7 @@ class ClassifyValidationTests(unittest.TestCase):
             "zig/pkg/antfly/src/usermgr/identity_credentials.zig",
             "zig/pkg/antfly/src/api/identity_store.zig",
             "docs/design/enterprise-identity.openapi.yaml",
+            "scripts/ci/check_identity_contract.py",
             "rs/crates/sdk/src/lib.rs",
             "openapi.yaml",
         ):

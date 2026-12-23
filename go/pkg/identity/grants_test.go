@@ -22,6 +22,96 @@ import (
 	"github.com/go-jose/go-jose/v4"
 )
 
+func TestFileCheckedDeviceAndRefreshRetry(t *testing.T) {
+	now := time.Now()
+	store, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	key, initial := digest(RandomID()), digest(RandomID())
+	sessions := &memorySessions{items: map[string]*Device{key: {UserID: "fixture", Subject: "user", Version: 1, Offline: true, Expires: now.Add(time.Minute)}}}
+	file := &localCredentials{grantStore: store, sessions: sessions}
+	ctx := t.Context()
+	if _, err := file.RedeemDeviceChecked(ctx, key, initial, now, func(context.Context, Device) (Identity, error) {
+		if !sessions.mu.TryLock() {
+			t.Fatal("held sessions lock during signing")
+		}
+		sessions.mu.Unlock()
+		return Identity{}, ErrUnavailable
+	}); !errors.Is(err, ErrUnavailable) || len(store.data.Refresh) != 0 {
+		t.Fatal("signer outage consumed approval or minted a grant", err)
+	}
+	if _, err := file.RedeemDeviceChecked(ctx, key, initial, now, func(context.Context, Device) (Identity, error) {
+		return Identity{Subject: "fixture"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir := &Directory{broken: true, data: records{Users: map[string]Resource{"fixture": {ID: "fixture", External: "user", Active: new(true)}}, Versions: map[string]uint64{"fixture": 1}}}
+	service := Service{dir: dir, credentials: file, issuer: testRefreshIssuer{}, assignments: Assignments{Manual: map[string][]string{"fixture": {"reader"}}}}
+	prepare := func(ctx context.Context, d Device) (Identity, error) {
+		id, _, err := service.prepareToken(ctx, d, true)
+		return id, err
+	}
+	next := digest(RandomID())
+	if err := file.RotateRefreshChecked(ctx, initial, next, now, prepare); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("broken directory", err)
+	}
+	dir.broken = false
+	if err := file.RotateRefreshChecked(ctx, initial, next, now, prepare); err != nil {
+		t.Fatal("lost family", err)
+	}
+	dir.data.Users["fixture"] = Resource{ID: "fixture", External: "user", Active: new(false)}
+	if err := file.RotateRefreshChecked(ctx, next, digest(RandomID()), now, prepare); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatal("inactive user", err)
+	}
+}
+
+func TestConcurrentCheckedDeviceRedemption(t *testing.T) {
+	now := time.Now()
+	store, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	key := digest(RandomID())
+	sessions := &memorySessions{items: map[string]*Device{key: {UserID: "fixture", Subject: "user", Version: 1, Offline: true, Expires: now.Add(time.Minute)}}}
+	file := &localCredentials{grantStore: store, sessions: sessions}
+	ctx := t.Context()
+	ready, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	first := make(chan error, 1)
+	go func() {
+		_, err := file.RedeemDeviceChecked(ctx, key, digest(RandomID()), now, func(context.Context, Device) (Identity, error) {
+			close(ready)
+			<-release
+			return Identity{Subject: "fixture"}, nil
+		})
+		first <- err
+	}()
+	select {
+	case <-ready:
+	case err := <-first:
+		t.Fatal("first redemption skipped preparation", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("preparation blocked")
+	}
+	winner := digest(RandomID())
+	if _, err := file.RedeemDeviceChecked(ctx, key, winner, now, func(context.Context, Device) (Identity, error) {
+		return Identity{Subject: "fixture"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if err := <-first; !errors.Is(err, ErrInvalidGrant) {
+		t.Fatal("concurrent device redemption", err)
+	}
+	if len(store.data.Refresh) != 1 || store.data.Refresh[winner].UserID != "fixture" {
+		t.Fatal("only the winning redemption may create a grant")
+	}
+}
+
 func TestCheckedRefreshPreparesOutsideFileLockAndRechecksGrant(t *testing.T) {
 	store, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
 	if err != nil {

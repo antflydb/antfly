@@ -161,6 +161,16 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     const guard_lock = request.account != null and server.cfg.deployment_mode == .standalone;
     if (guard_lock) runtime.catalog_writer.lockUncancelable(io);
     defer if (guard_lock) runtime.catalog_writer.unlock(io);
+    if (action == .provision) {
+        var plan: ?catalog.RosterPlan = null;
+        return provision(a, store, cfg, writer, raw, now, &plan) catch |err| {
+            // A large read set can exceed the budget at encoding time.
+            // TransactionTooLarge is definitive and always pre-proposal.
+            if ((err != error.NeedsPreparation and err != error.TransactionTooLarge) or plan == null) return err;
+            try prepareRoster(server.alloc, store, cfg, &plan.?);
+            return provision(a, store, cfg, writer, raw, now, &plan);
+        };
+    }
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
@@ -168,15 +178,50 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
         try ledger.updateRequest(a, &txn, cfg, request, now)
     else blk: {
         var state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
-        if (action == .maintenance) break :blk try state.collect();
-        break :blk try state.apply(writer, raw, now, parseDate);
+        break :blk try state.collect();
     };
     if (!result.changed) return result.body;
-    txn.commit() catch |err| return switch (err) {
-        error.SessionLeaseLost => if (action == .provision) error.CatalogContention else error.Conflict,
-        error.TransactionTooLarge => error.TooLarge,
-        else => err,
-    };
+    try commit(&txn, action);
     committed = true;
     return result.body;
+}
+
+// The plan owns its strings in the request arena. Abort every tentative
+// group/index write before preparing reverse links in separate snapshots.
+fn provision(a: A, store: *Store, cfg: catalog.Directory, writer: catalog.Writer, raw: S, now: i64, plan: *?catalog.RosterPlan) !S {
+    var txn = try store.beginWrite();
+    var committed = false;
+    defer if (!committed) txn.abort();
+    var state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
+    if (plan.*) |*p| {
+        try state.checkPlan(p.*);
+        state.prepared = p;
+    }
+    errdefer if (state.prepared == null) {
+        plan.* = state.plan;
+    };
+    const result = try state.apply(writer, raw, now, parseDate);
+    if (!result.changed) return result.body;
+    try commit(&txn, .provision);
+    committed = true;
+    return result.body;
+}
+
+fn prepareRoster(alloc: A, store: *Store, cfg: catalog.Directory, plan: *catalog.RosterPlan) !void {
+    while (plan.position < plan.edits.len) {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var batch = try store.beginWrite();
+        errdefer batch.abort();
+        var state = try catalog.Catalog(@TypeOf(batch)).init(arena.allocator(), &batch, cfg);
+        try state.prepareBatch(plan);
+        try commit(&batch, .provision);
+    }
+}
+
+fn commit(txn: anytype, action: Action) !void {
+    txn.commit() catch |err| return switch (err) {
+        error.SessionLeaseLost => if (action == .provision) error.CatalogContention else error.Conflict,
+        else => err,
+    };
 }

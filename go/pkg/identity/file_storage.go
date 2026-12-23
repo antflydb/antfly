@@ -130,20 +130,63 @@ func (l *localCredentials) ApproveDevice(ctx context.Context, key string, a Devi
 }
 
 func (l *localCredentials) RedeemDevice(ctx context.Context, key, initialRefresh string, now time.Time) (Device, error) {
+	return l.redeemDevice(ctx, key, initialRefresh, now, nil)
+}
+
+func (l *localCredentials) RedeemDeviceChecked(ctx context.Context, key, initialRefresh string, now time.Time, prepare TokenPreparer) (Device, error) {
+	if prepare == nil {
+		return Device{}, ErrInvalidGrant
+	}
+	return l.redeemDevice(ctx, key, initialRefresh, now, prepare)
+}
+
+func (l *localCredentials) redeemDevice(ctx context.Context, key, initialRefresh string, now time.Time, prepare TokenPreparer) (Device, error) {
+	var observed Device
+	var denied bool
+	if prepare != nil {
+		// Never call the directory or signer under the sessions lock.
+		err := l.update(ctx, func(m map[string]*Device) error {
+			d := m[key]
+			if err := d.poll(transitionTime(now)); err != nil {
+				return err
+			}
+			observed = *d
+			observed.SSO = slices.Clone(d.SSO)
+			return nil
+		})
+		if err != nil {
+			return Device{}, err
+		}
+		_, err = prepare(ctx, observed)
+		if err != nil && !errors.Is(err, ErrInvalidGrant) {
+			return Device{}, err
+		}
+		denied = err != nil
+	}
 	var result Device
 	err := l.update(ctx, func(m map[string]*Device) error {
 		d := m[key]
+		now = transitionTime(now)
 		if err := d.poll(now); err != nil {
 			return err
 		}
 		// The lock covers consumption and first issuance. A crash discards
 		// every device, so even an uncertain write cannot be redeemed twice.
-		delete(m, key)
+		if prepare != nil && (d.Subject != observed.Subject || d.UserID != observed.UserID ||
+			d.Version != observed.Version || !d.Expires.Equal(observed.Expires) ||
+			d.Offline != observed.Offline || !slices.Equal(d.SSO, observed.SSO)) {
+			return ErrInvalidGrant
+		}
+		if denied {
+			delete(m, key)
+			return ErrDeviceDenied
+		}
 		if d.Offline {
 			if err := l.issue(*d, initialRefresh, now); err != nil {
 				return err
 			}
 		}
+		delete(m, key)
 		result = *d
 		result.SSO = slices.Clone(d.SSO)
 		return nil

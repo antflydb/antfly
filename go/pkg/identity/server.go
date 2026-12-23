@@ -402,11 +402,27 @@ func (s *Service) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := RandomID()
-	d, err := s.credentials.RedeemDevice(r.Context(), digest(r.PostFormValue("device_code")), digest(next), time.Now())
+	key := digest(r.PostFormValue("device_code"))
+	var d Device
+	var err error
+	var user Identity
+	var token string
+	store, checked := s.credentials.(CheckedDeviceStore)
+	if checked {
+		d, err = store.RedeemDeviceChecked(r.Context(), key, digest(next), time.Now(), func(ctx context.Context, device Device) (Identity, error) {
+			var prepareErr error
+			user, token, prepareErr = s.prepareToken(ctx, device, false)
+			return user, prepareErr
+		})
+	} else {
+		d, err = s.credentials.RedeemDevice(r.Context(), key, digest(next), time.Now())
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidGrant):
 			failure(w, "expired_token")
+		case errors.Is(err, ErrDeviceDenied):
+			failure(w, "access_denied")
 		case errors.Is(err, ErrPending):
 			failure(w, "authorization_pending")
 		case errors.Is(err, ErrSlowDown):
@@ -418,6 +434,10 @@ func (s *Service) token(w http.ResponseWriter, r *http.Request) {
 	}
 	if !d.Offline {
 		next = ""
+	}
+	if checked {
+		s.sendToken(w, user, token, next, false)
+		return
 	}
 	s.issue(w, r, d, next, false)
 }

@@ -32,6 +32,7 @@ fn frameVersion(changes: []const Change) u8 {
 pub const max_bytes = 32 << 20;
 pub const max_receipt_growth = 64 << 10;
 pub const max_operations = 4096;
+pub const linear_lookup_limit = 32;
 const Digest = std.crypto.hash.Blake3;
 pub const Change = struct {
     key: []const u8,
@@ -242,12 +243,20 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Record {
     if (count > max_operations) return error.TransactionTooLarge;
     const changes = try a.alloc(Change, count);
     errdefer a.free(changes);
+    // Validate large frames in linear expected time on every replica.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    if (count > linear_lookup_limit) try seen.ensureTotalCapacity(a, count);
     for (changes, 0..) |*change, i| {
         const compare = if (version >= 3) try reader.int(u8) else 0;
         if (compare > (if (version == 4) @as(u8, 3) else 1)) return error.InvalidTransactionSessionRecord;
         const key = (try reader.slice()) orelse return error.InvalidTransactionSessionRecord;
         if (key.len == 0 or key.len > 512 or internalKey(key)) return error.InvalidTransactionSessionRecord;
-        for (changes[0..i]) |previous| if (std.mem.eql(u8, key, previous.key)) return error.InvalidTransactionSessionRecord;
+        if (count > linear_lookup_limit) {
+            if (seen.getOrPutAssumeCapacity(key).found_existing) return error.InvalidTransactionSessionRecord;
+        } else {
+            for (changes[0..i]) |previous| if (std.mem.eql(u8, key, previous.key)) return error.InvalidTransactionSessionRecord;
+        }
         change.* = .{ .key = key, .expected = try reader.slice(), .value = try reader.slice(), .expected_is_digest = compare & 1 != 0, .value_is_splice = compare & 2 != 0 };
         if (change.expected_is_digest and (change.expected == null or change.expected.?.len != Digest.digest_length)) return error.InvalidTransactionSessionRecord;
         if (change.value_is_splice and (!change.expected_is_digest or change.value == null or change.value.?.len < 12 or !std.mem.startsWith(u8, key, session_prefix)))
@@ -532,4 +541,24 @@ test "replicated session compare and set rejects lost updates and scan phantoms 
     const legacy_epoch = std.mem.toBytes(std.mem.nativeToLittle(u64, 100));
     try map.put(epoch, &legacy_epoch);
     try std.testing.expect(!try countIsCurrent(&map, a, 9, 100));
+}
+
+test "large replicated batches reject duplicate keys across the entire frame" {
+    const a = std.testing.allocator;
+    var keys: [max_operations][4]u8 = undefined;
+    const changes = try a.alloc(Change, max_operations);
+    defer a.free(changes);
+    for (changes, 0..) |*change, i| {
+        std.mem.writeInt(u32, &keys[i], @intCast(i), .little);
+        change.* = .{ .key = &keys[i], .expected = null, .value = "x" };
+    }
+    const bytes = try encode(a, .{ .changes = changes, .scan_epoch = null });
+    defer a.free(bytes);
+    const decoded = try decode(a, bytes);
+    defer a.free(decoded.changes);
+    try std.testing.expectEqual(max_operations, decoded.changes.len);
+    changes[max_operations - 1].key = changes[0].key;
+    const duplicate = try encode(a, .{ .changes = changes, .scan_epoch = null });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decode(a, duplicate));
 }

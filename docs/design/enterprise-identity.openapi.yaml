@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Antfly protected identity catalog
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     Protected native metadata API. Enable with antfly.identity.config and
     native authentication. Require verified TLS and an independently scoped
@@ -49,7 +49,10 @@ paths:
         directory, federation scope, key and expiry. Initialize the immutable
         scope record alone before other writes. Other deadlines must be in
         the future and at most 25 hours away. A collection request reclaims
-        up to 128 expired entries. Retry only after a definitive 409.
+        up to 128 expired entries. An optional account precondition also
+        requires identity.resolve. The same transaction checks that the user
+        is active and both stamps match. A missing, inactive or changed
+        account returns 409. Retry only after a definitive 409.
       requestBody:
         required: true
         content:
@@ -60,6 +63,7 @@ paths:
                   required: [entries]
                   additionalProperties: false
                   properties:
+                    account: { $ref: '#/components/schemas/AccountGuard' }
                     entries:
                       type: array
                       minItems: 1
@@ -165,8 +169,9 @@ paths:
     post:
       operationId: collectRetiredMemberships
       description: >-
-        Requires identity.provision. Reclaim at most eight retired roster links
-        from this directory. Logical removal takes effect at deactivation.
+        Requires identity.provision. Examine up to eight links from user
+        deactivations plus up to 64 members from one detached roster.
+        Logical removal takes effect at deactivation or roster retirement.
         This operation never changes the provisioning or authorization revision.
         Retry a concurrent update (409) with backoff.
       responses:
@@ -179,7 +184,7 @@ paths:
                 additionalProperties: false
                 required: [processed, more]
                 properties:
-                  processed: { type: integer, minimum: 0, maximum: 8 }
+                  processed: { type: integer, minimum: 0, maximum: 72 }
                   more: { type: boolean }
         default: { $ref: '#/components/responses/Error' }
   /identity/v1/directories/{directory}/provision:
@@ -200,6 +205,9 @@ paths:
         A conflicting reuse or stale revision returns 409. Require identity.provision
         for users and groups, identity.assign for roles and identity.revoke for
         credential revocation. Source authority comes from the verified writer.
+        Requests are limited to 512 KiB. A large roster update may prepare
+        reverse links in several transactions. Readers see the previous
+        roster until publication of the new roster and receipt together.
       requestBody:
         required: true
         content:
@@ -284,6 +292,14 @@ components:
     Version:
       type: string
       pattern: '^([0-9a-f]{32})?$'
+    AccountGuard:
+      type: object
+      additionalProperties: false
+      required: [id, credential_generation, authorization_revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        credential_generation: { $ref: '#/components/schemas/Revision' }
+        authorization_revision: { $ref: '#/components/schemas/Revision' }
     CredentialChange:
       type: object
       additionalProperties: false

@@ -227,6 +227,10 @@ const Write = struct {
     owned_bytes: usize = 0,
     owned_limit: usize = record.max_bytes,
     changes: std.ArrayList(record.Change) = .empty,
+    // Keep small transactions allocation-free for lookup. Large roster
+    // writes revisit every key at least twice. Store positions so growing
+    // the ordered change list never invalidates the index.
+    positions: std.StringHashMapUnmanaged(usize) = .empty,
     fn cast(ptr: *anyopaque) *Write {
         return @ptrCast(@alignCast(ptr));
     }
@@ -237,6 +241,10 @@ const Write = struct {
         a.destroy(self);
     }
     fn find(self: *Write, key: []const u8) ?*record.Change {
+        if (self.positions.count() != 0) {
+            const i = self.positions.get(key) orelse return null;
+            return &self.changes.items[i];
+        }
         for (self.changes.items) |*change| if (std.mem.eql(u8, change.key, key)) return change;
         return null;
     }
@@ -258,8 +266,17 @@ const Write = struct {
             self.scanned = true;
             if (expected != null and !try record.countIsCurrent(&self.read.physical, a, self.read.store.group, self.epoch)) value = null;
         }
-        try self.changes.append(a, .{ .key = try self.own(key), .expected = expected, .value = value, .observation_only = true });
-        return &self.changes.items[self.changes.items.len - 1];
+        const i = self.changes.items.len;
+        if (i >= record.linear_lookup_limit) {
+            try self.positions.ensureTotalCapacity(a, @intCast(i + 1));
+            if (self.positions.count() == 0) {
+                for (self.changes.items, 0..) |change, j| self.positions.putAssumeCapacity(change.key, j);
+            }
+        }
+        const owned_key = try self.own(key);
+        try self.changes.append(a, .{ .key = owned_key, .expected = expected, .value = value, .observation_only = true });
+        if (i >= record.linear_lookup_limit) self.positions.putAssumeCapacity(owned_key, i);
+        return &self.changes.items[i];
     }
     fn own(self: *Write, bytes: []const u8) ![]const u8 {
         if (bytes.len > self.owned_limit -| self.owned_bytes) return error.TransactionTooLarge;
@@ -736,5 +753,23 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
         var read = try logical.beginRead();
         defer read.abort();
         try std.testing.expectEqualSlices(u8, replacement, try read.get(key));
+    }
+    {
+        // Cross the linear lookup limit and grow the change array several
+        // times. Repeated writes must reuse the original observation.
+        var txn = try logical.beginWrite();
+        errdefer txn.abort();
+        var buf: [32]u8 = undefined;
+        for (0..256) |i| try txn.put(try std.fmt.bufPrint(&buf, "bulk/{d}", .{i}), "first");
+        for (0..256) |i| {
+            const key = try std.fmt.bufPrint(&buf, "bulk/{d}", .{255 - i});
+            try std.testing.expectEqualStrings("first", try txn.get(key));
+            try txn.put(key, "last");
+        }
+        try txn.commit();
+        var read = try logical.beginRead();
+        defer read.abort();
+        try std.testing.expectEqualStrings("last", try read.get("bulk/0"));
+        try std.testing.expectEqualStrings("last", try read.get("bulk/255"));
     }
 }

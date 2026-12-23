@@ -81,7 +81,8 @@ type VerifiedSSO = {
 );
 const model = "antflyIdentityProjection";
 const ready = new Date(0).toISOString();
-const order = { revoke: 0, scim: 1, sso: 2 };
+const order = { revoke: 0, scim: 1, sso: 2 } satisfies Record<Source, number>;
+const sources = Object.keys(order) as Source[];
 const id = /^[0-9a-f]{32}$/;
 const revision = /^[1-9][0-9]{0,19}$/;
 const nonce = () => randomUUID().replaceAll("-", "");
@@ -378,44 +379,43 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     });
     return draining;
   }
+  // Each projection has a unique directory/user/source key. Looking up the
+  // fixed set of keys keeps the planner off the low-selectivity pending index,
+  // even before the application database has collected statistics.
+  async function pendingFor(users: string[]) {
+    const keys = users.flatMap((user) => sources.map((source) => keyOf(user, source)));
+    const rows = await database().findMany<Projection>({
+      model,
+      where: [{ field: "key", operator: "in", value: keys }],
+      limit: keys.length,
+    });
+    return rows.filter((row) => row.pending);
+  }
   async function flushPending(userId?: string) {
-    const where = [field("directory", o.directory), field("pending", true)];
     const now = new Date().toISOString();
-    if (userId) where.push(field("userId", userId));
-    else {
-      // Reserve capacity for the oldest due work even during mass
-      // offboarding. Revocations and coalesced disables carry mustDisable.
-      const due = (urgent: boolean) =>
-        database().findMany<Projection>({
-          model,
-          where: [
-            ...where,
-            ...(urgent ? [field("mustDisable", true)] : []),
-            { field: "nextAttempt", operator: "lte", value: now },
-          ],
-          sortBy: { field: "nextAttempt", direction: "asc" },
-          limit: urgent ? 80 : 100,
-        });
-      const [urgent, oldest] = await Promise.all([due(true), due(false)]);
-      const users = [...new Set([...urgent, ...oldest].map((row) => row.userId))].slice(0, 100);
-      if (!users.length) return 0;
-      return flushRows(
-        await database().findMany<Projection>({
-          model,
-          where: [...where, { field: "userId", operator: "in", value: users }],
-          limit: users.length * 3,
-        }),
-        now,
-        false
-      );
+    if (userId) {
+      const count = await flushRows(await pendingFor([userId]), now, true);
+      if ((await pendingFor([userId])).length) throw denied();
+      return count;
     }
-    const count = await flushRows(
-      await database().findMany<Projection>({ model, where, limit: 3 }),
-      now,
-      true
-    );
-    if (await database().findOne({ model, where })) throw denied();
-    return count;
+    const where = [field("directory", o.directory), field("pending", true)];
+    // Reserve capacity for the oldest due work even during mass
+    // offboarding. Revocations and coalesced disables carry mustDisable.
+    const due = (urgent: boolean) =>
+      database().findMany<Projection>({
+        model,
+        where: [
+          ...where,
+          ...(urgent ? [field("mustDisable", true)] : []),
+          { field: "nextAttempt", operator: "lte", value: now },
+        ],
+        sortBy: { field: "nextAttempt", direction: "asc" },
+        limit: urgent ? 80 : 100,
+      });
+    const [urgent, oldest] = await Promise.all([due(true), due(false)]);
+    const users = [...new Set([...urgent, ...oldest].map((row) => row.userId))].slice(0, 100);
+    if (!users.length) return 0;
+    return flushRows(await pendingFor(users), now, false);
   }
   async function flushRows(rows: Projection[], now: string, immediate: boolean) {
     const byUser = new Map<string, Projection[]>();
