@@ -13,13 +13,13 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1446 passed 2,232 reads across 1,200 replacements. One split fixture refused a connection in 1444. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1436 returned 4,061 correct timed reads with migration enabled. Off had 84 timeouts and upstream failed both runs. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1446 retired 1,224 decisions and overlapped 14 commits with one scan. Peak RSS was 2.91 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1450 passed 2,015 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1450 had no public failures or internal apply or read-index timeouts. The 1444 connection refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1450 retired 1,224 decisions and overlapped 13 commits with one scan. Peak RSS was 2.77 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Repeat the full ladder after the post-seal
-  changes. Require real background handoff, complete retirement and no
-  regression in recovery or split admission. Keep automatic mounted
+- [ ] **Main rollout.** Run 1450 passed the full ladder. Require an isolated
+  comparison, investigation of write cost and resolution of the
+  intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
 - [ ] **Release branch.** Backport only after the main gates pass.
   Repeat the same correctness, performance and resource tests on v0.3.x.
@@ -618,6 +618,15 @@ never replay an unconfirmed mutation to collect more samples.
   freeze, source and destination quorum checks, exact lineage and
   successor installation, recovery and rollback after voter replacement.
   Keep mounted nomination gated until this protocol is qualified.
+
+- [x] Run 1450 at `6e267c6418` passed the release ladder with 350
+  component checks and 34 local cluster fixtures. All ten split cases
+  passed, including the rollback that failed in 1444. The full profile
+  completed 1,859 materialized and 156 forced exact reads in 519.065 s
+  with p99s of 1,608 and 4,860 ms. Batch p99 was 847 ms. All 1,224
+  decisions retired, six recovery reads deferred and two topology
+  changes occurred during activation. Peak combined RSS was 2,899,920
+  KiB and disk 692,708 KiB. These are traced correctness results only.
 
 #### Native reader boundary
 
