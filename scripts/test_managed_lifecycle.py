@@ -730,3 +730,36 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
     with pytest.raises(ValueError, match="plan changed"):
         call()
     step.assert_called_once()
+
+
+def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch):
+    from recovery import lifecycle
+
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    path = directory / "member"
+    secret = secrets.token_bytes(32)
+    state = lifecycle._initial(rotation(), "rotate", None)
+    sync = os.fsync
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+
+    def substitute(target):
+        sync(target)
+        if target == fd:
+            contents = path.read_bytes()
+            directory.rename(tmp_path / "original")
+            directory.mkdir(mode=0o700)
+            path.write_bytes(contents)
+            path.chmod(0o600)
+
+    try:
+        with pytest.raises(ValueError, match="oversized"):
+            lifecycle._save(path, fd, dict(state, extra="x" * 4096), secret)
+        assert not path.exists()
+        monkeypatch.setattr(os, "fsync", substitute)
+        with pytest.raises(ValueError, match="checkpoint changed during sync"):
+            lifecycle._save(path, fd, state, secret)
+        with pytest.raises(ValueError, match="checkpoint directory changed"):
+            lifecycle._save(path, fd, state, secret)
+    finally:
+        os.close(fd)

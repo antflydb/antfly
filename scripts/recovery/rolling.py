@@ -22,36 +22,13 @@ import secrets
 import stat
 
 from recovery.evidence import canonical_json_sha256 as digest
-from recovery.evidence import file_generation, string_set, timestamp
+from recovery.evidence import (
+    file_generation,
+    string_set,
+    timestamp,
+    verify_checkpoint_publication,
+)
 from recovery.retirement_targets import RetirementTargets
-
-
-def _verify_publication(directory, path, stream, expected, resume_from, *, retry):
-    """Confirm the open file is still the private checkpoint at the requested path."""
-    info = os.fstat(stream.fileno())
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_mode & 0o077
-        or info.st_uid != os.geteuid()
-        or info.st_nlink != 1
-        or info.st_size != len(expected)
-        or (resume_from is not None and os.path.samestat(info, resume_from.stat()))
-    ):
-        raise ValueError("expected distinct private rotation checkpoint")
-    generation = file_generation(info)
-    stream.seek(0)
-    if stream.read(len(expected) + 1) != expected:
-        raise ValueError("checkpoint differs from verified rotation progress")
-    if retry:
-        os.fsync(stream.fileno())
-    os.fsync(directory)
-    # Check through the caller's path too. The open directory can outlive
-    # its name, and a replacement can even contain identical progress.
-    if (
-        file_generation(os.fstat(stream.fileno())) != generation
-        or file_generation(path.lstat()) != generation
-    ):
-        raise ValueError("checkpoint changed during sync")
 
 
 def _confirm_checkpoint(directory, path, expected, resume_from):
@@ -68,7 +45,7 @@ def _confirm_checkpoint(directory, path, expected, resume_from):
     with os.fdopen(fd, "rb") as existing:
         if file_generation(os.fstat(fd)) != file_generation(info):
             raise ValueError("checkpoint changed before sync")
-        _verify_publication(
+        verify_checkpoint_publication(
             directory, path, existing, expected, resume_from, retry=True
         )
     return True
@@ -97,7 +74,7 @@ def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
                 os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
             finally:
                 os.unlink(name, dir_fd=directory)
-            _verify_publication(
+            verify_checkpoint_publication(
                 directory, path, pending, expected, resume_from, retry=False
             )
     finally:

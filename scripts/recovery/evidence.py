@@ -165,6 +165,36 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def verify_checkpoint_publication(
+    directory, path, stream, expected, resume_from=None, *, retry=False
+):
+    """Confirm the open file is still the private checkpoint at the requested path."""
+    info = os.fstat(stream.fileno())
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_mode & 0o077
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_size != len(expected)
+        or (resume_from is not None and os.path.samestat(info, resume_from.stat()))
+    ):
+        raise ValueError("expected distinct private checkpoint")
+    generation = file_generation(info)
+    stream.seek(0)
+    if stream.read(len(expected) + 1) != expected:
+        raise ValueError("checkpoint differs from verified progress")
+    if retry:
+        os.fsync(stream.fileno())
+    os.fsync(directory)
+    # Check through the caller's path too. The open directory can outlive
+    # its name, and a replacement can even contain identical progress.
+    if (
+        file_generation(os.fstat(stream.fileno())) != generation
+        or file_generation(path.lstat()) != generation
+    ):
+        raise ValueError("checkpoint changed during sync")
+
+
 def pin_inventory_file(path, generation, cache):
     """Hash hard-linked artifacts once while keeping each pathname in the inventory."""
     info = path.lstat()

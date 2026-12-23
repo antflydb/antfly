@@ -29,11 +29,16 @@ import hmac
 import json
 import os
 import re
+import secrets
 import stat
-import tempfile
+from contextlib import suppress
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, unique_fields
+from .evidence import (
+    canonical_json_sha256,
+    unique_fields,
+    verify_checkpoint_publication,
+)
 
 _FIELDS = {
     "migrate": {"schema", "source", "source_sha256"},
@@ -132,15 +137,25 @@ def _load(path, secret, initial):
 
 
 def _save(path, directory, state, secret):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+    expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
+    if len(expected) > 4096:
+        raise ValueError("oversized lifecycle checkpoint")
+    # Keep staging, replacement and sync on the same locked directory.
+    if not os.path.samestat(os.fstat(directory), path.parent.stat()):
+        raise ValueError("lifecycle checkpoint directory changed")
+    name = ".lifecycle-" + secrets.token_hex(16)
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w+b") as stream:
         try:
-            stream.write(json.dumps(dict(state, tag=_tag(state, secret))).encode())
+            stream.write(expected)
             stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(stream.name, path)
-            os.fsync(directory)
-        finally:
-            Path(stream.name).unlink(missing_ok=True)
+            os.fsync(fd)
+            os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=directory)
+            raise
+        verify_checkpoint_publication(directory, path, stream, expected)
     return state
 
 
