@@ -51484,6 +51484,36 @@ test "metal native graph planner preserves published slots after failed growth" 
     try std.testing.expectEqual(original.graph_plan_reuses + 1, retried.graph_plan_reuses);
 }
 
+test "metal graph plan slots keep a bounded amount above the request" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+
+    const mib: u64 = 1024 * 1024;
+    const headroom = 8 * mib;
+    // A prefill chunk's slot: the first allocation used to be twice the request.
+    for ([_]u64{ 64 * mib, 65 * mib, 200 * mib }) |request| {
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_graph_plan(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_graph_plan_slot(runtime, 0, @intCast(request)));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_commit_graph_plan(runtime));
+        const held = runtimeMemorySnapshot(runtime).graph_plan_bytes;
+        try std.testing.expect(held >= request);
+        try std.testing.expect(held <= request + headroom);
+    }
+    // A slot that grows a little at a time still doubles while it is small.
+    const before = runtimeMemorySnapshot(runtime).graph_plan_allocations;
+    var request: usize = 4096;
+    while (request <= 64 * 4096) : (request += 4096) {
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_graph_plan(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_graph_plan_slot(runtime, 1, request));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_commit_graph_plan(runtime));
+    }
+    try std.testing.expect(runtimeMemorySnapshot(runtime).graph_plan_allocations - before <= 8);
+}
+
 test "metal native graph planner reserves sampled tail scratch up front" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
