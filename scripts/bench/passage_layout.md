@@ -253,3 +253,29 @@ The report counts lists with inversions over 1e-6 and returns mean recall
 at 10 and 100. This measures ANN agreement with exhaustive cosine search.
 Use the separate frozen ordered-response checks to detect any ranking
 change during publication or recovery.
+
+### Reclaiming cold LSM blocks while serving
+
+`ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM=1` enables a bounded attempt on
+the data server's existing LSM maintenance tick. The default is off. The
+parent `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=0` disables both paths.
+
+After the write quiet interval and two more seconds, continuous queries
+can otherwise keep the idle pass deferred. The experiment targets seven
+eighths of the LSM soft limit. Insertion already evicts to the soft limit.
+A pass is limited to the initial excess per write epoch. Each turn requests
+at most 2 MiB in up to eight callbacks. An indivisible block can overshoot
+the byte target. Pinned blocks, metadata, raw tables and blocks accessed
+after an owner's initial sample stay in place. The worker yields to writer
+activity, queued interactive I/O, latency-sensitive replay and shutdown.
+It stops after three unproductive turns. Idle reclamation still runs
+independently when searches stop.
+
+Run `cd zig && zig build resource-budget-test` to exercise continuous
+readers, real block eviction, active leases, refills and write fences.
+Compare the same binary with the flag off and on during uninterrupted
+post-ingest reads. Record `antfly_resource_post_ingest_read_trim_bytes`,
+LSM charges, cgroup anonymous and file memory, major faults, physical
+reads and ordered results. The counter measures released cache charges.
+Use cgroup measurements to establish how much resident memory returns
+to the system and whether queries immediately refill it.
