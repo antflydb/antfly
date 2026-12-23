@@ -371,6 +371,13 @@ check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
 
+The release workflow links the server with symbols, preserves that exact
+binary for symbolication, and strips the distributed copy. On ARM64 Linux
+targeting GNU, the unstripped ReleaseFast CLI peaked at 4,461,297,664 bytes
+in [run 51164809789](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974233).
+It reserves 5 GiB, which fits alongside the 20 GiB storage kernel. The
+stripped CLI retains its 4 GiB reservation.
+
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
 (`5eaa13cb68`). Its default macOS reservation is 28 GiB, providing over 10%

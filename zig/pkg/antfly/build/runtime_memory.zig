@@ -47,6 +47,12 @@ pub const CompileMemoryProfile = struct {
 };
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    // Release symbols are taken from an unstripped server link. Its CLI
+    // compiler reached 4,461,297,664 bytes in run 51164809789. Five GiB
+    // leaves 20% headroom and still fits beside the 20 GiB storage kernel.
+    if (unit == .cli and profile.host.os.tag == .linux and profile.host.cpu.arch == .aarch64 and
+        profile.target.os.tag == .linux and profile.target.cpu.arch == .aarch64 and profile.target.abi == .gnu and
+        profile.optimize == .fast and !profile.strip) return 5 * 1024 * 1024 * 1024;
     // Stripped ARM64 musl builds on Apple Silicon peaked at 14.39 GB
     // for distributed and 19.48 GB for API. Reserve 25% headroom.
     if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
@@ -288,7 +294,7 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         // scheduler can overlap whichever roots fit without forcing
         // callers to serialize the whole build.
         .inference => @as(usize, if (target.os.tag == .macos) 20 else 16) * 1024 * 1024 * 1024,
-        // ARM64 Linux ReleaseFast CLI peaked at 3.52 GB during the logical
+        // Stripped ARM64 Linux ReleaseFast CLI peaked at 3.52 GB during the logical
         // query API qualification; 4 GiB retains headroom above that peak.
         // macOS CLI exceeded the newer 3 GiB claim too; provision 4 GiB
         // pending a fresh cold-build trace.
@@ -444,6 +450,28 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
         }
     }
     return testCompileMaxRss(name, host, target, optimize, inherited);
+}
+
+test "native ARM64 GNU symbol builds cover the CLI peak without losing storage overlap" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    var profile: CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = false, .cpu_inference = false };
+    const gib = 1024 * 1024 * 1024;
+    const peak = 4_461_297_664;
+    const claim = runtimeCompileMaxRss(.cli, profile);
+    try std.testing.expect(claim >= peak + peak / 10);
+    try std.testing.expect(claim + runtimeCompileMaxRss(.storage_kernel, profile) <= 25 * gib);
+
+    profile.strip = true;
+    try std.testing.expectEqual(4 * gib, runtimeCompileMaxRss(.cli, profile));
+    profile.strip = false;
+    profile.optimize = .debug;
+    try std.testing.expectEqual(4 * gib, runtimeCompileMaxRss(.cli, profile));
+    profile.optimize = .fast;
+    profile.target.abi = .musl;
+    try std.testing.expectEqual(4 * gib, runtimeCompileMaxRss(.cli, profile));
+    profile.target = linux;
+    profile.host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expectEqual(4 * gib, runtimeCompileMaxRss(.cli, profile));
 }
 
 test "macOS reservations cover reported storage peak and prevent unsafe overlap" {
