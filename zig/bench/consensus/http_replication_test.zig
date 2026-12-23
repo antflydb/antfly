@@ -781,6 +781,20 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
     }
 }
 
+test "QuePaxa HTTP local probe skips framing but retains voter recovery checks" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    cluster.stop(1);
+    const peer = &cluster.peers[1];
+    peer.config.max_frame_bytes = 1;
+    try std.testing.expectEqual(try peer.log.readUpperBound(), try peer.probeVoter(members[1]));
+    try std.testing.expectError(error.FrameTooLarge, peer.probeVoter(members[0]));
+    peer.log.store.poisoned = true;
+    defer peer.log.store.poisoned = false;
+    try std.testing.expectError(error.RecoveryRequired, peer.probeVoter(members[1]));
+}
+
 test "QuePaxa HTTP batches waiting reads without reusing an in-flight or completed proof" {
     const Http = transport.http_common;
     const Gate = struct {
