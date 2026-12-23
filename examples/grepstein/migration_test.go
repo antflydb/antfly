@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -131,8 +132,9 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "available", "attach", "validate", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
+			var baselineReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
 				switch {
@@ -143,30 +145,73 @@ func TestMigrationCutover(t *testing.T) {
 					if problem == "miswired" {
 						source = "document_units_v1"
 					}
-					fmt.Fprintf(w, `{"artifacts":[{"name":"document_units_v2","kind":"asset"},{"name":"document_chunks_v2","kind":"chunk","source_artifact_name":"%s"}]}`, source)
+					fmt.Fprintf(w, `{"artifacts":[{"name":"document_units_v1","kind":"asset"},{"name":"document_chunks_v1","kind":"chunk","source_artifact_name":"document_units_v1"},{"name":"document_units_v2","kind":"asset"},{"name":"document_chunks_v2","kind":"chunk","source_artifact_name":"%s"}]}`, source)
 				case path == "/documents/doc":
 					if problem == "wrong" || problem == "pending" {
 						t.Error("scanned before checking candidate indexes")
 					}
 					json.NewEncoder(w).Encode(doc)
 				case path == "/query":
+					var query struct {
+						Fields    []string
+						Hierarchy struct{ Children struct{ Artifact string } }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
+						t.Error(err)
+					}
+					baseline := query.Hierarchy.Children.Artifact == "document_units_v1"
+					if (problem == "legacy" || problem == "bad-baseline") && baseline || problem == "missing-candidate" && !baseline {
+						digest := ""
+						if problem == "bad-baseline" {
+							digest = strings.Repeat("b", 64)
+						}
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"","provenance":{"method":"pdf_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_no_text"}}}]}}]}`, doc["url"], digest)
+						return
+					}
+					switch problem {
+					case "task-partial", "task-absent", "legacy-footer", "baseline-partial":
+						if !baseline && (!slices.Contains(query.Fields, "provenance.tasks") || !slices.Contains(query.Fields, "provenance.quality")) {
+							t.Error("candidate must project OCR task and quality")
+						}
+						task, quality := "completed", `{"status":"accepted"}`
+						if baseline && problem == "baseline-partial" || !baseline && problem == "task-partial" {
+							task = "partial"
+						}
+						if !baseline && problem == "task-absent" {
+							task = ""
+						}
+						if !baseline && problem == "legacy-footer" {
+							quality = `{"status":"needs_review","reasons":["footer_only"]}`
+						}
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"EFTA00000528","provenance":{"method":"ocr_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":true,"tasks":{"ocr":%q,"captioning":"completed"},"quality":%s,"extraction_status":"completed"}}}]}}]}`, doc["url"], hash, task, quality)
+						return
+					}
+					if problem == "lost" && baseline {
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"literal evidence","provenance":{"method":"ocr_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed"}}}]}}]}`, doc["url"], hash)
+						return
+					}
 					if problem == "available" {
 						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"retained","provenance":{"method":"pdf_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"failed_ocr"}}}]}}]}`, doc["url"], hash)
 						return
 					}
 					servePDFUnits(w, doc["url"].(string), []int{1})
-				case path == "/documents/doc/artifacts/document_units_v2":
+				case path == "/documents/doc/artifacts/document_units_v2", path == "/documents/doc/artifacts/document_units_v1":
+					producer := strings.TrimPrefix(path, "/documents/doc/artifacts/")
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("missing raw manifest")
 					}
 					m := map[string]any{"source_url": doc["url"], "source_fingerprint": "f", "generation": 1, "unit_count": 1, "ocr_attempted_count": 1, "ocr_failed_count": 0, "route_type": "pdf", "_parent_doc_key": "doc", "_artifact_name": "document_units_v2", "pdf_sha256": hash, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
-					if problem == "available" {
+					if problem == "available" || problem == "new-failure" && producer == "document_units_v2" {
 						m["ocr_failed_page_numbers"] = []int{1}
 						m["ocr_failed_count"] = 1
 						m["incomplete_unit_count"] = 1
 					}
 					if problem == "digest" {
 						m["pdf_sha256"] = strings.Repeat("b", 64)
+					}
+					m["_artifact_name"] = producer
+					if problem == "moved" && producer == "document_units_v1" && baselineReads.Add(1) > 1 {
+						m["generation"] = 2
 					}
 					if problem == "producer" {
 						m["_artifact_name"] = "document_units_v1"
@@ -176,7 +221,7 @@ func TestMigrationCutover(t *testing.T) {
 						m["reprocess"] = map[string]any{"status": "pending"}
 					}
 					m["manifest_json"] = string(manifest)
-					m["artifact_name"] = "document_units_v2"
+					m["artifact_name"] = producer
 					m["document_id"] = "doc"
 					m["merge_status"] = "converged"
 					json.NewEncoder(w).Encode(m)
@@ -202,13 +247,16 @@ func TestMigrationCutover(t *testing.T) {
 						count = 2
 					}
 					artifact := "document_chunks_v2"
+					if path == "/indexes/document_text" {
+						artifact = "document_chunks_v1"
+					}
 					if path == "/indexes/document_units_text_v2" {
 						artifact = "document_units_v2"
 					}
 					if problem == "wrong" || problem == "restore" {
 						artifact = "document_chunks_v1"
 					}
-					if problem == "available" && path != "/indexes/full_text_index_v1" {
+					if (problem == "available" || problem == "new-failure" || problem == "legacy-footer") && path != "/indexes/full_text_index_v1" {
 						status := json.RawMessage(`{"readiness":{"queryable":true,"incarnation":"a","target_revision":2,"published_revision":2}}`)
 						json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": artifact}}}, "status": status, "shard_status": map[string]any{"one": status}})
 						return
@@ -254,6 +302,9 @@ func TestMigrationCutover(t *testing.T) {
 				action = problem
 			}
 			args := []string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"}
+			if problem == "new-failure" || problem == "legacy-footer" {
+				args = append(args, "--coverage", "available")
+			}
 			if problem == "available" {
 				if migrateCmd(args) == nil {
 					t.Fatal("default promoted partial coverage")
@@ -265,7 +316,13 @@ func TestMigrationCutover(t *testing.T) {
 				return
 			}
 			err := migrateCmd(args)
-			if (err == nil) != (problem == "ok" || problem == "validate" || problem == "attach" || problem == "restore") {
+			reason := map[string]string{
+				"task-partial": "incomplete literal OCR", "task-absent": "incomplete literal OCR", "legacy-footer": "footer_only",
+				"lost": "regressed against", "new-failure": "new OCR failure", "moved": "baseline changed", "bad-baseline": "PDF digest", "missing-candidate": "PDF digest"}[problem]
+			if reason != "" && (err == nil || !strings.Contains(err.Error(), reason)) {
+				t.Fatalf("expected %s for %s, got %v", reason, problem, err)
+			}
+			if (err == nil) != (problem == "ok" || problem == "baseline-partial" || problem == "legacy" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})
@@ -273,7 +330,7 @@ func TestMigrationCutover(t *testing.T) {
 	if creates.Load() != 2 {
 		t.Fatal(creates.Load())
 	}
-	if writes.Load() != 4 {
+	if writes.Load() != 6 {
 		t.Fatal(writes.Load())
 	}
 }

@@ -72,11 +72,12 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
-	Action    string           `json:"action"`
-	Version   string           `json:"version"`
-	Row       string           `json:"row_version"`
-	Previous  string           `json:"previous"`
-	Fragments []reviewFragment `json:"fragments"`
+	Verification *pageVerification `json:"verification,omitempty"`
+	Action       string            `json:"action"`
+	Version      string            `json:"version"`
+	Row          string            `json:"row_version"`
+	Previous     string            `json:"previous"`
+	Fragments    []reviewFragment  `json:"fragments"`
 }
 type reviewEvent struct {
 	reviewCommand
@@ -181,6 +182,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Review access required", 401)
 			return
 		}
+		readCtx := r.Context()
 		if writer := os.Getenv("GREPSTEIN_REVIEW_API_KEY"); writer != "" {
 			r = r.WithContext(context.WithValue(r.Context(), reviewCredential{}, writer))
 		}
@@ -233,24 +235,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			return
 		}
 		lookup := func(base, key string, value any) (string, error) {
-			var h http.Header
-			target := base + "/documents/" + url.PathEscape(key)
-			if base == tableURL {
-				target += "?fields=version,metadata,mime_type"
-			}
-			raw, e := corpusRequestHeaders(r.Context(), client, "GET", target, nil, nil, &h)
-			var apiErr *corpusHTTPError
-			if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
-				return "0", nil
-			}
-			if e != nil {
-				return "", e
-			}
-			v := h.Get("X-Antfly-Version")
-			if n, e := strconv.ParseUint(v, 10, 64); e != nil || n == 0 {
-				return "", errors.New("missing version")
-			}
-			return v, json.Unmarshal(raw, value)
+			return lookupReview(r.Context(), client, tableURL, base, key, value)
 		}
 		var doc reviewSource
 		version, err := lookup(tableURL, id, &doc)
@@ -271,24 +256,66 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		valid := func(e reviewEvent) bool {
 			return e.ID == id && e.Page == page && e.Version == doc.Version && e.Event == e.identity(table)
 		}
-		if err != nil || headVersion != "0" && !valid(head) {
+		if err != nil || headVersion != "0" && (!valid(head) || head.Verification != nil) {
 			fail()
 			return
 		}
-		if r.Method == "GET" {
-			if event := q.Get("event"); event != "" {
-				if !reviewDigest.MatchString(event) {
-					http.Error(w, "Invalid event", 400)
-					return
-				}
-				var historical reviewEvent
-				if v, err := lookup(ledger, scope+"event:"+event, &historical); err != nil || v == "0" || !valid(historical) || historical.Event != event {
-					http.NotFound(w, r)
-					return
-				}
-				head = historical
+		artifact := ""
+		if q.Has("pipeline") {
+			pipeline := q.Get("pipeline")
+			if pipeline != "v2" && pipeline != "v3" {
+				http.Error(w, "Invalid review pipeline", 400)
+				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": head})
+			artifact = "document_units_" + pipeline
+		}
+		// A historical decision remains inspectable if the candidate was
+		// replaced or repaired. Never pair it with the current transcript.
+		if event := q.Get("event"); r.Method == "GET" && event != "" {
+			if !reviewDigest.MatchString(event) {
+				http.Error(w, "Invalid event", 400)
+				return
+			}
+			var historical reviewEvent
+			v, err := lookup(ledger, scope+"event:"+event, &historical)
+			if err != nil || v == "0" || !valid(historical) || historical.Event != event ||
+				(artifact == "") != (historical.Verification == nil) ||
+				artifact != "" && !historical.verificationFor(artifact) {
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": historical})
+			return
+		}
+		var candidate *pageVerification
+		var transcript, fragmentKey, fragmentVersion string
+		if artifact != "" {
+			fragmentKey, fragmentVersion = headKey, headVersion
+			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head)
+			if err != nil {
+				var upstream *corpusHTTPError
+				if errors.As(err, &upstream) && upstream.StatusCode != http.StatusNotFound {
+					fail()
+				} else {
+					conflict()
+				}
+				return
+			}
+			headKey = verificationKey(scope, key, artifact)
+			head = reviewEvent{}
+			headVersion, err = lookup(ledger, headKey, &head)
+			if err != nil || headVersion != "0" && (!valid(head) || !head.verificationFor(artifact)) {
+				fail()
+				return
+			}
+		}
+		if r.Method == "GET" {
+			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
+			if candidate != nil {
+				response["verification"], response["text"] = candidate, transcript
+				response["verified"] = head.matches(candidate)
+			}
+			json.NewEncoder(w).Encode(response)
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
@@ -299,14 +326,18 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
-		if cmd.Version != doc.Version {
+		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke") || candidate != nil && len(cmd.Fragments) != 0 {
+			http.Error(w, "Invalid verification command", 400)
+			return
+		}
+		if cmd.Version != doc.Version || !reflect.DeepEqual(cmd.Verification, candidate) {
 			conflict()
 			return
 		}
 		event := reviewEvent{reviewCommand: cmd, ID: id, Page: page, Reviewer: reviewer}
 		event.Event = event.identity(table)
 		event.At = time.Now().UTC().Format(time.RFC3339Nano)
-		if event.Event == head.Event {
+		if event.Event == head.Event && (candidate == nil || cmd.Row == version) {
 			json.NewEncoder(w).Encode(head)
 			return
 		}
@@ -318,6 +349,11 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		writes := map[string]any{"inserts": map[string]any{headKey: event, eventKey: event}}
 		tables := map[string]any{journal: writes}
 		switch cmd.Action {
+		case "verify", "revoke":
+			if head.matches(candidate) != (cmd.Action == "revoke") {
+				conflict()
+				return
+			}
 		case "queue":
 			if len(cmd.Fragments) != 0 || head.Event != "" {
 				conflict()
@@ -348,7 +384,11 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			return
 		}
 		guard := func(t, k, v string) map[string]string { return map[string]string{"table": t, "key": k, "version": v} }
-		raw, err := corpusRequestWithContext(r.Context(), client, "POST", endpoint+"/transactions/commit", map[string]any{"sync_level": "write", "tables": tables, "read_set": []any{guard(table, id, version), guard(journal, headKey, headVersion), guard(journal, eventKey, "0")}})
+		reads := []any{guard(table, id, version), guard(journal, headKey, headVersion), guard(journal, eventKey, "0")}
+		if candidate != nil {
+			reads = append(reads, guard(journal, fragmentKey, fragmentVersion))
+		}
+		raw, err := corpusRequestWithContext(r.Context(), client, "POST", endpoint+"/transactions/commit", map[string]any{"sync_level": "write", "tables": tables, "read_set": reads})
 		var result struct {
 			Status string `json:"status"`
 		}
@@ -377,6 +417,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 }
 
 type reviewSource struct {
+	URL      string `json:"url"`
 	Version  string `json:"version"`
 	Mime     string `json:"mime_type"`
 	Metadata struct {
@@ -535,4 +576,25 @@ func replayReviews(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "missing=%d restored=%d stale_or_unmanaged=%d\n", missing, restored, stale)
 	return nil
+}
+
+func lookupReview(ctx context.Context, client *http.Client, tableURL, base, key string, value any) (string, error) {
+	var h http.Header
+	target := base + "/documents/" + url.PathEscape(key)
+	if base == tableURL {
+		target += "?fields=version,metadata,mime_type,url"
+	}
+	raw, e := corpusRequestHeaders(ctx, client, "GET", target, nil, nil, &h)
+	var apiErr *corpusHTTPError
+	if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
+		return "0", nil
+	}
+	if e != nil {
+		return "", e
+	}
+	v := h.Get("X-Antfly-Version")
+	if n, e := strconv.ParseUint(v, 10, 64); e != nil || n == 0 {
+		return "", errors.New("missing version")
+	}
+	return v, json.Unmarshal(raw, value)
 }
