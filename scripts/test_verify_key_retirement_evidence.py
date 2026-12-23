@@ -12393,3 +12393,150 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
         (tmp_path / scope["report"]).read_bytes()
     ).hexdigest()
     check(evidence.UNVERIFIED)
+
+
+def _bind_live_owners(voter_plan, owners):
+    plan, reports, receipts, path, _, _ = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    for item in documents["copies"]:
+        if item["ref"] in owners:
+            item["owner"] = owners[item["ref"]]
+    inventory.write_text(json.dumps(documents))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+    for row in receipts:
+        row["inventory_sha256"] = digest
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog", "agent"])
+def test_fleet_pins_consensus_owners_before_first_restart(
+    voter_plan, rolling_plan, backend
+):
+    from recovery.quepaxa import catalog_targets
+
+    def owner(node):
+        if backend == "raft":
+            return f"antfly/data-raft/wal/v1/{'ef' * 16}/17/{node}"
+        if backend == "catalog":
+            return catalog_targets(node, "61" * 32)[1].owner
+        if backend == "agent":
+            return f"quepaxa-metadata/{'61' * 32}/10/{2**63 + 2}/3/{node}"
+        return f"quepaxa-wal/{'61' * 32}/0/17/1/{node}"
+
+    _, _, document, reconcile = rolling_plan
+    _bind_live_owners(voter_plan, {f"live-{n}": owner(n) for n in (1, 2, 3)})
+    assert reconcile()["status"] == evidence.CLEAR
+    # Every digest, receipt and key agrees. The approved identity must still
+    # match the consensus node, even on a voter whose restart is pending.
+    _bind_live_owners(voter_plan, {"live-3": owner(4)})
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    document["voters"] = []
+    document["final"] = {}
+    result = reconcile(rotation_progress=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "clusters" not in result
+
+
+@pytest.mark.parametrize("node", [None, True, 0, 2, 4, 2**64, 1])
+def test_named_voter_requires_unique_planned_node(voter_plan, node):
+    plan, _, receipts, _, publish, now = voter_plan
+    member = plan["voter_recovery"]["roster"][0]
+    member["voter"] = receipts[0]["voter"] = "store-west"
+    if node is not None:
+        member["node_id"] = node
+    _bind_live_owners(
+        voter_plan, {"live-1": f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1"}
+    )
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    expected = (
+        evidence.CLEAR if type(node) is int and node == 1 else evidence.UNVERIFIED
+    )
+    assert result["status"] == expected
+    if expected == evidence.CLEAR:
+        rows = manifest_scopes(result)["local"]["resources"]
+        live = {
+            r["resource"]["ref"]: r["voter_recovery"]
+            for r in rows
+            if "voter_recovery" in r
+        }
+        assert live["live-1"]["node_id"] == 1
+        assert live["live-1"]["voter"] == "store-west"
+        assert "node_id" not in live["live-2"]
+    else:
+        assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["incarnation", "application", "overflow", "zero_epoch", "version", "alias"],
+)
+def test_fleet_refuses_inconsistent_live_owners(voter_plan, change):
+    plan, _, _, _, publish, now = voter_plan
+    prefix = f"quepaxa-wal/{'61' * 32}"
+    other = {
+        "incarnation": f"quepaxa-wal/{'62' * 32}/10/17/1/2",
+        "application": f"{prefix}/11/17/1/2",
+        "overflow": f"{prefix}/{2**64}/17/1/2",
+        "zero_epoch": f"{prefix}/10/17/0/2",
+        "version": f"antfly/data-raft/wal/v2/{'ef' * 16}/17/2",
+        "alias": f"{prefix}/10/17/1/2",
+    }[change]
+    if change == "alias":
+        plan["voter_recovery"]["roster"][1]["node_id"] = 5
+    _bind_live_owners(voter_plan, {"live-1": f"{prefix}/10/17/1/1", "live-2": other})
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("fault", ["none", "epoch", "duplicate", "catalog_app"])
+def test_live_group_owners_preserve_agent_incarnations(fault):
+    from recovery.quepaxa import CATALOG_GROUP, catalog_targets
+    from recovery.replica_roster import LiveReplicaOwners
+
+    owners = LiveReplicaOwners()
+    member = {"cluster": "production", "voter": "4"}
+    for target in catalog_targets(4, "61" * 32):
+        owners.record(member, target.owner)
+    group = CATALOG_GROUP + 1
+    agent = f"{'62' * 32}/10/{group}/3/4"
+    owners.record(member, f"quepaxa-wal/{agent}")
+    if fault == "none":
+        owners.record(member, f"quepaxa-metadata/{agent}")
+        return
+    conflicting = {
+        "epoch": f"quepaxa-metadata/{'62' * 32}/10/{group}/2/4",
+        "duplicate": f"quepaxa-wal/{agent}",
+        "catalog_app": f"quepaxa-wal/{'61' * 32}/10/{CATALOG_GROUP}/1/4",
+    }
+    with pytest.raises(ValueError):
+        owners.record(member, conflicting[fault])
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, backend):
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    item = documents["copies"][0]
+    assert item["ref"] == "generation"
+    disk = path.parent / "removed" / "group-17" / "node-4"
+    if backend == "raft":
+        item["owner"] = f"antfly/data-raft/wal/v1/{'ac' * 16}/17/4"
+        item["path"] = str(disk / "raft-log/state-wal/directory.key")
+    else:
+        item["owner"] = f"quepaxa-wal/{'61' * 32}/7/17/1/4"
+        item["path"] = str(disk / "wal/directory.key")
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+    scope["scope"]["directory_envelope_roots"].append(str(disk))
+    coverage = dict(path=str(disk), status="verified", envelope_count=1)
+    reports["local"]["directory_envelope_coverage"].append(coverage)
+    if backend == "raft":
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+        coverage["raft_snapshot_refs"] = []
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR

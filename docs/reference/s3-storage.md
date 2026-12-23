@@ -709,13 +709,31 @@ The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
 The values are expected replacement wrapping key IDs.
 
+For a Raft data WAL, QuePaxa WAL or QuePaxa metadata store, the verifier
+compares the node ID in the pinned directory owner with the planned
+voter. Use the canonical decimal node ID as `voter`. If the rollout uses
+a name such as `store-west`, add `"node_id": 4` to that member of the
+trusted roster. Keep the name in the operator receipt. Only the plan can
+supply this mapping, and a node ID may appear once per cluster.
+
+The same check covers pending voters before the first restart. List
+previous epochs and disk copies as retained. Two live stores cannot
+claim the same group, voter and role. QuePaxa members of one group must
+agree on its incarnation and application. A voter's WAL and metadata
+projection must use the same epoch. Distinct agent groups may use their
+own incarnations. Opaque owner labels still require the exact store ID,
+envelope digest and key from the audited inventory.
+
 For versions 4 through 9, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.
 Classify every other envelope in the trusted plan's `retained_directories`
 map, keyed by local scope ID. Each value is a nonempty list of inventory
 references for historical copies such as archived journals, offline disks
 and retained generations. Include scopes containing only retained copies.
-Omit the map when every directory envelope is live. A retained copy still
+Omit the map when every directory envelope is live. Include retained Raft
+and QuePaxa WALs and QuePaxa metadata directories under audited roots.
+For Raft, cover the voter directory containing both the WAL and its sibling
+snapshots. A retained copy still
 counts toward key dependencies and must stay listed after rewrap until
 its destruction is independently confirmed. A QuePaxa history archive
 must be in the retained list even if its wrapping key matches a live
@@ -1648,7 +1666,9 @@ blocks retirement even when its inventory is complete.
 - When the plan verifies voter recovery, every audited directory key
   carries `directory_use`. For `live_voter`, match the `voter_recovery`
   report digest, cluster, voter, rollout and store ID to the restart
-  observation. The envelope digest is the resource's `sha256`.
+  observation. For structured consensus owners, `node_id` records the
+  numeric ID verified against the roster. Opaque owners omit this field.
+  The envelope digest is the resource's `sha256`.
   `recovered_at` records that voter's cold reopen. Rolling plans also
   record the final `membership_sha256` and the cluster's final
   `verified_at` time after all voters passed their local reads. If the

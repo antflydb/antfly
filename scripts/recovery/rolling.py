@@ -28,6 +28,7 @@ from recovery.evidence import (
     timestamp,
     verify_checkpoint_publication,
 )
+from recovery.replica_roster import planned_node
 from recovery.retirement_targets import RetirementTargets
 
 
@@ -370,10 +371,14 @@ def voter_rows(rows, *, observed, rolling=False):
         raise ValueError("expected a nonempty voter roster")
     members = {}
     rollouts = {}
+    nodes = set()
     for row in rows:
         if (
             not isinstance(row, dict)
-            or row.keys() != fields
+            or (
+                row.keys() != fields
+                and (observed or row.keys() != fields | {"node_id"})
+            )
             or any(
                 not isinstance(row[k], str) or not row[k].strip()
                 for k in ("cluster", "voter", "rollout", "scope_id")
@@ -387,6 +392,11 @@ def voter_rows(rows, *, observed, rolling=False):
         identity = (row["cluster"], row["voter"])
         if identity in members:
             raise ValueError("duplicate voter recovery member")
+        if not observed and (node := planned_node(row)) is not None:
+            key = (row["cluster"], node)
+            if key in nodes:
+                raise ValueError("duplicate voter consensus ID")
+            nodes.add(key)
         members[identity] = row
     return members
 

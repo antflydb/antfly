@@ -113,6 +113,7 @@ from recovery.key_dependency import (
 )
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
+from recovery.replica_roster import LiveReplicaOwners
 from recovery.retained_dependencies import (
     local_components,
     local_dependencies,
@@ -698,6 +699,7 @@ class FleetEvidence:
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
+        self.directory_owners = {}
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
@@ -1491,7 +1493,13 @@ def match_repository_coverage(
 
 
 def match_local_inventory(
-    raw, report, directory_paths=None, *, inventory_dir=None, snapshot_paths=None
+    raw,
+    report,
+    directory_paths=None,
+    *,
+    inventory_dir=None,
+    snapshot_paths=None,
+    directory_owners=None,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
@@ -1536,6 +1544,8 @@ def match_local_inventory(
             raise ValueError("invalid archive or Lite file identity")
         if directory_paths is not None and item["format"] == "directory_key":
             directory_paths[item["ref"]] = item["path"]
+            if directory_owners is not None:
+                directory_owners[item["ref"]] = item["owner"]
         if (
             item["format"] in ("directory_index_control", "directory_index_wal")
             or "control_ref" in item
@@ -1628,7 +1638,15 @@ def match_local_inventory(
     return bindings
 
 
-def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=None):
+def match_inventory(
+    entry,
+    report,
+    raw,
+    directory_paths=None,
+    *,
+    snapshot_paths=None,
+    directory_owners=None,
+):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
         raise ValueError("independent inventory digest differs from plan")
@@ -1651,6 +1669,7 @@ def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=
             directory_paths,
             inventory_dir=entry["inventory"].parent,
             snapshot_paths=snapshot_paths,
+            directory_owners=directory_owners,
         )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.
@@ -1871,11 +1890,22 @@ def match_voter_recovery(
         selected = string_set(refs)
         if scope not in remaining or not selected or not selected <= remaining[scope]:
             raise ValueError("unexpected retained directory scope or reference")
+        # A detached historical key can be inventoried by itself. A retained
+        # consensus disk also needs its physical root walk, including Raft
+        # snapshots next to the WAL, even if no voter will reopen that disk.
+        scan = reports[scope][2]
+        for ref in selected - indexes[scope].keys():
+            if scan.directory_owners[ref].startswith(
+                ("antfly/data-raft/wal/", "quepaxa-wal/", "quepaxa-metadata/")
+            ):
+                raise ValueError("retained consensus store lacks directory coverage")
         remaining[scope] -= selected
         retained_count += len(selected)
 
     store_ids = set()
     audited_stores = {}
+    owners = LiveReplicaOwners()
+    consensus_nodes = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():
         row = observed.get(identity)
@@ -1912,6 +1942,9 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
+            node = owners.record(member, scan.directory_owners[ref])
+            if node is not None and scan.receipts is not None:
+                consensus_nodes[scope, ref] = node
             stores[ref] = {
                 "store_id": copy["object_id"],
                 "envelope_sha256": copy["expected_sha256"],
@@ -1963,7 +1996,13 @@ def match_voter_recovery(
             if index is not None:
                 final = document["final"][cluster] if rolling else None
                 for ref in receipt["stores"]:
-                    index.voter(ref, receipt, recovery["sha256"], final)
+                    index.voter(
+                        ref,
+                        receipt,
+                        recovery["sha256"],
+                        final,
+                        node_id=consensus_nodes.get((receipt["scope_id"], ref)),
+                    )
     return result
 
 
@@ -2791,6 +2830,9 @@ def reconcile(
                     if "voter_recovery" in recoveries or "managed_directories" in entry
                     else None,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
+                    directory_owners=fleet.directory_owners
+                    if "voter_recovery" in recoveries
+                    else None,
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings
