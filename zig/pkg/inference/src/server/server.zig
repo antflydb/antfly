@@ -43832,9 +43832,14 @@ fn requestStageEnd(comptime name: []const u8, start: u64) void {
 /// One long string literal taken out of a JSON body before it is parsed.
 /// The JSON scanner reads a string a byte at a time, which for a base64
 /// media payload of several megabytes costs more than every other host
-/// stage of the request together. A literal of printable ASCII with no
-/// quote or backslash equals its value, so it needs no scan beyond finding
-/// its end.
+/// stage of the request together. A literal made only of standard base64
+/// characters (`A-Z a-z 0-9 + / =`) equals its value, so it needs no scan
+/// beyond finding its end. Any other byte in the literal (a backslash, a
+/// control byte, a space, a non-ASCII byte) leaves it to the JSON scanner.
+/// The body is parsed with the options `Context.parseJson` uses; a body the
+/// reduced parse rejects, or one whose token does not land in a media
+/// input's `data`, is parsed whole, so the same requests are accepted and
+/// a rejected one gets the error of the whole-body parse.
 const LiftedJsonString = struct {
     /// The literal's content inside the original body.
     value: []const u8,
@@ -43852,7 +43857,7 @@ const LiftedJsonString = struct {
         self.* = undefined;
     }
 
-    /// The first string literal of at least `minimum_len` plain bytes, or
+    /// The first string literal of at least `minimum_len` base64 bytes, or
     /// null. Outside string literals JSON has no quote, so every quote met
     /// between literals opens one; a malformed body yields null or a body
     /// that is malformed in the same way.
@@ -43873,16 +43878,29 @@ const LiftedJsonString = struct {
         return null;
     }
 
-    /// Every byte is printable ASCII other than a backslash.
+    /// Every byte is in the standard base64 alphabet or its padding.
     fn plain(bytes: []const u8) bool {
         const Block = @Vector(32, u8);
+        const splat = struct {
+            fn of(byte: u8) Block {
+                return @splat(byte);
+            }
+        }.of;
         var i: usize = 0;
         while (i + 32 <= bytes.len) : (i += 32) {
             const block: Block = bytes[i..][0..32].*;
-            const bad = (block < @as(Block, @splat(0x20))) | (block > @as(Block, @splat(0x7e))) | (block == @as(Block, @splat('\\')));
-            if (@reduce(.Or, bad)) return false;
+            // Letters fold to one range: clearing bit 5 maps a-z onto A-Z
+            // and moves no other byte into that range.
+            const folded = block & splat(0xdf);
+            const letter = (folded >= splat('A')) & (folded <= splat('Z'));
+            const digit = (block >= splat('0')) & (block <= splat('9'));
+            const other = (block == splat('+')) | (block == splat('/')) | (block == splat('='));
+            if (!@reduce(.And, letter | digit | other)) return false;
         }
-        for (bytes[i..]) |byte| if (byte < 0x20 or byte > 0x7e or byte == '\\') return false;
+        for (bytes[i..]) |byte| switch (byte) {
+            'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=' => {},
+            else => return false,
+        };
         return true;
     }
 
@@ -43947,7 +43965,21 @@ test "a long plain JSON string is lifted and restored as media data" {
     var forged_parsed = try std.json.parseFromSlice(struct { input: std.json.Value, pad: []const u8 }, a, forged_lifted.reduced, .{});
     defer forged_parsed.deinit();
     try std.testing.expect(!forged_lifted.restoreMediaData(&forged_parsed.value.input));
-    // Escapes, control bytes, non-ASCII bytes and short literals stay.
+    // Escapes, control bytes, non-ASCII bytes, printable bytes outside the
+    // base64 alphabet and short literals stay with the JSON scanner. Both
+    // the vector blocks and the scalar tail see each of them.
+    for ([_]u8{ ' ', '#', '-', '_', '.', ',', ':', '@', '[', '`', '{', '~', 0x7f, 0x09, 0x1f, 0x00, 0x80, 0xff, '*', '\'' }) |byte| {
+        for ([_]usize{ 5, payload.len - 3 }) |at| {
+            const saved = payload[at];
+            payload[at] = byte;
+            defer payload[at] = saved;
+            const body_with = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+            defer a.free(body_with);
+            try std.testing.expect(try LiftedJsonString.init(a, body_with, 7) == null);
+        }
+    }
+    try std.testing.expect(LiftedJsonString.plain("QUJDRA=="));
+    try std.testing.expect(LiftedJsonString.plain("AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/="));
     payload[100] = '\\';
     payload[101] = 'n';
     const escaped = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
