@@ -7298,6 +7298,15 @@ The Lite grant test checks that a swapped envelope fails authentication
 when selected and stays unread outside a requested prefix interval.
 This opt-in API leaves `queryPublic` and the named SDK interfaces unchanged.
 
+Lite document and relational point reads, relational range cursors and
+protected SQL recheck the live grant after resolving the field key and
+before decrypting the first selected cell. A role change or SQL catalog
+epoch change during key resolution stops the read. A failed range page
+closes the cursor to further reads. Open a new cursor with a current
+grant. Cached keys remain local to the table owner and confer no access
+on subsequent requests. Public projections and empty SQL pages do not
+require field key resolution.
+
 For multiple protected relational columns, declare `fields` with up to
 16 distinct `bytea` column names. Include every protected column in the
 schema as a required `blob`. The columns use the table's field key. Give

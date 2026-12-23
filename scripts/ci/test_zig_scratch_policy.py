@@ -1190,7 +1190,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         reveal = function_flow(documents, "revealDocument")
         self.assertLess(
-            reveal.index("grant.decrypted_fields.isSet(i)"), reveal.index("s.unseal(")
+            reveal.index("grant.decrypted_fields.isSet(i)"),
+            reveal.index("s.readKey(grant)"),
+        )
+        self.assertLess(
+            reveal.index("s.readKey(grant)"), reveal.index("s.unsealWithKey(")
         )
 
     def test_lite_sql_binds_grants_and_erases_decrypted_pages(self):
@@ -1206,7 +1210,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("grant.check(state)", query[run : query.index("returnresult;")])
         reveal = function_flow(documents, "revealSqlPage")
         decrypt = reveal.index("self.unsealWithKey(")
-        self.assertIn("selected.subsetOf(grant.decrypted_fields)", reveal[:decrypt])
+        point = function_flow(documents, "lookupRow")
+        self.assertLess(
+            point.index("trys.readKey(grant)"), point.index("tryrevealPrivate(")
+        )
+        key = reveal.index("tryself.readKey(grant)")
+        self.assertLess(key, decrypt)
+        self.assertIn("selected.subsetOf(grant.decrypted_fields)", reveal[:key])
+        resolve = function_flow(documents, "readKey")
+        self.assertIn(
+            "trygrant.check(self)",
+            resolve[resolve.index("tryself.secret()") : resolve.index("returnkey;")],
+        )
+        ranges = function_flow(
+            documents[documents.index("pub const RangeCursor = opaque") :], "next"
+        )
+        self.assertLess(
+            ranges.index("trys.readKey(grant)"), ranges.index("tryrevealPrivate(")
+        )
         self.assertIn("secureZero(", reveal[:decrypt])
         self.assertIn("grant.check(self)", reveal[decrypt:])
         page = function_flow(adapter, "next")

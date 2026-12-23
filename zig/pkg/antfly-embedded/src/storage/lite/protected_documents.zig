@@ -672,6 +672,14 @@ const State = struct {
         return encoded;
     }
 
+    // A provider can block while an operator revokes a grant. Recheck
+    // after resolving the key, before decrypting a row or page.
+    fn readKey(self: *State, grant: Grant) !*const record.DataKey {
+        const key = try self.secret();
+        try grant.check(self);
+        return key;
+    }
+
     /// Replace only requested envelopes. Never publish the storage row's
     /// ciphertext to SQL. The page owns the plaintext and erases it on release.
     pub fn revealSqlPage(self: *State, a: A, grant: Grant, selected: FieldMask, rows: []@import("../../sql/catalog.zig").Row) ![]const []u8 {
@@ -680,7 +688,7 @@ const State = struct {
         try grant.check(self);
         const scalar = @import("../../sql/scalar.zig");
         const paths = self.config.policy.paths();
-        var key: ?*const record.DataKey = null;
+        var key: ?*const record.DataKey = try self.readKey(grant);
         const secrets = try a.alloc([]u8, rows.len * selected.count());
         var used: usize = 0;
         errdefer for (secrets[0..used]) |secret_bytes| std.crypto.secureZero(u8, secret_bytes);
@@ -763,14 +771,16 @@ const State = struct {
         const prefix = if (self.column_schema == null) envelope_prefix else "";
         const plain_size = try self.plainSize(encoded);
         const n = field_overhead + plain_size;
-        const sealed = try a.alloc(u8, n);
-        defer a.free(sealed);
-        try std.base64.standard.Decoder.decode(sealed, encoded[prefix.len..]);
+        // Page arenas can reclaim the last allocation. Keep the decoded
+        // envelope temporary even when plaintext lives until page release.
         const plain = try a.alloc(u8, plain_size);
         errdefer {
             std.crypto.secureZero(u8, plain);
             a.free(plain);
         }
+        const sealed = try a.alloc(u8, n);
+        defer a.free(sealed);
+        try std.base64.standard.Decoder.decode(sealed, encoded[prefix.len..]);
         if (key.* == null) key.* = try self.secret();
         var value_key = FileCipher.recordKey(key.*.?, sealed[0..salt_len].*, field_domain);
         defer std.crypto.secureZero(u8, &value_key);
@@ -2445,13 +2455,15 @@ pub const Table = opaque {
         defer parsed.deinit();
         var revealed: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
+        var key: ?*const record.DataKey = null;
         defer for (revealed[0..count]) |*secret| secret.deinit(a);
         for (s.config.policy.paths(), 0..) |path, i| {
             const located = locateField(&parsed.value, path) orelse return error.CorruptInput;
             const value = located.value;
             if (value.* != .string) return error.CorruptInput;
             if (grant.decrypted_fields.isSet(i)) {
-                revealed[count] = try s.unseal(a, row, s.fieldContext(path), value.string);
+                if (key == null) key = try s.readKey(grant);
+                revealed[count] = try s.unsealWithKey(a, row, s.fieldContext(path), value.string, &key);
                 value.* = .{ .string = revealed[count].bytes };
                 count += 1;
             } else {
@@ -3306,12 +3318,13 @@ pub const ColumnTable = opaque {
 
         var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
         defer parsed.deinit();
-        var field_key: ?*const record.DataKey = null;
+        var field_key: ?*const record.DataKey = if (decrypt) try s.readKey(grant) else null;
         var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value, &field_key) else null;
         errdefer if (private) |*value| value.deinit(a);
         try schema.checkPublic(parsed.value);
-        try grant.check(s);
         const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
+        errdefer if (decrypt) a.free(public);
+        try grant.check(s);
         if (!decrypt) saved.json = &.{};
         if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
@@ -3495,7 +3508,7 @@ pub const ColumnTable = opaque {
             var native = try c.reader.nextPage(a, s.io, budget);
             defer native.deinit();
             try grant.check(s);
-            var field_key: ?*const record.DataKey = null;
+            var field_key: ?*const record.DataKey = if (decrypt and native.rows.len != 0) try s.readKey(grant) else null;
             const rows = try a.alloc(Entry, native.rows.len);
             errdefer a.free(rows);
             var initialized: usize = 0;
@@ -3843,6 +3856,23 @@ test "protected Lite plaintext migration verifies every row before installation"
         try std.testing.expectEqual(@as(u64, 8256), version);
     }
 }
+
+const RevokingProvider = struct {
+    inner: record.KeyProvider,
+    counter: *std.atomic.Value(u64),
+    calls: usize = 0,
+
+    fn wrap(_: *anyopaque, _: A, _: record.Identity, _: *const record.DataKey) !record.WrappedKey {
+        return error.UnexpectedWrap;
+    }
+
+    fn unwrap(raw: *anyopaque, identity: record.Identity, id: []const u8, wrapped: []const u8, out: *record.DataKey) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.inner.vtable.unwrap(self.inner.ptr, identity, id, wrapped, out);
+        self.calls += 1;
+        _ = self.counter.fetchAdd(1, .release);
+    }
+};
 
 test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {
     const a = std.testing.allocator;
@@ -4304,6 +4334,19 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const token = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{ "reader", "clinician" }, .auth_revision = 8 }, policy.principalScope(.read), now);
     const author = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{"writer"}, .auth_revision = 8 }, policy.principalScope(.write), now);
     {
+        var probe: RevokingProvider = .{ .inner = cfg.field_keys.?, .counter = &revision };
+        var guarded = cfg;
+        guarded.field_keys = .{ .ptr = &probe, .vtable = &.{ .wrap = RevokingProvider.wrap, .unwrap = RevokingProvider.unwrap } };
+        const restored = try Table.open(a, io, copy, guarded, true);
+        defer restored.close();
+        defer revision.store(8, .release);
+        var version: u64 = 0;
+        try std.testing.expectError(error.Forbidden, restored.getVersioned(a, token, "one", true, &version));
+        try std.testing.expectEqual(@as(u64, 0), version);
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expectError(error.Forbidden, restored.get(a, token, "one", true));
+    }
+    {
         const restored = try Table.open(a, io, copy, public_cfg, true);
         defer restored.close();
         var visible = (try restored.get(a, token, "one", false)).?;
@@ -4642,6 +4685,55 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             var result = try reopened.queryPublic(a, reader, "SELECT * FROM vitals WHERE visits = 4", &.{});
             defer result.deinit();
             try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+        }
+        // Change the authorization revision or catalog epoch from inside
+        // the provider, after admission and before any plaintext is read.
+        const Read = enum { point, range, sql };
+        for ([_]Read{ .point, .range, .sql }) |read_path| {
+            for ([_]*std.atomic.Value(u64){ &revision, &epoch }) |counter| {
+                const original = counter.load(.acquire);
+                defer counter.store(original, .release);
+                var probe: RevokingProvider = .{ .inner = field.provider(), .counter = counter };
+                var guarded = multi;
+                guarded.field_keys = .{ .ptr = &probe, .vtable = &.{ .wrap = RevokingProvider.wrap, .unwrap = RevokingProvider.unwrap } };
+                const table = try ColumnTable.open(a, io, multi_path, guarded, multi_schema, true);
+                defer table.close();
+                var public = try table.queryProtected(a, both, "SELECT visits FROM vitals WHERE _id = 'first'", &.{});
+                defer public.deinit();
+                try std.testing.expectEqual(@as(usize, 1), public.output.rows.len);
+                var empty = try table.queryProtected(a, both, "SELECT notes FROM vitals WHERE _id = 'missing'", &.{});
+                defer empty.deinit();
+                try std.testing.expectEqual(@as(usize, 0), empty.output.rows.len);
+                try std.testing.expectEqual(@as(usize, 0), probe.calls);
+                if (read_path == .point) {
+                    var version: u64 = 0;
+                    try std.testing.expectError(error.Forbidden, table.getVersioned(a, both, "first", true, &version));
+                    try std.testing.expectEqual(@as(u64, 0), version);
+                } else if (read_path == .range) {
+                    const range = try table.openRange(both, .{ .private_columns = &.{"notes"} });
+                    defer range.close();
+                    try std.testing.expectError(error.Forbidden, range.next(a, both, .{ .rows = 1 }));
+                    try std.testing.expectError(error.InvalidProtectedRangeCursor, range.next(a, both, .{}));
+                } else {
+                    try std.testing.expectError(error.Forbidden, table.queryProtected(a, both, "SELECT notes FROM vitals WHERE _id = 'first'", &.{}));
+                }
+                try std.testing.expectEqual(@as(usize, 1), probe.calls);
+                try std.testing.expectError(error.Forbidden, table.queryProtected(a, both, "SELECT notes FROM vitals", &.{}));
+                var scope = multi.policy.principalScope(.read);
+                scope.catalog_epoch = epoch.load(.acquire);
+                const fresh = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ notes_reader },
+                    .sql_roles = &.{ rdr, notes_reader },
+                    .auth_revision = revision.load(.acquire),
+                }, scope, now);
+                var current = try table.queryProtected(a, fresh, "SELECT octet_length(notes) FROM vitals WHERE _id = 'first'", &.{});
+                defer current.deinit();
+                try std.testing.expectEqual(@as(usize, 1), current.output.rows.len);
+                try std.testing.expectEqualStrings("16", current.output.rows[0][0].string);
+                try std.testing.expectError(error.UndefinedColumn, table.queryProtected(a, fresh, "SELECT attachment FROM vitals", &.{}));
+                try std.testing.expectEqual(@as(usize, 1), probe.calls);
+            }
         }
         const reopened = try ColumnTable.open(a, io, multi_path, multi, multi_schema, true);
         defer reopened.close();
