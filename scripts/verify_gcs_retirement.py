@@ -17,14 +17,13 @@
 """Check Cloud Storage generations for dependencies on retiring Cloud KMS keys."""
 
 import argparse
-import hashlib
 import http.client
 import json
 import re
 import subprocess
-from contextlib import contextmanager
+import time
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 from recovery.retirement_targets import (
     GCS as AUDIT,
@@ -33,8 +32,9 @@ from recovery.retirement_targets import (
     RetirementTargets,
     kms_dependency as kms_dependency,
 )
-from recovery.generations import current_generations, recovery_generation
-from recovery.evidence import audit_timestamp, unique_fields
+from recovery.authority import PinnedInventory
+from recovery.gcp import GoogleReader, pages
+from recovery.evidence import VerificationError, audit_timestamp
 
 SCOPE = ("project_number", "bucket", "prefix")
 COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
@@ -104,25 +104,6 @@ def inventory_copies(inventory):
         }:
             raise ValueError("invalid retained GCS generation")
     return generation_identities(inventory["copies"], inventory["prefix"])
-
-
-def pages(get, path, **params):
-    tokens = set()
-    while True:
-        page = get(path, params)
-        items = page.get("items", [])
-        if not isinstance(items, list) or any(
-            not isinstance(row, dict) for row in items
-        ):
-            raise ValueError("invalid GCS inventory page")
-        yield from items
-        if "nextPageToken" not in page:
-            return
-        token = page["nextPageToken"]
-        if not isinstance(token, str) or not token or token in tokens:
-            raise ValueError("invalid GCS continuation token")
-        tokens.add(token)
-        params["pageToken"] = token
 
 
 def scan_objects(get, path, inventory, targets, copies, soft_deleted):
@@ -216,6 +197,11 @@ def audit(get, inventory, retiring, report):
     for soft_deleted in (False, True):
         try:
             scan_objects(get, path + "/o", inventory, targets, copies, soft_deleted)
+        except VerificationError:
+            # Retain known dependencies when the audit budget or mount
+            # expires. Partial evidence can never authorize retirement.
+            report["copies"] = [copies[key] for key in sorted(copies)]
+            raise
         except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
             problems.append(
                 "soft_deleted_listing_failed"
@@ -241,57 +227,6 @@ def audit(get, inventory, retiring, report):
     )
 
 
-def gcs_access_token(*, timeout=60):
-    result = subprocess.run(
-        ["gcloud", "auth", "application-default", "print-access-token"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-        text=True,
-    )
-    token = result.stdout.strip()
-    if result.returncode or not token or any(c.isspace() for c in token):
-        raise ValueError("could not acquire a Google application-default access token")
-
-    return token
-
-
-@contextmanager
-def gcs_response(token, path, params, *, media=False, timeout=30):
-    connection = http.client.HTTPSConnection("storage.googleapis.com", timeout=timeout)
-    headers = {"Authorization": f"Bearer {token}"}
-    if media:
-        headers["Accept-Encoding"] = "gzip"
-    try:
-        connection.request("GET", f"{path}?{urlencode(params)}", headers=headers)
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(
-                f"GCS {'media' if media else 'metadata'} request failed with HTTP {response.status}"
-            )
-        yield response
-    finally:
-        connection.close()
-
-
-def gcs_client(token=None):
-    token = gcs_access_token() if token is None else token
-
-    def get(path, params, *, timeout=30):
-        with gcs_response(token, path, params, timeout=timeout) as response:
-            limit = 16 * 1024 * 1024
-            body = response.read(limit + 1)
-        if len(body) > limit:
-            raise ValueError("GCS inventory page exceeds limit")
-        payload = json.loads(body, object_pairs_hook=unique_fields)
-        if not isinstance(payload, dict):
-            raise ValueError("invalid GCS metadata response")
-        return payload
-
-    return get
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
@@ -302,12 +237,20 @@ def main(argv=None):
         action="store_true",
         help="collect provider evidence for archive key reconciliation without selecting a Cloud KMS target",
     )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=300,
+        help="Total audit budget including credential acquisition and every listing page",
+    )
     args = parser.parse_args(argv)
     report = {"audit": AUDIT, "started_at": audit_timestamp(), "incomplete_reasons": []}
     try:
-        source = recovery_generation(args.inventory.absolute())
-        raw = source[0].read_bytes()
-        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        if args.timeout_seconds <= 0:
+            raise ValueError("expected a positive audit timeout")
+        deadline = time.monotonic() + args.timeout_seconds
+        source = PinnedInventory.load(args.inventory)
+        inventory = source.document
         inventory_copies(inventory)
         retiring = set(args.retiring_key)
         if len(retiring) != len(args.retiring_key) or any(
@@ -316,15 +259,17 @@ def main(argv=None):
             raise ValueError("invalid or duplicate retiring Cloud KMS resource name")
         report.update(
             {field: inventory[field] for field in SCOPE},
-            inventory_sha256=hashlib.sha256(raw).hexdigest(),
+            inventory_sha256=source.sha256,
             retiring_keys=sorted(retiring),
         )
-        report["status"] = audit(gcs_client(), inventory, retiring, report)
+        reader = GoogleReader(deadline, sources=source.pins)
+        report["status"] = audit(reader.get, inventory, retiring, report)
         if args.inventory_only and report["status"] == "verified_clear":
             report["status"] = "inventory_verified"
-        if not current_generations([source]):
-            raise ValueError("GCS retirement inventory changed during audit")
+        reader.remaining()
     except (
+        VerificationError,
+        OverflowError,
         OSError,
         ValueError,
         TypeError,

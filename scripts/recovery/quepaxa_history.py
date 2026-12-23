@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa import Shard
-from verify_retained_backup_keys import (
+from recovery.retained_inventory import (
     directory_envelope_members,
     inventory,
     require_history_pin,

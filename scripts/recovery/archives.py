@@ -15,8 +15,16 @@
 
 """Provider-independent retained archive and recovery evidence."""
 
+import json
 import re
 import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from .authority import managed_inputs
+from .native import native_report
 
 from .key_dependency import (
     ARCHIVE_CIPHERS,
@@ -408,3 +416,65 @@ def repository_member_digest(path, info):
     if not re.fullmatch("[0-9a-f]{64}", path.name):
         raise ValueError("unexpected repository member")
     return path.name
+
+
+def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
+    options, operator, observed = managed_inputs(profile)
+    tables, ordinary_tables = managed_table_inventory(copy)
+    request = [options, tables, ordinary_tables]
+    if checks is not None:
+        request.append(checks)
+    with tempfile.TemporaryDirectory(
+        prefix="retained-managed-", dir=staging_dir
+    ) as scratch:
+        dependencies = native_report(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).resolve().parents[1] / "managed_restore_worker.py"),
+                source,
+                profile["archive_keyring"],
+                scratch,
+                operator,
+                copy["sha256"],
+            ],
+            deadline - time.monotonic(),
+            request=json.dumps(request).encode(),
+            scratch=scratch,
+        )
+    if checks is not None:
+        if dependencies["verified_probe_count"] != len(checks["probes"]):
+            raise ValueError("incomplete managed recovery check")
+        dependencies = dependencies["tables"]
+    if not isinstance(dependencies, list) or len(dependencies) != len(tables):
+        raise ValueError("incomplete managed dependency report")
+    results = []
+    for name, table in zip(tables, dependencies):
+        file_id = table["file_id"]
+        policy_id = table["policy_id"]
+        file_key = table["file_wrapping_key_id"]
+        field_key = table["field_wrapping_key_id"]
+        if any(
+            not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
+            for identity in (file_id, policy_id)
+        ):
+            raise ValueError("invalid managed file or policy identity")
+        if any(not isinstance(key, str) or not key for key in (file_key, field_key)):
+            raise ValueError("invalid managed wrapping key identity")
+        entry = dict(
+            table=name,
+            file_id=file_id,
+            policy_id=policy_id,
+            file_wrapping_key_id=file_key,
+            field_wrapping_key_id=field_key,
+        )
+        for role in PRIMARY_CIPHERS:
+            managed_suites(table, role, False, flat=True)
+        entry.update(
+            {field: table[field] for field in MANAGED_CIPHERS if field in table}
+        )
+        if "key_dependencies" in table:
+            entry["key_dependencies"] = table["key_dependencies"]
+        results.append(entry)
+    managed_descriptors(results, required=checks is not None)
+    return results, observed

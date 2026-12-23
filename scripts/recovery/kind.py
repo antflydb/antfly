@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 
 from recovery.archives import PLAIN_AFE_PAYLOADS, valid_lite_recovery
+from recovery.authority import PinnedInventory
+from recovery.generations import current_generations
 from recovery.evidence import audit_timestamp, string_set, timestamp, unique_fields
 from recovery.key_dependency import (
     EnvelopeDependency,
@@ -423,11 +425,18 @@ def replay(argv=None):
     parser.add_argument("report", type=Path)
     parser.add_argument("--binary-sha256", required=True, type=binary_digest)
     parser.add_argument("--audit", required=True)
+    parser.add_argument(
+        "--report-sha256",
+        type=binary_digest,
+        help="Independently recorded digest of the complete drill report",
+    )
     parser.add_argument("--shards", type=int, choices=(1, 3))
     args = parser.parse_args(argv)
     try:
-        with args.report.open() as source:
-            report = json.load(source, object_pairs_hook=unique_fields)
+        source = PinnedInventory.load(args.report)
+        if args.report_sha256 is not None and source.sha256 != args.report_sha256:
+            raise ValueError("kind report differs from approved digest")
+        report = source.document
         qualify_report(report, args.binary_sha256, shards=args.shards)
         if (
             report["audit"] != args.audit
@@ -436,6 +445,8 @@ def replay(argv=None):
             > timestamp(report.get("completed_at"))
         ):
             raise ValueError("unexpected kind drill or time interval")
+        if not current_generations(source.pins):
+            raise ValueError("kind report changed during verification")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(
@@ -443,6 +454,7 @@ def replay(argv=None):
             {
                 "audit": args.audit,
                 "binary_sha256": args.binary_sha256,
+                "report_sha256": source.sha256,
                 "status": "consistent",
             }
         )

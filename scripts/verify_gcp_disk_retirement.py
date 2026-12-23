@@ -17,13 +17,12 @@
 """Audit one Compute Engine project's disks and snapshots for retiring Cloud KMS keys."""
 
 import argparse
-import hashlib
 import http.client
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
-from urllib.parse import urlencode
 
 from recovery.snapshots import GCP_DISK as AUDIT
 from recovery.retirement_targets import (
@@ -32,9 +31,9 @@ from recovery.retirement_targets import (
     RetirementTargets,
     provider_dependencies,
 )
-from verify_gcs_retirement import gcs_access_token
-from recovery.generations import current_generations, recovery_generation
-from recovery.evidence import audit_timestamp, unique_fields
+from recovery.authority import PinnedInventory
+from recovery.gcp import GoogleReader
+from recovery.evidence import VerificationError, audit_timestamp
 
 NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 RESOURCE = re.compile(
@@ -253,6 +252,11 @@ def audit(
                         problems.append("cmek_required")
                 except ERRORS:
                     problems.append("resource_verification_failed:" + resource)
+        except VerificationError:
+            # Retain known dependencies when the audit budget or mount
+            # expires. Partial evidence can never authorize retirement.
+            report["copies"] = [copies[key] for key in sorted(copies)]
+            raise
         except ERRORS:
             problems.append(collection + "_listing_failed")
     report["copies"] = [copies[k] for k in sorted(copies)]
@@ -265,37 +269,18 @@ def audit(
     return "verified_clear"
 
 
-def compute_client():
-    token = gcs_access_token()
-
-    def get(path, params):
-        connection = http.client.HTTPSConnection("compute.googleapis.com", timeout=30)
-        try:
-            connection.request(
-                "GET",
-                path + "?" + urlencode(params),
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            response = connection.getresponse()
-            limit = 16 * 1024 * 1024
-            if response.status != 200:
-                raise ValueError("Compute Engine metadata request failed")
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("oversized Compute Engine response")
-            return json.loads(data, object_pairs_hook=unique_fields)
-        finally:
-            connection.close()
-
-    return get
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("--retiring-key", action="append", required=True)
     parser.add_argument("--require-cmek", action="store_true")
     parser.add_argument("--require-key-versions", action="store_true")
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=300,
+        help="Total audit budget including credential acquisition and every listing page",
+    )
     args = parser.parse_args(argv)
     report = dict(
         audit=AUDIT,
@@ -305,9 +290,11 @@ def main(argv=None):
         require_key_versions=args.require_key_versions,
     )
     try:
-        source = recovery_generation(args.inventory.absolute())
-        raw = source[0].read_bytes()
-        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        if args.timeout_seconds <= 0:
+            raise ValueError("expected a positive audit timeout")
+        deadline = time.monotonic() + args.timeout_seconds
+        source = PinnedInventory.load(args.inventory)
+        inventory = source.document
         inventory_copies(inventory)
         retiring = set(args.retiring_key)
         if len(retiring) != len(args.retiring_key) or any(
@@ -316,20 +303,26 @@ def main(argv=None):
             raise ValueError("invalid or duplicate retiring Cloud KMS key")
         report.update(
             project=inventory["project"],
-            inventory_sha256=hashlib.sha256(raw).hexdigest(),
+            inventory_sha256=source.sha256,
             retiring_keys=sorted(retiring),
         )
+        reader = GoogleReader(deadline, sources=source.pins, compute=True)
         report["status"] = audit(
-            compute_client(),
+            reader.get,
             inventory,
             retiring,
             report,
             require_cmek=args.require_cmek,
             require_key_versions=args.require_key_versions,
         )
-        if not current_generations([source]):
-            raise ValueError("inventory changed during audit")
-    except (*ERRORS, RuntimeError, subprocess.TimeoutExpired) as error:
+        reader.remaining()
+    except (
+        VerificationError,
+        OverflowError,
+        *ERRORS,
+        RuntimeError,
+        subprocess.TimeoutExpired,
+    ) as error:
         report["incomplete_reasons"].append(str(error))
         report["status"] = "unverified"
     report["completed_at"] = audit_timestamp()

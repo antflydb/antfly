@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import subprocess
 
@@ -1112,7 +1113,14 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     ]
     path.write_text(json.dumps(report))
     replay(args)
-    assert json.loads(capsys.readouterr().out)["status"] == "consistent"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "consistent" and result["report_sha256"] == digest
+    replay([*args, "--report-sha256", digest])
+    assert json.loads(capsys.readouterr().out) == result
+    path.write_text(json.dumps(report) + "\n")
+    with pytest.raises(SystemExit, match="2"):
+        replay([*args, "--report-sha256", digest])
     for changes in [
         dict(environment="hosted"),
         dict(started_at="2026-12-18T10:26:00Z"),
@@ -1128,6 +1136,37 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     path.write_text('{"status":"failed",' + json.dumps(report)[1:])
     with pytest.raises(SystemExit, match="2"):
         replay(args)
+
+
+def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatch):
+    from recovery import kind
+
+    report = dict(
+        fleet_report(),
+        environment="kind",
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:25:00Z",
+    )
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+
+    def replace_after_check(*args, **kwargs):
+        qualify_report(*args, **kwargs)
+        replacement = tmp_path / "copy"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+
+    monkeypatch.setattr(kind, "qualify_report", replace_after_check)
+    with pytest.raises(SystemExit, match="2"):
+        replay(
+            [
+                str(path),
+                "--audit",
+                report["audit"],
+                "--binary-sha256",
+                report["binary_sha256"],
+            ]
+        )
 
 
 def multi_volume_report():

@@ -2619,11 +2619,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_shared_recovery_modules_do_not_import_verifier_commands(self):
+        package = ROOT.parents[1] / "scripts/recovery"
+        direct = []
+        for path in package.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    modules = [node.module or ""]
+                else:
+                    continue
+                for module in modules:
+                    if module.split(".")[-1].startswith("verify_"):
+                        direct.append((path.name, module))
+        self.assertEqual(direct, [])
+
     def test_retirement_inventory_tracks_native_index_formats(self):
         """New native scopes and wire kinds need a retirement decision in CI."""
         scripts = ROOT.parents[1] / "scripts"
         registry = {}
-        for path in ("verify_retained_backup_keys.py", "recovery/index_controls.py"):
+        for path in ("recovery/retained_inventory.py", "recovery/index_controls.py"):
             for stmt in ast.parse((scripts / path).read_text()).body:
                 if isinstance(stmt, ast.Assign) and isinstance(
                     stmt.value, (ast.Tuple, ast.Dict)

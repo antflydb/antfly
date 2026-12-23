@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as retention
+from recovery.index_controls import SOURCE_CONTROL_NAMES
 from recovery.key_dependency import cohort_identity, snapshot_identity
 
 
@@ -1267,9 +1268,7 @@ def test_directory_source_control_requires_original_name(
             envelope_cipher="aes256-gcm",
             control_name=name
             if same_name
-            else next(
-                other for other in retention.SOURCE_CONTROL_NAMES if other != name
-            ),
+            else next(other for other in SOURCE_CONTROL_NAMES if other != name),
         )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
@@ -2100,7 +2099,7 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
     cipher_audit = mode.endswith("_cipher")
 
     def scan(command, **kwargs):
-        if command[2] == "--managed-restore-worker":
+        if Path(command[2]).name == "managed_restore_worker.py":
             assert Path(command[5]).parent == scratch
             assert all(
                 kwargs["env"][key] == str(command[5])
@@ -2239,7 +2238,7 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
     calls = []
 
     def scan(command, **kwargs):
-        if command[2] == "--managed-restore-worker":
+        if Path(command[2]).name == "managed_restore_worker.py":
             name = Path(command[4]).parent.name
             assert Path(command[6]) == trusted / name / "operator"
             sent_options, _, ordinary_tables = json.loads(kwargs["input"])

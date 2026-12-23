@@ -541,7 +541,7 @@ def _drill_pinned_managed_rows(
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
     import verify_aws_storage_encryption as storage_audit
-    from verify_retained_backup_keys import recovery_json_sha256
+    from managed_restore_worker import recovery_json_sha256
 
     ciphertext = archive.read_bytes()
     checks_path = archive.parent / "managed-recovery-checks.json"
@@ -787,6 +787,7 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     key, scratch, checks_path = args.object_key, args.scratch_dir, args.checks
     # Keep the real archive, SDK, CLI and proof reads. Substitute only GCS I/O.
     import verify_gcs_backup_recovery as gcs
+    from recovery import gcp
 
     cloud_key = "projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage/cryptoKeyVersions/4"
     bucket_path = "/storage/v1/b/backups"
@@ -812,9 +813,9 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
         assert selector == dict(generation="42", ifGenerationMatch="42", ifMetagenerationMatch="3", alt="media")
         return io.BytesIO(ciphertext)
 
-    monkeypatch.setattr(gcs, "gcs_access_token", lambda *, timeout: "test")
-    monkeypatch.setattr(gcs, "gcs_client", lambda token: metadata)
-    monkeypatch.setattr(gcs, "gcs_response", media_response)
+    monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "test")
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: metadata)
+    monkeypatch.setattr(gcp, "response", media_response)
     gcs_args = {
         name: getattr(args, name)
         for name in (

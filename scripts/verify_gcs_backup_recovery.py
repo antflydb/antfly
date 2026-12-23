@@ -30,20 +30,13 @@ from recovery.drills import (
     VerificationError,
     remaining_seconds,
 )
-from verify_gcs_retirement import (
-    KMS_KEY,
-    NUMBER,
-    gcs_access_token,
-    gcs_client,
-    gcs_response,
-)
-from verify_retained_backup_keys import audit_timestamp
+from recovery.gcp import GoogleReader
+from recovery.retirement_targets import KMS_KEY, NUMBER
+from recovery.evidence import audit_timestamp
 
 
-def download(token, path, selector, archive, size, deadline):
-    with gcs_response(
-        token, path, selector, media=True, timeout=remaining_seconds(deadline)
-    ) as response:
+def download(reader, path, selector, archive, size, deadline):
+    with reader.media(path, selector) as response:
         with archive.open("xb") as sink:
             remaining = size
             while remaining:
@@ -71,11 +64,8 @@ def verify(args):
         raise VerificationError("expected a Cloud KMS key or key version resource name")
     recovery = ArchiveRecovery(args, managed=args.checks is not None)
 
-    token = gcs_access_token(timeout=min(60, remaining_seconds(args.deadline)))
-    get = gcs_client(token)
-
-    def meta(path, fields):
-        return get(path, fields, timeout=min(30, remaining_seconds(args.deadline)))
+    reader = GoogleReader(args.deadline, sources=recovery.observed)
+    meta = reader.get
 
     bucket_path = "/storage/v1/b/" + quote(args.bucket, safe="")
     bucket_fields = {"fields": "name,projectNumber,timeCreated,metageneration"}
@@ -124,7 +114,7 @@ def verify(args):
 
     def fetch(archive):
         download(
-            token,
+            reader,
             path,
             {
                 **selector,

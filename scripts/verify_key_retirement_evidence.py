@@ -150,6 +150,7 @@ from verify_gcs_retirement import (
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
 )
+from recovery.authority import pin_file, read_bytes
 from recovery.generations import (
     current_generations,
     root_generation,
@@ -160,9 +161,15 @@ from recovery.index_controls import (
     require_secondary_roots,
     secondary_commitment,
 )
-from verify_retained_backup_keys import (
+from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
+    inventory as local_inventory,
+    match_history_pin,
+    native_primary_owner_groups,
+    raft_snapshot_members,
+)
+from verify_retained_backup_keys import (
     ROOT_EVIDENCE,
     RAFT_ARTIFACT_FIELDS,
     RAFT_WRAPPER_ROLES as RAFT_WRAPPER_ROLES,
@@ -173,14 +180,10 @@ from verify_retained_backup_keys import (
     local_copy_bindings,
     EMPTY_SHA256,
     history_bindings,
-    inventory as local_inventory,
     load_destruction_records,
     local_dependencies,
     local_components,
-    match_history_pin,
     match_raft_snapshot,
-    native_primary_owner_groups,
-    raft_snapshot_members,
     reconcile_index_control_members,
     s3_dependencies,
     validate_root_evidence,
@@ -1943,10 +1946,87 @@ def match_voter_recovery(
     return result
 
 
-def read_restore_receipt(pin, audit, sources, now):
-    source = recovery_generation(pin["report"])
-    sources.append(source)
-    raw = source[0].read_bytes()
+class EvidenceRoster:
+    """Hold initial file identities without retaining every report in memory."""
+
+    def __init__(self, entries, recoveries, resume_from):
+        self.files = {}
+        for entry in entries:
+            self.pin(entry["report"])
+            if "inventory" in entry:
+                self.pin(entry["inventory"])
+            for receipt in entry.get("archive_recoveries", ()):
+                self.pin(receipt["report"])
+            self.pin_supplements(entry)
+        for recovery in recoveries.values():
+            self.pin(recovery["path"])
+            self.pin_supplements(recovery)
+        if resume_from is not None:
+            self.pin(resume_from.absolute())
+
+    @staticmethod
+    def supplements(scope):
+        # These documents and payloads are read by specialized verifiers.
+        # Pin only files named by the approved plan, never paths inferred
+        # from as-yet unverified reports.
+        if "destruction_records" in scope:
+            yield scope["destruction_records"]
+        for directory in scope.get("managed_directories", ()):
+            yield directory["receipt"]
+        for backup in scope.get("tenant_backups", ()):
+            for field in ("inventory", "base", "segment"):
+                if field in backup:
+                    yield backup[field]
+        for check in scope.get("native_copy_checks", ()):
+            yield check["inventory"]
+            yield check["report"]
+            if "signed_repository" in check:
+                yield check["signed_repository"]["stage"]
+        for probe in native_probes(scope).values():
+            yield Path(probe["report"])
+
+    def pin_supplements(self, scope):
+        for path in self.supplements(scope):
+            self.pin(path)
+
+    def pin(self, path):
+        if path in self.files:
+            return
+        try:
+            self.files[path] = pin_file(path)
+        except (OSError, ValueError) as error:
+            # A missing document must stay missing for this run. Attribute the
+            # error to its own scope so independent dependencies still surface.
+            self.files[path] = str(error)
+
+    def observations(self, path):
+        pins = self.files[path]
+        if isinstance(pins, str):
+            raise ValueError(pins)
+        return pins
+
+    def observe_supplements(self, scope, sources):
+        observed = [
+            pin
+            for path in dict.fromkeys(self.supplements(scope))
+            for pin in self.observations(path)
+        ]
+        if observed:
+            if not current_generations(observed):
+                raise ValueError("retirement inputs changed before verification")
+            sources.extend(observed)
+
+    def read(self, path, sources):
+        pins = self.observations(path)
+        raw = read_bytes(pins)
+        sources.extend(pins)
+        return raw
+
+
+def read_restore_receipt(pin, audit, sources, now, roster=None):
+    if roster is None:
+        roster = EvidenceRoster([pin], {}, None)
+    raw = roster.read(pin["report"], sources)
     if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
         raise ValueError("restore report digest differs from plan")
     report = json.loads(raw, object_pairs_hook=unique_fields)
@@ -1962,8 +2042,8 @@ def read_restore_receipt(pin, audit, sources, now):
     return report
 
 
-def match_gcs_restore(pin, audit, copy, sources, now):
-    report = read_restore_receipt(pin, audit, sources, now)
+def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
+    report = read_restore_receipt(pin, audit, sources, now, roster)
     if (
         report["audit"] != "gcs-restore"
         or report["credential_source"] != "google_application_default"
@@ -1990,9 +2070,9 @@ def match_gcs_restore(pin, audit, copy, sources, now):
     return (*match_archive_payload(pin, report, copy), report)
 
 
-def match_s3_restore(pin, audit, copy, sources, now):
+def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     """Compare the archive observed during recovery with the independent S3 audit."""
-    report = read_restore_receipt(pin, audit, sources, now)
+    report = read_restore_receipt(pin, audit, sources, now, roster)
     managed = "managed_checks_sha256" in pin
     fmt = "managed_afe" if managed else "afe"
     if (
@@ -2047,9 +2127,9 @@ def match_s3_restore(pin, audit, copy, sources, now):
     return report
 
 
-def match_s3_archives(entry, audit, scan, sources, result, now):
+def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     def verify(pin, copy):
-        receipt = match_s3_restore(pin, audit, copy, sources, now)
+        receipt = match_s3_restore(pin, audit, copy, sources, now, roster)
         encryption = receipt["object_encryption"]
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
@@ -2069,7 +2149,7 @@ def match_s3_archives(entry, audit, scan, sources, result, now):
         result.update(status=UNVERIFIED, reason=errors[0])
 
 
-def match_gcs_archives(entry, audit, scan, sources, result, now):
+def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
     required = [copy for copy in audit["copies"] if copy["state"] != "soft_deleted"]
@@ -2078,7 +2158,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
 
     def verify(pin, copy):
         archive, retained, lite, receipt = match_gcs_restore(
-            pin, audit, copy, sources, now
+            pin, audit, copy, sources, now, roster
         )
         if lite is not None:
             # A Lite drill attests both the source stream and the temporary
@@ -2585,8 +2665,8 @@ def reconcile(
         raise ValueError("--retry-checkpoint requires --checkpoint-out")
     if checkpoint_out is not None and not rotation_progress:
         raise ValueError("--checkpoint-out requires --rotation-progress")
-    plan_source = recovery_generation(plan_path.absolute())
-    raw = plan_source[0].read_bytes()
+    plan_sources = pin_file(plan_path)
+    raw = read_bytes(plan_sources)
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
         raw, plan_path.parent
     )
@@ -2626,6 +2706,9 @@ def reconcile(
         now = current
         return current
 
+    # Reconcile one evidence cut. In particular, a later scope cannot first
+    # select a new generation while an earlier scope is being verified.
+    roster = EvidenceRoster(entries, recoveries, resume_from)
     results, reports, observed = {}, {}, {}
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
@@ -2634,8 +2717,8 @@ def reconcile(
         result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
         results[identity] = result
         try:
-            source = recovery_generation(entry["report"])
-            evidence = source[0].read_bytes()
+            sources = []
+            evidence = roster.read(entry["report"], sources)
             result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
             if (
                 "report_sha256" in entry
@@ -2670,7 +2753,6 @@ def reconcile(
                 raise ValueError(
                     "standalone backup recovery cannot qualify live stores"
                 )
-            sources = [source]
             if (
                 entry["audit"] == LOCAL
                 and "inventory" not in entry
@@ -2680,11 +2762,10 @@ def reconcile(
             ):
                 raise ValueError("native retirement requires a pinned inventory")
             if "inventory" in entry:
-                inventory = recovery_generation(entry["inventory"])
                 bindings = match_inventory(
                     entry,
                     report,
-                    inventory[0].read_bytes(),
+                    roster.read(entry["inventory"], sources),
                     fleet.directory_paths
                     if "voter_recovery" in recoveries or "managed_directories" in entry
                     else None,
@@ -2692,9 +2773,9 @@ def reconcile(
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings
-                sources.append(inventory)
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
+                    roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result)
                     if "managed_directories" in entry:
                         result["managed_generations"] = managed.reconcile(
@@ -2717,11 +2798,20 @@ def reconcile(
                 match = (
                     match_gcs_archives if entry["audit"] == GCS else match_s3_archives
                 )
-                match(entry, report, fleet, sources, result, verification_time())
+                match(
+                    entry,
+                    report,
+                    fleet,
+                    sources,
+                    result,
+                    verification_time(),
+                    roster=roster,
+                )
             if "native_copy_checks" in entry:
                 # A failed byte check blocks clearance but cannot erase a
                 # provider key dependency already observed in this audit.
                 try:
+                    roster.observe_supplements(entry, sources)
                     result["native_copy_checks"] = gcs_native.match_copies(
                         entry["native_copy_checks"],
                         report,
@@ -2789,10 +2879,9 @@ def reconcile(
     recovery_sources = []
     mounts = MountedGenerations()
     if resume_from is not None:
-        checkpoint = recovery_generation(resume_from.absolute())
-        recovery_sources.append(checkpoint)
         previous = json.loads(
-            checkpoint[0].read_bytes(), object_pairs_hook=unique_fields
+            roster.read(resume_from.absolute(), recovery_sources),
+            object_pairs_hook=unique_fields,
         )
 
     def observe_standby(path):
@@ -2802,9 +2891,8 @@ def reconcile(
 
     for name, recovery in recoveries.items():
         try:
-            source = recovery_generation(recovery["path"])
-            recovery_sources.append(source)
-            evidence = source[0].read_bytes()
+            evidence = roster.read(recovery["path"], recovery_sources)
+            roster.observe_supplements(recovery, recovery_sources)
             if name == "standby_recovery":
                 if (
                     "snapshot_scopes" in recovery
@@ -2945,7 +3033,7 @@ def reconcile(
             [source for key in reports for source in observed[key]] + recovery_sources
         ):
             raise ValueError("retirement evidence changed during fleet reconciliation")
-        if not current_generations([plan_source]):
+        if not current_generations(plan_sources):
             raise ValueError("retirement plan changed during fleet reconciliation")
         verification_time()
 

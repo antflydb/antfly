@@ -39,7 +39,7 @@ from recovery.evidence import (
 )
 from recovery.generations import current_generations, recovery_generation
 from recovery.key_dependency import EnvelopeDependency
-from verify_retained_backup_keys import directory_envelope_members, inventory
+from recovery.retained_inventory import directory_envelope_members, inventory
 
 
 class InvalidRotation(ValueError):

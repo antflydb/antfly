@@ -1312,6 +1312,12 @@ python3 scripts/verify_gcs_retirement.py "$TRUSTED_GCS_INVENTORY" \
   --retiring-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" > gcs-evidence.json
 ```
 
+The GCS and Compute Engine retirement commands accept `--timeout-seconds`
+(default 300). The budget includes loading the inventory, obtaining Application
+Default Credentials, reading every listing page and checking individual resources.
+An expired budget or replaced inventory returns exit 2. The report can still
+identify known dependencies. Repeat the full audit before approving retirement.
+
 The read-only audit verifies the bucket project number and reconciles
 separate paginated listings of ordinary and soft-deleted generations.
 A retiring key on any retained generation or as the bucket default
@@ -1523,6 +1529,11 @@ field says nothing about encryption of the downloadable ZIP itself.
 python3 scripts/verify_gcs_native_copies.py --inventory "$NATIVE_INVENTORY" \
   --scratch-dir "$ENCRYPTED_SCRATCH"
 ```
+
+Set `--timeout-seconds` for the entire native copy check (default 300).
+Include time for credential acquisition, both listings, the native objects,
+the ZIP download and verification of every member. The clock continues
+across objects and listing pages. A timeout leaves the check unverified.
 
 Use this version 1 JSON shape with real object pins. Use canonical lowercase
 UUIDs, the native backup ID and the numeric Google Cloud project number as

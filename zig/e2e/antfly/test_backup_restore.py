@@ -76,7 +76,7 @@ BACKUP_CONNECTION = "e2e-backups"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from collect_vector_inventory import ReplicaIndexes
-    from verify_retained_backup_keys import directory_envelope_members
+    from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -10410,7 +10410,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
                 from collect_vector_inventory import ReplicaIndexes
                 from recovery.index_controls import secondary_root
-                from verify_retained_backup_keys import directory_envelope_members
+                from recovery.retained_inventory import directory_envelope_members
 
                 indexes = ReplicaIndexes(Path(binary), profiles)
                 for row in list(retirement_copies):

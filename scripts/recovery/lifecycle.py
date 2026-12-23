@@ -168,19 +168,42 @@ def _generation(path, directory):
     return file_generation(info)
 
 
-def _save(path, directory, state, secret, prior):
+def _save(path, directory, state, secret, prior, before_publish=None):
     expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
 
     def check_prior():
+        if before_publish is not None:
+            before_publish()
         _require(
             _generation(path, directory) == prior,
             "lifecycle checkpoint changed during staging",
         )
 
-    publish_checkpoint_bytes(directory, path, expected, replace_if=check_prior)
-    return state
+    return publish_checkpoint_bytes(directory, path, expected, replace_if=check_prior)
+
+
+class CheckpointPin:
+    """Track one member across the gap between coordinator and member locks."""
+
+    def __init__(self, path):
+        self.path = path
+        self.generation = self._observe()
+
+    def _observe(self):
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        _require(stat.S_ISREG(info.st_mode), "invalid fleet member checkpoint")
+        return file_generation(info)
+
+    def check(self):
+        _require(
+            self._observe() == self.generation,
+            "fleet member checkpoint changed during rollout",
+        )
 
 
 class LockedCheckpoint:
@@ -204,19 +227,28 @@ class LockedCheckpoint:
             "lifecycle checkpoint changed during operation",
         )
 
-    def save(self, progress):
+    def save(self, progress, *, before_publish=None):
         _require(not self.dry_run, "cannot publish dry-run checkpoint")
         self.check()
-        saved = _save(self.path, self.directory, progress, self.secret, self.generation)
-        self.generation = _generation(self.path, self.directory)
+        self.generation = _save(
+            self.path,
+            self.directory,
+            progress,
+            self.secret,
+            self.generation,
+            before_publish,
+        )
+        # Keep the identity from the open, synced descriptor. A fresh stat
+        # alone could accept a same-content replacement after close.
         _require(
             self.generation is not None
-            and _load(self.path, self.secret, self.initial) == saved,
+            and _generation(self.path, self.directory) == self.generation
+            and _load(self.path, self.secret, self.initial) == progress,
             "lifecycle checkpoint changed after publication",
         )
         self.check()
-        self.state = saved
-        return saved
+        self.state = progress
+        return progress
 
 
 def _active(table, expected, secret):
@@ -470,6 +502,7 @@ def advance(
     check_current=None,
     before_reclaim=None,
     verify_phase=None,
+    checkpoint_pin=None,
 ):
     """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
     kind = _validate(plan)
@@ -503,6 +536,12 @@ def advance(
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cursor = LockedCheckpoint(path, directory, operator_secret, initial)
         state = cursor.state
+        if checkpoint_pin is not None:
+            _require(
+                checkpoint_pin.path == path
+                and checkpoint_pin.generation == cursor.generation,
+                "fleet member checkpoint changed before resume",
+            )
         if verify_phase is not None:
             # The fleet may have spent time reopening a store. Verify the
             # checkpoint under the same lock used for any native operation.
@@ -517,7 +556,10 @@ def advance(
 
         def save(progress):
             check()
-            saved = cursor.save(progress)
+            saved = cursor.save(progress, before_publish=check_current)
+            if checkpoint_pin is not None:
+                # Only the authenticated, locked publisher can move the pin.
+                checkpoint_pin.generation = cursor.generation
             check()
             return saved
 

@@ -18,13 +18,30 @@
 import hashlib
 import json
 import re
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .drills import document_digest
+from .evidence import canonical_json_sha256 as document_digest
 from .evidence import string_set, timestamp, unique_fields
-from .generations import recovery_generation
+from .generations import recovery_generation, scratch_environment
 from .key_dependency import valid_source_pin
+
+
+def native_report(command, timeout, *, request=None, scratch=None):
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    run = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL if request is None else None,
+        input=request,
+        env=scratch_environment(scratch) if scratch is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=True,
+    )
+    return json.loads(run.stdout, object_pairs_hook=unique_fields)
 
 
 def generation_digest(members):

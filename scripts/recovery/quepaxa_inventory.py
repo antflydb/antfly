@@ -21,7 +21,7 @@ import re
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa_history import HistoryDirectory, history_fields
-from verify_retained_backup_keys import directory_envelope_members, inventory
+from recovery.retained_inventory import directory_envelope_members, inventory
 
 
 def collect_replicas(

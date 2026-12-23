@@ -24,25 +24,23 @@ import shutil
 import sys
 from pathlib import Path
 
-from recovery.authority import load_recovery_profiles
+from recovery.authority import (
+    load_recovery_profiles,
+    open_pinned,
+    pin_file,
+    read_pinned,
+)
 from recovery.native import generation_digest
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import unique_fields
+from recovery.retained_inventory import (
+    inventory,
+)
 from verify_retained_backup_keys import (
     MAX_REPOSITORY_MANIFEST_BYTES,
-    inventory,
     native_objects,
     verify_native_repository,
 )
-
-
-def read_pinned(path, observed, limit):
-    observed.append(recovery_generation(path))
-    with path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("recovery metadata too large")
-    return raw
 
 
 def canonical(value):
@@ -191,9 +189,10 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
     for obj in objects:
         relative = Path("blobs/sha256") / obj["content_sha256"]
         source = root / relative
-        observed.append(recovery_generation(source))
+        pins = pin_file(source)
+        observed.extend(pins)
         size = obj["logical_size_bytes"]
-        if type(size) is not int or size <= 0 or source.stat().st_size != size:
+        if type(size) is not int or size <= 0 or pins[0][1][2] != size:
             raise ValueError("invalid object length")
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
@@ -201,7 +200,7 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
             continue
         copied.add(relative)
         with (
-            source.open("rb") as reader,
+            open_pinned(pins) as (reader, _),
             (destination / relative).open("xb") as writer,
         ):
             remaining = size

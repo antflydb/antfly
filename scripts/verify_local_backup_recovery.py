@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from recovery.authority import read_pinned
 from recovery.archives import (
     managed_table_inventory,
     valid_lite_recovery,
@@ -50,7 +51,7 @@ from recovery.native import read_observations, verify_native
 from recovery.native_primary import verify_primary_restore
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import audit_timestamp, unique_fields
-from verify_retained_backup_keys import (
+from recovery.retained_inventory import (
     inventory,
     native_primary_owner_groups,
 )
@@ -59,11 +60,6 @@ from verify_retained_backup_keys import (
 def require_fields(value, names):
     if not isinstance(value, dict) or value.keys() != set(names):
         raise ValueError("invalid recovery fields")
-
-
-def read_pinned(path, observed):
-    observed.append(recovery_generation(path))
-    return path.read_bytes()
 
 
 @dataclass(frozen=True)

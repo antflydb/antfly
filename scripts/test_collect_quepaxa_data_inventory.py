@@ -23,7 +23,7 @@ import pytest
 
 import collect_quepaxa_data_inventory as collector
 from recovery.quepaxa import Shard
-from verify_retained_backup_keys import inventory
+from recovery.retained_inventory import inventory
 
 
 SCOPE = "ab" * 16

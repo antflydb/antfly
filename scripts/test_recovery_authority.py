@@ -92,6 +92,7 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
         "options",
         "profiles",
         "during_authentication",
+        "inventory",
     ],
 )
 def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, changed):

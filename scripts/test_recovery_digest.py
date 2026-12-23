@@ -21,7 +21,7 @@ import json
 import pytest
 
 from recovery import drills, rolling
-from verify_retained_backup_keys import recovery_json_sha256
+from managed_restore_worker import recovery_json_sha256
 
 
 @pytest.mark.parametrize(

@@ -21,14 +21,16 @@ import zipfile
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
+from recovery import gcp
 
 import verify_gcs_native_copies as native
 import verify_gcs_retirement as gcs
 import verify_key_retirement_evidence as evidence
-from recovery import spool
+from recovery import evidence as recovery_evidence, gcs_native, spool
 
 
 def digest(data):
@@ -122,6 +124,12 @@ def fixture(fault, rows=None, backup_id="native-4"):
         "changed_bucket",
         "changed_after",
         "replaced_pin",
+        "replaced_before_download",
+        "late_credentials",
+        "late_listing",
+        "late_chunk",
+        "late_zip",
+        "late_confirmation",
         "invalid_name",
     ],
 )
@@ -134,6 +142,20 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
     first, second, *remaining = plan["objects"]
     root = "/storage/v1/b/" + plan["bucket"]
     calls = []
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(native, "time", clock)
+    monkeypatch.setattr(recovery_evidence, "time", clock)
+
+    def token(*, timeout):
+        assert timeout == 60
+        clock.now = 300 if fault == "late_credentials" else 1
+        return "fixture"
+
+    def rotate_inventory():
+        mirror = tmp_path / "new.json"
+        mirror.write_bytes(inventory.read_bytes())
+        mirror.replace(inventory)
 
     def meta(name):
         key = pins[name]["kms_key_name"]
@@ -148,7 +170,10 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
             obj["kmsKeyName"] = key
         return obj
 
-    def get(path, params):
+    def get(path, params, *, timeout=30):
+        assert 0 < timeout <= 30
+        if fault == "late_credentials":
+            pytest.fail("listing started after credentials timed out")
         if path == root:
             return dict(
                 name=plan["bucket"],
@@ -170,8 +195,10 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
         if path == root + "/o":
             assert params["prefix"] == prefix
             if "pageToken" not in params:
+                if fault == "late_listing":
+                    clock.now = 300
                 return dict(items=[meta(prefix + first)], nextPageToken="next")
-            assert params["pageToken"] == "next"
+            assert params["pageToken"] == "next" and fault != "late_listing"
             obj = meta(prefix + second)
             if fault == "invalid_name":
                 obj["name"] = 42
@@ -189,6 +216,10 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                 obj["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
             return {"items": [obj, *(meta(prefix + name) for name in remaining)]}
         assert unquote(path) == root + "/o/" + download
+        if fault == "replaced_before_download":
+            rotate_inventory()
+        if calls and fault == "late_confirmation":
+            clock.now = 300
         location = f"gs://{plan['bucket']}/{prefix}\n{plan['backup_id']}"
         return dict(
             **meta(download),
@@ -204,12 +235,11 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
         )
 
     def media(token, path, params, *, media, timeout):
-        assert media and timeout == 300 and token == "fixture"
+        assert media and timeout == 300 - clock.now and token == "fixture"
+        clock.now += 1
         name = unquote(path).removeprefix(root + "/o/")
         if fault == "replaced_pin":
-            mirror = tmp_path / "new.json"
-            mirror.write_bytes(inventory.read_bytes())
-            mirror.replace(inventory)
+            rotate_inventory()
         calls.append(name)
         generation = pins[name]["generation"]
         assert params == dict(
@@ -227,6 +257,15 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
             value = bytes(len(value))
         if fault == "wrong_zip" and name == download:
             value = bytes(len(value))
+        if fault == "late_chunk":
+
+            class Late(io.BytesIO):
+                def read1(self, size):
+                    assert clock.now < 300
+                    clock.now = 300
+                    return super().read1(1)
+
+            return Late(value)
         return io.BytesIO(value)
 
     if fault == "missing_crypto":
@@ -235,33 +274,35 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
         monkeypatch.setitem(
             sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None
         )
-    if fault in (None, "damaged_scratch"):
+    if fault in (None, "damaged_scratch", "late_zip"):
         original = spool.tempfile.TemporaryFile
         scratch = original(dir=tmp_path)
         monkeypatch.setattr(spool.tempfile, "TemporaryFile", lambda **kwargs: scratch)
         check = native.check_zip
 
-        def inspect_scratch(reader, objects):
+        def inspect_scratch(reader, objects, *, deadline):
             scratch.seek(0)
             sealed = scratch.read()
             assert len(sealed) > len(data[download])
             assert b"private content" not in sealed and b"manifest.json" not in sealed
             if fault == "damaged_scratch":
                 scratch.truncate(len(sealed) - 1)
-            return check(reader, objects)
+            if fault == "late_zip":
+                clock.now = 300
+            return check(reader, objects, deadline=deadline)
 
         monkeypatch.setattr(native, "check_zip", inspect_scratch)
 
-    monkeypatch.setattr(native, "gcs_access_token", lambda: "fixture")
-    monkeypatch.setattr(native, "gcs_client", lambda token: get)
-    monkeypatch.setattr(native, "gcs_response", media)
+    monkeypatch.setattr(gcp, "access_token", token)
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    monkeypatch.setattr(gcp, "response", media)
     inventory = tmp_path / "plan.json"
     inventory.write_text(json.dumps(plan))
     with redirect_stdout(io.StringIO()) as captured:
         status = native.main(
             ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
         )
-    if fault in (None, "damaged_scratch"):
+    if fault in (None, "damaged_scratch", "late_zip"):
         assert scratch.closed
     out = captured.getvalue()
     assert all(
@@ -270,6 +311,10 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
     )
     assert list(tmp_path.iterdir()) == [inventory]
     report = json.loads(out)
+    if fault in ("late_listing", "late_credentials", "replaced_before_download"):
+        assert not calls
+    if fault in ("replaced_pin", "late_chunk"):
+        assert calls == [prefix + first]
     if fault:
         assert status == 2 and report["status"] == "unverified"
         assert "inventory_sha256" not in report
@@ -295,6 +340,29 @@ def test_reject_noncanonical_members(name):
     plan["objects"][name] = plan["objects"].pop("manifest.json")
     with pytest.raises(ValueError):
         native.layout(plan)
+
+
+@pytest.mark.parametrize("field", ["inventory", "report", "stage"])
+def test_native_evidence_rechecks_mounted_target_before_read(
+    tmp_path, monkeypatch, field
+):
+    target = tmp_path / "data"
+    target.write_bytes(b"{}")
+    mount = tmp_path / field
+    mount.symlink_to(target)
+    pin = {field: mount, field + "_sha256": digest(b"{}")}
+    original = gcs_native.read_bytes
+
+    def swap(observed):
+        assert [path for path, _ in observed] == [mount, target]
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+        return original(observed)
+
+    monkeypatch.setattr(gcs_native, "read_bytes", swap)
+    with pytest.raises(ValueError, match="changed before reading"):
+        gcs_native._load(pin, field, [])
 
 
 def test_spool_seeks_without_plaintext_scratch(tmp_path, monkeypatch):

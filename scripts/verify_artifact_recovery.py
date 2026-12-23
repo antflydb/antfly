@@ -25,11 +25,13 @@ from pathlib import Path
 
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import audit_timestamp, unique_fields
-from verify_retained_backup_keys import (
+from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
+    inventory,
+)
+from verify_retained_backup_keys import (
     authenticate_artifact_root,
     file_generation,
-    inventory,
 )
 
 

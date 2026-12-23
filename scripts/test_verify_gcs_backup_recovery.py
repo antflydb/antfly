@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from recovery import gcp
 import verify_gcs_backup_recovery as gcs
 import verify_gcs_retirement as generations
 import verify_key_retirement_evidence as fleet
@@ -106,10 +107,15 @@ def provider(monkeypatch):
                 yield io.BytesIO(self.payload)
 
     storage = Storage()
-    monkeypatch.setattr(gcs, "gcs_access_token", lambda *, timeout: "workload-token")
-    monkeypatch.setattr(gcs, "gcs_client", lambda token: storage.metadata)
-    monkeypatch.setattr(gcs, "gcs_response", storage.read)
-    monkeypatch.setattr(generations, "gcs_client", lambda: storage.listing)
+    monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "workload-token")
+
+    def get(path, params, *, timeout):
+        if path in ("/storage/v1/b", BUCKET + "/o"):
+            return storage.listing(path, params)
+        return storage.metadata(path, params, timeout=timeout)
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    monkeypatch.setattr(gcp, "response", storage.read)
     return storage
 
 
@@ -177,9 +183,9 @@ def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
         budgets.append(timeout)
         yield SlowMedia()
 
-    monkeypatch.setattr(gcs, "gcs_access_token", token)
-    monkeypatch.setattr(gcs, "gcs_client", lambda _: metadata)
-    monkeypatch.setattr(gcs, "gcs_response", media)
+    monkeypatch.setattr(gcp, "access_token", token)
+    monkeypatch.setattr(gcp, "metadata_client", lambda _, *, compute: metadata)
+    monkeypatch.setattr(gcp, "response", media)
     args = arguments(
         tmp_path,
         provider.payload,
@@ -220,7 +226,9 @@ def test_gcs_staged_download_must_survive_provider_recheck(
             provider.metadata = replace
 
     monkeypatch.setattr(
-        gcs, "gcs_client", lambda _: lambda *a, **kw: provider.metadata(*a, **kw)
+        gcp,
+        "metadata_client",
+        lambda _, *, compute: lambda *a, **kw: provider.metadata(*a, **kw),
     )
     monkeypatch.setattr(gcs, "download", download)
     monkeypatch.setattr(

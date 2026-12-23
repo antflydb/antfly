@@ -20,94 +20,23 @@ import argparse
 import hashlib
 import http.client
 import json
-import re
 import subprocess
-import uuid
+import time
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
 from recovery.spool import BLOCK, encrypted_spool
-from verify_gcs_retirement import (
-    KMS_KEY,
-    NUMBER,
-    gcs_access_token,
-    gcs_client,
-    gcs_response,
-    pages,
-)
-from recovery.generations import current_generations, recovery_generation
-from recovery.evidence import audit_timestamp, unique_fields
+from recovery.gcp import GoogleReader, pages
+from recovery.retirement_targets import NUMBER
+from recovery.gcs_native import copy_summary, layout, require
+from recovery.authority import PinnedInventory
+from recovery.evidence import VerificationError, remaining_seconds
+from recovery.evidence import audit_timestamp
 
 OBJECT_FIELDS = (
     "bucket,name,generation,metageneration,size,kmsKeyName,customerEncryption"
 )
-PIN_FIELDS = {"generation", "metageneration", "size_bytes", "sha256", "kms_key_name"}
-
-
-def require(ok):
-    if not ok:
-        raise ValueError("managed backup differs from pinned inventory")
-
-
-def validate_pin(pin):
-    require(isinstance(pin, dict) and pin.keys() == PIN_FIELDS)
-    require(
-        NUMBER.fullmatch(pin["generation"]) and NUMBER.fullmatch(pin["metageneration"])
-    )
-    require(type(pin["size_bytes"]) is int and pin["size_bytes"] >= 0)
-    require(re.fullmatch("[0-9a-f]{64}", pin["sha256"]))
-    require(pin["kms_key_name"] is None or KMS_KEY.fullmatch(pin["kms_key_name"]))
-
-
-def layout(plan):
-    require(
-        isinstance(plan, dict)
-        and plan.keys()
-        == {
-            "version",
-            "bucket",
-            "project_number",
-            "organization_id",
-            "instance_id",
-            "record_id",
-            "backup_id",
-            "objects",
-            "zip",
-        }
-    )
-    require(type(plan["version"]) is int and plan["version"] == 1)
-    for key in ("organization_id", "instance_id", "record_id"):
-        value = plan[key]
-        require(
-            isinstance(value, str)
-            and str(uuid.UUID(value)) == value
-            and uuid.UUID(value).int
-        )
-    require(NUMBER.fullmatch(plan["project_number"]))
-    require(re.fullmatch("[a-z0-9][a-z0-9._-]*[a-z0-9]", plan["bucket"]))
-    require(
-        isinstance(plan["backup_id"], str)
-        and plan["backup_id"].strip()
-        and "\n" not in plan["backup_id"]
-    )
-    base = f"orgs/{plan['organization_id']}/instances/{plan['instance_id']}/"
-    prefix = f"{base}backups/{plan['record_id']}/"
-    bundle = f"{base}downloads/{plan['record_id']}.zip"
-    require(isinstance(plan["objects"], dict) and plan["objects"])
-    for name, pin in plan["objects"].items():
-        require(
-            "\\" not in name
-            and "\0" not in name
-            and all(part not in ("", ".", "..") for part in name.split("/"))
-        )
-        validate_pin(pin)
-    validate_pin(plan["zip"])
-    require(
-        plan["zip"]["size_bytes"] > 0
-        and any(pin["size_bytes"] for pin in plan["objects"].values())
-    )
-    return prefix, bundle
 
 
 def verify_metadata(row, bucket, name, pin):
@@ -126,20 +55,26 @@ def verify_metadata(row, bucket, name, pin):
     )
 
 
-def checked_chunks(reader, pin):
+def checked_chunks(reader, pin, deadline):
     digest = hashlib.sha256()
     remaining = pin["size_bytes"]
+    # read1 returns after one buffered network read, so a slow object
+    # cannot keep extending the audit merely by delivering smaller chunks.
     while remaining:
-        chunk = reader.read(min(remaining, BLOCK))
+        remaining_seconds(deadline)
+        chunk = reader.read1(min(remaining, BLOCK))
+        remaining_seconds(deadline)
         require(chunk and len(chunk) <= remaining)
         digest.update(chunk)
         yield chunk
         remaining -= len(chunk)
+    remaining_seconds(deadline)
     require(not reader.read(1) and digest.hexdigest() == pin["sha256"])
+    remaining_seconds(deadline)
 
 
-def check_bytes(reader, pin):
-    for _ in checked_chunks(reader, pin):
+def check_bytes(reader, pin, deadline):
+    for _ in checked_chunks(reader, pin, deadline):
         pass
 
 
@@ -166,12 +101,14 @@ class _PinnedZipReader:
         return self._file.read(count)
 
 
-def check_zip(file, objects):
+def check_zip(file, objects, *, deadline=float("inf")):
     # Never extract provider-controlled paths. The parser reads the entire
     # central directory before returning any entry for validation.
+    remaining_seconds(deadline)
     with zipfile.ZipFile(_PinnedZipReader(file, objects)) as archive:
         pending = dict(objects)
         for entry in archive.infolist():
+            remaining_seconds(deadline)
             require(entry.orig_filename == entry.filename and entry.filename in pending)
             pin = pending.pop(entry.filename)
             require(
@@ -179,11 +116,11 @@ def check_zip(file, objects):
             )
             require(entry.file_size == entry.compress_size == pin["size_bytes"])
             with archive.open(entry) as reader:
-                check_bytes(reader, pin)
+                check_bytes(reader, pin, deadline)
         require(not pending)
 
 
-def verify(plan, get, media, scratch):
+def verify(plan, get, media, scratch, *, deadline):
     prefix, bundle = layout(plan)
     bucket = plan["bucket"]
     path = "/storage/v1/b/" + quote(bucket, safe="")
@@ -250,39 +187,27 @@ def verify(plan, get, media, scratch):
     before = inventory()
     for name, pin in plan["objects"].items():
         with download(prefix + name, pin) as reader:
-            check_bytes(reader, pin)
+            check_bytes(reader, pin, deadline)
     pin = plan["zip"]
     with download(bundle, pin) as reader:
         with encrypted_spool(
-            scratch, pin["size_bytes"], checked_chunks(reader, pin)
+            scratch, pin["size_bytes"], checked_chunks(reader, pin, deadline)
         ) as file:
-            check_zip(file, plan["objects"])
+            check_zip(file, plan["objects"], deadline=deadline)
     require(inventory() == before)
     return copy_summary(plan, before["timeCreated"], before["metageneration"])
-
-
-def copy_summary(plan, created, metageneration):
-    """Receipt fields independently reproducible from the inventory and bucket audit."""
-    pins = [*plan["objects"].values(), plan["zip"]]
-    return {
-        "native_objects": len(plan["objects"]),
-        "native_bytes": sum(pin["size_bytes"] for pin in plan["objects"].values()),
-        "zip_bytes": plan["zip"]["size_bytes"],
-        "scratch_cipher": "AES-256-GCM",
-        "zip_generation": plan["zip"]["generation"],
-        "bucket_created_at": created,
-        "bucket_metageneration": metageneration,
-        "credential_source": "google_application_default",
-        "objects_with_kms_key": sum(pin["kms_key_name"] is not None for pin in pins),
-        "objects_without_kms_key": sum(pin["kms_key_name"] is None for pin in pins),
-    }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--scratch-dir", type=Path, required=True)
-    parser.add_argument("--timeout-seconds", type=int, default=300)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=300,
+        help="Total verification deadline including credentials, listings, downloads and ZIP checks",
+    )
     args = parser.parse_args(argv)
     report = {
         "audit": "gcs-native-copies",
@@ -290,25 +215,23 @@ def main(argv=None):
         "status": "unverified",
     }
     try:
-        source = recovery_generation(args.inventory.absolute())
-        raw = source[0].read_bytes()
-        plan = json.loads(raw, object_pairs_hook=unique_fields)
-        layout(plan)
         require(args.timeout_seconds > 0)
-        token = gcs_access_token()
+        deadline = time.monotonic() + args.timeout_seconds
+        source = PinnedInventory.load(args.inventory)
+        plan = source.document
+        layout(plan)
+        digest = source.sha256
 
-        def media(path, params):
-            return gcs_response(
-                token, path, params, media=True, timeout=args.timeout_seconds
-            )
-
-        result = verify(plan, gcs_client(token), media, args.scratch_dir)
-        require(current_generations([source]))
-        report.update(
-            result, inventory_sha256=hashlib.sha256(raw).hexdigest(), status="verified"
+        reader = GoogleReader(deadline, sources=source.pins)
+        result = verify(
+            plan, reader.get, reader.media, args.scratch_dir, deadline=deadline
         )
+        reader.remaining()
+        report.update(result, inventory_sha256=digest, status="verified")
     except (
         ImportError,
+        VerificationError,
+        OverflowError,
         ValueError,
         TypeError,
         KeyError,

@@ -418,6 +418,18 @@ def check_rolling_recovery(
     ):
         raise ValueError("incomplete rolling recovery coverage")
 
+    # Fleet reconciliation supplies the audited store index for the entire
+    # rollout. The first restart must follow every voter audit, even for a
+    # fixed membership or a cluster whose restart sequence has not yet begun.
+    audited = None
+    if audited_stores is not None:
+        scopes = {member["scope_id"] for member in planned.values()}
+        if audited_stores.keys() != planned.keys() or not scopes <= reports.keys():
+            raise ValueError("incomplete fleet audit")
+        audited = max(timestamp(reports[scope][1]["completed_at"]) for scope in scopes)
+        if audited > now:
+            raise ValueError("future fleet audit")
+
     retiring = RetirementTargets(targets)
     group_count = 0
     steps = {}
@@ -464,13 +476,6 @@ def check_rolling_recovery(
             live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0]
         group_count += len(pin["groups"])
-        # Handoffs rely on all the stores, including voters awaiting restart.
-        audited = None
-        if len(stages) > 1:
-            scopes = {planned[cluster, voter]["scope_id"] for voter in voters}
-            audited = max(
-                timestamp(reports[scope][1]["completed_at"]) for scope in scopes
-            )
 
         previous = None
         completed_count = 0

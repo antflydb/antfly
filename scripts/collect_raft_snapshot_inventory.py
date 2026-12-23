@@ -31,7 +31,7 @@ from recovery.evidence import (
 )
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
-from verify_retained_backup_keys import (
+from recovery.retained_inventory import (
     directory_envelope_members,
     inventory,
     raft_snapshot_members,

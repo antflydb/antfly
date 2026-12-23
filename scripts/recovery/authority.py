@@ -15,10 +15,12 @@
 
 """Pin recovery profiles and their key material across lifecycle operations."""
 
+import hashlib
 import json
 import os
 import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from .evidence import file_generation, unique_fields
@@ -50,16 +52,48 @@ def open_pinned(observations):
         raise ValueError("recovery file changed while loading")
 
 
-def read_bytes(observations):
+def read_bytes(observations, *, limit=None):
     with open_pinned(observations) as (stream, size):
+        if limit is not None and size > limit:
+            raise ValueError("recovery metadata too large")
         raw = stream.read(size)
         if len(raw) != size:
             raise ValueError("short recovery file")
         return raw
 
 
+def read_pinned(path, observed, limit=None):
+    """Read metadata once and retain its mount and target until publication."""
+    pins = pin_file(path)
+    observed.extend(pins)
+    return read_bytes(pins, limit=limit)
+
+
 def read_document(observations):
     return json.loads(read_bytes(observations), object_pairs_hook=unique_fields)
+
+
+@dataclass(frozen=True)
+class PinnedInventory:
+    """Tie parsed provider scope and digest to the same mounted input."""
+
+    pins: tuple
+    sha256: str
+    document: object
+
+    @classmethod
+    def load(cls, path, decode=None, *args):
+        pins = pin_file(path)
+        raw = read_bytes(pins)
+        digest = hashlib.sha256(raw).hexdigest()
+        document = (
+            json.loads(raw, object_pairs_hook=unique_fields)
+            if decode is None
+            else decode(raw, *args)
+        )
+        if not current_generations(pins):
+            raise ValueError("inventory changed during preflight")
+        return cls(pins, digest, document)
 
 
 def load_recovery_profiles(path, field_names):

@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import stat
+import time
 import zlib
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -30,6 +31,14 @@ from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
 
 class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
+
+
+def remaining_seconds(deadline):
+    """Never start a new step or accept evidence after the monotonic deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise VerificationError("recovery deadline exceeded")
+    return remaining
 
 
 def audit_timestamp():
@@ -258,7 +267,7 @@ def publish_checkpoint_bytes(
                 ):
                     os.unlink(name, dir_fd=directory)
             raise
-        verify_checkpoint_publication(
+        return verify_checkpoint_publication(
             directory, path, stream, expected, resume_from, check_current=check_current
         )
 
@@ -301,6 +310,7 @@ def verify_checkpoint_publication(
         or file_generation(path.lstat()) != generation
     ):
         raise ValueError("checkpoint changed during sync")
+    return generation
 
 
 def pin_inventory_file(path, generation, cache):

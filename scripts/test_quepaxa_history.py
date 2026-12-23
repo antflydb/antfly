@@ -19,7 +19,7 @@ import json
 import pytest
 
 from recovery.quepaxa_history import history_fields, history_targets
-from verify_retained_backup_keys import directory_envelope_members, inventory
+from recovery.retained_inventory import directory_envelope_members, inventory
 
 
 SCOPE = "ad" * 32

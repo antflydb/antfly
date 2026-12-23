@@ -462,6 +462,70 @@ def test_pending_voter_must_be_audited_before_first_restart(handoff):
         check(1)
 
 
+@pytest.mark.parametrize("pending", ["same_cluster", "other_cluster"])
+@pytest.mark.parametrize("fault", ["late", "future", "missing_scope", "missing_voter"])
+def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending, fault):
+    from recovery.rolling import check_rolling_recovery, timestamp
+
+    voters = list("abc")
+    group = dict(voters=voters, quorum=2)
+    pin = dict(order=voters, membership_sha256=digest(group), groups=dict(data=group))
+    pins = {"primary": pin}
+    if pending == "other_cluster":
+        pins["secondary"] = pin
+    planned = {
+        (cluster, voter): dict(
+            rollout="rotation", scope_id=cluster + voter, stores={voter: "new"}
+        )
+        for cluster in pins
+        for voter in voters
+    }
+    audited = {identity: row["stores"] for identity, row in planned.items()}
+    reports = {
+        row["scope_id"]: ({}, dict(completed_at="2026-01-01T00:01:00Z"))
+        for row in planned.values()
+    }
+    restart = dict(
+        membership_sha256=pin["membership_sha256"],
+        ready_before=voters,
+        ready_after=voters,
+        ready_during=["b", "c"],
+        started_at="2026-01-01T00:01:00Z",
+        available_keys=["new"],
+    )
+    row = dict(
+        scope_id="primarya", restart=restart, recovered_at="2026-01-01T00:02:00Z"
+    )
+
+    def progress(observed):
+        return check_rolling_recovery(
+            pins,
+            {},
+            planned,
+            observed,
+            reports,
+            ["old"],
+            timestamp("2026-01-01T00:03:00Z"),
+            audited_stores=audited,
+            progress=True,
+        )["steps"]
+
+    observed = {("primary", "a"): row}
+    assert progress(observed)["primary"]["voter"] == "b"
+    identity = ("primary" if pending == "same_cluster" else "secondary", "c")
+    scope = planned[identity]["scope_id"]
+    if fault == "late":
+        reports[scope][1]["completed_at"] = "2026-01-01T00:01:01Z"
+    elif fault == "future":
+        reports[scope][1]["completed_at"] = "2026-01-01T00:03:01Z"
+    elif fault == "missing_scope":
+        del reports[scope]
+    else:
+        del audited[identity]
+    with pytest.raises(ValueError, match="fleet audit"):
+        progress(observed if fault == "late" else {})
+
+
 @pytest.mark.parametrize("boundary", ["joint", "stable", "final"])
 @pytest.mark.parametrize(
     "fault",

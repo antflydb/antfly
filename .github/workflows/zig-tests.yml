@@ -419,8 +419,10 @@ jobs:
             scripts/test_revoke_cluster_access.py \
             scripts/managed_fleet.py \
             scripts/managed_lifecycle.py \
+            scripts/managed_restore_worker.py \
             scripts/test_managed_lifecycle.py \
             scripts/test_recovery_authority.py \
+            scripts/test_recovery_digest.py \
             scripts/test_rolling_recovery.py \
             scripts/rewrap_stopped_voter.py \
             scripts/test_rewrap_stopped_voter.py \
@@ -2207,6 +2209,7 @@ jobs:
           uv run --project py/packages/embedded --locked python -m pytest -q
           scripts/test_managed_lifecycle.py
           scripts/test_recovery_authority.py
+          scripts/test_recovery_digest.py
           scripts/test_verify_key_retirement_evidence.py::test_managed_live_and_retained_fleet
 
       - name: Retain Python native test results and timings

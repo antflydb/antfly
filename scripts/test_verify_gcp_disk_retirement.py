@@ -18,6 +18,7 @@ import json
 from copy import deepcopy
 
 import pytest
+from recovery import gcp
 
 import verify_gcp_disk_retirement as disks
 from recovery.key_dependency import KeyDependency
@@ -76,7 +77,7 @@ def provider(tmp_path, monkeypatch, capsys):
     )
     source = tmp_path / "project.json"
 
-    def get(path, params):
+    def get(path, params, *, timeout):
         assert path.startswith(BASE)
         if "/aggregated/" in path:
             assert params["returnPartialSuccess"] == "false"
@@ -89,7 +90,8 @@ def provider(tmp_path, monkeypatch, capsys):
             raise value
         return value
 
-    monkeypatch.setattr(disks, "compute_client", lambda: get)
+    monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "fixture")
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
 
     def run(status=2, target=OLD, *flags):
         source.write_text(json.dumps(inventory))
@@ -103,6 +105,28 @@ def provider(tmp_path, monkeypatch, capsys):
         return result
 
     return inventory, data, source, run
+
+
+def test_compute_inventory_budget_includes_per_disk_metadata(provider, monkeypatch):
+    _, _, _, run = provider
+    now = 0
+    budgets = []
+    monkeypatch.setattr(gcp.time, "monotonic", lambda: now)
+    request = gcp.metadata_client("fixture", compute=True)
+
+    def get(path, params, *, timeout):
+        nonlocal now
+        budgets.append(timeout)
+        now += 1
+        return request(path, params, timeout=timeout)
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    result = run(2, FAMILY, "--timeout-seconds", "3")
+    assert budgets == [3, 2, 1]
+    assert "recovery deadline exceeded" in result["incomplete_reasons"]
+    assert any(
+        row.get("required_retiring_keys") == [FAMILY] for row in result["copies"]
+    )
 
 
 def test_paginated_disk_and_snapshot_audit(provider):
@@ -278,7 +302,7 @@ def test_reconcile_missing_extra_duplicate_and_replaced(provider):
 
 def test_inventory_generation_changes(provider, monkeypatch):
     _, _, _, run = provider
-    monkeypatch.setattr(disks, "current_generations", lambda sources: False)
+    monkeypatch.setattr(gcp, "current_generations", lambda sources: False)
     assert "inventory changed during audit" in run()["incomplete_reasons"]
 
 
@@ -293,7 +317,7 @@ def test_inventory_generation_changes(provider, monkeypatch):
 )
 def test_malformed_inventory_before_adc(provider, monkeypatch, change):
     inventory, _, _, run = provider
-    monkeypatch.setattr(disks, "compute_client", lambda: pytest.fail("no ADC needed"))
+    monkeypatch.setattr(gcp, "access_token", lambda **kw: pytest.fail("no ADC needed"))
     inventory.update(change)
     run()
 
@@ -325,15 +349,17 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
             self.status = status
             return self
 
-        def read(self, limit):
-            return body[:limit]
+        def read1(self, limit):
+            nonlocal body
+            result, body = body[:limit], body[limit:]
+            return result
 
         def close(self):
             calls.append("closed")
 
-    monkeypatch.setattr(disks, "gcs_access_token", lambda: "example")
+    monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "example")
     monkeypatch.setattr(disks.http.client, "HTTPSConnection", Connection)
-    get = disks.compute_client()
+    get = gcp.GoogleReader(gcp.time.monotonic() + 30, compute=True).get
     args = (BASE + "regions", {"pageToken": "a/b"})
     if body == b'{"kind":"example"}':
         assert get(*args) == dict(kind="example")

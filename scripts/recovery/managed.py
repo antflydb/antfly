@@ -23,10 +23,10 @@ from pathlib import Path
 
 from recovery import lifecycle
 from recovery.archives import managed_table_inventory
-from recovery.evidence import unique_fields
+from recovery.authority import open_pinned, pin_file, read_bytes, read_document
+from recovery.evidence import file_generation, unique_fields
 from recovery.generations import (
     current_generations,
-    recovery_generation,
     root_generation,
 )
 from recovery.key_dependency import (
@@ -108,10 +108,16 @@ def store_identity(directory, owner):
     return [str(directory), info.st_dev, info.st_ino, owner]
 
 
-def _completed_reclaims(pairs, secret, store):
+def _completed_reclaims(pairs, secret, store, sources):
     approvals = {}
+    pinned = []
     for plan_path, checkpoint in pairs:
-        plan = json.loads(plan_path.read_bytes(), object_pairs_hook=unique_fields)
+        pins = pin_file(plan_path)
+        sources.extend(pins)
+        sources.extend(pin_file(checkpoint))
+        pinned.append((pins, checkpoint))
+    for pins, checkpoint in pinned:
+        plan = read_document(pins)
         digest = lifecycle.completed_retirement(
             plan, checkpoint, operator_secret=secret, store=store
         )
@@ -207,8 +213,8 @@ def inspect(
     _generation(directory)
     store = store_identity(directory, (mount or {}).get("directory_owner"))
     reclaimed = tuple(reclaimed)
-    sources = [recovery_generation(path) for pair in reclaimed for path in pair]
-    approved = _completed_reclaims(reclaimed, secret, store)
+    sources = []
+    approved = _completed_reclaims(reclaimed, secret, store, sources)
     with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         if db.pending_plaintext_migrations(operator_secret=secret):
@@ -326,7 +332,7 @@ def _verified_generation(directory, envelopes):
         expected = envelopes.get(key)
         if not expected:
             raise ValueError("missing managed root envelope audit")
-        with key.open("rb") as stream:
+        with open_pinned([(key, file_generation(info))]) as (stream, _):
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError("changed managed root envelope")
 
@@ -346,8 +352,9 @@ def reconcile(pins, sources, fleet, inventory_dir, report):
     for pin in pins:
         directory = pin["directory"]
         path = pin["receipt"]
-        sources.append(recovery_generation(path))
-        raw = path.read_bytes()
+        receipt_pins = pin_file(path)
+        sources.extend(receipt_pins)
+        raw = read_bytes(receipt_pins)
         if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
             raise ValueError("changed managed receipt")
         doc = json.loads(raw, object_pairs_hook=unique_fields)

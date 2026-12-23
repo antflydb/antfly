@@ -20,7 +20,7 @@ import os
 import pytest
 
 import collect_raft_snapshot_inventory as collector
-from verify_retained_backup_keys import inventory
+from recovery.retained_inventory import inventory
 
 
 def voter(tmp_path, node):

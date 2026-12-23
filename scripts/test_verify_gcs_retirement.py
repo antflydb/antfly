@@ -19,6 +19,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from recovery import gcp
 import verify_gcs_retirement as gcs
 import verify_key_retirement_evidence as evidence
 
@@ -60,7 +61,7 @@ def provider(monkeypatch):
     recovery_buckets = []
     failed_modes = set()
 
-    def request(path, params):
+    def request(path, params, *, timeout):
         if path == BUCKET:
             return meta.copy()
         if path == "/storage/v1/b":
@@ -79,7 +80,8 @@ def provider(monkeypatch):
         assert params["pageToken"] == "second-page"
         return {"items": versions[1:]}
 
-    monkeypatch.setattr(gcs, "gcs_client", lambda: request)
+    monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "fixture")
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: request)
     inventory = {
         "version": 1,
         "project_number": "12345",
@@ -118,6 +120,56 @@ def run_audit(tmp_path, capsys, inventory, target):
         == hashlib.sha256(inventory_file.read_bytes()).hexdigest()
     )
     return status, report
+
+
+@pytest.mark.parametrize("fault", ["credentials", "page", "replacement"])
+def test_gcs_budget_spans_adc_and_listing_pages(
+    provider, tmp_path, capsys, monkeypatch, fault
+):
+    inventory, versions, *_ = provider
+    versions[0]["kmsKeyName"] = VERSION
+    source = tmp_path / "inventory.json"
+    source.write_text(json.dumps(inventory))
+    now = 100
+    budgets = []
+    monkeypatch.setattr(gcp.time, "monotonic", lambda: now)
+    request = gcp.metadata_client("fixture", compute=False)
+
+    def token(*, timeout):
+        nonlocal now
+        budgets.append(timeout)
+        now += 5 if fault == "credentials" else 1
+        return "fixture"
+
+    def get(path, params, *, timeout):
+        nonlocal now
+        budgets.append(timeout)
+        response = request(path, params, timeout=timeout)
+        now += 1
+        if "pageToken" in params:
+            if fault == "replacement":
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(source.read_bytes())
+                replacement.replace(source)
+            else:
+                now += 1
+        return response
+
+    monkeypatch.setattr(gcp, "access_token", token)
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    assert gcs.main([str(source), "--retiring-key", OLD, "--timeout-seconds", "5"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert report["incomplete_reasons"] == [
+        "inventory changed during audit"
+        if fault == "replacement"
+        else "recovery deadline exceeded"
+    ]
+    if fault == "credentials":
+        assert budgets == [5]
+    else:
+        assert budgets == [5, 4, 3, 2]
+        assert [row["required_retiring_keys"] for row in report["copies"]] == [[OLD]]
 
 
 def test_paginated_versions_and_soft_delete_reconcile(tmp_path, capsys, provider):
@@ -229,7 +281,9 @@ def test_provider_requests_metadata_without_following_redirects(monkeypatch):
     monkeypatch.setattr(gcs.subprocess, "run", access_token)
     monkeypatch.setattr(gcs.http.client, "HTTPSConnection", Connection)
     with pytest.raises(ValueError, match="HTTP 302"):
-        gcs.gcs_client()(BUCKET + "/o", {"softDeleted": "true", "prefix": "tenant/a"})
+        gcp.GoogleReader(gcp.time.monotonic() + 30).get(
+            BUCKET + "/o", {"softDeleted": "true", "prefix": "tenant/a"}
+        )
     assert calls == [
         ("GET", BUCKET + "/o?softDeleted=true&prefix=tenant%2Fa"),
         "closed",

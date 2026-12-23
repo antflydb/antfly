@@ -18,14 +18,100 @@
 import hashlib
 import json
 import re
+import uuid
 from bisect import bisect_right
 
-from verify_gcs_native_copies import copy_summary, layout
-from recovery.generations import recovery_generation
+from .retirement_targets import KMS_KEY, NUMBER
 
+from .authority import pin_file, read_bytes
 from .evidence import timestamp, unique_fields
 from .key_dependency import BACKUP_FORMATS, require_descriptors
 from .native import generation_digest
+
+
+PIN_FIELDS = {"generation", "metageneration", "size_bytes", "sha256", "kms_key_name"}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("managed backup differs from pinned inventory")
+
+
+def validate_pin(pin):
+    require(isinstance(pin, dict) and pin.keys() == PIN_FIELDS)
+    require(
+        NUMBER.fullmatch(pin["generation"]) and NUMBER.fullmatch(pin["metageneration"])
+    )
+    require(type(pin["size_bytes"]) is int and pin["size_bytes"] >= 0)
+    require(re.fullmatch("[0-9a-f]{64}", pin["sha256"]))
+    require(pin["kms_key_name"] is None or KMS_KEY.fullmatch(pin["kms_key_name"]))
+
+
+def layout(plan):
+    require(
+        isinstance(plan, dict)
+        and plan.keys()
+        == {
+            "version",
+            "bucket",
+            "project_number",
+            "organization_id",
+            "instance_id",
+            "record_id",
+            "backup_id",
+            "objects",
+            "zip",
+        }
+    )
+    require(type(plan["version"]) is int and plan["version"] == 1)
+    for key in ("organization_id", "instance_id", "record_id"):
+        value = plan[key]
+        require(
+            isinstance(value, str)
+            and str(uuid.UUID(value)) == value
+            and uuid.UUID(value).int
+        )
+    require(NUMBER.fullmatch(plan["project_number"]))
+    require(re.fullmatch("[a-z0-9][a-z0-9._-]*[a-z0-9]", plan["bucket"]))
+    require(
+        isinstance(plan["backup_id"], str)
+        and plan["backup_id"].strip()
+        and "\n" not in plan["backup_id"]
+    )
+    base = f"orgs/{plan['organization_id']}/instances/{plan['instance_id']}/"
+    prefix = f"{base}backups/{plan['record_id']}/"
+    bundle = f"{base}downloads/{plan['record_id']}.zip"
+    require(isinstance(plan["objects"], dict) and plan["objects"])
+    for name, pin in plan["objects"].items():
+        require(
+            "\\" not in name
+            and "\0" not in name
+            and all(part not in ("", ".", "..") for part in name.split("/"))
+        )
+        validate_pin(pin)
+    validate_pin(plan["zip"])
+    require(
+        plan["zip"]["size_bytes"] > 0
+        and any(pin["size_bytes"] for pin in plan["objects"].values())
+    )
+    return prefix, bundle
+
+
+def copy_summary(plan, created, metageneration):
+    """Receipt fields independently reproducible from the inventory and bucket audit."""
+    pins = [*plan["objects"].values(), plan["zip"]]
+    return {
+        "native_objects": len(plan["objects"]),
+        "native_bytes": sum(pin["size_bytes"] for pin in plan["objects"].values()),
+        "zip_bytes": plan["zip"]["size_bytes"],
+        "scratch_cipher": "AES-256-GCM",
+        "zip_generation": plan["zip"]["generation"],
+        "bucket_created_at": created,
+        "bucket_metageneration": metageneration,
+        "credential_source": "google_application_default",
+        "objects_with_kms_key": sum(pin["kms_key_name"] is not None for pin in pins),
+        "objects_without_kms_key": sum(pin["kms_key_name"] is None for pin in pins),
+    }
 
 
 def validate_pins(pins, base):
@@ -70,9 +156,9 @@ def _pin_file(pin, field, base):
 
 
 def _load(pin, field, sources):
-    source = recovery_generation(pin[field])
-    sources.append(source)
-    raw = source[0].read_bytes()
+    observations = pin_file(pin[field])
+    sources.extend(observations)
+    raw = read_bytes(observations)
     if hashlib.sha256(raw).hexdigest() != pin[field + "_sha256"]:
         raise ValueError("native GCS evidence digest differs from plan")
     return json.loads(raw, object_pairs_hook=unique_fields)

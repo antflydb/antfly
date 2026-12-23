@@ -2535,7 +2535,7 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
         from recovery.standby import validate_pin, verify_standby
-        from verify_retained_backup_keys import recovery_generation, current_generations
+        from recovery.generations import current_generations, recovery_generation
 
     row = dict(
         ref="captured",

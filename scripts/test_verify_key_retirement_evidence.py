@@ -990,6 +990,48 @@ def inventories(retirement, tmp_path):
     return plan, reports, write, now
 
 
+def change_during_first_scope(monkeypatch, change):
+    match = evidence.match_report
+    changed = False
+
+    def review(*args):
+        nonlocal changed
+        status = match(*args)
+        if not changed:
+            changed = True
+            change()
+        return status
+
+    monkeypatch.setattr(evidence, "match_report", review)
+
+
+def replace_identical(path):
+    replacement = path.with_name(path.name + ".replacement")
+    replacement.write_bytes(path.read_bytes())
+    replacement.replace(path)
+
+
+@pytest.mark.parametrize("field", ["report", "inventory"])
+@pytest.mark.parametrize("absent", [False, True])
+def test_fleet_pins_later_scope_before_first_audit(
+    inventories, tmp_path, monkeypatch, field, absent
+):
+    plan, _, write, now = inventories
+    plan_path = write()
+    entry = next(row for row in plan["scopes"] if row["id"] == "gcs")
+    path = tmp_path / entry[field]
+    if absent:
+        moved = path.rename(tmp_path / "withheld")
+        change_during_first_scope(monkeypatch, lambda: moved.rename(path))
+    else:
+        change_during_first_scope(monkeypatch, lambda: replace_identical(path))
+    report = evidence.reconcile(plan_path, lambda: now, dependency_manifest=True)
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in report
+    assert evidence.reconcile(plan_path, lambda: now)["status"] == evidence.CLEAR
+
+
 def test_fleet_distinguishes_soft_deleted_gcs_copies(inventories, tmp_path):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "gcs")
@@ -7218,6 +7260,34 @@ def test_rotation_progress_tracks_each_cluster_independently(rolling_plan):
     assert result["steps"]["cluster-2"]["voter"] == "3"
 
 
+@pytest.mark.parametrize("source", ["resume", "voter"])
+def test_rolling_pins_restart_inputs_before_first_audit(
+    rolling_plan, tmp_path, monkeypatch, source
+):
+    plan, _, document, reconcile = rolling_plan
+    document["voters"].clear()
+    document["final"].clear()
+    checkpoint = tmp_path / "checkpoint.json"
+    checkpoint.write_text(json.dumps(reconcile(rotation_progress=True)))
+    path = (
+        checkpoint if source == "resume" else tmp_path / plan["voter_recovery"]["path"]
+    )
+    change_during_first_scope(monkeypatch, lambda: replace_identical(path))
+    output = tmp_path / "next.json"
+
+    def run():
+        return reconcile(
+            rotation_progress=True, resume_from=checkpoint, checkpoint_out=output
+        )
+
+    if source == "resume":
+        with pytest.raises(ValueError, match="changed before reading"):
+            run()
+    else:
+        assert run()["status"] == evidence.UNVERIFIED
+    assert not output.exists()
+
+
 def test_resume_rechecks_checkpoint_file_at_completion(
     rolling_plan, tmp_path, monkeypatch
 ):
@@ -8162,6 +8232,22 @@ def pinned_s3_versions(inventories, tmp_path):
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
     return plan, reports, receipts, verify
+
+
+def test_fleet_pins_individual_restore_receipts_before_first_audit(
+    pinned_s3_versions, tmp_path, monkeypatch
+):
+    plan, _, _, verify = pinned_s3_versions
+    scope = next(row for row in plan["scopes"] if row["id"] == "s3")
+    path = tmp_path / scope["archive_recoveries"][1]["report"]
+    change_during_first_scope(monkeypatch, lambda: replace_identical(path))
+    report = verify()
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["s3"]
+    assert "dependency_manifest" not in report
+    audited = next(row for row in report["scopes"] if row["id"] == "s3")
+    assert audited["archive_recovery_count"] == 1
+    assert "changed before reading" in audited["reason"]
 
 
 def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
@@ -11121,6 +11207,27 @@ def test_overlapping_native_gcs_comparisons_must_agree(
     )
 
 
+@pytest.mark.parametrize("field", ["inventory", "report"])
+def test_native_gcs_pins_evidence_before_first_scope(
+    native_gcs_fleet, tmp_path, monkeypatch, field
+):
+    entry, audit, _, _, prepare, now = native_gcs_fleet
+    path = prepare()
+    target = tmp_path / entry["native_copy_checks"][0][field]
+    change_during_first_scope(monkeypatch, lambda: replace_identical(target))
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in result
+    # Invalidated byte checks must preserve provider-level dependencies.
+    key = next(
+        row
+        for row in result["fleet"]["keys"]
+        if row["key"] == audit["retiring_keys"][0]
+    )
+    assert any(dep["scope_id"] == "gcs" for dep in key["dependencies"])
+
+
 def test_native_gcs_recheck_rejects_replaced_receipt(
     native_gcs_fleet, tmp_path, monkeypatch
 ):
@@ -11504,6 +11611,21 @@ def add_tenant_backup(plan, root, *, segment=True, ref="tenant", change=None):
     (root / pin["inventory"]).write_bytes(raw)
     scope.setdefault("tenant_backups", []).append(pin)
     return pin
+
+
+@pytest.mark.parametrize("field", ["inventory", "base", "segment"])
+def test_fleet_pins_tenant_chain_before_replaying_audit(
+    inventories, tmp_path, monkeypatch, field
+):
+    plan, _, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path)
+    change_during_first_scope(
+        monkeypatch, lambda: replace_identical(tmp_path / pin[field])
+    )
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
 
 
 def test_tenant_chain_blocks_fleet_key_and_indexes_each_version(inventories, tmp_path):
@@ -12097,7 +12219,7 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
 
     def change_plan(*args):
         result = save(*args)
-        if result["phase"] == "reclaiming":
+        if args[2]["phase"] == "reclaiming":
             retire.write_bytes(retire.read_bytes() + b" ")
         return result
 

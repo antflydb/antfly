@@ -31,15 +31,18 @@ from recovery.generations import (
     recovery_generation,
     scratch_environment,
 )
-from verify_retained_backup_keys import (
-    managed_dependencies,
-)
 
 from recovery.evidence import canonical_json_sha256 as document_digest
-from recovery.evidence import VerificationError, file_generation, unique_fields
+from recovery.evidence import (
+    VerificationError,
+    file_generation,
+    remaining_seconds,
+    unique_fields,
+)
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
+    managed_dependencies,
     valid_lite_recovery,
 )
 from recovery.key_dependency import (
@@ -47,14 +50,6 @@ from recovery.key_dependency import (
     EnvelopeDependency,
     descriptor_fields,
 )
-
-
-def remaining_seconds(deadline):
-    """Never start a new step or accept evidence after the monotonic deadline."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise VerificationError("recovery deadline exceeded")
-    return remaining
 
 
 def recovery_deadline(args):

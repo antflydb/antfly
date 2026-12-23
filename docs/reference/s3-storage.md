@@ -932,6 +932,17 @@ After rewrapping and auditing **all** planned voter stores, use
 The verifier reads evidence offline. The operator owns live membership
 and readiness checks, restart scheduling, durable checkpoints and cancellation.
 
+The first restart must follow the last voter audit across the whole plan,
+including clusters whose rollout has yet to start. This applies to fixed
+membership and membership changes. Even the initial checkpoint requires
+a current audit for every planned voter.
+
+Before reading the first audit, the verifier records the file identities
+of the approved reports, inventories, restore receipts and resume checkpoint.
+A missing input stays unavailable for that invocation. Replacing a file
+with identical bytes during reconciliation also invalidates its evidence.
+Finish mounting all inputs before starting the verifier.
+
 The verifier derives the required recovery reports from the audited
 inventory before approving a rolling checkpoint or final retirement.
 An older plan that omits a required report returns exit 2. Update the

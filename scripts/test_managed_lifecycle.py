@@ -215,7 +215,10 @@ def test_resume_never_overwrites_changed_cursor(tmp_path, monkeypatch, during, f
         assert path.read_bytes() == original + (b" " if fault == "rewrite" else b"")
 
 
-def test_lost_initial_intent_stops_before_native_operation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", ["remove", "same_bytes"])
+def test_lost_initial_intent_stops_before_native_operation(
+    tmp_path, monkeypatch, fault
+):
     from recovery import lifecycle
 
     db = Mock()
@@ -223,7 +226,13 @@ def test_lost_initial_intent_stops_before_native_operation(tmp_path, monkeypatch
 
     def remove_after_sync(path, *args):
         saved = save(path, *args)
-        path.unlink()
+        if fault == "remove":
+            path.unlink()
+        else:
+            copy = tmp_path / "copy"
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+            copy.replace(path)
         return saved
 
     monkeypatch.setattr(lifecycle, "_save", remove_after_sync)
@@ -310,10 +319,10 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
 
     save = lifecycle._save
 
-    def interrupted(path, directory, state, secret, prior):
+    def interrupted(path, directory, state, secret, prior, *guards):
         if state["phase"] == "complete":
             raise OSError("lost reply")
-        return save(path, directory, state, secret, prior)
+        return save(path, directory, state, secret, prior, *guards)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
@@ -882,10 +891,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     # without the plaintext export or a second import.
     save = lifecycle._save
 
-    def lose_publication(path, directory, progress, secret, prior):
+    def lose_publication(path, directory, progress, secret, prior, *guards):
         if progress["operation"] == "migrate" and progress["phase"] == "complete":
             raise OSError("lost publication")
-        return save(path, directory, progress, secret, prior)
+        return save(path, directory, progress, secret, prior, *guards)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", lose_publication)
@@ -916,6 +925,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
 
     cancel, cancelled_state = campaign("cancel")
     assert cancel()["step"]["phase"] == "copying"
+    later_receipt = private(cancelled_state / "members/1.json", b"unexpected")
+    with pytest.raises(ValueError, match="unexpected cancelled fleet member"):
+        cancel("--cancel")
+    later_receipt.unlink()
     assert cancel("--cancel")["phase"] == "cancelled"
     assert cancel()["phase"] == "cancelled"
     receipt = cancelled_state / "members" / "0.json"
@@ -928,8 +941,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     rotate, state = campaign("rotate")
     save = lifecycle._save
 
-    def replace_peer_plan(path, directory, progress, secret, prior):
-        result = save(path, directory, progress, secret, prior)
+    def replace_peer_plan(path, directory, progress, secret, prior, *guards):
+        result = save(path, directory, progress, secret, prior, *guards)
         if progress["operation"] == "rotate" and progress["phase"] == "planned":
             peer_plan = tmp_path / "rotate1"
             private("replacement-plan", peer_plan.read_bytes()).replace(peer_plan)
@@ -940,7 +953,24 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         with pytest.raises(ValueError, match="fleet authority changed"):
             rotate()
     assert json.loads((state / "members/0.json").read_bytes())["phase"] == "planned"
-    assert rotate()["step"]["rows"] == 2
+    # Closing the embedded handle after a page cannot silently rebase the
+    # coordinator on a different copy of the just-published receipt.
+    step = managed_fleet.Member.step
+
+    def replace_completed_page(member, **kwargs):
+        result = step(member, **kwargs)
+        assert result["rows"] == 2
+        private("copied-page", member.checkpoint.read_bytes()).replace(
+            member.checkpoint
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", replace_completed_page)
+        with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+            rotate()
+    assert rotate("--dry-run")["phase"] == "planned"
+    assert rotate()["step"]["rows"] == 4
     first = state / "members" / "0.json"
     saved = first.read_bytes()
     first.unlink()
@@ -952,6 +982,13 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     with pytest.raises(ValueError, match="plan changed"):
         rotate()
     (tmp_path / "rotate1").write_bytes(saved)
+    assert rotate()["cursor"] == 1
+    # Do not stop successfully if an earlier published rotation lost its receipt.
+    published = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        rotate("--cancel")
+    private(first, published)
     for _ in range(16):
         progress = rotate()
         if progress["phase"] == "complete":
@@ -963,10 +1000,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     fleet_cursor = state / "fleet.json"
     verified = fleet_cursor.read_bytes()
 
-    def swap_before_stage(path, directory, progress, secret, prior):
+    def swap_before_stage(path, directory, progress, secret, prior, *guards):
         assert path == fleet_cursor
         private("replaced-cursor", verified).replace(path)
-        return save(path, directory, progress, secret, prior)
+        return save(path, directory, progress, secret, prior, *guards)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", swap_before_stage)
@@ -1045,13 +1082,30 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert recover()["phase"] == "complete"
     save = lifecycle._save
 
-    # After the cold roster check, change a peer during each intent sync.
+    # Replace the active receipt while the fleet's intent file is syncing.
+    # The final admission check must prevent even the coordinator rename.
+    current = state / "members/0.json"
+    sync = os.fsync
+
+    def replace_target(fd):
+        sync(fd)
+        if any(state.glob(".lifecycle-*")):
+            private("target-copy", current.read_bytes()).replace(current)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", replace_target)
+        with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+            retire("--reclaim")
+    assert retire("--dry-run")["phase"] == "verified"
+    assert json.loads(current.read_bytes())["phase"] == "verified"
+    assert recover()["phase"] == "complete"
+
     # Neither a durable fleet intent nor a durable member intent permits
     # removal if another store's verification is no longer current.
     for operation in ("fleet", "retire"):
 
-        def replace_peer(path, directory, progress, secret, prior):
-            result = save(path, directory, progress, secret, prior)
+        def replace_peer(path, directory, progress, secret, prior, *guards):
+            result = save(path, directory, progress, secret, prior, *guards)
             if progress["operation"] == operation and progress["phase"] == "reclaiming":
                 replacement = private("replacement", peer.read_bytes())
                 replacement.replace(peer)
@@ -1063,10 +1117,23 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
                 retire("--reclaim")
         assert recover()["phase"] == "complete"
 
-    def lost_reply(path, directory, progress, secret, prior):
+    # Resume must bind the receipt checked by the coordinator to the
+    # exact checkpoint loaded under the member lock.
+    def swap_before_resume(member, **kwargs):
+        if kwargs.get("reclaim"):
+            private("resume-copy", current.read_bytes()).replace(current)
+        return step(member, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", swap_before_resume)
+        with pytest.raises(ValueError, match="checkpoint changed before resume"):
+            retire("--reclaim")
+    assert recover()["phase"] == "complete"
+
+    def lost_reply(path, directory, progress, secret, prior, *guards):
         if progress["operation"] == "fleet" and progress["cursor"] == 1:
             raise OSError("lost fleet reply")
-        return save(path, directory, progress, secret, prior)
+        return save(path, directory, progress, secret, prior, *guards)
 
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", lost_reply)

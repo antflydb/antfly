@@ -5226,6 +5226,14 @@ in the full recovery lane.
 
 The Raft table collector, QuePaxa data collector and stopped-voter rewrap
 export use the same [replica index collector](../scripts/collect_vector_inventory.py).
+The collectors and retirement audit share the
+[retained inventory reader](../scripts/recovery/retained_inventory.py).
+Keep the [managed restore worker](../scripts/managed_restore_worker.py)
+alongside the recovery package when distributing the scripts. For managed
+archives the verifier starts that worker with the remaining recovery time
+budget. It reopens the restored database read-only, checks the table list
+and reports key dependencies and any requested probe results.
+
 Each collected primary carries `secondary_index_version: 1`. Supply a
 `--directory-envelope-root` covering each marked primary to
 `verify_retained_backup_keys.py`. Use the profile map that resolves every
@@ -13335,8 +13343,11 @@ separate private 32-byte secret to authenticate the fleet checkpoint.
 Both the coordinator and each member hold a directory lock and track the
 checkpoint generation they loaded. A changed cursor during native work
 or staging stops publication, including a replacement with identical bytes.
-After publication the runner reopens the authenticated cursor before
-continuing. Preserve the state directory on an interrupted run. A retry
+The coordinator tracks the current member’s receipt from before the store
+opens through fleet publication. Only a successful member checkpoint write
+can change that receipt. The runner compares the reopened cursor with
+the file identity captured on the synced descriptor before continuing.
+Preserve the state directory on an interrupted run. A retry
 reconciles the last durable cursor with the native operation. These checks
 assume exclusive maintenance access and cannot detect a rollback of the
 entire state directory between runs.
@@ -13373,7 +13384,9 @@ migration, rotation or recovery. The coordinator reopens the previous
 member before advancing to the next and rechecks all stores during
 `verifying`. Rotation uses each plan's row limit. Use `--cancel` to
 abandon the current unpublished candidate and stop further work. Previously
-published members keep their successors. A cancellation receipt records
+published members keep their successors. Before confirming cancellation
+the coordinator reopens the published prefix and checks that no later
+member has a checkpoint. A cancellation receipt records
 the abandoned generation when one was created. The coordinator checks its
 signed operation, source file and wrapping keys against the plan and
 confirms the candidate is absent. A retry verifies the published prefix
@@ -16749,6 +16762,12 @@ drills. It rejects duplicate fields and mismatched recovery stages. A
 in a trusted location and authenticate their provenance separately. The
 verifier cannot establish freshness, independently identify a deployed
 cluster or authorize key retirement from this evidence.
+
+Replay emits `report_sha256` for the exact bytes it checked. When the
+original report digest is available from a trusted record, supply it as
+`--report-sha256`. Replay then checks the report against that digest in
+addition to the expected binary. It rejects a report replaced during the
+check, even when the replacement contains identical bytes.
 
 [Rotation receipt verification](../scripts/recovery/kind_receipts.py)
 reconstructs the expected store paths and owners for each voter. It checks

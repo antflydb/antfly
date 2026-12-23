@@ -18,7 +18,6 @@
 
 import argparse
 import gzip
-import hashlib
 import json
 import os
 import re
@@ -28,8 +27,12 @@ import tempfile
 import time
 from pathlib import Path
 
-from recovery.authority import load_recovery_profiles
-from recovery.archives import PLAIN_AFE_PAYLOADS, managed_table_inventory
+from recovery.authority import PinnedInventory, load_recovery_profiles
+from recovery.archives import (
+    PLAIN_AFE_PAYLOADS,
+    managed_table_inventory,
+    managed_dependencies,
+)
 from recovery.drills import (
     ArchiveRecovery,
     archive_authority,
@@ -57,10 +60,9 @@ from recovery.retirement_targets import (
     provider_dependencies,
 )
 from recovery.snapshots import VAULTS
-from recovery.generations import current_generations, recovery_generation
+from recovery.generations import current_generations
 from recovery.evidence import audit_timestamp, unique_fields
 from verify_retained_backup_keys import (
-    managed_dependencies,
     s3_dependencies,
 )
 
@@ -272,9 +274,10 @@ def verify_ebs_retirement(request, args):
             "expected a 12-digit account ID and immutable retiring KMS key ARNs"
         )
 
-    observed = recovery_generation(Path(args.inventory).absolute())
-    raw = observed[0].read_bytes()
-    expected = ebs_retirement_inventory(raw, args.account_id, args.region)
+    source = PinnedInventory.load(
+        args.inventory, ebs_retirement_inventory, args.account_id, args.region
+    )
+    expected = source.document
     retiring = set(args.retiring_key)
     identity = request("sts", "get-caller-identity")
     if (
@@ -359,7 +362,7 @@ def verify_ebs_retirement(request, args):
     confirmed = request("sts", "get-caller-identity")
     if any(
         confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
-    ) or not current_generations([observed]):
+    ) or not current_generations(source.pins):
         raise VerificationError(
             "EBS inventory or audit identity changed during verification"
         )
@@ -369,7 +372,7 @@ def verify_ebs_retirement(request, args):
         "account_id": args.account_id,
         "region": args.region,
         "audit_principal": identity["Arn"],
-        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "inventory_sha256": source.sha256,
     }
 
 
@@ -540,9 +543,10 @@ def verify_backup_vault_retirement(request, args):
         raise VerificationError(
             "expected a 12-digit account ID and immutable retiring KMS key ARNs"
         )
-    observed = recovery_generation(Path(args.inventory).absolute())
-    raw = observed[0].read_bytes()
-    expected = backup_vault_inventory(raw, args.account_id, args.region)
+    source = PinnedInventory.load(
+        args.inventory, backup_vault_inventory, args.account_id, args.region
+    )
+    expected = source.document
     identity = request("sts", "get-caller-identity")
     if (
         identity["Account"] != args.account_id
@@ -633,7 +637,7 @@ def verify_backup_vault_retirement(request, args):
     confirmed = request("sts", "get-caller-identity")
     if any(
         confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
-    ) or not current_generations([observed]):
+    ) or not current_generations(source.pins):
         raise VerificationError(
             "backup vault inventory or audit identity changed during verification"
         )
@@ -675,7 +679,7 @@ def verify_backup_vault_retirement(request, args):
         "account_id": args.account_id,
         "region": args.region,
         "audit_principal": identity["Arn"],
-        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "inventory_sha256": source.sha256,
         "retiring_keys": sorted(targets.keys),
         "vaults": reports,
     }
@@ -1021,9 +1025,9 @@ def verify_s3_retirement(audit, recover, args):
         raise VerificationError("specify a key or archive cipher to retire")
     if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
-    observed = [recovery_generation(Path(args.inventory).absolute())]
-    raw = observed[0][0].read_bytes()
-    copies = s3_retirement_inventory(raw, args)
+    source = PinnedInventory.load(args.inventory, s3_retirement_inventory, args)
+    observed = list(source.pins)
+    copies = source.document
     profiles = {}
     if args.managed_recovery_profiles is not None:
         profiles, profile_generation = load_recovery_profiles(
@@ -1047,6 +1051,7 @@ def verify_s3_retirement(audit, recover, args):
         resolved, pins = archive_authority(keyring, profile)
         if profile:
             pins.append(profile_generation)
+        pins.extend(source.pins)
         authorities[name] = resolved, pins
         observed.extend(pins)
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
@@ -1224,7 +1229,7 @@ def verify_s3_retirement(audit, recover, args):
             for (key, version), entry in sorted(entries.items())
             if entry[0]
         ],
-        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "inventory_sha256": source.sha256,
         "region": args.region,
         "retiring_keys": sorted(targets.keys),
         "retiring_archive_ciphers": sorted(set(args.retiring_archive_cipher)),
