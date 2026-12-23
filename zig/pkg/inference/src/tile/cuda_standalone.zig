@@ -398,6 +398,7 @@ pub const softcapped_cross_entropy_entries = .{
     .loss_vjp = "antfly_softcapped_sparse_cross_entropy_f32",
     .wide_log_softmax_vjp = "antfly_softcapped_log_softmax_nll_vjp_wide_f32",
     .round_bf16 = "antfly_round_f32_through_bf16",
+    .masked_vjp = "antfly_masked_dense_cross_entropy_warp_f32",
     .plain_vjp = "antfly_sparse_cross_entropy_f32",
 };
 pub const softcapped_cross_entropy = nativeProfile("softcapped_cross_entropy_f32", "softcapped_cross_entropy_f32.ptx", "softcapped_cross_entropy_f32.cu", 80, softcapped_cross_entropy_entries, &.{ "--fmad=false", "-std=c++17" });
@@ -410,7 +411,169 @@ pub const block_scaled_weight_decode_entries = .{
 };
 pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
 
+/// Contiguous [head, row, channel] operands. Each expanded head is
+/// an independent sequence in the shared online BF16 attention program.
+pub const Bf16HeadMajorAttention = struct {
+    pub const Flash = struct {
+        entry: [:0]const u8,
+        width: u32,
+        keys: u32,
+        split: bool = false,
+
+        pub fn scale(self: Flash) f32 {
+            return @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(self.width))));
+        }
+
+        pub fn log2Scale(self: Flash) f32 {
+            return @floatCast(@import("std").math.log2e / @sqrt(@as(f64, @floatFromInt(self.width))));
+        }
+    };
+    pub const flash_rows = 64; // Four independent 16-row warps.
+    pub const flash64 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d64_m64n128", .width = 64, .keys = 128 };
+    pub const flash72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m64n64", .width = 72, .keys = 64 };
+    pub const split72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m64n128_split2", .width = 72, .keys = 128, .split = true };
+    pub const flash_vjp = "antfly_sdpa_hsd_bf16_flash_score_vjp";
+    // On SM121, 16 heads with three 64-query tiles and two 128-key
+    // partitions use split-KV normalization in the reference Flash schedule.
+    pub fn splitKeys(sm121: bool, heads: usize, rows: usize, width: usize) bool {
+        return sm121 and width == split72.width and heads == 16 and rows > split72.keys and rows <= 3 * flash_rows;
+    }
+    pub const entry = "antfly_sdpa_hsd_bf16_d256_m16n128";
+    pub const score_vjp = "antfly_sdpa_hsd_bf16_d256_score_vjp";
+    pub const dim = 256;
+    pub const query_tile = 16;
+    pub const key_tile = 128;
+    pub const threads = 128;
+};
+
+/// Four independent accumulators per lane, one warp per contiguous row.
+pub const VectorRowNorm = struct {
+    pub const rms = "antfly_rms_bf16_vec4_warp_vjp";
+    pub const rms_packed = "antfly_rms_bf16_input_vec4_warp_vjp";
+    pub const depthwise = "antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp";
+    pub const threads = 32;
+    pub const elements = 4;
+    pub const head_dim = threads * elements;
+};
+
+/// A bounded FP32 triangular solve per head and chunk. The state is D x D
+/// and each packed input is T x D. All chunks share the same workspace.
+pub const DeltaChunk = struct {
+    pub const rows = 64;
+    pub const dim = 128;
+    pub const prefix = "antfly_delta_f32_d128_t64_prefix";
+    pub const pack = "antfly_delta_f32_d128_t64_pack_pair";
+    pub const decay = "antfly_delta_f32_d128_t64_decay";
+    pub const innovation = "antfly_delta_f32_d128_t64_innovation";
+    pub const update = "antfly_delta_f32_d128_t64_update";
+};
+
+/// Zero initial state, independent value heads, D128. Each 16x16
+/// fragment consists of 32 lanes of four consecutive BF16 pairs.
+/// The bounded schedule retains a single tape per head and chunk.
+pub const DeltaTensor = struct {
+    pub const rows = DeltaChunk.rows;
+    pub const dim = DeltaChunk.dim;
+    pub const warp = 32;
+    pub const fragment = 16;
+    pub const key_tiles = dim / fragment;
+    pub const row_tiles = rows / fragment;
+
+    const prefix = "antfly_delta_bf16_d128_t64_m16_";
+    pub const system = prefix ++ "triangular";
+    pub const forward = prefix ++ "state";
+    pub const reverse = prefix ++ "state_vjp";
+    pub const pairs = prefix ++ "pairs_vjp";
+    pub const finish = prefix ++ "qk_vjp";
+    pub const gates = prefix ++ "gates_vjp";
+    pub const norm = prefix ++ "silu_rms_vjp";
+    pub const conv = prefix ++ "depthwise_input_vjp";
+    pub const depthwise = prefix ++ "depthwise_l2_vjp";
+
+    chunks: usize,
+    tiles: usize,
+    plane: usize,
+
+    // B and R together occupy one plane, innovations one, state
+    // boundaries two and the unnormalized recurrent output one.
+    // Each tile ends up with one additional u32 policy word.
+    const tape_planes = 5;
+    // Peak backward scratch in BF16 planes, rounded up. The scan holds
+    // tape (5), QKV (3), seed + dz (2), dv + dh + pairs + dQK (6),
+    // up to three planes for an FP32 mixed input packed on entry and
+    // one for FP32 gates, prefixes, partials and the policy array.
+    // The z and upstream staging copies retire before this peak.
+    const workspace_per_tile = 20 * rows * dim * @sizeOf(u16);
+
+    pub fn workspaceBytes(p: DeltaTensor) usize {
+        return p.tiles * workspace_per_tile;
+    }
+
+    pub fn tapeBytes(p: DeltaTensor) usize {
+        return p.plane * tape_planes * @sizeOf(u16) + p.tiles * @sizeOf(u32);
+    }
+
+    pub fn select(enabled: bool, n: usize, heads: usize, budget: usize) ?DeltaTensor {
+        if (!enabled or n < rows or heads == 0) return null;
+        const chunks = (n - 1) / rows + 1;
+        // Bound the complete chunk workspace, including forward replay,
+        // QKV, seed, state adjoints, pair matrices, gradients and gates.
+        const capacity = @min(budget, @as(usize, 256 << 20)) / workspace_per_tile;
+        if (chunks > capacity / heads) return null;
+        const tiles = chunks * heads;
+        return .{ .chunks = chunks, .tiles = tiles, .plane = tiles * rows * dim };
+    }
+};
+
+/// Checkpointed D128 reverse pass with one independent key per value head.
+pub const DeltaAdjoint = struct {
+    pub const dim = DeltaChunk.dim;
+    pub const rows = 14;
+    pub const channels = 8;
+    pub const threads = 32;
+    pub const scan = "antfly_delta_f32_d128_t14_c8_boundaries_update4";
+    pub const replay = "antfly_delta_f32_d128_t14_update4_warp_replay";
+
+    // Each edge carries one state and one adjoint. Count internal
+    // boundaries only, including the edge before a partial final tile.
+    pub fn boundaries(n: usize) usize {
+        return (n - 1) / rows;
+    }
+
+    pub fn useReplay(sm121: bool, n: usize, keys: usize, values: usize) bool {
+        return sm121 and n >= DeltaChunk.rows and keys == values;
+    }
+};
+
+pub const GroupedRotary = struct {
+    pub const axial_theta = 10000;
+    pub const entry = "antfly_rotary_grouped_heads_bf16";
+    pub const threads = 256;
+};
+
+/// Two adjacent BF16 lanes per thread between the gated MLP projections.
+/// All arithmetic remains FP32 with the same explicit BF16 boundaries.
+pub const GatedProduct = struct {
+    pub const silu = "antfly_silu_product_bf16_pair_vjp";
+    pub const add = "antfly_add_round_bf16_f32";
+    pub const residual = "antfly_add_bf16_pair_residual";
+};
+
 pub const bidirectional_delta_training_entries = .{
+    .silu_pair = GatedProduct.silu,
+    .add_round = GatedProduct.add,
+    .add_residual = GatedProduct.residual,
+    .rms_packed = VectorRowNorm.rms_packed,
+    .rotary_grouped_bf16 = GroupedRotary.entry,
+    .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
+    .sdpa_hsd_bf16_d64 = Bf16HeadMajorAttention.flash64.entry,
+    .sdpa_hsd_bf16_d72 = Bf16HeadMajorAttention.flash72.entry,
+    .sdpa_hsd_bf16_split72 = Bf16HeadMajorAttention.split72.entry,
+    .sdpa_hsd_bf16_flash_vjp = Bf16HeadMajorAttention.flash_vjp,
+    .sdpa_hsd_bf16_score_vjp = Bf16HeadMajorAttention.score_vjp,
+    .affine_vec4 = "antfly_affine_layer_norm_bf16_vec4_block128",
+    .rms_vec4 = VectorRowNorm.rms,
+    .depthwise_l2_vec4 = VectorRowNorm.depthwise,
     .row_norm_f32_vjp = "row_norm_f32_vjp",
     .activation_product_f32_vjp = "activation_product_f32_vjp",
     .add_low_rank_bf16 = "add_low_rank_bf16",
@@ -423,6 +586,22 @@ pub const bidirectional_delta_training_entries = .{
     .delta128_value_adjoint_f32 = "delta128_value_adjoint_f32",
     .delta128_key_adjoint_f32 = "delta128_key_adjoint_f32",
     .delta128_gate_adjoint_f32 = "delta128_gate_adjoint_f32",
+    .delta_boundaries = DeltaAdjoint.scan,
+    .delta_replay = DeltaAdjoint.replay,
+    .delta_tensor_system = DeltaTensor.system,
+    .delta_tensor_forward = DeltaTensor.forward,
+    .delta_tensor_reverse = DeltaTensor.reverse,
+    .delta_tensor_pairs = DeltaTensor.pairs,
+    .delta_tensor_finish = DeltaTensor.finish,
+    .delta_tensor_gates = DeltaTensor.gates,
+    .delta_tensor_norm = DeltaTensor.norm,
+    .delta_tensor_conv = DeltaTensor.conv,
+    .delta_tensor_depthwise = DeltaTensor.depthwise,
+    .chunk_prefix = DeltaChunk.prefix,
+    .chunk_pack = DeltaChunk.pack,
+    .chunk_decay = DeltaChunk.decay,
+    .chunk_innovation = DeltaChunk.innovation,
+    .chunk_update = DeltaChunk.update,
 };
 pub const bidirectional_delta_training = nativeProfile("bidirectional_delta_training", "bidirectional_delta_training.ptx", "bidirectional_delta_training.cu", 80, bidirectional_delta_training_entries, &.{ "--fmad=false", "-std=c++17" });
 

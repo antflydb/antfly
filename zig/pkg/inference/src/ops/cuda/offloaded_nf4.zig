@@ -27,7 +27,14 @@ pub fn supportsDevice(info: *const @import("context.zig").DeviceInfo) bool {
     return info.compute_major >= 8 and info.driver_version >= 13000;
 }
 
-pub fn compress(self: *cuda.CudaCompute, tensor: *const tensor_mod.Tensor) !nf4.NF4Tensor {
+/// A stream reads BF16 before writing the packed result, so the same
+/// staging tile can serve both directions without aliasing live data.
+pub fn initStaging(cb: *cuda.CudaCompute) !cuda.WeightStaging {
+    if (!supportsDevice(&cb.ctx.info)) return .{};
+    return cuda.WeightStaging.init(cb, tile_elements * @sizeOf(u16));
+}
+
+pub fn compress(self: *cuda.CudaCompute, tensor: *const tensor_mod.Tensor, staging: *cuda.WeightStaging) !nf4.NF4Tensor {
     const n = try cuda.elementCountFromShape(tensor.shape);
     if (tensor.dtype != .bf16 or n == 0 or try std.math.mul(usize, n, 2) != tensor.data.len) return error.InvalidTensorShape;
     const codes = try self.allocator.alloc(u8, (n - 1) / 2 + 1);
@@ -38,6 +45,7 @@ pub fn compress(self: *cuda.CudaCompute, tensor: *const tensor_mod.Tensor) !nf4.
     const tile_count: usize = @min(tile_elements, n);
     const scale_bytes = tile_blocks * @sizeOf(f32);
     const dense_bytes = tile_count * @sizeOf(u16);
+    if (staging.host.len != 0 and staging.host.len < tile_elements * @sizeOf(u16)) return error.InvalidShape;
     var scratch = try cuda.allocDeviceBuffer(self, scale_bytes + dense_bytes + @min(tile_elements / 2, codes.len));
     defer cuda.releaseDeviceBuffer(self, &scratch);
     const device_scales = try scratch.borrowRange(0, scale_bytes);
@@ -49,13 +57,27 @@ pub fn compress(self: *cuda.CudaCompute, tensor: *const tensor_mod.Tensor) !nf4.
         const count: usize = @min(n - start, tile_elements);
         const block_scales = scales[start / 64 ..][0 .. (count - 1) / 64 + 1];
         const nibbles = codes[start / 2 ..][0 .. (count - 1) / 2 + 1];
-        try cuda.copyFromHostTracked(self, device_input, tensor.data[start * 2 ..][0 .. count * 2]);
+        const input = tensor.data[start * 2 ..][0 .. count * 2];
+        const output = std.mem.sliceAsBytes(block_scales);
+        const pinned = staging.host.bytes();
+        if (pinned.len > 0) @memcpy(pinned[0..input.len], input);
+        try cuda.copyFromHostTracked(self, device_input, if (pinned.len > 0) pinned[0..input.len] else input);
         try self.block_scaled_weight_decoder.convertNf4Block64(&self.ctx, .encode_bf16, device_input, device_codes, device_scales, @intCast(count), nf4.NF4_CODE);
-        try cuda.copyToHostTracked(self, device_scales, std.mem.sliceAsBytes(block_scales));
-        try cuda.copyToHostTracked(self, device_codes, nibbles);
+        if (pinned.len > 0) {
+            const scale_tile = pinned[0..output.len];
+            const code_tile = pinned[output.len..][0..nibbles.len];
+            try cuda.copyToHostTracked(self, device_scales, scale_tile);
+            try cuda.copyToHostTracked(self, device_codes, code_tile);
+            try cuda.synchronizeAndDrainDeferredDeviceFrees(self);
+            @memcpy(output, scale_tile);
+            @memcpy(nibbles, code_tile);
+        } else {
+            try cuda.copyToHostTracked(self, device_scales, output);
+            try cuda.copyToHostTracked(self, device_codes, nibbles);
+        }
         start += count;
     }
-    try cuda.synchronizeAndDrainDeferredDeviceFrees(self);
+    if (staging.host.len == 0) try cuda.synchronizeAndDrainDeferredDeviceFrees(self);
     for (scales) |scale| if (scale < 0) return error.NonFiniteWeight;
     return .{ .allocator = self.allocator, .codes = codes, .scales = scales, .quant_scales = &.{}, .quant_scale_of_scales = &.{}, .num_elements = n, .config = .{ .double_quant = false } };
 }

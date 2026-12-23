@@ -2454,3 +2454,19 @@ extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED
 }
 
 #endif
+// native-program:entry antfly_sdpa_bshd_bf16_m16n128_reverse
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ __launch_bounds__(256) void antfly_sdpa_bshd_bf16_m16n128_reverse(
+    float* dst,
+    const float* q,
+    const float* k,
+    const float* v,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim
+) {
+#define ANTFLY_VISION_BF16_REVERSE_128
+#include "../kernels/vision_bf16_attention_m32n16.cuh"
+}
+#endif

@@ -1102,7 +1102,252 @@ ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false 
 python3 scripts/glide/check_cuda_delta_training.py
 ```
 
-The independent check compares the shipped PTX to FP32 autograd. On GB10 the
+The independent check validates the argument count and scalar types
+against the PTX declarations before launching each kernel. It also checks
+the BF16 accumulation order of the three full-attention projections and
+four recurrent projections against PyTorch autograd. The CUDA suite tests
+the native input gradients on cancelling branches at BF16 and FP32
+rounding boundaries.
+
+For BF16 vision LoRA, `ANTFLY_CUDA_TRAINING_BF16_VISION=1` selects
+the encoder precision schedule. Set `ANTFLY_CUDA_TRAINING_BF16_DECODER=1`
+separately to use the decoder schedule in the same job. The report
+records `bf16_vision`, `bf16_decoder`, `vision_byte_welford` and
+`attention_kernel`. FP32 jobs ignore both switches.
+
+* The patch stem uses byte normalization and the cached cuDNN NCTHW
+  convolution plan. Each input patch spans the complete temporal and
+  spatial filter. BF16 publication precedes the channel bias and the
+  interpolated position embedding. This mode requires a deterministic
+  cuDNN implicit precomputed GEMM plan within the 64 MiB workspace limit.
+* Affine LayerNorm uses the shared 128-thread Welford tree with explicit
+  F32 contractions. Biased projections use the BF16 cuBLASLt epilogue
+  with 1 MiB of visible workspace. The merger projects all images in a
+  request together. Backward gathers their gradients in the same order
+  and returns each patch gradient to its own encoder.
+* Zig generates axial inverse frequencies with separate F32 exponent,
+  power and reciprocal rounding. The shared grouped rotary program
+  keeps the axial products in F32. Attention runs independently per
+  image. The head-major Flash schedule gives each warp 16 queries and
+  carries its scores and output in registers. It traverses keys in
+  reverse tiles of 128 at width 64 and 64 at width 72. The last K16
+  fragment at width 72 reads eight channels and supplies eight zeros.
+  On SM121 with 16 heads and 129–192 rows at width 72, the publisher
+  uses two independent 128-key partitions. The warp combines their
+  FP32 outputs with log-sum-exp weights before BF16 publication.
+* The report identifies this path as `cuda_hsd_flash_bf16_replay`.
+  The training graph saves packed BF16 Q, K, V and output plus a single
+  FP32 log normalizer per row and head. It replays the score and
+  probability gradients in batches of heads using the same scratch
+  limits as the decoder. Flash uses the FP32 probability for the score
+  derivative and BF16 probabilities for the value derivative. It
+  publishes the unscaled score derivative in BF16 and applies the
+  attention scale to the FP32 Q and K products before BF16 conversion.
+  For width 72, the score and probability-gradient contractions
+  append eight zero channels to complete their K16 reductions. They
+  reuse two scratch operands across head batches. The other products
+  keep the original activation width.
+
+See the [encoder qualification](DECIDER.md#bf16-vision-encoder-precision)
+for the tested checkpoints and limits.
+
+For noncausal full attention, the shared online BF16 tile lives in
+`src/ops/cuda/kernels/online_attention_bf16.cuh`. The training specialization
+in `src/tile/families/native/attention_programs.zig` takes contiguous
+`[head, row, channel]` data after rotary layout and KV expansion. Each
+head becomes a single-head sequence in the existing BSHD kernel. The
+Zig standalone catalog supplies the same dimensions to codegen and the
+host launch. The efficient schedule uses 16 query rows and 128 keys,
+K8 products, post-dot scaling by 1/16 and unnormalized BF16 weights for
+the value product. The denominator stays FP32 across tiles.
+
+The efficient backward schedule saves packed BF16 Q, K, V and output
+plus one FP32 log-sum-exp per query row. The training entry accepts a
+trailing nullable normalizer pointer. Serving passes no normalizer.
+The Zig training graph's `replay_scores` schedule uses batched cuBLAS
+with BF16 inputs and FP32 accumulation. The generated score kernel
+reconstructs BF16 probabilities from the scaled scores and saved
+normalizer. It reduces the dot of the published context and its
+cotangent in FP32, then rounds the scaled score gradient to BF16.
+Q, K and V gradients round per expanded head before the grouped inverse
+layout. This keeps the tape linear in sequence length. Backward scratch
+includes three quadratic FP32-sized planes, each limited to 64 MiB or
+one head, whichever is larger.
+
+Run `zig build tile-kernel-codegen -- --write` before regenerating
+`bidirectional_delta_training` with `scripts/regen_cuda_standalone.py`.
+The Python check forces PyTorch efficient SDPA with an explicit all-valid
+mask. It checks exact outputs and guard elements at lengths 1, 17, 128,
+129 and 574. It also compares Q, K and V cotangents with autograd,
+requiring an L2 error no greater than 0.0005 times the larger of the
+reference norm and one. Omitting the mask can select a different
+attention schedule. The encoder check explicitly selects unmasked
+Flash SDPA and applies the same gradient limit at both short widths,
+including partial tiles and both ends of the two-part schedule.
+
+`ANTFLY_CUDA_TRAINING_BF16_DECODER=1` selects the experimental BF16
+decoder schedule, including online attention and its backward replay.
+Bias-free BF16 projections and the input adjoints of resident BF16
+weights use the existing classic cuBLAS BF16-output GEMM. Most consumers
+widen the published values on the same stream. The adjoint binds the same
+weight in column-major layout to compute `dY W` without copying it.
+This choice changes the reduction compared with widening the GEMM
+output to FP32 and casting afterward. The trainer
+allocates the workspace on first use, binds it for each GEMM and retains
+it across frame retirement. Its capacity follows the shared cuBLAS
+arithmetic policy (32 MiB on GB10). The grouped
+rotary program in `cuda_reduce_rope.zig` shares the serving phase
+calculation, taking the reciprocal after the positive power. The
+independent check exercises both directions at 301 positions, including
+two BF16 rounding boundaries at positions 64 and 299.
+
+During vision training on SM121, the decoder keeps the two MLP branch
+outputs, SiLU product and their gradients in BF16 storage when the
+three weights are BF16 and the intermediate width is even. A shared
+pair kernel consumes adjacent lanes and widens only in registers. It
+rounds SiLU before multiplication and the product seed before the SiLU
+derivative. Residual addition and rounding share one launch. All other
+devices and the serving path keep the original storage schedule.
+
+For dense joint Decider checkpoints, the separate serving option
+`ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1` preserves BF16 projections
+at load time and uses the same forward regions for image requests.
+See the [merge and reload checks](DECIDER.md#shared-bf16-multimodal-forward)
+for the tested scope and the effects on serving.
+
+In the shared `cuda_rms_norm.zig` program each lane accumulates four adjacent
+FP32 columns independently, folds the partial sums left to right, then
+reduces across the warp. RMS rows use this path when their width is a
+multiple of 128. The gated variant rounds the normalized value and the
+weighted product separately, then applies the FP32 SiLU gate. The
+four-tap depthwise program uses the same reduction for Q and K and
+applies the query scale after normalization. Both programs also compute
+input gradients. Forward shares Q/K across their value heads. During
+backward each copy gets its own normalization gradient. The depthwise
+program rounds those gradients to BF16 before summing across copies
+and writes the folded gradient into the consumed QKV buffer. This
+increases the QKV and gradient widths from `2 * kh + vh` to `3 * vh`
+heads during replay. The state-adjoint stripe budget is unchanged.
+Affine LayerNorm keeps its existing schedule.
+
+The standalone Tile catalog supplies the D128 layout and 64-token chunk
+size to the host and `cuda_gated_delta_step.zig`. A prefix scan computes
+log decay per chunk and value head. The pack stage expands grouped keys
+and zeros the tail. Each chunk uses six strided FP32 batched products
+and two unit lower triangular solves with the same coefficient matrix.
+The solves require `cublasStrsmBatched`. State and scratch matrices are
+reused on the training stream. Only the prefix array spans all chunks
+in addition to the existing token tensors.
+
+For the SM121 BF16 decoder, the training graph separates the block
+input checkpoint from optional projection storage. The ordinary
+backward schedule takes the saved post-mixer residual as an input
+and invokes the mixer adjoint directly. A fully cached block also
+borrows the mixer and MLP projections and, for sequences of at least
+64 tokens, the rounded recurrent output.
+
+The D128 replay schedule allows 256 MiB for state and adjoint
+matrices plus packed updates. When all value heads fit in one stripe,
+reserve `(2 × floor((tokens - 1) / 14) × 128 + tokens) × heads × 128 × 4`
+bytes. The training job tracks the longest token sequence with
+images while loading the training split. Reserve enough for that
+sequence even on shorter requests, because the temporary pool can
+retain the larger scan buffers. A multi-stripe maximum leaves no
+spare space. The request may use the remainder for BF16 checkpoints
+in blocks outside the optional cache suffix. Retain the rounded recurrent
+outputs first, avoiding repeated triangular solves. Then retain whole
+pairs of MLP projections. Both passes start at the last eligible block,
+so backward releases the new checkpoints early. A sub-chunk request
+or a multi-stripe replay gets no additional checkpoints. The byte
+limit applies to tensor payload. The allocator may retain larger
+buffers for reuse. Training restores its temporary allocation settings
+when the job exits.
+
+The shared projection epilogue adds a packed BF16 projection to a
+wide or packed residual, sums in FP32 and rounds once to BF16. Block
+outputs and post-mixer residuals stay packed between operations.
+The vector RMS program consumes packed inputs in the same order as
+the FP32 storage variant. The original embedding retains its input
+precision and the final hidden state widens for the marker readout.
+The two packed streams together cost four bytes per hidden element,
+except at the first block. No cache budget is needed for this exchange.
+Groups of up to eight blocks share an allocation. Each tensor view
+retains the underlying allocation until all consumers have released it.
+The default fit policy rejects idle buffers larger than twice the request
+for this path. An explicit `ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB`
+setting takes precedence.
+
+When the only adapter in the first trainable encoder block is its
+final MLP projection, forward retains the BF16 projection input.
+Backward uses the incoming residual gradient to form the weight
+gradient and terminates at that projection. Other projections within
+that block, including QKV, require the ordinary block adjoint.
+This optimization retains one input per image within a request.
+It does not reuse features from a previous training example.
+
+On SM121 with cuBLASLt 130101, BF16 training selects plans for
+specific forward and input-gradient projections. Forward training and inference have
+separate cache keys. Each training plan starts from a private copy of
+an unsplit heuristic. The backend sets and reads back the tile, custom
+option and stage through public cuBLASLt attributes, then validates
+the exact descriptors and zero workspace requirement with AlgoCheck.
+Missing discovery support or no matching plan keeps the classic
+cuBLAS path. Submission errors propagate to the caller.
+The training report counts these launches in `bf16_forward_projections`
+and `bf16_gradient_projections`. See the [qualified shapes and
+measurements](../../../../../docs/design/inference/decider-bf16-qualification.md#decoder-projection-and-replay-measurements).
+
+For packed Decider BF16 training weights, the mapped loader can
+divide each 32 MiB pinned window among up to 32 readers. Workers copy
+disjoint ranges of at least 1 MiB in a full window. If the executor
+declines a task, the owner copies the remaining tail inline. The
+owner joins the readers before submitting the transfer and waits
+for the stream before reusing the window
+or releasing mapped pages. The 32 MiB limit is per window across
+all readers. A separate bounded upload gathers frozen embedding
+rows in checkpoint order after training input validation.
+
+Cached BF16 projections using the 1 MiB cuBLASLt bias workspace
+policy reserve that amount alongside their packed operands. On SM121
+this saves 31 MiB per distinct layout compared with reserving the full
+32 MiB. Shared scratch and declared execution layouts retain their full
+capacity. The delta adjoint releases the scan cotangent before forming
+gate gradients and releases the gate buffers before allocating the
+convolution input gradient.
+
+The default D128 adjoint uses 14-token tiles on SM121 for BF16 sequences of
+at least 64 tokens with expanded heads. Two independent warp scans
+compute prediction errors and value gradients for eight adjacent
+channels per warp. Interleaving the channel reductions preserves
+the order of all four products per lane and the XOR shuffle tree.
+The forward scan stores the gated prediction error once in the
+four-value layout consumed by both replay walks. The ungated error
+remains available for the gate derivative even at zero gate weight.
+Only internal boundaries need storage, including the edge before a
+partial final tile. The stripe budget has a minimum of one head.
+
+One warp reconstructs a key row for up to 14 steps. Each lane owns four
+values eight positions apart. Local additions replace XOR offsets 16
+and 8 in the old reduction. Shuffles at offsets 4, 2 and 1 complete
+each eight-lane group. Two more shuffles combine the four original
+warp sums in the same order, with no block barrier. Shorter sequences,
+other architectures and the FP32 reference retain tokenwise replay.
+
+Both schedules differentiate the tokenwise recurrence. Their arithmetic
+differs from autograd through the triangular solves. See the
+[GB10 checks](../../../../../docs/design/inference/decider-bf16-qualification.md#compact-bf16-training)
+for gradient agreement and timing. `check_cuda_delta_training.py` checks
+bitwise agreement with the original kernels on the two sides of a tile
+boundary, with a zero update gate, a partial stripe and guard storage.
+
+The independent check also tests both prefix scan orders and compares
+the grouped scan with a tokenwise recurrence over 131 tokens. It checks
+device pointer tables, a zero update gate at row 64 and untouched padding.
+The native CUDA test samples all four value heads on both sides of the
+chunk boundaries and at the last valid row. It compares the four input
+gradient norms and selected Q/K channels with PyTorch autograd.
+
+The gated delta checks compare the shipped PTX to FP32 autograd. On GB10 the
 maximum absolute difference across the gated delta output and gradients for
 the mixed projection, gate and two scalar projections was 3.58e-7 at 131
 tokens, 16 key heads and 48 value heads. The check also covers one token,
@@ -1124,6 +1369,43 @@ A second smoke run used all 110 projections for two steps on a single
 image with one held-out image. All 220 exported factors were finite
 and nonzero. Training NLL went from 0.78573 to 0.56881 and evaluation
 NLL from 0.86423 to 0.63530.
+
+#### BF16 chunk-parallel delta training
+
+On SM121, compact BF16 decoder training uses the generated schedule
+automatically when the shape and workspace fit. The parent precision
+mode still requires BF16 projection math and
+`ANTFLY_CUDA_TRAINING_BF16_DECODER=1`. Set
+`ANTFLY_CUDA_TRAINING_BF16_DELTA=0` to reproduce tokenwise replay.
+This switch leaves inference and other precision modes unchanged.
+
+The activation budget controls how much forward state
+survives until backward. Increasing it can avoid complete scans.
+The report counts forward scans (including recomputation) in
+`delta_tensor_scans`, reverse scans in `delta_tensor_backwards` and
+reverse scans using saved state in `delta_tensor_tape_hits`. These counters
+cover the process, including evaluation. An enabled flag can still
+give zero launches on short requests.
+
+Any training graph using the shared CUDA `Device` and `Frame.delta` gets
+the same default through `Device.tensor_delta`. It supports
+zero initial state, 128 channels per head, causal four-tap convolution
+and one to three value heads per key head. Use `Device.deltaLayout` to
+check eligibility and `tapeBytes()` to budget a checkpoint. Keep the
+layout fixed between forward and backward. The mixed projection, gate
+and upstream gradient can stay in BF16. Set `Delta.packed_output` on
+eligible requests to pass the gated result and large projection
+gradients straight to BF16 GEMMs. The adapter owns model weight names.
+
+The planner falls back below 64 tokens, outside the 256 MiB workspace
+bound or on other devices. The tensor schedule rounds matrix operands
+and state snapshots to BF16, with FP32 tensor-core accumulation, state
+carry, decay prefixes and reductions. A per-chunk check selects direct
+FP32 updates for strongly correlated keys. Tape size includes four
+bytes per chunk and value head for this choice. The planner includes
+space for packing FP32 inputs. Replay remains the reference
+for callers requiring the existing rounding order. See the
+[derivation, checks and timings](../../../../../docs/design/inference/decider-bf16-qualification.md#bf16-chunk-parallel-delta-training).
 
 #### Historical image training results on GB10
 

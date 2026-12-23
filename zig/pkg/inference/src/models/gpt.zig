@@ -208,6 +208,8 @@ pub const Config = struct {
     vision_out_hidden_size: u32 = 0,
     vision_spatial_merge_size: u32 = 1,
     vision_temporal_patch_size: u32 = 1,
+    /// Normalize bytes directly with rescaled mean and standard deviation.
+    vision_byte_normalization: bool = false,
     vision_use_quick_gelu: bool = false,
     vision_use_gelu_tanh: bool = false,
     vision_deepstack_visual_indexes_len: u8 = 0,

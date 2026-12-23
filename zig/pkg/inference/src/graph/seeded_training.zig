@@ -119,6 +119,73 @@ pub fn cutProgram(a: Allocator, graph: *const ml.Graph, cuts: []const Id, output
     return ml.lower.lower(a, &view);
 }
 
+/// Split a deterministic resident forward before differentiation. The prefix
+/// must depend only on immutable parameters and the features identified by
+/// the caller's binding digest. No trainable may cross the cut. Cached outputs
+/// are independent snapshots and stay private to this backend and session.
+pub const FrozenPrefix = struct {
+    const program = @import("resident_training_program.zig");
+    prefix: program.Program,
+    remaining: ml.lower.LowerResult,
+    parameters: []Id,
+    cache: std.AutoHashMap([32]u8, program.Result),
+    remaining_bytes: usize,
+    backend: *const ops.ComputeBackend,
+
+    pub fn init(a: Allocator, cb: *const ops.ComputeBackend, graph: *const ml.Graph, cuts: []const Id, trainable: []const Id, limits: program.Limits, budget: usize) !FrozenPrefix {
+        var prefix = try program.Program.init(a, graph, cuts, limits);
+        errdefer prefix.deinit();
+        for (trainable) |id| if (prefix.usesParameter(id)) return error.TrainablePrefixDependency;
+        var remaining = try cutProgram(a, graph, cuts, graph.outputs.items);
+        errdefer remaining.deinit();
+        const parameters = try a.alloc(Id, cuts.len);
+        errdefer a.free(parameters);
+        for (cuts, parameters) |id, *mapped| {
+            mapped.* = remaining.id_map[id];
+            if (mapped.* == ml.null_node) return error.InvalidTrainingCut;
+        }
+        return .{ .backend = cb, .prefix = prefix, .remaining = remaining, .parameters = parameters, .cache = .init(a), .remaining_bytes = budget };
+    }
+
+    pub fn deinit(self: *FrozenPrefix) void {
+        var it = self.cache.valueIterator();
+        while (it.next()) |entry| entry.deinit(self.backend);
+        self.cache.deinit();
+        self.prefix.allocator.free(self.parameters);
+        self.remaining.deinit();
+        self.prefix.deinit();
+    }
+
+    /// Remap the original frozen inputs to the cut graph. Trainable bindings
+    /// are added by the trainer afterwards, using the remaining graph's IDs.
+    pub fn bind(self: *FrozenPrefix, digest: [32]u8, inputs: *std.ArrayList(interpreter.RuntimeInput)) !void {
+        const cb = self.backend;
+        const a = self.prefix.allocator;
+        for (inputs.items) |input| if (input.node_id >= self.remaining.id_map.len) return error.InvalidTrainingBinding;
+        const entry = try self.cache.getOrPut(digest);
+        if (!entry.found_existing) {
+            errdefer _ = self.cache.remove(digest);
+            const bytes = self.prefix.admission.capture_bytes;
+            if (bytes > self.remaining_bytes) return error.ResourceLimitExceeded;
+            var bindings: std.ArrayList(program.Binding) = .empty;
+            defer bindings.deinit(a);
+            for (inputs.items) |input| if (self.prefix.usesParameter(input.node_id))
+                try bindings.append(a, .{ .node_id = input.node_id, .value = input.value });
+            entry.value_ptr.* = try self.prefix.execute(a, cb, bindings.items, null);
+            self.remaining_bytes -= bytes;
+        }
+        var n: usize = 0;
+        for (inputs.items) |input| {
+            const id = self.remaining.id_map[input.node_id];
+            if (id == ml.null_node) continue;
+            inputs.items[n] = .{ .node_id = id, .value = input.value };
+            n += 1;
+        }
+        inputs.shrinkRetainingCapacity(n);
+        for (self.parameters, entry.value_ptr.outputs) |id, value| try inputs.append(a, .{ .node_id = id, .value = value });
+    }
+};
+
 pub const Session = struct {
     allocator: Allocator,
     differentiated: ml.autodiff.GradientResult,

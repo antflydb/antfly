@@ -19524,6 +19524,23 @@ extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attentio
 }
 
 // tile-codegen:end attention.direct.28 family
+// tile-codegen:begin attention.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ __launch_bounds__(256) void antfly_sdpa_bshd_bf16_m16n128_reverse(
+    float* dst,
+    const float* q,
+    const float* k,
+    const float* v,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim
+) {
+#define ANTFLY_VISION_BF16_REVERSE_128
+#include "../kernels/vision_bf16_attention_m32n16.cuh"
+}
+#endif
+// tile-codegen:end attention.direct.37 family
 
 // Wider direct boundary attention for sequences of at least 512 tokens.
 // Query/key fragments stay in registers; 16-column relative tiles scatter

@@ -74,12 +74,118 @@ const MatmulHeuristicResult = extern struct {
 
 const TensorCorePlanKind = enum(u8) {
     dense,
+    training_projection,
     /// Input-gradient contraction for a frozen row-major weight:
     /// [rows, out_dim] * [out_dim, in_dim] -> [rows, in_dim].
     dense_input_gradient,
     dense_bias,
     strided_batched,
 };
+
+// SM121 BF16 training plans use column-major cuBLASLt tile names.
+// Forward has its own cache key so the training policy cannot change
+// an inference plan for the same shape and type.
+const Bf16TrainingPlan = struct {
+    tile: Tile,
+    custom: c_int,
+    stage: Stage,
+
+    const Tile = enum(c_int) { m64n96 = 26, m128n160 = 29, m128n96 = 33, m128n48 = 397, m256n96 = 495, m256n160 = 502 };
+    const Stage = enum(c_int) { k32 = 34, k64 = 35, k128 = 36 };
+    const GetAttribute = *const fn (*const MatmulAlgo, c_int, *anyopaque, usize, *usize) callconv(.c) Status;
+    const SetAttribute = *const fn (*MatmulAlgo, c_int, *const anyopaque, usize) callconv(.c) Status;
+
+    fn select(kind: TensorCorePlanKind, rows: usize, input: usize, output: usize) ?Bf16TrainingPlan {
+        if (rows < 257 or rows > 320) return null;
+        if (kind != .dense_input_gradient and kind != .training_projection) return null;
+        if (kind == .dense_input_gradient and input == 2560 and (output == 4096 or output == 8192 or output == 9216))
+            return .{ .tile = .m128n160, .custom = 22, .stage = .k32 };
+        // Above 288 rows the next two 96-column tiles need a fourth tile column.
+        if (rows > 288) return null;
+        if (kind == .dense_input_gradient and input == 4096 and output == 2560)
+            return .{ .tile = .m128n96, .custom = 22, .stage = .k64 };
+        if (kind == .training_projection and input == 2560 and output == 4096)
+            return .{ .tile = .m256n96, .custom = 23, .stage = .k64 };
+        if (rows < 272) return null;
+        const wide = input == 5120 and (output == 10240 or output == 12288 or output == 17408);
+        const middle = (input == 5120 and output == 6144) or (input == 6144 and output == 5120);
+        if (kind == .dense_input_gradient) {
+            if (wide) return .{ .tile = .m256n160, .custom = 31, .stage = .k32 };
+            if (middle) return .{ .tile = .m128n48, .custom = 31, .stage = .k64 };
+            if (input == 17408 and output == 5120)
+                return .{ .tile = .m128n96, .custom = 22, .stage = .k64 };
+        } else {
+            if (wide) return .{ .tile = .m64n96, .custom = 22, .stage = .k128 };
+            if (middle) return .{ .tile = .m64n96, .custom = 31, .stage = .k128 };
+        }
+        return null;
+    }
+
+    fn matches(get: GetAttribute, algo: *const MatmulAlgo, attribute: c_int, expected: c_int) bool {
+        var actual: c_int = undefined;
+        var written: usize = 0;
+        return get(algo, attribute, &actual, @sizeOf(c_int), &written) == CUBLAS_STATUS_SUCCESS and
+            written == @sizeOf(c_int) and actual == expected;
+    }
+
+    // Modify a private heuristic copy through public attributes only.
+    // Re-read the algorithm ID, tile, split-K, reduction, custom option
+    // and stages. AlgoCheck still has to accept the exact descriptors.
+    fn configure(plan: Bf16TrainingPlan, get: GetAttribute, set: SetAttribute, algo: *MatmulAlgo) bool {
+        if (!matches(get, algo, 0, 67) or !matches(get, algo, 2, 1) or !matches(get, algo, 3, 0)) return false;
+        const attrs = [_]c_int{ 1, 5, 6 };
+        const values = [_]c_int{ @backingInt(plan.tile), plan.custom, @backingInt(plan.stage) };
+        for (attrs, &values) |attr, *value| {
+            if (set(algo, attr, value, @sizeOf(c_int)) != CUBLAS_STATUS_SUCCESS) return false;
+        }
+        for (attrs, values) |attr, value| if (!matches(get, algo, attr, value)) return false;
+        return matches(get, algo, 0, 67) and matches(get, algo, 2, 1) and matches(get, algo, 3, 0);
+    }
+};
+
+test "GLiDE CUDA BF16 training plans isolate forward and require unsplit algorithms" {
+    const Fake = struct {
+        fn read(algo: *const MatmulAlgo, attr: c_int, out: *anyopaque, size: usize, written: *usize) callconv(.c) Status {
+            const value: *c_int = @ptrCast(@alignCast(out));
+            value.* = @intCast(algo.data[@intCast(attr)]);
+            written.* = size;
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        fn write(algo: *MatmulAlgo, attr: c_int, in: *const anyopaque, _: usize) callconv(.c) Status {
+            const value: *const c_int = @ptrCast(@alignCast(in));
+            algo.data[@intCast(attr)] = @intCast(value.*);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        fn ignore(_: *MatmulAlgo, _: c_int, _: *const anyopaque, _: usize) callconv(.c) Status {
+            return CUBLAS_STATUS_SUCCESS;
+        }
+    };
+    const select = Bf16TrainingPlan.select;
+    for ([_]usize{ 257, 288 }) |rows| {
+        try std.testing.expect(select(.training_projection, rows, 2560, 4096).?.tile == .m256n96);
+        try std.testing.expect(select(.dense_input_gradient, rows, 4096, 2560).?.tile == .m128n96);
+    }
+    for ([_]usize{ 256, 289, 320 }) |rows| {
+        try std.testing.expect(select(.training_projection, rows, 2560, 4096) == null);
+        try std.testing.expect(select(.dense_input_gradient, rows, 4096, 2560) == null);
+    }
+    try std.testing.expect(select(.dense_input_gradient, 320, 2560, 4096).?.tile == .m128n160);
+    try std.testing.expect(select(.dense_input_gradient, 321, 2560, 4096) == null);
+    const plan = select(.dense_input_gradient, 275, 5120, 17408).?;
+    try std.testing.expect(select(.dense, 275, 5120, 17408) == null);
+    try std.testing.expect(select(.training_projection, 275, 5120, 17408).?.tile != plan.tile);
+    try std.testing.expect(select(.dense_input_gradient, 271, 5120, 17408) == null);
+    try std.testing.expect(select(.dense_input_gradient, 289, 5120, 17408) == null);
+    try std.testing.expect(select(.dense_input_gradient, 275, 5120, 48) == null);
+    var algo = MatmulAlgo{ .data = .{ 67, 0, 1, 0, 0, 0, 0, 0 } };
+    try std.testing.expect(!plan.configure(Fake.read, Fake.ignore, &algo));
+    try std.testing.expect(plan.configure(Fake.read, Fake.write, &algo));
+    for ([_]usize{ 0, 2, 3 }) |index| {
+        algo.data[index] += 1;
+        try std.testing.expect(!plan.configure(Fake.read, Fake.write, &algo));
+        algo.data[index] -= 1;
+    }
+}
 
 const maximum_matmul_heuristics: u8 = 16;
 const maximum_matmul_tuning_warmups: u8 = 4;
@@ -446,6 +552,8 @@ pub const CublasLt = struct {
         cublasLtMatmulPreferenceCreate: *const fn (*MatmulPreference) callconv(.c) Status,
         cublasLtMatmulPreferenceDestroy: *const fn (MatmulPreference) callconv(.c) Status,
         cublasLtMatmulPreferenceSetAttribute: *const fn (MatmulPreference, c_int, ?*const anyopaque, usize) callconv(.c) Status,
+        cublasLtMatmulAlgoConfigSetAttribute: ?Bf16TrainingPlan.SetAttribute = null,
+        cublasLtMatmulAlgoConfigGetAttribute: ?Bf16TrainingPlan.GetAttribute = null,
         cublasLtMatmulAlgoGetHeuristic: *const fn (
             Handle,
             MatmulDesc,
@@ -493,6 +601,8 @@ pub const CublasLt = struct {
             .cublasLtMatmulPreferenceCreate = lookup(&lib, @TypeOf(@as(Table, undefined).cublasLtMatmulPreferenceCreate), "cublasLtMatmulPreferenceCreate") catch return error.CublasLtSymbolMissing,
             .cublasLtMatmulPreferenceDestroy = lookup(&lib, @TypeOf(@as(Table, undefined).cublasLtMatmulPreferenceDestroy), "cublasLtMatmulPreferenceDestroy") catch return error.CublasLtSymbolMissing,
             .cublasLtMatmulPreferenceSetAttribute = lookup(&lib, @TypeOf(@as(Table, undefined).cublasLtMatmulPreferenceSetAttribute), "cublasLtMatmulPreferenceSetAttribute") catch return error.CublasLtSymbolMissing,
+            .cublasLtMatmulAlgoConfigSetAttribute = lib.lookup(Bf16TrainingPlan.SetAttribute, "cublasLtMatmulAlgoConfigSetAttribute"),
+            .cublasLtMatmulAlgoConfigGetAttribute = lib.lookup(Bf16TrainingPlan.GetAttribute, "cublasLtMatmulAlgoConfigGetAttribute"),
             .cublasLtMatmulAlgoGetHeuristic = lookup(&lib, @TypeOf(@as(Table, undefined).cublasLtMatmulAlgoGetHeuristic), "cublasLtMatmulAlgoGetHeuristic") catch return error.CublasLtSymbolMissing,
             .cublasLtMatmulAlgoCheck = lookup(&lib, @TypeOf(@as(Table, undefined).cublasLtMatmulAlgoCheck), "cublasLtMatmulAlgoCheck") catch return error.CublasLtSymbolMissing,
         };
@@ -566,6 +676,26 @@ pub const CublasLt = struct {
         tuning: MatmulTuning,
     ) Error!MatmulSelection {
         return self.matmulWeightOut(ctx, dst, input_bf16, weight_bf16, workspace, rows, in_dim, out_dim, CUDA_R_16BF, CUDA_R_32F, tuning, .dense, null);
+    }
+
+    /// Return false only before submission. The caller can still issue its
+    /// original GEMM if this library lacks the measured, non-split tile.
+    pub fn tryBf16TrainingProjection(self: *CublasLt, ctx: *context_mod.CudaContext, invocation: TensorCoreInvocation, rows: usize, in_dim: usize, out_dim: usize, gradient: bool) Error!bool {
+        const kind: TensorCorePlanKind = if (gradient) .dense_input_gradient else .training_projection;
+        // Algorithm IDs and custom options are library-version specific.
+        if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or self.version != 130101 or
+            self.fns.cublasLtMatmulAlgoConfigGetAttribute == null or invocation.bias != null or
+            self.fns.cublasLtMatmulAlgoConfigSetAttribute == null or Bf16TrainingPlan.select(kind, rows, in_dim, out_dim) == null) return false;
+        try self.validateContext(ctx);
+        try validateWeightOutInvocation(kind, CUDA_R_16BF, CUDA_R_16BF, rows, in_dim, out_dim, invocation, null);
+        var lease = self.tensorCorePlanFor(kind, CUDA_R_16BF, CUDA_R_16BF, 1, rows, in_dim, out_dim, invocation.workspace.len, .{}, ctx, invocation, false) catch |err| switch (err) {
+            error.CublasLtUnsupported => return false,
+            else => return err,
+        };
+        defer lease.deinit(self);
+        try self.submitMatmulPlan(ctx, lease.plan, invocation, null);
+        _ = lease.publish(self);
+        return true;
     }
 
     pub fn matmulBf16WeightBf16Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
@@ -954,7 +1084,7 @@ pub const CublasLt = struct {
         var transa: c_int = undefined;
         var transb: c_int = undefined;
         switch (key.kind) {
-            .dense, .dense_bias => {
+            .dense, .training_projection, .dense_bias => {
                 transa = CUBLAS_OP_T;
                 transb = CUBLAS_OP_N;
                 try self.checkDiscovery(self.fns.cublasLtMatrixLayoutCreate(&plan.a_desc, key.input_type, key.in_dim, key.out_dim, key.in_dim), cold);
@@ -1496,7 +1626,11 @@ pub const CublasLt = struct {
         const memorilla_probe = key.canonical_rows != 0 and key.input_type == CUDA_R_32F and self.memorilla_f32_prefill;
         const projection_probe = lighton_probe or memorilla_probe;
         const memorilla_projection = memorillaF32Projection(self.memorilla_f32_prefill, key.kind, key.input_type, key.output_type, key.batch_count, key.rows, key.in_dim, key.out_dim, tuning);
-        const requested: c_int = if (tuning.enabled)
+        const training_plan = if ((key.kind == .dense_input_gradient or key.kind == .training_projection) and key.input_type == CUDA_R_16BF and key.output_type == CUDA_R_16BF)
+            Bf16TrainingPlan.select(key.kind, key.rows, key.in_dim, key.out_dim) orelse return error.CublasLtUnsupported
+        else
+            null;
+        const requested: c_int = if (training_plan != null) maximum_matmul_heuristics else if (tuning.enabled)
             @intCast(tuning.candidate_count)
         else if ((projection_probe and key.rows != key.canonical_rows) or memorilla_projection == .second_heuristic) 2 else 1;
         if (key.canonical_rows != 0 and key.rows != key.canonical_rows) {
@@ -1539,6 +1673,12 @@ pub const CublasLt = struct {
             {
                 continue;
             }
+            var candidate = heuristic.algo;
+            if (training_plan) |plan_choice| {
+                const get = self.fns.cublasLtMatmulAlgoConfigGetAttribute orelse return error.CublasLtUnsupported;
+                const set = self.fns.cublasLtMatmulAlgoConfigSetAttribute orelse return error.CublasLtUnsupported;
+                if (heuristic.workspace_size != 0 or !plan_choice.configure(get, set, &candidate)) continue;
+            }
             // Heuristic results are recommendations, not an execution
             // guarantee. Revalidate every configured algorithm against the
             // exact operation/layout descriptors and current device before it
@@ -1551,7 +1691,7 @@ pub const CublasLt = struct {
                 plan.b_desc,
                 plan.c_desc,
                 plan.d_desc,
-                &heuristic.algo,
+                &candidate,
                 &checked,
             );
             if (check_status != CUBLAS_STATUS_SUCCESS) {
@@ -1560,14 +1700,16 @@ pub const CublasLt = struct {
             }
             if (cold and checked.state != CUBLAS_STATUS_SUCCESS and checked.state != CUBLAS_STATUS_NOT_SUPPORTED) try self.checkDiscovery(checked.state, cold);
             if (checked.state != CUBLAS_STATUS_SUCCESS or
+                (training_plan != null and checked.workspace_size != 0) or
                 checked.workspace_size > key.workspace_bytes)
             {
                 continue;
             }
             // The API documents that AlgoCheck does not update the algo field.
-            checked.algo = heuristic.algo;
+            checked.algo = candidate;
             checked_heuristics[checked_count] = checked;
             checked_count += 1;
+            if (training_plan != null) break;
         }
         const fallback = firstUsableHeuristicIndex(checked_heuristics[0..checked_count], key.workspace_bytes) orelse {
             return error.CublasLtUnsupported;

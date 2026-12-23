@@ -215,92 +215,125 @@ fn saveSnapshot(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, dir
 const BatchPlan = struct {
     adapted: ml.lora.LoRAResult,
     session: seeded.Session,
+    prefix: ?seeded.FrozenPrefix,
 
-    fn init(a: A, tail: Tail, cfg: train.Config, rows: u32) !BatchPlan {
+    fn graph(self: *BatchPlan) *ml.Graph {
+        return if (self.prefix) |*frozen| &frozen.remaining.graph else &self.adapted.graph;
+    }
+
+    fn init(a: A, cb: *const ops.ComputeBackend, tail: Tail, cfg: train.Config, rows: u32, cache_bytes: usize) !BatchPlan {
         var adapted = try tail.graph(a, rows, cfg);
         errdefer adapted.deinit();
-        const graph = &adapted.graph;
-        const output = graph.outputs.items[0];
-        var builder = ml.Builder.init(graph);
-        const seed = try builder.parameter("decision_gradient", graph.node(output).output_shape);
         var wrt: std.ArrayList(ml.NodeId) = .empty;
         defer wrt.deinit(a);
         for (adapted.adapter.adapters.items) |adapter| try wrt.appendSlice(a, &.{ adapter.lora_a_id, adapter.lora_b_id });
-        const session = try seeded.Session.init(a, graph, &.{.{ .output = output, .cotangent = seed }}, wrt.items, .{ .execution = .resident_cuda, .gradient = .{ .require_all_gradients = true }, .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = tail.reduction, .cuda_row_warp_order = if (tail.encoder) .ascending else .descending } } } });
-        return .{ .adapted = adapted, .session = session };
+        const options = seeded.Options{ .execution = .resident_cuda, .gradient = .{ .require_all_gradients = true }, .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = tail.reduction, .cuda_row_warp_order = if (tail.encoder) .ascending else .descending } } } };
+        var prefix: ?seeded.FrozenPrefix = null;
+        errdefer if (prefix) |*frozen| frozen.deinit();
+        var g = &adapted.graph;
+        if (cache_bytes != 0) {
+            // Only the original input projections see frozen activations.
+            // The down projection consumes the adapted product on every step.
+            var cuts: std.ArrayList(ml.NodeId) = .empty;
+            defer cuts.deinit(a);
+            for (g.nodes.items, 0..) |node, id| {
+                if (node.op != .fused_linear_no_bias) continue;
+                const weight = g.node(node.inputs[1]);
+                if (weight.op != .parameter) continue;
+                for (tail.projections[0 .. tail.projections.len - 1]) |name| {
+                    if (std.mem.eql(u8, g.parameterName(weight), name)) try cuts.append(a, @intCast(id));
+                }
+            }
+            if (cuts.items.len != tail.projections.len - 1) return error.InvalidTrainingCut;
+            prefix = try seeded.FrozenPrefix.init(a, cb, g, cuts.items, wrt.items, options.resident.program, cache_bytes);
+            for (wrt.items) |*id| id.* = prefix.?.remaining.id_map[id.*];
+            g = &prefix.?.remaining.graph;
+        }
+        const output = g.outputs.items[0];
+        var builder = ml.Builder.init(g);
+        const seed = try builder.parameter("decision_gradient", g.node(output).output_shape);
+        const session = try seeded.Session.init(a, g, &.{.{ .output = output, .cotangent = seed }}, wrt.items, options);
+        return .{ .adapted = adapted, .session = session, .prefix = prefix };
     }
 
     fn deinit(self: *BatchPlan) void {
         self.session.deinit();
+        if (self.prefix) |*frozen| frozen.deinit();
         self.adapted.deinit();
     }
 };
 
-const Plans = std.AutoHashMap(usize, BatchPlan);
+const Batches = @import("cuda_masked_cross_entropy.zig").Batches;
+const PlanKey = struct { rows: usize, cache_bytes: usize };
+const Plans = std.AutoHashMap(PlanKey, BatchPlan);
 
-fn batch(a: A, cb: *ops.ComputeBackend, tail: Tail, plan: *BatchPlan, trainer: *controller.Trainer, residual: []const f32, labels: []const train.Label, temperature: f64, update: bool, capture: ?[]const u8) !train.Metrics {
-    const graph = &plan.adapted.graph;
-    const x = try upload(cb, residual, &.{ @intCast(labels.len), @intCast(tail.shape.hidden) });
-    defer cb.free(x);
+fn batch(a: A, cb: *ops.ComputeBackend, tail: Tail, plan: *BatchPlan, trainer: *controller.Trainer, residual: []const f32, labels: []const train.Label, temperature: f64, batches: ?*Batches, start: usize, capture: ?[]const u8) !train.Metrics {
+    const graph = plan.graph();
+    const original = &plan.adapted.graph;
+    const prepared = if (batches) |b| try b.get(start) else null;
+    const x = if (prepared) |p| p.x else try upload(cb, residual, &.{ @intCast(labels.len), @intCast(tail.shape.hidden) });
+    defer if (prepared) |p| p.deinit(cb) else cb.free(x);
     var inputs: std.ArrayList(Input) = .empty;
     defer inputs.deinit(a);
-    for (graph.parameters.items) |id| {
-        const name = graph.parameterName(graph.node(id));
+    for (original.parameters.items) |id| {
+        const name = original.parameterName(original.node(id));
         if (tail.frozen.get(name)) |v| try inputs.append(a, .{ .node_id = id, .value = v }) else if (std.mem.eql(u8, name, "residual")) try inputs.append(a, .{ .node_id = id, .value = x });
     }
     const identity = trainer.identity();
-    var digest = std.crypto.hash.sha2.Sha256.init(.{});
-    digest.update(std.mem.sliceAsBytes(residual));
-    const step = seeded.StepIdentity{ .optimizer_step = identity.optimizer_step, .microbatch = identity.microbatch_step, .binding = digest.finalResult() };
+    var fingerprint: [32]u8 = undefined;
+    if (prepared) |p| fingerprint = p.identity.features else std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(residual), &fingerprint, .{});
+    const step = seeded.StepIdentity{ .optimizer_step = identity.optimizer_step, .microbatch = identity.microbatch_step, .binding = fingerprint };
+    if (plan.prefix) |*frozen| try frozen.bind(fingerprint, &inputs);
     var binding = try trainer.bind(graph, null);
     var bound = true;
     defer if (bound) binding.deinit();
     try inputs.appendSlice(a, binding.inputs);
     var tape = try plan.session.forward(cb, inputs.items, step, null);
     defer tape.deinit();
-    const logits = try cb.toFloat32(try tape.logits(0), a);
-    defer a.free(logits);
-    const gradient = try a.alloc(f32, logits.len);
-    defer a.free(gradient);
-    const metrics = try train.objective(logits, tail.options, labels, temperature, if (update) gradient else null);
-    if (!update) return metrics;
-    var decisions: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(gradient), &decisions, .{});
-    try tape.sealDecisions(decisions);
-    const dy = try upload(cb, gradient, &.{ @intCast(labels.len), @intCast(tail.options) });
-    defer cb.free(dy);
-    var back = try tape.backward(step, decisions, @floatCast(metrics.nll), &.{dy}, null);
+    const logits = try tape.logits(0);
+    const p = prepared orelse {
+        const scores = try cb.toFloat32(logits, a);
+        defer a.free(scores);
+        return train.objective(scores, tail.options, labels, temperature, null);
+    };
+    const loss = try batches.?.lossAndVjp(p, logits);
+    try tape.sealDecisions(p.identity.targets);
+    var back = try tape.backward(step, p.identity.targets, @floatCast(loss), &.{p.dy}, null);
     defer back.deinit(cb);
     binding.deinit();
     bound = false;
     const grads = try a.alloc(controller.ResidentGradient, back.parameter_ids.len);
     defer a.free(grads);
     for (grads, back.parameter_ids, back.gradients.outputs) |*g, id, value| g.* = .{ .name = graph.parameterName(graph.node(id)), .value = .{ .tensor = value } };
-    const result = try trainer.submitResident(identity, @floatCast(metrics.nll), grads, null);
+    const result = try trainer.submitResident(identity, @floatCast(loss), grads, null);
     try plan.session.advanceParameterEpoch();
     if (!result.optimizer_stepped) return error.MissingGlideOptimizerUpdate;
     if (capture) |dir| {
         var buf: [64]u8 = undefined;
         try saveSnapshot(a, cb, trainer, dir, try std.fmt.bufPrint(&buf, "step-{d}.safetensors", .{result.identity.optimizer_step}), grads);
     }
-    return metrics;
+    return .{ .nll = loss, .rows = p.rows, .correct = 0 };
 }
 
-fn epoch(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config, plans: *Plans, trainer: *controller.Trainer, dataset: train.Dataset, temperature: f64, losses: ?*std.ArrayList(f64), dir: ?[]const u8) !train.Metrics {
+fn epoch(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config, plans: *Plans, trainer: *controller.Trainer, dataset: train.Dataset, temperature: f64, updates: ?struct { batches: *Batches, losses: *std.ArrayList(f64) }, dir: ?[]const u8) !train.Metrics {
     var total = train.Metrics{ .nll = 0, .correct = 0, .rows = 0 };
     while (total.rows < dataset.labels.items.len) {
         const end = @min(total.rows + cfg.batch_size, dataset.labels.items.len);
         const rows = end - total.rows;
-        const plan = try plans.getOrPut(rows);
-        if (!plan.found_existing) plan.value_ptr.* = BatchPlan.init(a, tail, cfg, @intCast(rows)) catch |err| {
-            _ = plans.remove(rows);
+        const row_bytes = @as(usize, tail.shape.intermediate) * 2 * @sizeOf(f32);
+        const eligible = updates != null and cfg.epochs > 1 and dataset.labels.items.len <= Batches.cache_limit / row_bytes;
+        const cache_rows = if (rows == cfg.batch_size) dataset.labels.items.len / rows * rows else rows;
+        const key = PlanKey{ .rows = rows, .cache_bytes = if (eligible) cache_rows * row_bytes else 0 };
+        const plan = try plans.getOrPut(key);
+        if (!plan.found_existing) plan.value_ptr.* = BatchPlan.init(a, cb, tail, cfg, @intCast(rows), key.cache_bytes) catch |err| {
+            _ = plans.remove(key);
             return err;
         };
-        const m = try batch(a, cb, tail, plan.value_ptr, trainer, dataset.hidden.items[total.rows * tail.shape.hidden .. end * tail.shape.hidden], dataset.labels.items[total.rows..end], temperature, losses != null, dir);
+        const m = try batch(a, cb, tail, plan.value_ptr, trainer, dataset.hidden.items[total.rows * tail.shape.hidden .. end * tail.shape.hidden], dataset.labels.items[total.rows..end], temperature, if (updates) |u| u.batches else null, total.rows, dir);
         total.nll += m.nll * @as(f64, @floatFromInt(m.rows));
         total.correct += m.correct;
         total.rows = end;
-        if (losses) |list| try list.append(a, m.nll);
+        if (updates) |u| try u.losses.append(a, m.nll);
     }
     total.nll /= @floatFromInt(total.rows);
     return total;
@@ -339,8 +372,10 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     }
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
+    var batches = try Batches.init(a, cb, training.hidden.items, training.labels.items, tail.options, cfg.batch_size, temperature, Batches.cache_limit);
+    defer batches.deinit();
     const update_window = try @import("cuda_training_window.zig").Window.begin(&compute.ctx);
-    for (0..cfg.epochs) |_| _ = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, &losses, if (cfg.capture_trajectory) stage.path else null);
+    for (0..cfg.epochs) |_| _ = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, .{ .batches = &batches, .losses = &losses }, if (cfg.capture_trajectory) stage.path else null);
     try update_window.finish(&compute.ctx, losses.items.len);
     if (collective) |group| {
         try group.agree(&compute.ctx, try trainer.stateFingerprint(training.digest, null));
@@ -355,13 +390,13 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     if (collective) |group| if (group.world.rank != 0) return;
     try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
     const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
-    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .feature_batch_rows = cfg.feature_batch_rows, .backbone = head.config.backbone, .target_weights = tail.projections, .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
 }
 
-test "plan compute decision capture retains seeded CUDA gradients for encoder and gated decoder" {
+test "GLiDE CUDA plan compute decision capture retains seeded CUDA gradients for encoder and gated decoder" {
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |encoder| {
         var tail = Tail{
@@ -376,13 +411,23 @@ test "plan compute decision capture retains seeded CUDA gradients for encoder an
         };
         defer tail.frozen.deinit();
         const cfg = train.Config{ .model_dir = "", .output_dir = "", .train_file = "", .eval_file = "", .method = .lora, .rank = 4 };
+        // Only graph planning is exercised here. A cache entry would need
+        // a live CUDA backend, whereas building the cut requires no device.
+        const cb: ops.ComputeBackend = undefined;
         for ([_]u32{ 1, 4 }) |rows| {
-            var plan = try BatchPlan.init(a, tail, cfg, rows);
-            defer plan.deinit();
-            try std.testing.expectEqual(tail.projections.len * 2, plan.session.gradient_parameters.len);
-            const g = &plan.adapted.graph;
-            try std.testing.expect(g.node(g.outputs.items[0]).output_shape.eq(ml.Shape.init(.f32, &.{ rows, 3 })));
-            try std.testing.expect(plan.session.resident != null);
+            for ([_]usize{ 0, Batches.cache_limit }) |budget| {
+                var plan = try BatchPlan.init(a, &cb, tail, cfg, rows, budget);
+                defer plan.deinit();
+                try std.testing.expectEqual(tail.projections.len * 2, plan.session.gradient_parameters.len);
+                const g = plan.graph();
+                try std.testing.expect(g.node(g.outputs.items[0]).output_shape.eq(ml.Shape.init(.f32, &.{ rows, 3 })));
+                try std.testing.expect(plan.session.resident != null);
+                if (plan.prefix) |*prefix| {
+                    try std.testing.expectEqual(tail.projections.len - 1, prefix.parameters.len);
+                    try std.testing.expectEqual(rows * 2 * 32 * 4, prefix.prefix.admission.capture_bytes);
+                    for (prefix.parameters) |id| try std.testing.expect(g.node(id).op == .parameter);
+                }
+            }
         }
     }
 }

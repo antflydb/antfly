@@ -1,0 +1,264 @@
+{
+  "hardware": "One NVIDIA GB10, SM 12.1. Nix Zig 0.17, NVCC 13.0.88 for standalone PTX and 13.2.86 for serving artifacts. Torch 2.13.0+cu130, Transformers 5.22.1. Decider v1.2, fast=False.",
+  "comparison": "92ce048aa2 online forward with dense FP32 adjoint versus ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD=1 with the same forward. Default projection order and vision processing. Relative L2 entries are ratios.",
+  "verification": {
+    "tests": "All 92 required-device CUDA, 24 Tile and 85 Python tests passed. Initial hardware suite runs hit CUDA context allocation failures under contention. Kernel ownership and both codegen freshness checks passed.",
+    "artifacts": "Serving PTX, SM89 cubin and seven-architecture fatbin byte identical. One new generated score VJP and one changed forward entry with optional normalizer output. The other 12 training PTX bodies are unchanged. Standalone regeneration checked byte for byte.",
+    "sha256": "e4022de4237b0dd74d590051ee68a01acca096729f2bfc7f6609b1ce367f6105",
+    "sm121": "ptxas reports 127 registers for the forward before and after. Score VJP uses 20 registers and 128 bytes static shared memory. No spills or stack frames.",
+    "oracle": "check_cuda_delta_training.py, seed 2881. Exact BF16 forward at all five shapes. Guards intact. Q/K/V L2 error divided by max(1,reference norm) follows by heads x rows. The CUDA integration test independently verifies grouped gradients at 129 rows with four query heads and two KV heads. A second test splits the last group across two head batches at 2049 rows.",
+    "errors": {
+      "1x1": [1.1596e-05, 1.1092e-05, 0.0],
+      "4x17": [0.0, 0.0, 0.0],
+      "16x128": [8.5304e-05, 7.7034e-05, 7.4288e-05],
+      "24x129": [7.8401e-05, 6.8792e-05, 8.403e-05],
+      "4x574": [0.000128599, 0.00012838, 0.000137044]
+    },
+    "controls": "Flash BF16 split request and OCR, both default and forward-only, plus Flash FP32 OCR with backward requested. All 37 safetensors files and step losses were unchanged."
+  },
+  "isolated": {
+    "method": "Stream the publisher blocks for two RVL-CDIP pages (development 6 and 7) and the first OCR request. For each full attention layer, use the identical expanded BF16 Q/K/V and a random BF16 output cotangent (Torch seed 2211 before model loading). Reference is PyTorch efficient masked SDPA autograd. Compare before grouped reduction and inverse rotary. The dense control uses FP32 softmax, P dot dP and rounded final gradients. Replay runs the generated forward and score VJP with Torch batched contractions. All forward outputs matched exactly.",
+    "columns": [
+      "dQ",
+      "dK",
+      "dV"
+    ],
+    "cases": {
+      "flash_pair": {
+        "layers": 8,
+        "rows": 287,
+        "dense_mean": [0.00830756, 0.005256506, 0.002629743],
+        "dense_worst": [0.020706279, 0.011833175, 0.002673891],
+        "replay_mean": [0.000114189, 9.9714e-05, 7.1025e-05],
+        "replay_worst": [0.000406752, 0.000239686, 0.000107816],
+        "improved": 24
+      },
+      "flash_ocr": {
+        "layers": 8,
+        "rows": 217,
+        "dense_mean": [0.00786183, 0.004908164, 0.002611507],
+        "dense_worst": [0.018665999, 0.009840933, 0.00266848],
+        "replay_mean": [6.8395e-05, 0.000116595, 8.7607e-05],
+        "replay_worst": [0.000117426, 0.000506633, 0.000149449],
+        "improved": 24
+      },
+      "27b_pair": {
+        "layers": 16,
+        "rows": 287,
+        "dense_mean": [0.006868323, 0.004665932, 0.002597336],
+        "dense_worst": [0.015213036, 0.00869363, 0.002639684],
+        "replay_mean": [7.5084e-05, 7.8473e-05, 6.3944e-05],
+        "replay_worst": [0.000138641, 0.000129326, 0.000115021],
+        "improved": 48
+      },
+      "27b_ocr": {
+        "layers": 16,
+        "rows": 217,
+        "dense_mean": [0.006683559, 0.004436324, 0.002599218],
+        "dense_worst": [0.016499721, 0.008138869, 0.002638252],
+        "replay_mean": [7.1906e-05, 7.4763e-05, 9.4078e-05],
+        "replay_worst": [0.000208154, 0.000292941, 0.000383253],
+        "improved": 48
+      }
+    }
+  },
+  "timings": {
+    "method": "CUDA event medians in microseconds, 15 groups of five calls per shape, shared GB10 with variable concurrent workloads. Frozen forward PTX (old), new forward with normalizer (save), Torch FP32 backward with saved probabilities (dense), generated score VJP plus Torch BF16 contractions (replay), score kernel alone (row). Dense and replay are arithmetic controls with different intermediate allocation costs. Excludes layout, packing, widening and other training work.",
+    "cases": {
+      "16x217": {
+        "old": 139.86,
+        "save": 144.31,
+        "dense": 450.31,
+        "replay": 222.68,
+        "row": 24.82
+      },
+      "16x287": {
+        "old": 185.54,
+        "save": 185.25,
+        "dense": 727.56,
+        "replay": 293.88,
+        "row": 64.96
+      },
+      "24x217": {
+        "old": 162.44,
+        "save": 149.36,
+        "dense": 572.65,
+        "replay": 255.39,
+        "row": 42.58
+      },
+      "24x287": {
+        "old": 274.98,
+        "save": 276.9,
+        "dense": 1556.16,
+        "replay": 598.57,
+        "row": 143.76
+      }
+    }
+  },
+  "trajectory": {
+    "method": "Same vision LoRA jobs as cuda-gb10-decider-online-attention.json, rank 2, alpha 4, lr 0.0001 on last visual block mlp.linear_fc2. Publisher evaluated at each native pre-update weight. Native allocator peak during the training window. 27B uses 8 MiB pinned staging and per-decoder-block recomputation in the publisher reference.",
+    "limit": 0.05,
+    "columns": [
+      "dense",
+      "worse_factor"
+    ],
+    "cosine_columns": [
+      "dense",
+      "lora_A",
+      "lora_B"
+    ],
+    "cases": {
+      "flash": {
+        "forward_only": [
+          [0.15602376, 0.165546084],
+          [0.0, 0.0],
+          [0.567636459, 0.878252833],
+          [0.226221107, 0.237807786],
+          [0.0, 0.0],
+          [0.563797484, 0.590878528]
+        ],
+        "replay": [
+          [0.156706984, 0.166341723],
+          [0.0, 0.0],
+          [0.549453129, 0.583992082],
+          [0.180282702, 0.186460571],
+          [0.0, 0.0],
+          [0.500174981, 0.537968151]
+        ],
+        "replay_cosine": [
+          [
+            0.988678795,
+            null,
+            0.98721305
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [0.849598028, 0.967355934, 0.827715159],
+          [0.984380772, 0.99998415, 0.983348408],
+          [
+            null,
+            null,
+            null
+          ],
+          [0.870698395, 0.997976171, 0.849246789]
+        ],
+        "failed_steps": [1, 3, 4, 6],
+        "peak_bytes": [11891958448, 11958148708],
+        "update_max_abs": {
+          "gradient": 6.984919309616089e-10,
+          "weight": 7.450580596923828e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007548855685366468,
+          "nll_error": 2.375901327854367e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 3.652934746518747e-05,
+          "passed": true
+        }
+      },
+      "split": {
+        "forward_only": [
+          [0.141364074, 0.151161695],
+          [0.181992484, 0.185180468]
+        ],
+        "replay": [
+          [0.139264985, 0.149188509],
+          [0.219376925, 0.220342654]
+        ],
+        "replay_cosine": [
+          [
+            0.990662669,
+            null,
+            0.989290816
+          ],
+          [0.979775892, 0.999903125, 0.979795701]
+        ],
+        "failed_steps": [1, 2],
+        "peak_bytes": [9656497840, 9637735152],
+        "update_max_abs": {
+          "gradient": 1.1059455573558807e-09,
+          "weight": 3.725290298461914e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007582326297563135,
+          "nll_error": 2.0411952058876958e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 3.0367762120564685e-05,
+          "passed": true
+        }
+      },
+      "27b": {
+        "forward_only": [
+          [1.079274104, 0.941739474],
+          [0.0, 0.0],
+          [1.984104703, 2.259225345],
+          [1.594789157, 1.246915184],
+          [0.0, 0.0],
+          [2.151424102, 4.133848512]
+        ],
+        "replay": [
+          [1.081338295, 0.9436333],
+          [0.0, 0.0],
+          [1.01591765, 0.909288964],
+          [4.255924065, 3.416961795],
+          [0.0, 0.0],
+          [1.108327893, 3.312583457]
+        ],
+        "replay_cosine": [
+          [
+            0.177897312,
+            null,
+            0.417242832
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [0.304897408, 0.924627482, 0.470618291],
+          [0.504956384, -0.770986047, 0.252861875],
+          [
+            null,
+            null,
+            null
+          ],
+          [0.056763637, -0.241316721, 0.278247605]
+        ],
+        "failed_steps": [1, 3, 4, 6],
+        "peak_bytes": [57616020784, 57341844492],
+        "update_max_abs": {
+          "gradient": 2.5029294192790985e-09,
+          "weight": 1.1175870895385742e-08
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.00048022652039709395,
+          "nll_error": 1.752850864980939e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 2.5383518045596354e-05,
+          "passed": true
+        }
+      }
+    }
+  }
+}

@@ -43,3 +43,6 @@ zig/pkg/inference/src/ops/cuda/artifacts/reduce_contiguous_rows_f32.ptx whitespa
 
 # nvcc emits a final blank line in this embedded compaction kernel.
 zig/pkg/inference/src/ops/cuda/attention_match_pairs.ptx linguist-generated=true whitespace=-blank-at-eof
+
+# Keep nvcc's spaces after temporary register declarations in warp reductions.
+zig/pkg/inference/src/ops/cuda/softcapped_cross_entropy_f32.ptx linguist-generated=true whitespace=-blank-at-eol

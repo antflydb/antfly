@@ -18,7 +18,8 @@
 const f = @import("fexpr.zig");
 const math = @import("native_math.zig");
 pub const Online = struct {
-    pub const correction = f.operand("old_max").minus(f.operand("new_max")).expOf();
+    pub const max_delta = f.operand("old_max").minus(f.operand("new_max"));
+    pub const correction = max_delta.expOf();
     pub const probability = f.operand("score").minus(f.operand("new_max")).expOf();
     pub const mass = f.operand("old_sum").times(f.operand("correction")).plus(f.operand("tile_sum"));
     pub inline fn updateMass(old_sum: f32, correction_: f32, tile_sum: f32) f32 {

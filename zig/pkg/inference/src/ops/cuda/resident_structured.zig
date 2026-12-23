@@ -248,6 +248,23 @@ fn upload(self: *Compute, comptime T: type, values: []const T, shape: []const i3
     return result;
 }
 
+/// Reusable, private storage for resident training inputs and VJPs.
+pub fn matrixF32(self: *Compute, rows: usize, columns: usize) !CT {
+    if (@max(rows, columns) > std.math.maxInt(i32)) return error.InvalidResidentTrainingShape;
+    return allocate(self, &.{ @intCast(rows), @intCast(columns) }, .f32, .{});
+}
+
+/// The general CUDA slice retains its parent. Propagate training authority
+/// only after checking the original allocation belongs to this backend.
+pub fn matrixRowsF32(self: *Compute, input: CT, start: usize, rows: usize) !CT {
+    const source = try check(self, input, .f32, .{});
+    if (!source.strict_resident_training or !source.owned_by_tensor or source.shape.len != 2 or rows == 0) return error.InvalidResidentTrainingShape;
+    const result = try cuda.sliceRows2DOp(self, input, start, rows, @intCast(source.shape[1]));
+    tensor(result).resident_owner = self;
+    tensor(result).strict_resident_training = true;
+    return result;
+}
+
 fn view(self: *Compute, ct: CT, shape: []const i32, limits: resident.Limits) !CT {
     const source = try check(self, ct, null, limits);
     if (try resident.shapeElements(i32, shape, limits) != source.elem_count) return error.InvalidResidentTrainingShape;

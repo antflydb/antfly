@@ -29,6 +29,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from training_replay import ReplayAdamW
 
 
 def records(path):
@@ -128,16 +129,17 @@ def cross_entropy(scores, rows, temperature):
     losses = []
     for logits, row in zip(scores, rows, strict=True):
         count = len(row["options"])
+        # The masked CUDA loss reduces both hard and soft labels in FP64.
+        # Autograd rounds the logit seed back to the projection dtype.
+        log_probs = (logits[:count].double() / temperature).log_softmax(0)
         if "distribution" in row:
-            log_probs = (logits[:count].double() / temperature).log_softmax(0)
             losses.append(-log_probs.dot(row["distribution"].to(logits.device)))
         else:
-            log_probs = (logits[:count] / temperature).log_softmax(0)
             losses.append(-log_probs[row["target"]])
     return torch.stack(losses).mean()
 
 
-def check(job, local_replay=False):
+def check(job, local_replay=False, match_arithmetic=False):
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
     temperature = json.loads((base / "decision_config.json").read_text()).get(
         "temperature", 1.0
@@ -147,8 +149,11 @@ def check(job, local_replay=False):
     train, validation = training_records(job, "train"), training_records(job, "eval")
     initial = load_file(base / "readout.safetensors")["weight"].float()
     weight = initial.clone().requires_grad_()
-    optimizer = torch.optim.AdamW(
-        [weight], lr=job.get("learning_rate", 0.0001), weight_decay=0
+    lr = job.get("learning_rate", 0.0001)
+    optimizer = (
+        ReplayAdamW([weight], lr, adapter=False)
+        if match_arithmetic
+        else torch.optim.AdamW([weight], lr=lr, weight_decay=0)
     )
     batch = job.get("batch_size", 8)
     active = max(len(row["options"]) for row in train)
@@ -178,7 +183,7 @@ def check(job, local_replay=False):
         for start in range(0, len(train), batch):
             rows = train[start : start + batch]
             x = features["train"][start : start + batch]
-            loss = cross_entropy(x @ weight.T, rows, temperature)
+            loss = cross_entropy(x @ weight[:active].T, rows, temperature)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             snapshot = load_file(run / f"step-{step + 1}.safetensors")
@@ -224,6 +229,7 @@ def check(job, local_replay=False):
         "steps": step,
         "max_absolute_error": maxima,
         "replay": "local_vjp_and_adam" if local_replay else "independent_trajectory",
+        "arithmetic": "matched" if match_arithmetic else "torch",
         "unchanged_option_rows": len(weight) - active,
     }
 
@@ -449,6 +455,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument(
+        "--match-arithmetic",
+        action="store_true",
+        help="use the resident FP32 AdamW rounding order for captured updates",
+    )
+    parser.add_argument(
         "--publisher-backbone",
         action="store_true",
         help="also run the trusted pinned checkpoint's bundled glide package on CUDA",
@@ -489,7 +500,7 @@ if __name__ == "__main__":
         args.decisions_fixture or args.serving_benchmark or args.publisher_backbone
     ):
         parser.error("Decider supports replay on captured features only")
-    result = check(job, args.local_replay)
+    result = check(job, args.local_replay, args.match_arithmetic)
     if args.decisions_fixture:
         base, run = Path(job["model_dir"]), Path(job["output_dir"])
         logits = (

@@ -96,14 +96,21 @@ POSSIBILITY OF SUCH DAMAGE.
 // Algorithm reference: pytorch v2.9.1 aten/src/ATen/native/cuda/layer_norm_kernel.cu.
 namespace antfly_training_norm {
 struct Moment { float mean, m2, count; };
+template<bool ContractIncoming>
 __device__ __forceinline__ Moment join(Moment b, Moment a) {
     float count = a.count + b.count;
     if (count == 0) return {0, 0, 0};
     float inverse = 1.0f / count, delta = b.mean - a.mean;
     float wa = a.count * inverse, wb = b.count * inverse;
+    // The BF16 source contracts the incoming mean with the rounded
+    // running contribution. Unequal lane counts make the order visible.
+    if constexpr (ContractIncoming)
+        return {__fmaf_rn(wa, a.mean, wb * b.mean),
+                __fmaf_rn(delta * delta * a.count, wb, a.m2 + b.m2), count};
     return {wa * a.mean + wb * b.mean,
             a.m2 + b.m2 + delta * delta * a.count * wb, count};
 }
+template<bool ContractIncoming = false>
 __device__ float2 moments(const float* x, unsigned width, float eps, float* shared) {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     Moment m = {0, 0, 0};
@@ -112,8 +119,8 @@ __device__ float2 moments(const float* x, unsigned width, float eps, float* shar
         for (unsigned j = 0; j < 4; ++j) {
             float value = x[v * 4 + j], delta = value - m.mean;
             m.count += 1.0f;
-            float mean = m.mean + delta * (1.0f / m.count);
-            m.m2 += delta * (value - mean);
+            const float mean = ContractIncoming ? __fmaf_rn(delta, 1.0f / m.count, m.mean) : m.mean + delta * (1.0f / m.count);
+            m.m2 = ContractIncoming ? __fmaf_rn(delta, value - mean, m.m2) : m.m2 + delta * (value - mean);
             m.mean = mean;
         }
     }
@@ -121,7 +128,7 @@ __device__ float2 moments(const float* x, unsigned width, float eps, float* shar
         Moment other = {__shfl_down_sync(0xffffffff, m.mean, step),
                         __shfl_down_sync(0xffffffff, m.m2, step),
                         __shfl_down_sync(0xffffffff, m.count, step)};
-        m = join(m, other);
+        m = join<ContractIncoming>(m, other);
     }
     for (unsigned step = 2; step; step /= 2) {
         if (lane == 0 && warp >= step && warp < 2 * step) {
@@ -131,7 +138,7 @@ __device__ float2 moments(const float* x, unsigned width, float eps, float* shar
         __syncthreads();
         if (lane == 0 && warp < step) {
             unsigned slot = warp * 3;
-            m = join(m, {shared[slot], shared[slot + 1], shared[slot + 2]});
+            m = join<ContractIncoming>(m, {shared[slot], shared[slot + 1], shared[slot + 2]});
         }
         __syncthreads();
     }
@@ -139,6 +146,10 @@ __device__ float2 moments(const float* x, unsigned width, float eps, float* shar
     __syncthreads();
     return make_float2(shared[0], shared[1]);
 }
+} // namespace antfly_training_norm
+
+#ifndef ANTFLY_WELFORD_MOMENTS_ONLY
+namespace antfly_training_norm {
 __device__ float row_sum(float value, float* shared) {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (unsigned step = 16; step; step /= 2) value += __shfl_down_sync(0xffffffff, value, step);
@@ -231,3 +242,4 @@ extern "C" __global__ void antfly_gliner25_layer_norm_f32(
         output[row * width + j] = result * factor;
     }
 }
+#endif

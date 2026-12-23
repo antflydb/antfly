@@ -1,0 +1,326 @@
+{
+  "platform": "NVIDIA GB10 SM121, Linux aarch64, CUDA 13.0",
+  "trainer": "2c9c50002d, Nix Zig 0.17.0 ReleaseFast",
+  "flickr8k_parquet_sha256": "f3bc4c3548ec1d9bb3c445c871cfcd3aca6003e3d4786e404fc9356b5215410d",
+  "prompts_sha256": "23c12c6ca80bd9a240cc3c997c199c27de91fd31d31080dff4c3f67ebc369704",
+  "notes": [
+    "Flickr8k caption verification proxy. Train, calibration and test use disjoint subsets of the cached 1000-photo test shard. This is not an official benchmark. Swapped captions can still match.",
+    "Each photo has two positive captions and one each of a hard and easy swap. Grouping preserves both occurrences of every caption within a quartet of photos.",
+    "Vision LoRA on the final encoder block MLP output, rank 8, alpha 16, learning rate 0.0002, one epoch over 40 photos with eight decisions per update. FP32 projection math. CPU update errors use the native dense gradient.",
+    "Default CUDA exports on 120 calibration and 512 test photos. Fit one temperature per variant on the calibration split only. ECE uses ten equal-width bins for P(match). Routing compares both photos for each caption. Accuracy intervals use 5000 paired bootstrap resamples of 128 test quartets.",
+    "Reload compares all 16 decisions on the first calibration quartet with the final captured logits. A single winner change fails regardless of aggregate accuracy.",
+    "Mixed control uses 1, 4 and 2 images per request, four questions each, five decisions per update, and a two-photo evaluation request. Captures include adapter factors, all steps and evaluation logits. Timing covers only the synchronized training window.",
+    "Peak CUDA allocations and 50 ms NVML process samples overlap. NVML may miss short peaks. Shared machine. Reverse order repeats the 27B mixed control cached first and checks both runs against the initial uncached capture. Every five seconds nvidia-smi sampled the compute process list. A shared sample includes at least one other PID. Window estimated from step 3 capture time and synchronized duration.",
+    "The separate Flash reload uses ANTFLY_GLIDE_CUDA_FP32=1 for inference. The default inference result is the release check."
+  ],
+  "flash": {
+    "training": {
+      "updates": 20,
+      "elapsed_ns": 63835583152,
+      "cuda_peak_bytes": 11954671944,
+      "vision_cache_mib": 1024,
+      "vision_cache_peak_bytes": 1073198336,
+      "vision_prefix_hits": 80,
+      "decoder_blocks_saved": 634,
+      "nvml_peak_bytes": 12261769216,
+      "nvml_samples": 2127
+    },
+    "update_max_abs_error": {
+      "gradient": 1.4901161193847656e-07,
+      "weight": 2.60770320892334e-08
+    },
+    "base": {
+      "routing": {
+        "hard": {
+          "correct": 487,
+          "ties": 0,
+          "pairs": 512
+        },
+        "easy": {
+          "correct": 512,
+          "ties": 0,
+          "pairs": 512
+        }
+      },
+      "raw": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20115770979865694,
+        "brier": 0.057724443137059975,
+        "ece": 0.015896722352282906,
+        "recall": 0.9638671875,
+        "hard_false_accept": 0.2265625,
+        "easy_false_accept": 0.0
+      },
+      "temperature": 0.7795488858272588,
+      "calibrated": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20342747824806104,
+        "brier": 0.05768796714028988,
+        "ece": 0.01891392881487139,
+        "recall": 0.9638671875,
+        "hard_false_accept": 0.2265625,
+        "easy_false_accept": 0.0
+      }
+    },
+    "merged": {
+      "routing": {
+        "hard": {
+          "correct": 488,
+          "ties": 0,
+          "pairs": 512
+        },
+        "easy": {
+          "correct": 512,
+          "ties": 0,
+          "pairs": 512
+        }
+      },
+      "raw": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20104714776887458,
+        "brier": 0.05767244559926924,
+        "ece": 0.015815825928818538,
+        "recall": 0.96484375,
+        "hard_false_accept": 0.228515625,
+        "easy_false_accept": 0.0
+      },
+      "temperature": 0.77966296480816,
+      "calibrated": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20331499204954406,
+        "brier": 0.057634685310202674,
+        "ece": 0.017966151065149486,
+        "recall": 0.96484375,
+        "hard_false_accept": 0.228515625,
+        "easy_false_accept": 0.0
+      }
+    },
+    "reload": {
+      "rows": 16,
+      "correct": 14,
+      "nll": 0.230714986333057,
+      "nll_error": 0.0004236725777438388,
+      "flips": 1,
+      "max_dprob": 0.004904240286095152,
+      "passed": false
+    },
+    "paired": {
+      "corrected": 1,
+      "regressed": 1,
+      "accuracy_change": 0.0,
+      "accuracy_change_ci95": [
+        -0.00146484375,
+        0.00146484375
+      ]
+    },
+    "checkpoint": "pplx-decider-flash-v1.2",
+    "release_manifest_sha256": "b92d6898a1a0cebeec8573c3ba34cfbb810a2920fc49da60097f3a8e2de24ebc",
+    "mixed_image_control": {
+      "uncached": {
+        "updates": 3,
+        "elapsed_ns": 13933225164,
+        "cuda_peak_bytes": 11812813564,
+        "nvml_peak_bytes": 12072960000,
+        "nvml_samples": 593
+      },
+      "cached": {
+        "updates": 3,
+        "elapsed_ns": 13063421410,
+        "cuda_peak_bytes": 12113882564,
+        "vision_cache_mib": 1024,
+        "vision_cache_peak_bytes": 1049918976,
+        "vision_prefix_hits": 20,
+        "decoder_blocks_saved": 58,
+        "identical_files": 6,
+        "nvml_peak_bytes": 12386287616,
+        "nvml_samples": 400
+      },
+      "speedup": 1.0665831505163088,
+      "update_max_abs_error": {
+        "gradient": 2.384185791015625e-07,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    "fp32_inference_reload": {
+      "rows": 16,
+      "correct": 15,
+      "nll": 0.23047988980018402,
+      "nll_error": 0.0001885760448708529,
+      "flips": 0,
+      "max_dprob": 0.0019772320708755786,
+      "passed": true
+    }
+  },
+  "large": {
+    "training": {
+      "updates": 20,
+      "elapsed_ns": 676487700600,
+      "cuda_peak_bytes": 57032401404,
+      "vision_cache_mib": 2048,
+      "vision_cache_peak_bytes": 2145381120,
+      "vision_prefix_hits": 80,
+      "decoder_blocks_saved": 786,
+      "nvml_peak_bytes": 57281331200,
+      "nvml_samples": 23076
+    },
+    "update_max_abs_error": {
+      "gradient": 2.384185791015625e-07,
+      "weight": 2.421438694000244e-08
+    },
+    "base": {
+      "routing": {
+        "hard": {
+          "correct": 488,
+          "ties": 0,
+          "pairs": 512
+        },
+        "easy": {
+          "correct": 512,
+          "ties": 0,
+          "pairs": 512
+        }
+      },
+      "raw": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.19205849561257823,
+        "brier": 0.051382223680453976,
+        "ece": 0.029459817818223384,
+        "recall": 0.9716796875,
+        "hard_false_accept": 0.203125,
+        "easy_false_accept": 0.001953125
+      },
+      "temperature": 1.0196545040715335,
+      "calibrated": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.19109502412476895,
+        "brier": 0.05134089900287436,
+        "ece": 0.028689785692771606,
+        "recall": 0.9716796875,
+        "hard_false_accept": 0.203125,
+        "easy_false_accept": 0.001953125
+      }
+    },
+    "merged": {
+      "routing": {
+        "hard": {
+          "correct": 487,
+          "ties": 0,
+          "pairs": 512
+        },
+        "easy": {
+          "correct": 512,
+          "ties": 0,
+          "pairs": 512
+        }
+      },
+      "raw": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.19197070421490037,
+        "brier": 0.05137388575315633,
+        "ece": 0.02959483242885734,
+        "recall": 0.9716796875,
+        "hard_false_accept": 0.203125,
+        "easy_false_accept": 0.001953125
+      },
+      "temperature": 1.0182192421893708,
+      "calibrated": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.19107763983309112,
+        "brier": 0.051335376003015104,
+        "ece": 0.02972253309596648,
+        "recall": 0.9716796875,
+        "hard_false_accept": 0.203125,
+        "easy_false_accept": 0.001953125
+      }
+    },
+    "reload": {
+      "rows": 16,
+      "correct": 15,
+      "nll": 0.15971025305798628,
+      "nll_error": 0.0013436724207553652,
+      "flips": 0,
+      "max_dprob": 0.0049851283358521015,
+      "passed": true
+    },
+    "paired": {
+      "corrected": 0,
+      "regressed": 0,
+      "accuracy_change": 0.0,
+      "accuracy_change_ci95": [
+        0.0,
+        0.0
+      ]
+    },
+    "checkpoint": "pplx-decider-v1.2",
+    "release_manifest_sha256": "00c72c4bc83e24829339e2d43a92a8f55fb09942369af25c27170191762d4529",
+    "mixed_image_control": {
+      "uncached": {
+        "updates": 3,
+        "elapsed_ns": 77859554200,
+        "cuda_peak_bytes": 57102612316,
+        "nvml_peak_bytes": 57369608192,
+        "nvml_samples": 4301
+      },
+      "cached": {
+        "updates": 3,
+        "elapsed_ns": 105851556696,
+        "cuda_peak_bytes": 57753199012,
+        "vision_cache_mib": 2048,
+        "vision_cache_peak_bytes": 2056488192,
+        "vision_prefix_hits": 20,
+        "decoder_blocks_saved": 69,
+        "identical_files": 6,
+        "nvml_peak_bytes": 57946734592,
+        "nvml_samples": 3734
+      },
+      "speedup": 0.7355541725627,
+      "update_max_abs_error": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    "mixed_reverse_order": {
+      "cached": {
+        "updates": 3,
+        "elapsed_ns": 96071669627,
+        "cuda_peak_bytes": 57753199012,
+        "vision_cache_mib": 2048,
+        "vision_cache_peak_bytes": 2056488192,
+        "vision_prefix_hits": 20,
+        "decoder_blocks_saved": 69,
+        "identical_files": 6,
+        "nvml_peak_bytes": 58013302784,
+        "nvml_samples": 3107,
+        "gpu_samples": 19,
+        "shared_gpu_samples": 19
+      },
+      "uncached": {
+        "updates": 3,
+        "elapsed_ns": 80859827160,
+        "cuda_peak_bytes": 57102612316,
+        "nvml_peak_bytes": 57307086848,
+        "nvml_samples": 3939,
+        "identical_files": 6,
+        "gpu_samples": 16,
+        "shared_gpu_samples": 16
+      },
+      "speedup": 0.8416615165942233
+    }
+  }
+}

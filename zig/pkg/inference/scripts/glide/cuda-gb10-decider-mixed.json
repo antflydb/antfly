@@ -1,0 +1,399 @@
+{
+  "platform": "NVIDIA GB10 SM121, Linux aarch64, CUDA 13.0",
+  "flickr8k_parquet_sha256": "f3bc4c3548ec1d9bb3c445c871cfcd3aca6003e3d4786e404fc9356b5215410d",
+  "prompts_sha256": "23c12c6ca80bd9a240cc3c997c199c27de91fd31d31080dff4c3f67ebc369704",
+  "compiler": "Nix Zig 0.17.0 ReleaseFast",
+  "reference": "71daaaba45 (original trainer at 2c9c50002d)",
+  "notes": [
+    "Same GB10, local checkpoints and mixed training workload as cuda-gb10-decider-photos.json. The train file fixes one-, four- and two-photo states with four questions each, batch size five, one epoch. Rank 8, alpha 16, learning rate 0.0002.",
+    "Nsight Systems CUDA API host durations and counts include the complete process. Host durations can include pending device work. The old exact-size controls have the same 1024 MiB idle buffer limit and 2048 entries. Both use exact matching. The uncached exact control explicitly sets ANTFLY_INFERENCE_CUDA_TEMP_STABLE_REUSE=1 and ANTFLY_INFERENCE_CUDA_TEMP_MAX_BUFFERS=2048.",
+    "Unprofiled measurements use the normal allocator defaults for each configuration. Updates are synchronized and include trajectory capture. Per-process NVML memory samples are taken every 50 ms and overlap the CUDA allocation ledger. Activity counts use nvidia-smi process samples every 5 s over the update interval estimated from the last captured step. These measurements are single runs on a shared system.",
+    "The trainer evicts the least recently used idle buffers. Keys containing workspace describe a rejected prototype that used a common buffer size for large projections.",
+    "All mixed performance runs compared the six safetensors files and every loss and metric with the original uncached FP32 trajectory. No device program or numerical kernel changed.",
+    "The deployment check uses the LRU build. Mode inference changes validation only. Training file comparisons cover the initial factors, every step and the exported adapter. Errors measure LoRA chain rule and AdamW against CPU replay. Reload compares held-out CUDA predictions with a fresh merge. The old FP32 control remains separate.",
+    "Flash uses the 40-photo training split and 16 evaluation decisions. Its near_tie values are the inference-mode and reloaded probabilities of a match at decision 6. Flash six uses the earlier six-projection OCR control. 27B uses the mixed split. The deployment jobs were run under variable load and are not timing comparisons.",
+    "Routing is a separate replay of the 2048 held-out photo decisions with the labeled routing checker. Multiclass Brier sums over options and ECE bins top-1 confidence. This is not human-reviewed production traffic."
+  ],
+  "profiles_27b": {
+    "original_exact_no_retention": {
+      "identical_files": 6,
+      "activity": {
+        "samples": 31,
+        "shared_samples": 31
+      },
+      "updates": 3,
+      "elapsed_ns": 156616683494,
+      "cuda_peak_bytes": 55781636260,
+      "cuLaunchKernel": {
+        "calls": 73198,
+        "host_ns": 2352499216
+      },
+      "cuMemAlloc_v2": {
+        "calls": 21409,
+        "host_ns": 87832305536
+      },
+      "cuMemFree_v2": {
+        "calls": 21409,
+        "host_ns": 27257165904
+      },
+      "cuStreamSynchronize": {
+        "calls": 4890,
+        "host_ns": 113788484928
+      }
+    },
+    "original_cache_2048": {
+      "identical_files": 6,
+      "activity": {
+        "samples": 25,
+        "shared_samples": 25
+      },
+      "updates": 3,
+      "elapsed_ns": 125851339888,
+      "cuda_peak_bytes": 57753199012,
+      "cuLaunchKernel": {
+        "calls": 58730,
+        "host_ns": 1141635904
+      },
+      "cuMemAlloc_v2": {
+        "calls": 20609,
+        "host_ns": 70357851360
+      },
+      "cuMemFree_v2": {
+        "calls": 20609,
+        "host_ns": 17069057440
+      },
+      "cuStreamSynchronize": {
+        "calls": 4803,
+        "host_ns": 94297497792
+      }
+    },
+    "lru_cache_2048": {
+      "identical_files": 6,
+      "activity": {
+        "samples": 24,
+        "shared_samples": 24
+      },
+      "updates": 3,
+      "elapsed_ns": 119066387505,
+      "cuda_peak_bytes": 57396237044,
+      "cuLaunchKernel": {
+        "calls": 58730,
+        "host_ns": 15028800432
+      },
+      "cuMemAlloc_v2": {
+        "calls": 8284,
+        "host_ns": 26907796032
+      },
+      "cuMemFree_v2": {
+        "calls": 8284,
+        "host_ns": 8455341152
+      },
+      "cuStreamSynchronize": {
+        "calls": 3339,
+        "host_ns": 104360602544
+      }
+    },
+    "rejected_lru_workspace_cache_2048": {
+      "identical_files": 6,
+      "activity": {
+        "samples": 34,
+        "shared_samples": 34
+      },
+      "updates": 3,
+      "elapsed_ns": 171762969025,
+      "cuda_peak_bytes": 57061736692,
+      "cuLaunchKernel": {
+        "calls": 58730,
+        "host_ns": 52444581072
+      },
+      "cuMemAlloc_v2": {
+        "calls": 4011,
+        "host_ns": 17500966608
+      },
+      "cuMemFree_v2": {
+        "calls": 4011,
+        "host_ns": 9419775520
+      },
+      "cuStreamSynchronize": {
+        "calls": 2877,
+        "host_ns": 159259960960
+      }
+    }
+  },
+  "timings": {
+    "27b_default_uncached": {
+      "updates": 3,
+      "elapsed_ns": 97653562133,
+      "cuda_peak_bytes": 57102612316,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57369608192,
+      "nvml_samples": 5466,
+      "activity": {
+        "samples": 19,
+        "shared_samples": 19
+      }
+    },
+    "27b_lru_cache_2048": {
+      "updates": 3,
+      "elapsed_ns": 84035893418,
+      "cuda_peak_bytes": 57396237044,
+      "vision_cache_mib": 2048,
+      "vision_cache_peak_bytes": 2056488192,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 69,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57635291136,
+      "nvml_samples": 5057,
+      "activity": {
+        "samples": 16,
+        "shared_samples": 16
+      }
+    },
+    "rejected_27b_lru_workspace_cache_2048": {
+      "updates": 3,
+      "elapsed_ns": 144617819149,
+      "cuda_peak_bytes": 57061736692,
+      "vision_cache_mib": 2048,
+      "vision_cache_peak_bytes": 2056488192,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 69,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57327992832,
+      "nvml_samples": 6295,
+      "activity": {
+        "samples": 29,
+        "shared_samples": 29
+      }
+    },
+    "rejected_flash_lru_workspace_cache_1024": {
+      "updates": 3,
+      "elapsed_ns": 30801912439,
+      "cuda_peak_bytes": 11948008300,
+      "vision_cache_mib": 1024,
+      "vision_cache_peak_bytes": 1049918976,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 58,
+      "identical_files": 6,
+      "nvml_peak_bytes": 12216549376,
+      "nvml_samples": 1061,
+      "activity": {
+        "samples": 7,
+        "shared_samples": 7
+      }
+    },
+    "flash_default_uncached": {
+      "updates": 3,
+      "elapsed_ns": 30548338566,
+      "cuda_peak_bytes": 11812813564,
+      "identical_files": 6,
+      "nvml_peak_bytes": 12072960000,
+      "nvml_samples": 875,
+      "activity": {
+        "samples": 6,
+        "shared_samples": 6
+      }
+    },
+    "flash_lru_cache_1024": {
+      "updates": 3,
+      "elapsed_ns": 30783817985,
+      "cuda_peak_bytes": 11966852460,
+      "vision_cache_mib": 1024,
+      "vision_cache_peak_bytes": 1049918976,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 58,
+      "identical_files": 6,
+      "nvml_peak_bytes": 12233261056,
+      "nvml_samples": 888,
+      "activity": {
+        "samples": 6,
+        "shared_samples": 6
+      }
+    }
+  },
+  "inference_eval": {
+    "flash": {
+      "initial_eval": {
+        "nll": 0.2316029890413702,
+        "correct": 14,
+        "rows": 16
+      },
+      "final_eval": {
+        "nll": 0.230714986333057,
+        "correct": 14,
+        "rows": 16
+      },
+      "training_files": 22,
+      "measure": {
+        "updates": 20,
+        "elapsed_ns": 57830143300,
+        "cuda_peak_bytes": 11760450032,
+        "vision_cache_mib": 1024,
+        "vision_cache_peak_bytes": 1073198336,
+        "vision_prefix_hits": 80,
+        "decoder_blocks_saved": 634,
+        "nvml_peak_bytes": 12029640704,
+        "nvml_samples": 2162
+      },
+      "errors": {
+        "gradient": 1.4901161193847656e-07,
+        "weight": 2.60770320892334e-08
+      },
+      "reload": {
+        "rows": 16,
+        "correct": 14,
+        "nll": 0.230714986333057,
+        "nll_error": 0.0,
+        "flips": 0,
+        "max_dprob": 1.1102230246251565e-16,
+        "passed": true
+      },
+      "fp32_control": {
+        "rows": 16,
+        "correct": 14,
+        "nll": 0.230714986333057,
+        "nll_error": 0.0004236725777438388,
+        "flips": 1,
+        "max_dprob": 0.004904240286095152,
+        "passed": false
+      },
+      "near_tie": [
+        0.49709849000567097,
+        0.49709849000567097
+      ]
+    },
+    "flash-six": {
+      "initial_eval": {
+        "nll": 0.0007573693959005756,
+        "correct": 2,
+        "rows": 2
+      },
+      "final_eval": {
+        "nll": 0.0007579111737913892,
+        "correct": 2,
+        "rows": 2
+      },
+      "training_files": 3,
+      "measure": {
+        "updates": 1,
+        "elapsed_ns": 2200214024,
+        "cuda_peak_bytes": 10091436072,
+        "nvml_peak_bytes": 10533912576,
+        "nvml_samples": 335
+      },
+      "errors": {
+        "gradient": 7.421476766467094e-10,
+        "weight": 3.637978807091713e-11
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007579111737913892,
+        "nll_error": 0.0,
+        "flips": 0,
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "fp32_control": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007579111737913892,
+        "nll_error": 9.192760901578605e-06,
+        "flips": 0,
+        "max_dprob": 1.3417715141295083e-05,
+        "passed": true
+      }
+    },
+    "27b-mixed": {
+      "initial_eval": {
+        "nll": 0.09287641339169368,
+        "correct": 4,
+        "rows": 4
+      },
+      "final_eval": {
+        "nll": 0.09279369401607812,
+        "correct": 4,
+        "rows": 4
+      },
+      "training_files": 5,
+      "measure": {
+        "updates": 3,
+        "elapsed_ns": 200908226690,
+        "cuda_peak_bytes": 57420112628,
+        "vision_cache_mib": 2048,
+        "vision_cache_peak_bytes": 2056488192,
+        "vision_prefix_hits": 20,
+        "decoder_blocks_saved": 69,
+        "nvml_peak_bytes": 57689489408,
+        "nvml_samples": 7481
+      },
+      "errors": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      },
+      "reload": {
+        "rows": 4,
+        "correct": 4,
+        "nll": 0.09279369401607812,
+        "nll_error": 0.0,
+        "flips": 0,
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "fp32_control": {
+        "rows": 4,
+        "correct": 4,
+        "nll": 0.09279369401607812,
+        "nll_error": 0.0003655191081567283,
+        "flips": 0,
+        "max_dprob": 0.0016590660414793346,
+        "passed": true
+      }
+    }
+  },
+  "routing": {
+    "flash": {
+      "base": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20115770979865696,
+        "multiclass_brier": 0.11544888627411998,
+        "top1_ece": 0.01256483104946847
+      },
+      "merged": {
+        "decisions": 2048,
+        "correct": 1895,
+        "accuracy": 0.92529296875,
+        "nll": 0.20104714776887456,
+        "multiclass_brier": 0.11534489119853851,
+        "top1_ece": 0.01283809854786276
+      },
+      "paired": {
+        "corrected": 1,
+        "regressed": 1
+      }
+    },
+    "large": {
+      "base": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.1920584956125782,
+        "multiclass_brier": 0.10276444736090795,
+        "top1_ece": 0.021588711334624554
+      },
+      "merged": {
+        "decisions": 2048,
+        "correct": 1914,
+        "accuracy": 0.9345703125,
+        "nll": 0.1919707042149004,
+        "multiclass_brier": 0.10274777150631266,
+        "top1_ece": 0.02234621252121937
+      },
+      "paired": {
+        "corrected": 0,
+        "regressed": 0
+      }
+    }
+  }
+}

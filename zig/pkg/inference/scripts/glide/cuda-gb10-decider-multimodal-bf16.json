@@ -1,0 +1,759 @@
+{
+  "platform": "One GB10 SM121, Nix Zig 0.17 ReleaseFast, NVCC 13.0.88, PyTorch 2.13.0+cu130, Transformers 5.22.1. Perplexity Decider v1.2 with fast=False.",
+  "baseline": "3db4745e6b. See cuda-gb10-decider-vision-replay.json for the previous per-update errors on the same examples.",
+  "precision": "Training with ANTFLY_CUDA_TRAINING_BF16_DECODER=1 and ANTFLY_CUDA_TRAINING_BF16_VISION=1. Same BF16 publication boundaries. Input gradients of resident BF16 projection weights now use classic cuBLAS with BF16 output and the forward workspace instead of a cuBLASLt F32 output followed by rounding. No new GPU programs.",
+  "training_ptx_sha256": "2ba1b035000693ec0b56f6a011a393d59d8a9773f43371c7d254a8600777bfe8",
+  "training": {
+    "method": "Each comparison differentiates the publisher at the native pre-update weights. Relative L2 against each dense gradient and both LoRA factors. CPU check_vision_training.py updates replays all optimizer steps. 27B publisher checks use pinned transfer staging and decoder activation recomputation. Rank 2, alpha 4, LR 0.0001. Peak bytes cover only the native training window. Timing windows are single measurements with varying concurrent work, unsuitable for speedup claims.",
+    "limit": 0.05,
+    "columns": [
+      "dense",
+      "A",
+      "B"
+    ],
+    "inputs": "QKV runs use the same two-question RVL-CDIP pair with batch size one, one marker per update. Mixed uses the sparse OCR fixture with screenshot.png appended, asking about the first document, 384 and 960 patches. OCR uses decider_images_train.jsonl. Split uses two updates at teacher weight 0.4.",
+    "cases": {
+      "flash_all_qkv": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "attn.qkv"
+        ],
+        "layers": "all",
+        "targets": 24,
+        "epochs": 1,
+        "batch_size": 1,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0177709795,
+            0.0,
+            0.0295716265
+          ],
+          [
+            0.0227058595,
+            0.0371114942,
+            0.0246056531
+          ]
+        ],
+        "worst_target": "visual.blocks.12.attn.qkv.weight.lora_A",
+        "worst_step": 2,
+        "failed_steps": [],
+        "step_nll": [
+          0.04084535263383073,
+          0.01099548622171215
+        ],
+        "publisher_nll": [
+          0.040845352633830746,
+          0.010995486221712182
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 3.7834979593753815e-10,
+          "weight": 7.450580596923828e-09
+        },
+        "peak_bytes": 11286789196,
+        "elapsed_ns": 5556066903
+      },
+      "flash_last_qkv": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "attn.qkv"
+        ],
+        "layers": "last",
+        "targets": 1,
+        "epochs": 2,
+        "batch_size": 1,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0100918616,
+            0.0,
+            0.0101369711
+          ],
+          [
+            0.0124250751,
+            0.00889312763,
+            0.0120413916
+          ],
+          [
+            0.0145151526,
+            0.00746419054,
+            0.0146906763
+          ],
+          [
+            0.0138396678,
+            0.00929772119,
+            0.0138062639
+          ]
+        ],
+        "worst_target": "visual.blocks.23.attn.qkv.weight.lora_B",
+        "worst_step": 3,
+        "failed_steps": [],
+        "step_nll": [
+          0.04084535263383073,
+          0.010149922726628628,
+          0.03926630234286219,
+          0.010564292574898196
+        ],
+        "publisher_nll": [
+          0.040845352633830746,
+          0.010149922726628607,
+          0.03926630234286224,
+          0.010564292574898248
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 7.450580596923828e-09,
+          "weight": 1.4901161193847656e-08
+        },
+        "peak_bytes": 9795036424,
+        "elapsed_ns": 2692318312
+      },
+      "flash_mixed": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "attn.qkv",
+          "attn.proj",
+          "mlp.linear_fc2"
+        ],
+        "layers": "last",
+        "targets": 3,
+        "epochs": 2,
+        "batch_size": 1,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0152047705,
+            0.0,
+            0.0161709326
+          ],
+          [
+            0.0145787966,
+            0.0157563087,
+            0.0147123672
+          ],
+          [
+            0.0137284881,
+            0.00502305445,
+            0.0137842771
+          ],
+          [
+            0.0142634782,
+            0.00906934983,
+            0.0137061423
+          ]
+        ],
+        "worst_target": "visual.blocks.23.attn.qkv.weight.lora_B",
+        "worst_step": 1,
+        "failed_steps": [],
+        "step_nll": [
+          0.001959126856600659,
+          0.0013107660847061116,
+          0.001959126856600659,
+          0.0013107660847061116
+        ],
+        "publisher_nll": [
+          0.0019591268566006275,
+          0.0013107660847060843,
+          0.0019591268566006275,
+          0.0013107660847060843
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 2.6193447411060333e-09,
+          "weight": 1.4901161193847656e-08
+        },
+        "peak_bytes": 10396654500,
+        "elapsed_ns": 4396326815
+      },
+      "flash_ocr": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "mlp.linear_fc2"
+        ],
+        "layers": "last",
+        "targets": 1,
+        "epochs": 4,
+        "batch_size": 3,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0240612957,
+            0.0,
+            0.0246293478
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0134434641,
+            0.0341402136,
+            0.0139968017
+          ],
+          [
+            0.0176021127,
+            0.0088731749,
+            0.017975673
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0170746099,
+            0.00113898977,
+            0.0176580712
+          ],
+          [
+            0.0116820645,
+            0.000322694786,
+            0.0120206779
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0133767757,
+            0.00746637262,
+            0.01365214
+          ],
+          [
+            0.01139506,
+            0.000474898139,
+            0.0115906618
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0144365809,
+            0.00218277607,
+            0.0147036252
+          ]
+        ],
+        "worst_target": "visual.blocks.23.mlp.linear_fc2.weight.lora_A",
+        "worst_step": 3,
+        "failed_steps": [],
+        "step_nll": [
+          0.0011132340591717424,
+          0.0014224248616835763,
+          0.0010298626093231545,
+          0.0010674934103511158,
+          0.0014224248616835763,
+          0.0010298626093231545,
+          0.0010290255827712057,
+          0.0014224248616835763,
+          0.0009503004440062949,
+          0.0010290255827712057,
+          0.0014224248616835763,
+          0.0010298626093231545
+        ],
+        "publisher_nll": [
+          0.001089725244275664,
+          0.0014224248616835592,
+          0.0010298626093231528,
+          0.0010794839666033952,
+          0.0014224248616835592,
+          0.0010298626093231528,
+          0.0010290255827711736,
+          0.0014224248616835592,
+          0.0009503004440063225,
+          0.0010290255827711736,
+          0.0014224248616835592,
+          0.0010298626093231528
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 1.8335413187742233e-09,
+          "weight": 1.862645149230957e-08
+        },
+        "peak_bytes": 11789376388,
+        "elapsed_ns": 19221611645
+      },
+      "flash_split": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "mlp.linear_fc2"
+        ],
+        "layers": "last",
+        "targets": 1,
+        "epochs": 1,
+        "batch_size": 1,
+        "teacher_weight": 0.4,
+        "max_errors_at_each_step": [
+          [
+            0.011389741,
+            0.0,
+            0.0118160738
+          ],
+          [
+            0.0143317718,
+            0.00559844941,
+            0.014388696
+          ]
+        ],
+        "worst_target": "visual.blocks.23.mlp.linear_fc2.weight.lora_B",
+        "worst_step": 2,
+        "failed_steps": [],
+        "step_nll": [
+          0.0046019459989976655,
+          0.0032283415992359755
+        ],
+        "publisher_nll": [
+          0.004601945998997638,
+          0.0032283415992359565
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 2.1827872842550278e-11,
+          "weight": 3.725290298461914e-09
+        },
+        "peak_bytes": 9796792384,
+        "elapsed_ns": 1195088991
+      },
+      "27b_all_qkv": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "attn.qkv"
+        ],
+        "layers": "all",
+        "targets": 27,
+        "epochs": 1,
+        "batch_size": 1,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0211421577,
+            0.0,
+            0.0305038167
+          ],
+          [
+            0.0273856578,
+            0.0335756606,
+            0.0261687584
+          ]
+        ],
+        "worst_target": "visual.blocks.11.attn.qkv.weight.lora_A",
+        "worst_step": 2,
+        "failed_steps": [],
+        "step_nll": [
+          0.009885752856406475,
+          0.06148955440032376
+        ],
+        "publisher_nll": [
+          0.009885752856406449,
+          0.06148955440032373
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 1.7695128917694092e-08,
+          "weight": 7.450580596923828e-09
+        },
+        "peak_bytes": 55427519316,
+        "elapsed_ns": 11103968157
+      },
+      "27b_ocr": {
+        "attention_kernel": "cuda_hsd_flash_bf16_replay",
+        "modules": [
+          "mlp.linear_fc2"
+        ],
+        "layers": "last",
+        "targets": 1,
+        "epochs": 2,
+        "batch_size": 3,
+        "teacher_weight": 0,
+        "max_errors_at_each_step": [
+          [
+            0.0271632149,
+            0.0,
+            0.0216421905
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0170316826,
+            0.0128503122,
+            0.0155531283
+          ],
+          [
+            0.0379459673,
+            0.0278620097,
+            0.0331664293
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.013660381,
+            0.0174987065,
+            0.0149022562
+          ]
+        ],
+        "worst_target": "visual.blocks.26.mlp.linear_fc2.weight",
+        "worst_step": 4,
+        "failed_steps": [],
+        "step_nll": [
+          0.0004871052849917796,
+          0.000792207895066804,
+          0.0009042104089480552,
+          0.00046946010963056075,
+          0.000792207895066804,
+          0.0008260666042723645
+        ],
+        "publisher_nll": [
+          0.0004871052849918168,
+          0.0007922078950668055,
+          0.0009042104089480756,
+          0.0004752094847131766,
+          0.0007922078950668055,
+          0.0008260666042724023
+        ],
+        "cpu_replay_max_abs": {
+          "gradient": 8.003553375601768e-10,
+          "weight": 7.450580596923828e-09
+        },
+        "peak_bytes": 57201210948,
+        "elapsed_ns": 33090012230
+      }
+    },
+    "reference": "Default decoder branch order. Captured pre-update adapter weights, independent publisher forward and backward. Pinned file transfer for 27B and the longer, mixed, last and split Flash jobs. 27B also checkpoints decoder activations. Each candidate follows its own optimizer trajectory.",
+    "final_binary_recheck": {
+      "method": "Reran all seven trajectories without the experimental switches. qualify_decider.py compare checked step losses, reports and safetensors files against the builds used for independent gradient comparisons.",
+      "cases": {
+        "flash_all_qkv": {
+          "updates": 2,
+          "max_loss_error": 0.0,
+          "identical_files": 5
+        },
+        "flash_last_qkv": {
+          "updates": 4,
+          "max_loss_error": 0.0,
+          "identical_files": 7
+        },
+        "flash_mixed": {
+          "updates": 4,
+          "max_loss_error": 0.0,
+          "identical_files": 7
+        },
+        "flash_ocr": {
+          "updates": 12,
+          "max_loss_error": 0.0,
+          "identical_files": 15
+        },
+        "flash_split": {
+          "updates": 2,
+          "max_loss_error": 0.0,
+          "identical_files": 5
+        },
+        "27b_all_qkv": {
+          "updates": 2,
+          "max_loss_error": 0.0,
+          "identical_files": 5
+        },
+        "27b_ocr": {
+          "updates": 6,
+          "max_loss_error": 0.0,
+          "identical_files": 9
+        }
+      }
+    }
+  },
+  "controls": {
+    "reverse": {
+      "attention_kernel": "cuda_hsd_flash_bf16_replay",
+      "modules": [
+        "attn.qkv"
+      ],
+      "layers": "all",
+      "targets": 24,
+      "epochs": 1,
+      "batch_size": 1,
+      "teacher_weight": 0,
+      "max_errors_at_each_step": [
+        [
+          0.0234678425,
+          0.0,
+          0.0234280318
+        ],
+        [
+          0.030808478,
+          0.0701767998,
+          0.0321038213
+        ]
+      ],
+      "worst_target": "visual.blocks.1.attn.qkv.weight.lora_A",
+      "worst_step": 2,
+      "failed_steps": [
+        2
+      ],
+      "step_nll": [
+        0.04084535263383073,
+        0.012396896922510958
+      ],
+      "publisher_nll": [
+        0.040845352633830746,
+        0.012396896922510905
+      ],
+      "cpu_replay_max_abs": {
+        "gradient": 4.3655745685100555e-10,
+        "weight": 7.450580596923828e-09
+      },
+      "peak_bytes": 11286789196,
+      "elapsed_ns": 5010454883
+    },
+    "wide_sum": {
+      "attention_kernel": "cuda_hsd_flash_bf16_replay",
+      "modules": [
+        "attn.qkv"
+      ],
+      "layers": "all",
+      "targets": 24,
+      "epochs": 1,
+      "batch_size": 1,
+      "teacher_weight": 0,
+      "max_errors_at_each_step": [
+        [
+          0.0153872483,
+          0.0,
+          0.0156500508
+        ],
+        [
+          0.0247592451,
+          0.0413396828,
+          0.0246622122
+        ]
+      ],
+      "worst_target": "visual.blocks.1.attn.qkv.weight.lora_A",
+      "worst_step": 2,
+      "failed_steps": [],
+      "step_nll": [
+        0.04084535263383073,
+        0.012902409074793519
+      ],
+      "publisher_nll": [
+        0.040845352633830746,
+        0.012902409074793519
+      ],
+      "cpu_replay_max_abs": {
+        "gradient": 4.423782229423523e-09,
+        "weight": 7.450580596923828e-09
+      },
+      "peak_bytes": 11286789196,
+      "elapsed_ns": 5596065110
+    },
+    "bf16_output_wide_sum": {
+      "attention_kernel": "cuda_hsd_flash_bf16_replay",
+      "modules": [
+        "attn.qkv"
+      ],
+      "layers": "all",
+      "targets": 24,
+      "epochs": 1,
+      "batch_size": 1,
+      "teacher_weight": 0,
+      "max_errors_at_each_step": [
+        [
+          0.0292840443,
+          0.0,
+          0.0292388403
+        ],
+        [
+          0.0180080501,
+          0.0310608652,
+          0.0186712316
+        ]
+      ],
+      "worst_target": "visual.blocks.1.attn.qkv.weight.lora_A",
+      "worst_step": 2,
+      "failed_steps": [],
+      "step_nll": [
+        0.04084535263383073,
+        0.010564292574898196
+      ],
+      "publisher_nll": [
+        0.040845352633830746,
+        0.010564292574898248
+      ],
+      "cpu_replay_max_abs": {
+        "gradient": 5.820766091346741e-10,
+        "weight": 7.450580596923828e-09
+      },
+      "peak_bytes": 11286789196,
+      "elapsed_ns": 5397301354
+    },
+    "method": "Flash all-layer QKV. Reverse uses BF16 GEMM output and reversed branch additions. Wide sums use default order, accumulate the rounded branch gradients in FP32, and round once after the last addition. Tested with the previous and new projection schedules.",
+    "training_refactor": "With the original math, the shared graph reproduced the original Flash all-layer step losses and all five safetensors files byte for byte."
+  },
+  "reload": {
+    "method": "Native merge-glide followed by a new train-glide --teacher process with ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1. Compare each option to captured native training evaluation logits with qualify_decider.reload_metrics. Require identical winners, correct count and row count. Probability and NLL drift limits are 0.01. The original adapters reproduce the previously reported deployment failures with the old serving policy.",
+    "cases": {
+      "original_flash_all_qkv": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.10889767907397024,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "original_reverse_flash_all_qkv": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.07834467794104147,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "original_flash_ocr": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007548170520003758,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "flash_all_qkv": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.09786649345380345,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 6.938893903907228e-18,
+        "passed": true
+      },
+      "flash_ocr": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007548170520003758,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "27b_all_qkv": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.07112688355533464,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "27b_ocr": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0004438377814152073,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 5.421010862427522e-20,
+        "passed": true
+      }
+    }
+  },
+  "repeated_requests": {
+    "method": "Same original merged Flash all-QKV checkpoint, each serving mode in a fresh process. Eight two-page requests, one OCR request, one text request, then repeat the first pair. Median session time for calls 2 through 8, from batch tensors to session return. Excludes tokenization and model loading. Single shared machine, indicative only.",
+    "default": {
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.19269279743775794,
+        "nll_error": 0.0837951183637877,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.11318202482761225,
+        "passed": false
+      },
+      "session_ms": {
+        "first": 278.869,
+        "warm": [
+          78.384,
+          76.243,
+          77.438,
+          77.809,
+          77.548,
+          77.035,
+          77.496
+        ],
+        "median": 77.496
+      },
+      "identical_repeats": 9,
+      "text_probabilities": [
+        0.0017811743576256164,
+        0.9982188256423743
+      ]
+    },
+    "shared": {
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.10889767907397024,
+        "nll_error": 0.0,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 0.0,
+        "passed": true
+      },
+      "session_ms": {
+        "first": 511.951,
+        "warm": [
+          149.978,
+          127.772,
+          125.635,
+          126.9,
+          126.536,
+          148.898,
+          127.605
+        ],
+        "median": 127.605
+      },
+      "identical_repeats": 9,
+      "text_probabilities": [
+        0.0017893388300185885,
+        0.9982106611699815
+      ]
+    }
+  },
+  "verification": "99 required CUDA device tests, 85 Python tests including native merge, 69 ReleaseSafe Tile tests, kernel ownership and generator freshness."
+}

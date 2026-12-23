@@ -1,0 +1,460 @@
+{
+  "platform": "One NVIDIA GB10, SM121, Linux aarch64, CUDA 13.0",
+  "compiler": "Nix Zig 0.17.0 ReleaseFast",
+  "torch": "2.13.0+cu130",
+  "gradient_relative_l2_limit": 0.05,
+  "independent_vision_gradient_qualified": false,
+  "notes": [
+    "The first-batch reference uses the publisher backbone, raw images and a pinned copy of checkpoint weights. The precision control substitutes frozen decoder linear projections with FP16 operands and FP32 output.",
+    "Each base HTTP check compares the train and evaluation splits against publisher logits. Merged HTTP checks and standalone reloads use the final pre-merge evaluation logits.",
+    "Flash supplemental jobs used an earlier build without the evaluation logit capture.",
+    "Local layer checks used a temporary trace of the first image state and identical native inputs and incoming gradients for each decoder layer, final vision block and merger. They compare against PyTorch with FP16 decoder projections, BF16 frozen vision linears and FP32 target projection.",
+    "Decoder replay uses saved native activations with one continuous PyTorch backward pass starting at the two question markers. The native4096 diagnostic scales decoder gradients by 4096 before FP16 projections and unscales before vision. Neither diagnostic is an end-to-end gradient check."
+  ],
+  "jobs": {
+    "flash": {
+      "learning_rate": 0.0001,
+      "epochs": 2,
+      "batch_size": 3,
+      "model": {
+        "backend": "cuda",
+        "trainer": "zig",
+        "world_size": 1,
+        "training_metrics": "global",
+        "method": "lora",
+        "target": "vision",
+        "joint": true,
+        "teacher_weight": 0,
+        "backbone": "decoder",
+        "vision_layers": "last",
+        "vision_modules": [
+          "mlp.linear_fc2"
+        ],
+        "target_weights": [
+          "visual.blocks.23.mlp.linear_fc2.weight"
+        ],
+        "rank": 2,
+        "alpha": 4,
+        "projection_dtype": "bf16",
+        "readout_dtype": "f32",
+        "quantization": "none",
+        "updates": 6,
+        "step_nll": [
+          0.0010838487,
+          0.00138979,
+          0.0010118049,
+          0.0010601553,
+          0.00138979,
+          0.0010023336
+        ],
+        "initial_train": {
+          "nll": 0.0012049177,
+          "correct": 7,
+          "rows": 7
+        },
+        "initial_eval": {
+          "nll": 0.00076102738,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_train": {
+          "nll": 0.001186261,
+          "correct": 7,
+          "rows": 7
+        },
+        "final_eval": {
+          "nll": 0.00075772969,
+          "correct": 2,
+          "rows": 2
+        },
+        "attention_kernel": "cuda_f32",
+        "trajectory_dense_gradient": "F32 cotangent of BF16 effective weights, summed over the mean batch loss"
+      },
+      "local_max_absolute_error": {
+        "gradient": 5.9662852e-10,
+        "weight": 7.4505806e-09
+      },
+      "adapter_sha256": "eaa6d34dafead2dca31122e49b2f9ab65e531d934729a06623a4adb7054cb8bb",
+      "nonzero_B_gradients_per_step": [
+        1,
+        0,
+        1,
+        1,
+        0,
+        1
+      ],
+      "local_layers": {
+        "step_sha256": "af5f9f69fb9510537c631af29e7037e3dfa01f0661fb39320d6618030cdabbe9",
+        "decoder_layers": 32,
+        "decoder_max_dx_relative_l2": 0.0087507665,
+        "decoder_max_forward_relative_l2": 8.0415986e-05,
+        "target_dense_relative_l2": 2.0976346e-05,
+        "vision_max_dx_relative_l2": 0.00053623354
+      },
+      "decoder_replay": {
+        "native": {
+          "seed_relative_l2": 8.0003389e-05,
+          "vision_projection_relative_l2_vs_native": 0.17461886,
+          "vision_projection_cosine_vs_native": 0.98466253,
+          "vision_projection_relative_l2_vs_publisher": 0.49769297,
+          "vision_projection_cosine_vs_publisher": 0.88169372
+        },
+        "native4096": {
+          "seed_relative_l2": 8.0003389e-05,
+          "vision_projection_relative_l2_vs_native": 0.2376018,
+          "vision_projection_cosine_vs_native": 0.97171831,
+          "vision_projection_relative_l2_vs_publisher": 0.56274897,
+          "vision_projection_cosine_vs_publisher": 0.85537797
+        }
+      },
+      "base_http": {
+        "decisions": 9,
+        "tokens": 2283,
+        "max_dprob": 7.0102601e-05
+      },
+      "merged_http": {
+        "decisions": 2,
+        "tokens": 374,
+        "max_dprob": 6.3759929e-06
+      },
+      "merged_projection": {
+        "changed": 1377110,
+        "different_from_torch": 0,
+        "maximum_error": 0.0
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007540094,
+        "nll_error": 3.7202919e-06,
+        "flips": 0,
+        "max_dprob": 6.3759929e-06
+      },
+      "first_update": {
+        "publisher": {
+          "loss": 0.0010897252,
+          "relative_l2": 0.5086661,
+          "cosine": 0.87338179,
+          "lora_B_relative_l2": 0.53428358,
+          "lora_B_cosine": 0.86150563,
+          "passed": false
+        },
+        "matched": {
+          "loss": 0.0010888083,
+          "relative_l2": 0.48658511,
+          "cosine": 0.88271123,
+          "lora_B_relative_l2": 0.51562637,
+          "lora_B_cosine": 0.86913216,
+          "passed": false
+        },
+        "tower32": {
+          "loss": 0.0010697623,
+          "relative_l2": 0.5821104,
+          "cosine": 0.83603525,
+          "lora_B_relative_l2": 0.62457126,
+          "lora_B_cosine": 0.81335723,
+          "passed": false
+        }
+      }
+    },
+    "27b": {
+      "learning_rate": 0.0001,
+      "epochs": 2,
+      "batch_size": 3,
+      "model": {
+        "backend": "cuda",
+        "trainer": "zig",
+        "world_size": 1,
+        "training_metrics": "global",
+        "method": "lora",
+        "target": "vision",
+        "joint": true,
+        "teacher_weight": 0,
+        "backbone": "decoder",
+        "vision_layers": "last",
+        "vision_modules": [
+          "mlp.linear_fc2"
+        ],
+        "target_weights": [
+          "visual.blocks.26.mlp.linear_fc2.weight"
+        ],
+        "rank": 2,
+        "alpha": 4,
+        "projection_dtype": "bf16",
+        "readout_dtype": "f32",
+        "quantization": "none",
+        "updates": 6,
+        "step_nll": [
+          0.00046402344,
+          0.00078759935,
+          0.00088490944,
+          0.0004620715,
+          0.00078759935,
+          0.00088124836
+        ],
+        "initial_train": {
+          "nll": 0.00066297844,
+          "correct": 7,
+          "rows": 7
+        },
+        "initial_eval": {
+          "nll": 0.00048403061,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_train": {
+          "nll": 0.00066068184,
+          "correct": 7,
+          "rows": 7
+        },
+        "final_eval": {
+          "nll": 0.00048431652,
+          "correct": 2,
+          "rows": 2
+        },
+        "attention_kernel": "cuda_f32",
+        "trajectory_dense_gradient": "F32 cotangent of BF16 effective weights, summed over the mean batch loss"
+      },
+      "local_max_absolute_error": {
+        "gradient": 2.5465852e-09,
+        "weight": 7.4505806e-09
+      },
+      "adapter_sha256": "39728a05c203133dc6fa9b249ef315d5abc914720af5f60eea5f961ca581b271",
+      "nonzero_B_gradients_per_step": [
+        1,
+        0,
+        1,
+        1,
+        0,
+        1
+      ],
+      "local_layers": {
+        "step_sha256": "341cdf70ded89e44e2002cbfddb0ac0f9a344be6cd4c1af16d50546246e6f697",
+        "decoder_layers": 64,
+        "decoder_max_dx_relative_l2": 0.02069694,
+        "decoder_max_forward_relative_l2": 4.7783989e-05,
+        "target_dense_relative_l2": 9.3065073e-06,
+        "vision_max_dx_relative_l2": 0.00024220614
+      },
+      "decoder_replay": {
+        "native": {
+          "seed_relative_l2": 3.9853829e-05,
+          "vision_projection_relative_l2_vs_native": 0.48893261,
+          "vision_projection_cosine_vs_native": 0.87243229,
+          "vision_projection_relative_l2_vs_publisher": 2.8687062,
+          "vision_projection_cosine_vs_publisher": -0.14716354
+        },
+        "native4096": {
+          "seed_relative_l2": 3.9853829e-05,
+          "vision_projection_relative_l2_vs_native": 0.51944888,
+          "vision_projection_cosine_vs_native": 0.86704588,
+          "vision_projection_relative_l2_vs_publisher": 3.5634761,
+          "vision_projection_cosine_vs_publisher": -0.30010316
+        }
+      },
+      "base_http": {
+        "decisions": 9,
+        "tokens": 2283,
+        "max_dprob": 6.7435574e-05
+      },
+      "merged_http": {
+        "decisions": 2,
+        "tokens": 374,
+        "max_dprob": 7.3956303e-06
+      },
+      "merged_projection": {
+        "changed": 1215373,
+        "different_from_torch": 0,
+        "maximum_error": 0.0
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.00048053837,
+        "nll_error": 3.7781476e-06,
+        "flips": 0,
+        "max_dprob": 7.3956303e-06
+      },
+      "first_update": {
+        "publisher": {
+          "loss": 0.00048710528,
+          "relative_l2": 2.785639,
+          "cosine": -0.3698957,
+          "lora_B_relative_l2": 2.2403746,
+          "lora_B_cosine": -0.25620639,
+          "passed": false
+        },
+        "matched": {
+          "loss": 0.00048587038,
+          "relative_l2": 1.9186237,
+          "cosine": -0.70726544,
+          "lora_B_relative_l2": 1.6370152,
+          "lora_B_cosine": -0.39149308,
+          "passed": false
+        }
+      }
+    },
+    "flash-six": {
+      "learning_rate": 0.0001,
+      "epochs": 1,
+      "batch_size": 2,
+      "model": {
+        "backend": "cuda",
+        "trainer": "zig",
+        "world_size": 1,
+        "training_metrics": "global",
+        "method": "lora",
+        "target": "vision",
+        "joint": true,
+        "teacher_weight": 0,
+        "backbone": "decoder",
+        "vision_layers": "last",
+        "vision_modules": [
+          "attn.qkv",
+          "attn.proj",
+          "mlp.linear_fc1",
+          "mlp.linear_fc2",
+          "merger.linear_fc1",
+          "merger.linear_fc2"
+        ],
+        "target_weights": [
+          "visual.blocks.23.attn.qkv.weight",
+          "visual.blocks.23.attn.proj.weight",
+          "visual.blocks.23.mlp.linear_fc1.weight",
+          "visual.blocks.23.mlp.linear_fc2.weight",
+          "visual.merger.linear_fc1.weight",
+          "visual.merger.linear_fc2.weight"
+        ],
+        "rank": 2,
+        "alpha": 4,
+        "projection_dtype": "bf16",
+        "readout_dtype": "f32",
+        "quantization": "none",
+        "updates": 1,
+        "step_nll": [
+          0.0013833859
+        ],
+        "initial_train": {
+          "nll": 0.0013833859,
+          "correct": 2,
+          "rows": 2
+        },
+        "initial_eval": {
+          "nll": 0.00076172815,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_train": {
+          "nll": 0.0013679372,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_eval": {
+          "nll": 0.00075937715,
+          "correct": 2,
+          "rows": 2
+        },
+        "attention_kernel": "cuda_f32",
+        "trajectory_dense_gradient": "F32 cotangent of BF16 effective weights, summed over the mean batch loss"
+      },
+      "local_max_absolute_error": {
+        "gradient": 7.2759576e-10,
+        "weight": 3.6379788e-11
+      },
+      "adapter_sha256": "07ade916e1529aa229e0263ff84eaa8ffe1c664a5e7f548902fcce9963f5db91",
+      "nonzero_B_gradients_per_step": [
+        6
+      ]
+    },
+    "flash-all": {
+      "learning_rate": 0.0001,
+      "epochs": 1,
+      "batch_size": 1,
+      "model": {
+        "backend": "cuda",
+        "trainer": "zig",
+        "world_size": 1,
+        "training_metrics": "global",
+        "method": "lora",
+        "target": "vision",
+        "joint": true,
+        "teacher_weight": 0.4,
+        "backbone": "decoder",
+        "vision_layers": "all",
+        "vision_modules": [
+          "attn.proj",
+          "merger.linear_fc2"
+        ],
+        "target_weights": [
+          "visual.blocks.0.attn.proj.weight",
+          "visual.blocks.1.attn.proj.weight",
+          "visual.blocks.2.attn.proj.weight",
+          "visual.blocks.3.attn.proj.weight",
+          "visual.blocks.4.attn.proj.weight",
+          "visual.blocks.5.attn.proj.weight",
+          "visual.blocks.6.attn.proj.weight",
+          "visual.blocks.7.attn.proj.weight",
+          "visual.blocks.8.attn.proj.weight",
+          "visual.blocks.9.attn.proj.weight",
+          "visual.blocks.10.attn.proj.weight",
+          "visual.blocks.11.attn.proj.weight",
+          "visual.blocks.12.attn.proj.weight",
+          "visual.blocks.13.attn.proj.weight",
+          "visual.blocks.14.attn.proj.weight",
+          "visual.blocks.15.attn.proj.weight",
+          "visual.blocks.16.attn.proj.weight",
+          "visual.blocks.17.attn.proj.weight",
+          "visual.blocks.18.attn.proj.weight",
+          "visual.blocks.19.attn.proj.weight",
+          "visual.blocks.20.attn.proj.weight",
+          "visual.blocks.21.attn.proj.weight",
+          "visual.blocks.22.attn.proj.weight",
+          "visual.blocks.23.attn.proj.weight",
+          "visual.merger.linear_fc2.weight"
+        ],
+        "rank": 2,
+        "alpha": 4,
+        "projection_dtype": "bf16",
+        "readout_dtype": "f32",
+        "quantization": "none",
+        "updates": 2,
+        "step_nll": [
+          0.0045519652,
+          0.0032046858
+        ],
+        "initial_train": {
+          "nll": 0.0038765392,
+          "correct": 2,
+          "rows": 2
+        },
+        "initial_eval": {
+          "nll": 0.00075339527,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_train": {
+          "nll": 0.0038618257,
+          "correct": 2,
+          "rows": 2
+        },
+        "final_eval": {
+          "nll": 0.00076443022,
+          "correct": 2,
+          "rows": 2
+        },
+        "attention_kernel": "cuda_f32",
+        "trajectory_dense_gradient": "F32 cotangent of BF16 effective weights, summed over the mean batch loss"
+      },
+      "local_max_absolute_error": {
+        "gradient": 7.5669959e-10,
+        "weight": 7.4505806e-09
+      },
+      "adapter_sha256": "cebb8c484ea09d5146cf7d8da334e0dd9ef1e46525de6ffbcdd87fd7df10c941",
+      "nonzero_B_gradients_per_step": [
+        25,
+        25
+      ]
+    }
+  },
+  "max_cuda_operator_absolute_error": 1.4305115e-06
+}

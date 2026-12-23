@@ -1,0 +1,1645 @@
+{
+  "banking-flash-lora": {
+    "base": {
+      "accuracy": 0.8958333333333334,
+      "correct": 430,
+      "decisions": 480,
+      "multiclass_brier": 0.15557434893204924,
+      "nll": 0.34104835313004656,
+      "top1_ece": 0.03648928212198485
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 5.662441253662109e-06,
+        "loss": 2.8064135972893922e-06,
+        "weight": 1.0769697837531567e-05
+      },
+      "local": {
+        "gradient": 2.205371856689453e-06,
+        "loss": 2.7416407406555265e-06,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 81,
+      "nll": 0.3664793828023734,
+      "rows": 96
+    },
+    "development_before": {
+      "correct": 80,
+      "nll": 0.39797769476411443,
+      "rows": 96
+    },
+    "merged": {
+      "accuracy": 0.8958333333333334,
+      "correct": 430,
+      "decisions": 480,
+      "multiclass_brier": 0.15111666893449602,
+      "nll": 0.3215661908170929,
+      "top1_ece": 0.02143249763471189
+    },
+    "paired": {
+      "corrected": 8,
+      "mcnemar_p": 1.0,
+      "regressed": 8
+    },
+    "per_class_correct": {
+      "card arrival": {
+        "base": 34,
+        "merged": 34,
+        "rows": 40
+      },
+      "card delivery estimate": {
+        "base": 31,
+        "merged": 31,
+        "rows": 40
+      },
+      "card not working": {
+        "base": 38,
+        "merged": 39,
+        "rows": 40
+      },
+      "card payment not recognised": {
+        "base": 39,
+        "merged": 39,
+        "rows": 40
+      },
+      "contactless not working": {
+        "base": 37,
+        "merged": 37,
+        "rows": 40
+      },
+      "declined card payment": {
+        "base": 37,
+        "merged": 35,
+        "rows": 40
+      },
+      "get physical card": {
+        "base": 39,
+        "merged": 34,
+        "rows": 40
+      },
+      "getting spare card": {
+        "base": 37,
+        "merged": 36,
+        "rows": 40
+      },
+      "order physical card": {
+        "base": 26,
+        "merged": 32,
+        "rows": 40
+      },
+      "pending card payment": {
+        "base": 38,
+        "merged": 38,
+        "rows": 40
+      },
+      "reverted card payment": {
+        "base": 34,
+        "merged": 35,
+        "rows": 40
+      },
+      "transaction charged twice": {
+        "base": 40,
+        "merged": 40,
+        "rows": 40
+      }
+    },
+    "reload": {
+      "correct": 81,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 2
+      },
+      "max_dprob": 0.00205253491451296,
+      "nll": 0.366393710607704,
+      "nll_error": 8.567219466942833e-05,
+      "passed": true,
+      "rows": 96
+    },
+    "updates": 72
+  },
+  "banking-flash-readout": {
+    "base": {
+      "accuracy": 0.8958333333333334,
+      "correct": 430,
+      "decisions": 480,
+      "multiclass_brier": 0.15557434893204924,
+      "nll": 0.34104835313004656,
+      "top1_ece": 0.03648928212198485
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 0.0,
+        "loss": 2.220446049250313e-16,
+        "weight": 0.0
+      },
+      "local": {
+        "gradient": 0.0,
+        "loss": 2.220446049250313e-16,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 86,
+      "nll": 0.3113342022473056,
+      "rows": 96
+    },
+    "development_before": {
+      "correct": 80,
+      "nll": 0.39797934243975136,
+      "rows": 96
+    },
+    "merged": {
+      "accuracy": 0.9166666666666666,
+      "correct": 440,
+      "decisions": 480,
+      "multiclass_brier": 0.1207996766767642,
+      "nll": 0.25484224175656456,
+      "top1_ece": 0.025458351186735236
+    },
+    "paired": {
+      "corrected": 15,
+      "mcnemar_p": 0.04138946533203125,
+      "regressed": 5
+    },
+    "per_class_correct": {
+      "card arrival": {
+        "base": 34,
+        "merged": 34,
+        "rows": 40
+      },
+      "card delivery estimate": {
+        "base": 31,
+        "merged": 33,
+        "rows": 40
+      },
+      "card not working": {
+        "base": 38,
+        "merged": 39,
+        "rows": 40
+      },
+      "card payment not recognised": {
+        "base": 39,
+        "merged": 39,
+        "rows": 40
+      },
+      "contactless not working": {
+        "base": 37,
+        "merged": 37,
+        "rows": 40
+      },
+      "declined card payment": {
+        "base": 37,
+        "merged": 36,
+        "rows": 40
+      },
+      "get physical card": {
+        "base": 39,
+        "merged": 37,
+        "rows": 40
+      },
+      "getting spare card": {
+        "base": 37,
+        "merged": 37,
+        "rows": 40
+      },
+      "order physical card": {
+        "base": 26,
+        "merged": 35,
+        "rows": 40
+      },
+      "pending card payment": {
+        "base": 38,
+        "merged": 38,
+        "rows": 40
+      },
+      "reverted card payment": {
+        "base": 34,
+        "merged": 35,
+        "rows": 40
+      },
+      "transaction charged twice": {
+        "base": 40,
+        "merged": 40,
+        "rows": 40
+      }
+    },
+    "reload": {
+      "correct": 86,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 3
+      },
+      "max_dprob": 0.002331995151893307,
+      "nll": 0.31122504915036925,
+      "nll_error": 0.00010915309693637631,
+      "passed": true,
+      "rows": 96
+    },
+    "updates": 72
+  },
+  "documents-27b-lora": {
+    "base": {
+      "accuracy": 0.541015625,
+      "correct": 277,
+      "decisions": 512,
+      "multiclass_brier": 0.6078442750896514,
+      "nll": 1.5172171695598062,
+      "top1_ece": 0.08013066616964697
+    },
+    "cpu_replay": {
+      "local": {
+        "gradient": 4.380941390991211e-06,
+        "loss": 6.613743274819228e-06,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 102,
+      "nll": 0.8102879772655358,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 77,
+      "nll": 1.2195212307191823,
+      "rows": 128
+    },
+    "independent_cpu_replay": {
+      "absolute_weight_error": 8.499244358972646e-05,
+      "atol": 2e-05,
+      "gradient": {
+        "cpu": 2.4706907630900332e-09,
+        "native": 1.6530975699424744e-08
+      },
+      "index": [
+        4200,
+        0
+      ],
+      "passed": false,
+      "rtol": 0.0002,
+      "step": 1,
+      "tensor": "language_model.layers.63.mlp.down_proj.weight.lora_B",
+      "weight": {
+        "cpu": -3.962395931011997e-05,
+        "native": -0.00012461640289984643
+      }
+    },
+    "independent_cuda_replay": {
+      "gradient": 0.0,
+      "loss": 6.661338147750939e-16,
+      "weight": 0.0
+    },
+    "merged": {
+      "accuracy": 0.6796875,
+      "correct": 348,
+      "decisions": 512,
+      "multiclass_brier": 0.4637347287083602,
+      "nll": 1.12656548759608,
+      "top1_ece": 0.0562888386541374
+    },
+    "paired": {
+      "corrected": 85,
+      "mcnemar_p": 1.4279916347173858e-13,
+      "regressed": 14
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 24,
+        "merged": 24,
+        "rows": 32
+      },
+      "budget": {
+        "base": 11,
+        "merged": 16,
+        "rows": 32
+      },
+      "email": {
+        "base": 6,
+        "merged": 22,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 9,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 21,
+        "merged": 16,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 22,
+        "merged": 29,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 19,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 25,
+        "merged": 22,
+        "rows": 32
+      },
+      "memo": {
+        "base": 23,
+        "merged": 24,
+        "rows": 32
+      },
+      "news article": {
+        "base": 27,
+        "merged": 28,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 17,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 10,
+        "merged": 18,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 26,
+        "merged": 25,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 14,
+        "merged": 14,
+        "rows": 32
+      },
+      "specification": {
+        "base": 8,
+        "merged": 19,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 102,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 4
+      },
+      "max_dprob": 0.00014308592531353526,
+      "nll": 0.8102867687247922,
+      "nll_error": 1.2085407435913353e-06,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-27b-readout": {
+    "base": {
+      "accuracy": 0.541015625,
+      "correct": 277,
+      "decisions": 512,
+      "multiclass_brier": 0.6078442750896514,
+      "nll": 1.5172171695598062,
+      "top1_ece": 0.08013066616964697
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 0.0,
+        "loss": 4.440892098500626e-16,
+        "weight": 0.0
+      },
+      "local": {
+        "gradient": 0.0,
+        "loss": 4.440892098500626e-16,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 106,
+      "nll": 0.7525552110606587,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 77,
+      "nll": 1.2195197890592542,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.69921875,
+      "correct": 358,
+      "decisions": 512,
+      "multiclass_brier": 0.42219311768473394,
+      "nll": 1.0054053474959639,
+      "top1_ece": 0.03822244277028397
+    },
+    "paired": {
+      "corrected": 102,
+      "mcnemar_p": 5.82085242396558e-14,
+      "regressed": 21
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 24,
+        "merged": 23,
+        "rows": 32
+      },
+      "budget": {
+        "base": 11,
+        "merged": 18,
+        "rows": 32
+      },
+      "email": {
+        "base": 6,
+        "merged": 24,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 9,
+        "merged": 25,
+        "rows": 32
+      },
+      "form": {
+        "base": 21,
+        "merged": 13,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 22,
+        "merged": 29,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 19,
+        "merged": 28,
+        "rows": 32
+      },
+      "letter": {
+        "base": 25,
+        "merged": 22,
+        "rows": 32
+      },
+      "memo": {
+        "base": 23,
+        "merged": 22,
+        "rows": 32
+      },
+      "news article": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 18,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 10,
+        "merged": 18,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 26,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 14,
+        "merged": 12,
+        "rows": 32
+      },
+      "specification": {
+        "base": 8,
+        "merged": 24,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 106,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 4
+      },
+      "max_dprob": 5.520884053200614e-06,
+      "nll": 0.7525552110606586,
+      "nll_error": 1.1102230246251565e-16,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-27b-vision-4-epochs": {
+    "base": {
+      "accuracy": 0.541015625,
+      "correct": 277,
+      "decisions": 512,
+      "multiclass_brier": 0.6078442750896514,
+      "nll": 1.5172171695598062,
+      "top1_ece": 0.08013066616964697
+    },
+    "cpu_replay": {
+      "local": {
+        "gradient": 2.0563602447509766e-06,
+        "weight": 1.2665987014770508e-07
+      }
+    },
+    "development_after": {
+      "correct": 97,
+      "nll": 0.9414118071758161,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 77,
+      "nll": 1.2195197890592542,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.63671875,
+      "correct": 326,
+      "decisions": 512,
+      "multiclass_brier": 0.5034948516754343,
+      "nll": 1.2488860495775413,
+      "top1_ece": 0.05848339648807655
+    },
+    "paired": {
+      "corrected": 63,
+      "mcnemar_p": 1.414072408794608e-08,
+      "regressed": 14
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 24,
+        "merged": 25,
+        "rows": 32
+      },
+      "budget": {
+        "base": 11,
+        "merged": 13,
+        "rows": 32
+      },
+      "email": {
+        "base": 6,
+        "merged": 15,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 9,
+        "merged": 17,
+        "rows": 32
+      },
+      "form": {
+        "base": 21,
+        "merged": 21,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 22,
+        "merged": 27,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "letter": {
+        "base": 25,
+        "merged": 21,
+        "rows": 32
+      },
+      "memo": {
+        "base": 23,
+        "merged": 28,
+        "rows": 32
+      },
+      "news article": {
+        "base": 27,
+        "merged": 28,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 8,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 10,
+        "merged": 12,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 26,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 14,
+        "merged": 15,
+        "rows": 32
+      },
+      "specification": {
+        "base": 8,
+        "merged": 21,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 97,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 11
+      },
+      "max_dprob": 4.440892098500626e-16,
+      "nll": 0.9414118071758161,
+      "nll_error": 0.0,
+      "passed": true,
+      "rows": 128
+    },
+    "training_window": {
+      "elapsed_seconds": 16417.046551738,
+      "peak_bytes": 55095229448,
+      "updates": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-bf16-lora": {
+    "base": {
+      "accuracy": 0.58203125,
+      "correct": 298,
+      "decisions": 512,
+      "multiclass_brier": 0.5513360813660337,
+      "nll": 1.3375648342322817,
+      "top1_ece": 0.061015751305953415
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 6.198883056640625e-06,
+        "loss": 4.51601947193403e-06,
+        "weight": 3.820881829597056e-06
+      },
+      "local": {
+        "gradient": 5.8710575103759766e-06,
+        "loss": 4.287252204582259e-06,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 94,
+      "nll": 0.867642582183206,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 83,
+      "nll": 1.1884945162458236,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.705078125,
+      "correct": 361,
+      "decisions": 512,
+      "multiclass_brier": 0.4188205848999658,
+      "nll": 1.01105277227784,
+      "top1_ece": 0.043664326345755254
+    },
+    "paired": {
+      "corrected": 83,
+      "mcnemar_p": 2.6553373243016765e-10,
+      "regressed": 20
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 19,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 22,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 26,
+        "merged": 19,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 30,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 21,
+        "rows": 32
+      },
+      "memo": {
+        "base": 21,
+        "merged": 17,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 30,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 18,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 21,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 28,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 12,
+        "merged": 16,
+        "rows": 32
+      },
+      "specification": {
+        "base": 15,
+        "merged": 22,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 94,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 14
+      },
+      "max_dprob": 0.001377857208455957,
+      "nll": 0.8675580900842671,
+      "nll_error": 8.449209893890419e-05,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-bf16-readout": {
+    "base": {
+      "accuracy": 0.58203125,
+      "correct": 298,
+      "decisions": 512,
+      "multiclass_brier": 0.5513360813660337,
+      "nll": 1.3375648342322817,
+      "top1_ece": 0.061015751305953415
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 0.0,
+        "loss": 6.661338147750939e-16,
+        "weight": 0.0
+      },
+      "local": {
+        "gradient": 0.0,
+        "loss": 6.661338147750939e-16,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 96,
+      "nll": 0.7663952984436896,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 83,
+      "nll": 1.1882772863261626,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.701171875,
+      "correct": 359,
+      "decisions": 512,
+      "multiclass_brier": 0.39966599913581485,
+      "nll": 0.9311181429095869,
+      "top1_ece": 0.05213091755924024
+    },
+    "paired": {
+      "corrected": 86,
+      "mcnemar_p": 5.03214154913279e-09,
+      "regressed": 25
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 19,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 23,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 26,
+        "merged": 10,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 29,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 28,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 24,
+        "rows": 32
+      },
+      "memo": {
+        "base": 21,
+        "merged": 15,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 27,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 21,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 22,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 12,
+        "merged": 12,
+        "rows": 32
+      },
+      "specification": {
+        "base": 15,
+        "merged": 24,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 96,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 6
+      },
+      "max_dprob": 7.321998228837501e-06,
+      "nll": 0.7663952984436895,
+      "nll_error": 1.1102230246251565e-16,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-bf16-vision-1-epoch": {
+    "base": {
+      "accuracy": 0.583984375,
+      "correct": 299,
+      "decisions": 512,
+      "multiclass_brier": 0.5504105559385006,
+      "nll": 1.3357912471891449,
+      "top1_ece": 0.0584342175837613
+    },
+    "development_after": {
+      "correct": 85,
+      "nll": 1.1025903901413783,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 84,
+      "nll": 1.1881517124057925,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.62109375,
+      "correct": 318,
+      "decisions": 512,
+      "multiclass_brier": 0.5155911969675133,
+      "nll": 1.250044922420087,
+      "top1_ece": 0.04485437076111354
+    },
+    "native_replay": {
+      "identical_files": 35,
+      "max_loss_error": 0.0,
+      "updates": 32
+    },
+    "paired": {
+      "corrected": 25,
+      "mcnemar_p": 0.0008779102936387062,
+      "regressed": 6
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 16,
+        "merged": 17,
+        "rows": 32
+      },
+      "email": {
+        "base": 6,
+        "merged": 12,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 19,
+        "merged": 21,
+        "rows": 32
+      },
+      "form": {
+        "base": 27,
+        "merged": 24,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 16,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 24,
+        "merged": 23,
+        "rows": 32
+      },
+      "memo": {
+        "base": 21,
+        "merged": 25,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 29,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 7,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 10,
+        "merged": 10,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 10,
+        "merged": 11,
+        "rows": 32
+      },
+      "specification": {
+        "base": 15,
+        "merged": 17,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 85,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 8
+      },
+      "max_dprob": 4.440892098500626e-16,
+      "nll": 1.1025903901413783,
+      "nll_error": 0.0,
+      "passed": true,
+      "rows": 128
+    },
+    "training_window": {
+      "elapsed_ns": 254818809710,
+      "peak_bytes": 11080171896
+    },
+    "updates": 32
+  },
+  "documents-flash-lora": {
+    "base": {
+      "accuracy": 0.58984375,
+      "correct": 302,
+      "decisions": 512,
+      "multiclass_brier": 0.5512225938290118,
+      "nll": 1.3374519474166386,
+      "top1_ece": 0.06255969992748435
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 8.508563041687012e-06,
+        "loss": 4.0413589453836e-06,
+        "weight": 6.647082045674324e-06
+      },
+      "local": {
+        "gradient": 8.158385753631592e-06,
+        "loss": 3.933208587492132e-06,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 95,
+      "nll": 0.8648739402599486,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 86,
+      "nll": 1.176292150421534,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.7109375,
+      "correct": 364,
+      "decisions": 512,
+      "multiclass_brier": 0.4161189889443361,
+      "nll": 1.0049789226058246,
+      "top1_ece": 0.03564221300059365
+    },
+    "paired": {
+      "corrected": 77,
+      "mcnemar_p": 3.262400923439496e-11,
+      "regressed": 15
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 20,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 22,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 21,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 27,
+        "merged": 21,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 30,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 23,
+        "rows": 32
+      },
+      "memo": {
+        "base": 22,
+        "merged": 19,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 30,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 16,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 21,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 11,
+        "merged": 15,
+        "rows": 32
+      },
+      "specification": {
+        "base": 16,
+        "merged": 22,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 95,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 11
+      },
+      "max_dprob": 0.0001560869575625845,
+      "nll": 0.8648922552170503,
+      "nll_error": 1.831495710169495e-05,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-readout": {
+    "base": {
+      "accuracy": 0.58984375,
+      "correct": 302,
+      "decisions": 512,
+      "multiclass_brier": 0.5512225938290118,
+      "nll": 1.3374519474166386,
+      "top1_ece": 0.06255969992748435
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 0.0,
+        "loss": 4.440892098500626e-16,
+        "weight": 0.0
+      },
+      "local": {
+        "gradient": 0.0,
+        "loss": 4.440892098500626e-16,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 95,
+      "nll": 0.7736255852765106,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 86,
+      "nll": 1.1762997531974875,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.7109375,
+      "correct": 364,
+      "decisions": 512,
+      "multiclass_brier": 0.3982304262869891,
+      "nll": 0.9267912330569561,
+      "top1_ece": 0.030598392541517465
+    },
+    "paired": {
+      "corrected": 83,
+      "mcnemar_p": 6.676043770502301e-10,
+      "regressed": 21
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 18,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 23,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 21,
+        "merged": 23,
+        "rows": 32
+      },
+      "form": {
+        "base": 27,
+        "merged": 14,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 29,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 27,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 23,
+        "rows": 32
+      },
+      "memo": {
+        "base": 22,
+        "merged": 18,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 27,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 19,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 23,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 11,
+        "merged": 12,
+        "rows": 32
+      },
+      "specification": {
+        "base": 16,
+        "merged": 25,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 95,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 8
+      },
+      "max_dprob": 5.020813048817185e-06,
+      "nll": 0.7736255852765106,
+      "nll_error": 0.0,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-vision-2-epochs": {
+    "base": {
+      "accuracy": 0.58984375,
+      "correct": 302,
+      "decisions": 512,
+      "multiclass_brier": 0.5512225938290118,
+      "nll": 1.3374519474166386,
+      "top1_ece": 0.06255969992748435
+    },
+    "cpu_replay": {
+      "gradient": 2.6226043701171875e-06,
+      "weight": 7.450580596923828e-08
+    },
+    "development_reloaded": {
+      "accuracy": 0.7265625,
+      "correct": 93,
+      "decisions": 128,
+      "multiclass_brier": 0.3990147920709705,
+      "nll": 0.98374559699418,
+      "top1_ece": 0.07831277618769081
+    },
+    "max_merge_error": 0.0,
+    "merged": {
+      "accuracy": 0.677734375,
+      "correct": 347,
+      "decisions": 512,
+      "multiclass_brier": 0.46521653490721765,
+      "nll": 1.1346059477113128,
+      "top1_ece": 0.05040006772733322
+    },
+    "paired": {
+      "corrected": 65,
+      "mcnemar_p": 1.029887431251981e-06,
+      "regressed": 20
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 16,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 23,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 21,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 27,
+        "merged": 21,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 27,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 19,
+        "rows": 32
+      },
+      "memo": {
+        "base": 22,
+        "merged": 23,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 28,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 18,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 10,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 28,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 11,
+        "merged": 14,
+        "rows": 32
+      },
+      "specification": {
+        "base": 16,
+        "merged": 19,
+        "rows": 32
+      }
+    },
+    "repeat_dev_equal": true,
+    "source_snapshot": "step-64.safetensors",
+    "training_reload_comparison_available": false,
+    "updates": 64
+  },
+  "documents-flash-vision-4-epochs": {
+    "base": {
+      "accuracy": 0.58984375,
+      "correct": 302,
+      "decisions": 512,
+      "multiclass_brier": 0.5512225938290118,
+      "nll": 1.3374519474166386,
+      "top1_ece": 0.06255969992748435
+    },
+    "cpu_replay": {
+      "local": {
+        "gradient": 3.814697265625e-06,
+        "weight": 9.313225746154785e-08
+      }
+    },
+    "development_after": {
+      "correct": 98,
+      "nll": 0.8966244732960059,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 86,
+      "nll": 1.1762997531974875,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.6875,
+      "correct": 352,
+      "decisions": 512,
+      "multiclass_brier": 0.43837241642618435,
+      "nll": 1.0620146165401552,
+      "top1_ece": 0.06108426676190178
+    },
+    "paired": {
+      "corrected": 70,
+      "mcnemar_p": 1.136356508423801e-07,
+      "regressed": 20
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 18,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 22,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 21,
+        "merged": 23,
+        "rows": 32
+      },
+      "form": {
+        "base": 27,
+        "merged": 20,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 26,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 22,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 22,
+        "rows": 32
+      },
+      "memo": {
+        "base": 22,
+        "merged": 22,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 29,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 17,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 12,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 28,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 11,
+        "merged": 15,
+        "rows": 32
+      },
+      "specification": {
+        "base": 16,
+        "merged": 20,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 98,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 5
+      },
+      "max_dprob": 3.3306690738754696e-16,
+      "nll": 0.8966244732960061,
+      "nll_error": 2.220446049250313e-16,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  }
+}

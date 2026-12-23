@@ -1,0 +1,900 @@
+{
+  "device": "GB10",
+  "reference": "Torch 2.13.0+cu130, Transformers 5.22.1, publisher fast=False",
+  "command": "check_decider_publisher.py check REF JOB --trajectory",
+  "limits": {
+    "relative_l2": 0.05,
+    "max_dprob": 0.05,
+    "winner_changes": 0
+  },
+  "method": "Every step uses the captured pre-update weights. Probability and winner checks cover the train and eval rows before and after training.",
+  "ocr": {
+    "source": "Existing captures in cuda-gb10-decider-vision-precision.json and cuda-gb10-decider-attention-fallback.json",
+    "default_bf16_attention": {
+      "27b-ordered-lora-publisher": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.04046773165464401,
+          0.048335734754800797,
+          0.023569459095597267,
+          0.0426616370677948,
+          0.015163734555244446,
+          0.015276706777513027
+        ],
+        "same_features_max_relative_l2": 2.6064020858029835e-05,
+        "max_dprob": 6.324142305105655e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.012026908807456493
+      },
+      "27b-ordered-lora-matched": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.06263604760169983,
+          0.0007242822903208435,
+          0.01233599428087473,
+          0.07095744460821152,
+          0.0009862392907962203,
+          0.012649750337004662
+        ],
+        "same_features_max_relative_l2": 2.6064020858029835e-05,
+        "max_dprob": 4.655423953436877e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.012026908807456493
+      },
+      "27b-ordered-qlora-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.010876593180000782,
+          0.0016525766113772988,
+          0.024916479364037514,
+          0.02318638190627098,
+          0.0008763025980442762,
+          0.020920490846037865
+        ],
+        "same_features_max_relative_l2": 3.2141964766196907e-05,
+        "max_dprob": 1.23605569510854e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.024961454793810844
+      },
+      "27b-ordered-readout-publisher": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.04629543423652649,
+          0.011601586826145649,
+          0.011906968429684639,
+          0.04770711064338684,
+          0.019766604527831078,
+          0.011198070831596851
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 6.14414389301654e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.009735224768519402
+      },
+      "27b-ordered-readout-matched": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.07044949382543564,
+          0.0010942352237179875,
+          0.011755225248634815,
+          0.07141163945198059,
+          0.0012713957112282515,
+          0.011268391273915768
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 4.475425541350386e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.009735224768519402
+      },
+      "flash-images-lora-publisher": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.04520304873585701,
+          0.01531840581446886,
+          0.013644048944115639,
+          0.05179363489151001,
+          0.015375809744000435,
+          0.014024981297552586
+        ],
+        "same_features_max_relative_l2": 2.18403492908692e-05,
+        "max_dprob": 6.15319937506964e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.009985673241317272
+      },
+      "flash-images-lora-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.007142726331949234,
+          0.0006228427519090474,
+          0.011638759635388851,
+          0.007081279065459967,
+          0.0006508976803161204,
+          0.011118386872112751
+        ],
+        "same_features_max_relative_l2": 2.18403492908692e-05,
+        "max_dprob": 9.002215707432093e-06,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.009985673241317272
+      },
+      "flash-images-qlora-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.004010553937405348,
+          0.002897167345508933,
+          0.01004747860133648,
+          0.004951550159603357,
+          0.002826799638569355,
+          0.009961131028831005
+        ],
+        "same_features_max_relative_l2": 1.6873811546247452e-05,
+        "max_dprob": 2.8976182071094314e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.010170609690248966
+      },
+      "flash-images-readout-publisher": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.04062117263674736,
+          0.014486932195723057,
+          0.013172589242458344,
+          0.030733712017536163,
+          0.017545653507113457,
+          0.012862712144851685
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 4.8996732347372784e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.01030645426362753
+      },
+      "flash-images-readout-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.0068963635712862015,
+          0.0005615149857476354,
+          0.010403677821159363,
+          0.004768229089677334,
+          0.0013679462717846036,
+          0.010197537951171398
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 1.2060734565499942e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.01030645426362753
+      },
+      "flash-mixed-readout-publisher": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.06465151160955429,
+          0.019791917875409126,
+          0.014675207436084747,
+          0.04585367441177368,
+          0.05057332292199135,
+          0.03217845410108566
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 4.8996732347372784e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.01030645426362753
+      },
+      "flash-mixed-readout-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.009059950709342957,
+          0.0006912439130246639,
+          0.010511090978980064,
+          0.005279900040477514,
+          0.0046897162683308125,
+          0.012553030624985695
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 1.1123896581626469e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.01030645426362753
+      }
+    },
+    "flash_without_cudnn": {
+      "flash-images-lora-publisher": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.050783030688762665,
+          0.015316189266741276,
+          0.01599416323006153,
+          0.06264614313840866,
+          0.01540116872638464,
+          0.013129957020282745
+        ],
+        "same_features_max_relative_l2": 3.579321128199808e-05,
+        "max_dprob": 7.098155992035782e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007582367863506079
+      },
+      "flash-images-lora-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.012713833712041378,
+          0.0006124143837951124,
+          0.00750083290040493,
+          0.014561626128852367,
+          0.0006686120177619159,
+          0.007505354471504688
+        ],
+        "same_features_max_relative_l2": 3.579321128199808e-05,
+        "max_dprob": 1.4823634536309527e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007582367863506079
+      },
+      "flash-images-qlora-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.007098774891346693,
+          0.002873785560950637,
+          0.020607231184840202,
+          0.0070562479086220264,
+          0.002870147814974189,
+          0.02152095176279545
+        ],
+        "same_features_max_relative_l2": 3.016272785316687e-05,
+        "max_dprob": 4.722381726729452e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007836072705686092
+      },
+      "flash-images-readout-publisher": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.06643722206354141,
+          0.01448090374469757,
+          0.010977487079799175,
+          0.05008938908576965,
+          0.01745171658694744,
+          0.010890564881265163
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 7.955449502772272e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007603881880640984
+      },
+      "flash-images-readout-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.02346830628812313,
+          0.0005575938266701996,
+          0.007574937772005796,
+          0.017519094049930573,
+          0.001395364641211927,
+          0.007600829936563969
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 2.3396569643680497e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007603881880640984
+      },
+      "flash-mixed-readout-publisher": {
+        "passed": false,
+        "step_max_relative_l2": [
+          0.110508494079113,
+          0.019702300429344177,
+          0.011816305108368397,
+          0.0806049183011055,
+          0.05163504183292389,
+          0.025003086775541306
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 7.955449502772272e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007603881414979696
+      },
+      "flash-mixed-readout-matched": {
+        "passed": true,
+        "step_max_relative_l2": [
+          0.03916303813457489,
+          0.0006733658374287188,
+          0.007573036011308432,
+          0.028220880776643753,
+          0.0044887373223900795,
+          0.013705798424780369
+        ],
+        "same_features_max_relative_l2": 0.0,
+        "max_dprob": 2.3396569643680497e-05,
+        "winner_changes": 0,
+        "fixed_logit_seed_max_relative_l2": 0.007603881414979696
+      }
+    }
+  },
+  "pairs": {
+    "dataset": "RVL-CDIP development pages from qualify_decider_field.py, zero-based indices in eval.jsonl",
+    "source": "Group 0 reuses the pairs and captures from cuda-gb10-decider-attention-fallback.json. Other groups use consecutive pages with the same questions, two train pairs and one evaluation pair. First page is the group index.",
+    "method": "Flash, ANTFLY_DECIDER_CUDA_VISION_BF16=1, ANTFLY_GLIDE_VISION_CUDNN=0 or 1, batch 3, one epoch, gold labels, learning rate 0.0001, LoRA rank 2 and alpha 4",
+    "groups": {
+      "0": {
+        "fallback-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.1872449666261673,
+              0.0527244471013546
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.015101886035939427,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.019417446106672287
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.16287824511528015,
+              0.03773648664355278
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.010565498340529889,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.019417446106672287
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 2.4562750878809325e-06
+          }
+        },
+        "fallback-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.19700632989406586,
+              0.06146126240491867
+            ],
+            "same_features_max_relative_l2": 5.2875552682962734e-06,
+            "max_dprob": 0.014985738377927382,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04038643091917038
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.17738398909568787,
+              0.04542496055364609
+            ],
+            "same_features_max_relative_l2": 5.2875552682962734e-06,
+            "max_dprob": 0.010449350682517844,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04038643091917038
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.00038082853489823654
+          }
+        },
+        "cudnn-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.20760774612426758,
+              0.03810300678014755
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.005049869797344231,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.01880314201116562
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.18277260661125183,
+              0.023937800899147987
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.004897529167880808,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.01880314201116562
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.5346708239216689e-06
+          }
+        },
+        "cudnn-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.20661163330078125,
+              0.04276864230632782
+            ],
+            "same_features_max_relative_l2": 2.592237069620751e-05,
+            "max_dprob": 0.005016941772098438,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04165308550000191
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.18684935569763184,
+              0.027231860905885696
+            ],
+            "same_features_max_relative_l2": 2.592237069620751e-05,
+            "max_dprob": 0.004709130791092333,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04165308550000191
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.00028167287240743466
+          }
+        }
+      },
+      "6": {
+        "fallback-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.20894132554531097,
+              0.07280910760164261
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.20480014008713157,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.03870444744825363
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.2638941705226898,
+              0.0281978826969862
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.19386668970950946,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.03870444744825363
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 2.153181419162209e-06
+          }
+        },
+        "fallback-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.25006771087646484,
+              0.08361413329839706
+            ],
+            "same_features_max_relative_l2": 1.7723836208460853e-05,
+            "max_dprob": 0.16713143209582265,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.07408232986927032
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.3171532452106476,
+              0.03494662046432495
+            ],
+            "same_features_max_relative_l2": 1.7723836208460853e-05,
+            "max_dprob": 0.15508539611682803,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.07408232986927032
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0001483973960857976
+          }
+        },
+        "cudnn-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.5562173128128052,
+              0.0753464326262474
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.17529386293059662,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.07717651128768921
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.6271985173225403,
+              0.031149888411164284
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.1643157847256113,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.07717651128768921
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.2594862063286527e-06
+          }
+        },
+        "cudnn-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.6920133829116821,
+              0.09169220179319382
+            ],
+            "same_features_max_relative_l2": 2.298535400768742e-05,
+            "max_dprob": 0.14392280563183046,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.14428789913654327
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.7821517586708069,
+              0.040340520441532135
+            ],
+            "same_features_max_relative_l2": 2.298535400768742e-05,
+            "max_dprob": 0.13164125043801278,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.14428789913654327
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0003528979965328194
+          }
+        }
+      },
+      "12": {
+        "fallback-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.11098833382129669,
+              0.22439232468605042
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.028888938571032474,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.038268860429525375
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.04791591688990593,
+              0.26569291949272156
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.035034257676803696,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.038268860429525375
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.7917599326455758e-07
+          }
+        },
+        "fallback-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.1137770414352417,
+              0.37372830510139465
+            ],
+            "same_features_max_relative_l2": 3.783986130656558e-06,
+            "max_dprob": 0.02882436783173581,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.24832653999328613
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.05503779649734497,
+              0.4304775595664978
+            ],
+            "same_features_max_relative_l2": 3.783986130656558e-06,
+            "max_dprob": 0.03497198155091846,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.24832653999328613
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 2.9436738693846415e-05
+          }
+        },
+        "cudnn-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.1430039405822754,
+              0.05324798822402954
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.01974069365797737,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.03779592737555504
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.08168643712997437,
+              0.10210821777582169
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.017627373299465177,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.03779592737555504
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.9676499152243565e-07
+          }
+        },
+        "cudnn-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.15205393731594086,
+              0.09311587363481522
+            ],
+            "same_features_max_relative_l2": 4.2776577174663544e-05,
+            "max_dprob": 0.019617279641320096,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.09407053887844086
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.09433942288160324,
+              0.17596696317195892
+            ],
+            "same_features_max_relative_l2": 4.2776577174663544e-05,
+            "max_dprob": 0.0175039592828079,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.09407053887844086
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 2.5810984211616095e-05
+          }
+        }
+      },
+      "18": {
+        "fallback-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.40845799446105957,
+              0.14493843913078308
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.0038779151766492603,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.024220967665314674
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.3499932885169983,
+              0.1408778727054596
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.0025474370659038445,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.024220967665314674
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.0214558473498059e-06
+          }
+        },
+        "fallback-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.36741146445274353,
+              0.16147665679454803
+            ],
+            "same_features_max_relative_l2": 2.140971446351614e-05,
+            "max_dprob": 0.0033150166381500645,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.10477061569690704
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.2987537980079651,
+              0.16029955446720123
+            ],
+            "same_features_max_relative_l2": 2.140971446351614e-05,
+            "max_dprob": 0.0023111610526231896,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.10477061569690704
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0005974584229966329
+          }
+        },
+        "cudnn-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.4926980137825012,
+              0.1224859207868576
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.009284541653615919,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.025291407480835915
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.4318394958972931,
+              0.1183132752776146
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.00552993016579395,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.025291407480835915
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 6.79279598403415e-07
+          }
+        },
+        "cudnn-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.43601933121681213,
+              0.1317615807056427
+            ],
+            "same_features_max_relative_l2": 4.2968964407918975e-05,
+            "max_dprob": 0.009185046586568046,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.11007674783468246
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.36582592129707336,
+              0.1306767463684082
+            ],
+            "same_features_max_relative_l2": 4.2968964407918975e-05,
+            "max_dprob": 0.005430435098746106,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.11007674783468246
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0003945433825539024
+          }
+        }
+      },
+      "24": {
+        "fallback-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.08038416504859924,
+              0.16212505102157593
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.019317450972553718,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04215491563081741
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.06871214509010315,
+              0.16700147092342377
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.015909887179126142,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.04215491563081741
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.250904021282695e-06
+          }
+        },
+        "fallback-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.09119705110788345,
+              0.16874629259109497
+            ],
+            "same_features_max_relative_l2": 1.8154600184061565e-05,
+            "max_dprob": 0.019362404796565397,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.06874199211597443
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.08875520527362823,
+              0.1777685433626175
+            ],
+            "same_features_max_relative_l2": 1.8154600184061565e-05,
+            "max_dprob": 0.01595484100313782,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.06874199211597443
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0002704654580951704
+          }
+        },
+        "cudnn-readout": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.17932182550430298,
+              0.11257942765951157
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.014371549618701851,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.022277306765317917
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.2004740834236145,
+              0.10552959144115448
+            ],
+            "same_features_max_relative_l2": 0.0,
+            "max_dprob": 0.013926870260986934,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.022277306765317917
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 1.6815168745187847e-06
+          }
+        },
+        "cudnn-lora": {
+          "publisher": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.226888969540596,
+              0.13512450456619263
+            ],
+            "same_features_max_relative_l2": 3.7027195503469557e-05,
+            "max_dprob": 0.01306621331498703,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.040237873792648315
+          },
+          "matched": {
+            "passed": false,
+            "step_max_relative_l2": [
+              0.23429831862449646,
+              0.12279939651489258
+            ],
+            "same_features_max_relative_l2": 3.7027195503469557e-05,
+            "max_dprob": 0.01273249488299194,
+            "winner_changes": 0,
+            "fixed_logit_seed_max_relative_l2": 0.040237873792648315
+          },
+          "reload": {
+            "passed": true,
+            "flips": 0,
+            "max_dprob": 0.0005856054902845242
+          }
+        }
+      }
+    }
+  }
+}

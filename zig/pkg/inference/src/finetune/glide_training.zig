@@ -43,10 +43,22 @@ pub const Config = struct {
     target: enum { decision, vision } = .decision,
     vision_layers: enum { last, all } = .last,
     vision_modules: []const []const u8 = &.{},
+    /// Optional activation cache per GPU, separate from decoder replay workspace.
+    vision_cache_mib: u32 = 0,
+    /// Score the complete training split before and after vision LoRA.
+    /// Held-out evaluation and optimizer losses are always computed.
+    vision_train_metrics: bool = true,
+    /// Use the deployment forward for held-out Decider vision metrics only.
+    vision_eval: enum { training, inference } = .training,
+    /// Opt in to BF16 projections and cotangents for joint vision LoRA.
+    vision_precision: enum { default, bf16 } = .default,
     rank: u32 = 8,
     alpha: f32 = 16,
     epochs: u32 = 3,
     batch_size: u32 = 8,
+    /// Frozen backbone requests per forward, independent of optimizer rows.
+    /// Use one to reproduce single-request Decider feature extraction.
+    feature_batch_rows: u32 = max_feature_rows,
     learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
     /// Teacher fraction for Decider questions that also have a gold label.
@@ -54,12 +66,19 @@ pub const Config = struct {
 
     fn validate(self: Config) !void {
         if (!std.math.isFinite(self.teacher_weight) or self.teacher_weight < 0 or self.teacher_weight > 1) return error.InvalidTeacherWeight;
+        if (self.feature_batch_rows == 0 or self.feature_batch_rows > max_feature_rows) return error.InvalidGlideTrainingConfig;
         const rate: f32 = @floatCast(self.learning_rate);
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
         if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.vision_precision == .bf16) {
+            if (self.target != .vision) return error.VisionSettingsRequireVisionTarget;
+            // The serving session uses FP16 decoder projections. Evaluating
+            // on this session would silently use the training weights instead.
+            if (self.vision_eval == .inference) return error.IncompatibleGlidePrecision;
+        }
         if (self.target == .vision) try @import("glide_vision.zig").validateModules(self.vision_modules);
-        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0)) return error.VisionSettingsRequireVisionTarget;
+        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0 or self.vision_cache_mib != 0 or !self.vision_train_metrics or self.vision_eval != .training)) return error.VisionSettingsRequireVisionTarget;
     }
 };
 
@@ -70,12 +89,8 @@ pub const Record = struct {
     options: []const prompt.Option,
     target: usize,
 };
-pub const Label = struct {
-    options: usize,
-    target: usize,
-    /// Empty for hard supervision. Otherwise already in the head's option order.
-    distribution: []const f64 = &.{},
-};
+const classification = @import("cuda_masked_cross_entropy.zig");
+pub const Label = classification.Label;
 pub const Dataset = struct {
     global_options: usize = 0,
     digest: [32]u8 = @splat(0),
@@ -100,11 +115,23 @@ pub const Digests = std.AutoHashMap([32]u8, void);
 
 // Bound the padded backbone work independently of the optimizer batch. Keep
 // dataset order so every gradient sees the same examples as the serial path.
-const feature_batch_rows = 32;
-const FeatureBatch = struct {
+const max_feature_rows = 32;
+pub const FeatureBatch = struct {
     rows: std.ArrayList([]const i32) = .empty,
     longest: usize = 0,
+    markers: usize = 1,
     last_ffn_input: bool,
+
+    pub fn deinit(self: *FeatureBatch, a: A) void {
+        self.clear(a);
+        self.rows.deinit(a);
+    }
+
+    pub fn needsFlush(self: FeatureBatch, max_rows: usize, len: usize, markers: usize) bool {
+        const n = self.rows.items.len;
+        return n > 0 and (self.markers != markers or n >= @min(max_rows, max_feature_rows) or
+            @max(len, self.longest) > 4096 / (n + 1));
+    }
 
     fn clear(self: *FeatureBatch, a: A) void {
         for (self.rows.items) |row| a.free(row);
@@ -112,11 +139,11 @@ const FeatureBatch = struct {
         self.longest = 0;
     }
 
-    fn flush(self: *FeatureBatch, a: A, session: Session, cb: *ops.ComputeBackend, head: *const glide.Head, pad: i64, result: *Dataset) !void {
+    pub fn flush(self: *FeatureBatch, a: A, session: Session, cb: *ops.ComputeBackend, head: *const glide.Head, pad: i64, result: *Dataset) !void {
         if (self.rows.items.len == 0) return;
         // Serving orders equal-work microbatches by ascending length. Match
         // its packed row offsets, then restore the optimizer's dataset order.
-        var order_storage: [feature_batch_rows]usize = undefined;
+        var order_storage: [max_feature_rows]usize = undefined;
         const order = order_storage[0..self.rows.items.len];
         for (order, 0..) |*row, i| row.* = i;
         std.mem.sort(usize, order, self.rows.items, struct {
@@ -124,14 +151,15 @@ const FeatureBatch = struct {
                 return rows[l].len < rows[r].len;
             }
         }.less);
-        var sorted: [feature_batch_rows][]const i32 = undefined;
+        var sorted: [max_feature_rows][]const i32 = undefined;
         for (order, 0..) |row, i| sorted[i] = self.rows.items[row];
         const hidden = try factory.glideTrainingFeatureRows(session, cb, a, sorted[0..order.len], pad, &.{}, self.last_ffn_input);
         defer a.free(hidden);
-        if (hidden.len != order.len * head.hidden_size) return error.InvalidGlideFeatureShape;
+        const stride = self.markers * head.hidden_size;
+        if (hidden.len != order.len * stride) return error.InvalidGlideFeatureShape;
         const dest = try result.hidden.addManyAsSlice(a, hidden.len);
         for (order, 0..) |row, i|
-            @memcpy(dest[row * head.hidden_size ..][0..head.hidden_size], hidden[i * head.hidden_size ..][0..head.hidden_size]);
+            @memcpy(dest[row * stride ..][0..stride], hidden[i * stride ..][0..stride]);
         try result.batch_ends.append(a, result.hidden.items.len / head.hidden_size);
         self.clear(a);
     }
@@ -185,15 +213,12 @@ pub fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, sessio
 fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !Dataset {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_split_bytes));
     defer a.free(bytes);
-    if (head.config.joint) return @import("decider_training.zig").features(a, bytes, session, cb, tok, head, train_ids, training, world, last_ffn_input, teacher_weight);
+    if (head.config.joint) return @import("decider_training.zig").features(a, io, file, bytes, session, cb, tok, head, train_ids, training, world, max_batch_rows, last_ffn_input, teacher_weight);
     var result: Dataset = .{};
     errdefer result.deinit(a);
     const pad = @max(tok.specialTokens().pad_id, 0);
     var batch: FeatureBatch = .{ .last_ffn_input = last_ffn_input };
-    defer {
-        batch.clear(a);
-        batch.rows.deinit(a);
-    }
+    defer batch.deinit(a);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var index: usize = 0;
     var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
@@ -227,8 +252,7 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
             continue;
         }
         const tokens = example.tokens;
-        const next_width = @max(tokens.len, batch.longest);
-        if (batch.rows.items.len >= max_batch_rows or next_width > 4096 / (batch.rows.items.len + 1))
+        if (batch.needsFlush(max_batch_rows, tokens.len, 1))
             try batch.flush(a, session, cb, head, pad, &result);
         try batch.rows.append(a, tokens);
         example.tokens = &.{}; // The pending text batch owns these tokens.
@@ -263,7 +287,7 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
     var loss: f64 = 0;
     var correct: usize = 0;
     for (labels, 0..) |label, row| {
-        if (label.options < 2 or label.options > width or label.target >= label.options) return error.InvalidGlideObjective;
+        try label.validate(width);
         const scores = logits[row * width ..][0..label.options];
         var probs: [glide.max_options]f64 = undefined;
         for (scores) |v| if (!std.math.isFinite(v)) return error.NonFiniteTrainingUpdate;
@@ -275,15 +299,8 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
         if (soft.len == 0) {
             loss += (@as(f64, scores[best]) - scores[label.target]) / temperature - @log(probs[best]);
         } else {
-            if (soft.len != label.options) return error.InvalidTeacherDistribution;
-            var mass: f64 = 0;
             var gap: f64 = 0;
-            for (soft, scores) |p, score| {
-                if (!std.math.isFinite(p) or p < 0 or p > 1) return error.InvalidTeacherDistribution;
-                mass += p;
-                gap += p * (@as(f64, scores[best]) - score);
-            }
-            if (@abs(mass - 1) > 1e-10) return error.InvalidTeacherDistribution;
+            for (soft, scores) |p, score| gap += p * (@as(f64, scores[best]) - score);
             loss += gap / temperature - @log(probs[best]);
         }
         if (seed) |g| for (probs[0..label.options], 0..) |p, i| {
@@ -309,22 +326,16 @@ fn evaluate(head: *const glide.Head, dataset: Dataset) !Metrics {
     return total;
 }
 
-fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const glide.Head, capture: ?[]const u8) !f64 {
-    const rows: i32 = @intCast(labels.len);
+fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, batches: *classification.Batches, start: usize, head: *const glide.Head, capture: ?[]const u8) !f64 {
+    const batch = try batches.get(start);
+    defer batch.deinit(cb);
+    const rows: i32 = @intCast(batch.rows);
     const width: i32 = @intCast(head.hidden_size);
     const slot = &trainer.owner.regular_params.items[0];
-    const options: i32 = @intCast(slot.weights.len / head.hidden_size);
-    const x = try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = hidden, .shape = &.{ rows, width } } }, .{});
-    defer cb.free(x);
-    const logits = try cb.primDotGeneral(x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
+    const options: i32 = @intCast(batches.width);
+    const logits = try cb.primDotGeneral(batch.x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
     defer cb.free(logits);
-    const values = try cb.toFloat32(logits, a);
-    defer a.free(values);
-    const seed = try a.alloc(f32, values.len);
-    defer a.free(seed);
-    const m = try objective(values, @intCast(options), labels, head.config.temperature, seed);
-    const dy = try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = seed, .shape = &.{ rows, options } } }, .{});
-    defer cb.free(dy);
+    const loss = try batches.lossAndVjp(batch, logits);
     // Contract the batch axis in dLogits and X. The resident instruction
     // returns an optimizer-owned CUDA tensor without a gradient readback.
     const dw = try cb.residentTrainingInstruction(&.{
@@ -332,9 +343,9 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
         .inputs = .{ Shape.init(.f32, &.{ rows, options }), Shape.init(.f32, &.{ rows, width }), .{}, .{} },
         .output = Shape.init(.f32, &.{ options, width }),
         .num_inputs = 2,
-    }, &.{ dy, x }, .{});
+    }, &.{ batch.dy, batch.x }, .{});
     defer cb.free(dw);
-    const result = try trainer.submitResident(trainer.identity(), @floatCast(m.nll), &.{.{ .name = "weight", .value = .{ .tensor = dw } }}, null);
+    const result = try trainer.submitResident(trainer.identity(), @floatCast(loss), &.{.{ .name = "weight", .value = .{ .tensor = dw } }}, null);
     if (!result.optimizer_stepped) return error.MissingGlideOptimizerUpdate;
     if (capture) |dir| {
         const path = try std.fmt.allocPrint(a, "{s}/step-{d}.safetensors", .{ dir, result.identity.optimizer_step });
@@ -352,18 +363,21 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
         const shape = &.{ glide.max_options, head.hidden_size };
         try checkpoint.save(a, path, &.{ .{ .name = "gradient", .shape = shape, .data = full_gradient }, .{ .name = "weight", .shape = shape, .data = full_weights } });
     }
-    return m.nll;
+    return loss;
 }
 
 pub const exportTeacher = @import("decider_training.zig").exportTeacher;
 
-pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8) !Tokenizer {
+pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8, config: *const glide.DecisionConfig) !Tokenizer {
     const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
     defer a.free(path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
     defer a.free(bytes);
     const tokenizer = try hf.HfTokenizer.loadFromBytes(a, bytes);
-    return tokenizer.tokenizer();
+    const tok = tokenizer.tokenizer();
+    errdefer tok.deinitTokenizer();
+    if (config.joint) try prompt.validateJointTokenizer(a, tok, config);
+    return tok;
 }
 
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
@@ -374,7 +388,12 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     var local = cfg;
     local.batch_size = @intCast(cfg.batch_size / world.size);
-    var session = try factory.createGlideTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
+    var embedding = @import("../models/cuda_weights.zig").DeferredEmbedding{};
+    defer embedding.deinit();
+    var session = if (cfg.vision_precision == .bf16)
+        try factory.createDeciderBf16TrainingSession(a, io, cfg.model_dir, if (cfg.vision_eval == .training) &embedding else null)
+    else
+        try factory.createGlideTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     var cb = try factory.getComputeBackend(session, a);
@@ -386,15 +405,14 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer if (group) |*active| active.deinit();
     const collective: ?*parallel.Group = if (group) |*active| active else null;
     const cwd = std.Io.Dir.cwd();
-    const tok = try loadTokenizer(a, io, cfg.model_dir);
+    const tok = try loadTokenizer(a, io, cfg.model_dir, &head.config);
     defer tok.deinitTokenizer();
-    if (head.config.joint and cfg.target == .vision) return error.UnsupportedGlideImages;
-    if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head);
+    if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head, &embedding);
     const trace_timing = platform.env.getenvBoolDefault("ANTFLY_GLIDE_TRAIN_TIMING", false);
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
     defer train_ids.deinit();
-    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, cfg.feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
     defer train.deinit(a);
     if (collective) |active| {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -402,7 +420,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         hash.update(std.mem.sliceAsBytes(head.readout));
         try active.agree(&compute.ctx, hash.finalResult());
     }
-    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, feature_batch_rows, cfg.method != .readout, 0);
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, cfg.feature_batch_rows, cfg.method != .readout, 0);
     defer eval.deinit(a);
 
     if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.glideTailShape(session), head, train, eval);
@@ -427,13 +445,15 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer stage.deinit();
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
+    var batches = try classification.Batches.init(a, &cb, train.hidden.items, train.labels.items, active_options, local.batch_size, head.config.temperature, classification.Batches.cache_limit);
+    defer batches.deinit();
     if (trace_timing) try cb.synchronize();
     const updates_start = if (trace_timing) platform.time.monotonicNs() else 0;
     for (0..cfg.epochs) |_| {
         var i: usize = 0;
         while (i < train.labels.items.len) {
             const end = @min(i + local.batch_size, train.labels.items.len);
-            const loss = try update(a, &cb, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
+            const loss = try update(a, &cb, &trainer, &batches, i, head, if (cfg.capture_trajectory) stage.path else null);
             try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
             i = end;
         }
@@ -487,7 +507,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
             .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
         });
     }
-    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .feature_batch_rows = cfg.feature_batch_rows, .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
     defer a.free(report_path);
@@ -508,6 +528,15 @@ test "GLiDE CUDA validates the teacher fraction before loading weights" {
     }
 }
 
+test "GLiDE CUDA frozen feature batch size must fit the row ordering workspace" {
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .feature_batch_rows = 1 };
+    try cfg.validate();
+    cfg.feature_batch_rows = 0;
+    try std.testing.expectError(error.InvalidGlideTrainingConfig, cfg.validate());
+    cfg.feature_batch_rows = max_feature_rows + 1;
+    try std.testing.expectError(error.InvalidGlideTrainingConfig, cfg.validate());
+}
+
 test "GLiDE CUDA rejects incompatible vision training settings before loading weights" {
     var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .target = .vision };
     try std.testing.expectError(error.VisionTargetRequiresLora, cfg.validate());
@@ -517,6 +546,25 @@ test "GLiDE CUDA rejects incompatible vision training settings before loading we
     cfg.vision_layers = .all;
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
     cfg.vision_layers = .last;
+    cfg.vision_cache_mib = 128;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_cache_mib = 0;
+    try std.testing.expect(cfg.vision_train_metrics);
+    cfg.vision_train_metrics = false;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_train_metrics = true;
+    cfg.vision_eval = .inference;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.target = .vision;
+    cfg.method = .lora;
+    try cfg.validate();
+    cfg.vision_precision = .bf16;
+    try std.testing.expectError(error.IncompatibleGlidePrecision, cfg.validate());
+    cfg.vision_eval = .training;
+    try cfg.validate();
+    cfg.target = .decision;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_precision = .default;
     cfg.vision_modules = &.{"attn.qkv"};
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
 }

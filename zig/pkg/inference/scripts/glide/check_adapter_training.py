@@ -37,6 +37,7 @@ from check_readout_training import (
     training_records,
 )
 from merge_reference import checkpoint_index, merge, nf4_base
+from training_replay import ReplayAdamW
 
 
 def publisher_gradient(
@@ -156,6 +157,7 @@ def check(
     publisher_dtype="float32",
     decisions=None,
     gradient_tolerance=0.05,
+    match_arithmetic=False,
 ):
     torch.set_float32_matmul_precision("highest")
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
@@ -234,8 +236,10 @@ def check(
     def norm(x, w):
         if encoder:
             return F.layer_norm(x, (len(w),), w, eps=eps)
-        # Qwen3_5RMSNorm rounds the unweighted normalized value first.
-        normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+        # The lowered RMSNorm graph uses mul(x, x). Its two backward
+        # contributions round separately before reaching the residual.
+        squared = x * x if match_arithmetic else x.square()
+        normalized = x * torch.rsqrt(squared.mean(-1, keepdim=True) + eps)
         return normalized * (1 + w)
 
     def forward(x):
@@ -268,8 +272,11 @@ def check(
 
     evaluate("train", train, "initial_train")
     evaluate("eval", valid, "initial_eval")
-    optimizer = torch.optim.AdamW(
-        params.values(), lr=job.get("learning_rate", 0.0001), weight_decay=0
+    lr = job.get("learning_rate", 0.0001)
+    optimizer = (
+        ReplayAdamW(params.values(), lr, adapter=True)
+        if match_arithmetic
+        else torch.optim.AdamW(params.values(), lr=lr, weight_decay=0)
     )
     count = job.get("batch_size", 8)
     maxima = dict(loss=0.0, gradient=0.0, weight=0.0)
@@ -393,6 +400,7 @@ def check(
         "max_absolute_error": maxima,
         "reference_device": device,
         "replay": "local_vjp_and_adam" if local_replay else "independent_trajectory",
+        "arithmetic": "matched" if match_arithmetic else "torch",
         "serving_checked": bool(benchmark),
         "publisher_gradient": publisher_result,
     }
@@ -413,6 +421,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--device", choices=("cpu", "cuda"), default="cpu", help="FP32 reference device"
+    )
+    parser.add_argument(
+        "--match-arithmetic",
+        action="store_true",
+        help="use the resident RMSNorm and fused AdamW rounding order for captured updates",
     )
     parser.add_argument(
         "--local-replay",
@@ -449,6 +462,7 @@ if __name__ == "__main__":
                 args.publisher_dtype,
                 args.decisions_fixture,
                 args.max_gradient_l2,
+                match_arithmetic=args.match_arithmetic,
             )
         )
     )

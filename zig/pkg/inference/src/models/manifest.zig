@@ -2296,12 +2296,12 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
         };
     };
     if (!backbone_ok or quantized) manifest.glide_unsupported = true;
-    if (!manifest.glide_unsupported and config.midloop)
-        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog);
+    if (!manifest.glide_unsupported and (config.midloop or config.joint))
+        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog, config.joint);
 }
 
-fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !bool {
-    const patch_weight = "model.visual.patch_embed.proj.weight";
+fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog, joint: bool) !bool {
+    const patch_weight: []const u8 = if (joint) "visual.patch_embed.proj.weight" else "model.visual.patch_embed.proj.weight";
     // Match nativeWeightArtifactKind: a consolidated file takes precedence
     // over any index left in the same directory.
     if (try findFileInSubdirs(allocator, catalog, &safetensors_candidates, &.{""})) |path| {
@@ -2350,29 +2350,36 @@ test "GLiDE CUDA discovers image weights in the selected consolidated or indexed
     const index_name = "model.safetensors.index.json";
     const index = "{\"weight_map\":{\"model.visual.patch_embed.proj.weight\":\"shard.safetensors\"}}";
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
     try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "" });
-    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, true));
+    const joint_index =
+        \\{"weight_map":{"visual.patch_embed.proj.weight":"shard.safetensors"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = joint_index });
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog, true));
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
     const header = "{\"model.visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
     const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header ++ "\x01\x02" });
     try tmp.dir.deleteFile(io, index_name);
-    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog, false));
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
     const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
-    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog, false));
     try tmp.dir.deleteFile(io, name);
     const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
     defer a.free(oversized);
     @memset(oversized, ' ');
     @memcpy(oversized[0..index.len], index);
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
-    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog, false));
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {

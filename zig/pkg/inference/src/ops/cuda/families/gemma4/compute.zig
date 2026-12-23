@@ -105,7 +105,6 @@ pub const State = struct {
     dense_qualified: bool = false,
     e4b_sm89_qualified: bool = false,
     chunked_upload: bool = false,
-    temp_lru: bool = false,
     projector_cache_enabled: bool = false,
     projector_lossless_f16: bool = false,
     projector_precision: enum { standard, qualified, range_safe } = .standard,
@@ -674,7 +673,7 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     self.kernels.small_q4_q8_decode = self.gemma4.e4b_sm89_qualified and !self.resident_training_cache and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES", false);
     self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_CHUNKED_UPLOAD", true);
-    self.gemma4.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
+    self.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
     try self.configureGemma4Projector(if (self.gemma4.e4b_sm89_qualified) .sm89 else .disabled);
     self.gemma4.raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
         self.kernels.linear_gemma4_q4_0_bf16_raw != null and
@@ -2238,7 +2237,7 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
     try compute.configureGemma4Dense(true, true);
     try std.testing.expect(!compute.gemma4.e4b_sm89_qualified);
     try std.testing.expect(!compute.gemma4.raw_q4_prefill);
-    try std.testing.expect(!compute.gemma4.temp_lru);
+    try std.testing.expect(!compute.temp_lru);
     try std.testing.expect(!compute.gemma4.projector_cache_enabled);
     compute.ctx.info = actual_device;
     try compute.configureGemma4Dense(true, false);

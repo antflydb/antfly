@@ -2895,6 +2895,7 @@ pub const KernelModule = struct {
     // tower.  Kept separate from the general attention dispatcher so only the
     // architecture with the qualified layout/semantics can select it.
     qwen3vl_vision_attention_tc_bf16_m32n16: driver_mod.CUfunction = null,
+    sdpa_bshd_bf16_m16n128_reverse: driver_mod.CUfunction = null,
     // Generated-shape BERT prefill attention: full, head-major [B,H,256,64].
     // It replaces the legacy block-wide reduction performed once per key.
     attention_f32_bert_prefill_s256_hd64: driver_mod.CUfunction = null,
@@ -3532,6 +3533,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
+        if (comptime std.mem.eql(u8, field, "sdpa_bshd_bf16_m16n128_reverse")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
@@ -9211,7 +9213,15 @@ pub const KernelModule = struct {
         num_heads: usize,
         head_dim: usize,
     ) driver_mod.Error!bool {
-        const function = self.qwen3vl_vision_attention_tc_bf16_m32n16 orelse return false;
+        return launchBshdBf16Attention(32, self.qwen3vl_vision_attention_tc_bf16_m32n16, ctx, dst, q, k, v, batch, seq_len, num_heads, head_dim);
+    }
+
+    pub fn launchBshdBf16M16N128Reverse(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) driver_mod.Error!bool {
+        return launchBshdBf16Attention(16, self.sdpa_bshd_bf16_m16n128_reverse, ctx, dst, q, k, v, batch, seq_len, num_heads, head_dim);
+    }
+
+    fn launchBshdBf16Attention(comptime query_rows: usize, entry: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) driver_mod.Error!bool {
+        const function = entry orelse return false;
         if (ctx.info.compute_major < 8 or batch == 0 or seq_len == 0 or num_heads == 0 or head_dim != 64) return false;
         const hidden = try checkedTensorElements(num_heads, head_dim);
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq_len), hidden);
@@ -9229,7 +9239,7 @@ pub const KernelModule = struct {
         var num_heads_u32 = try toU32(num_heads);
         var head_dim_u32 = try toU32(head_dim);
         var params = launch_abi.addresses(.{ &dst_ptr, &q_ptr, &k_ptr, &v_ptr, &batch_u32, &seq_len_u32, &num_heads_u32, &head_dim_u32 });
-        const query_tiles = (seq_len + 31) / 32;
+        const query_tiles = (seq_len - 1) / query_rows + 1;
         const blocks = try checkedTensorElements(try checkedTensorElements(batch, num_heads), query_tiles);
         try launchBlocks(function, ctx, blocks, 256, &params);
         return true;

@@ -156,7 +156,8 @@ pub fn execute(
 
 /// Render and tokenize every prompt under a host preprocessing permit. This
 /// needs no execution lock, so callers prepare before serializing on the
-/// model.
+/// model. Joint callers validate the tokenizer against the checkpoint once
+/// when loading it. Each encoded prompt still checks its own marker count.
 pub fn prepare(
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -174,9 +175,19 @@ pub fn prepare(
 
     // Retained host bytes plus one rendered prompt and its tokenizer
     // temporaries at a time.
-    const retained = retainedHostBytes(config, states, questions);
+    var retained = retainedHostBytes(config, states, questions);
     var largest_text: usize = 0;
-    if (config.joint and options.images.len != 0) return error.UnsupportedGlideImages;
+    const decoder = @import("../architectures/glide_decoder.zig");
+    var largest_image_prefix: usize = 0;
+    if (config.joint) for (options.images) |images| {
+        if (images.len > decoder.image_names.len) return error.ImageLimitExceeded;
+        if (images.len == 0) continue;
+        const cfg = @import("../architectures/session_factory.zig").getGptConfig(session) orelse return error.UnsupportedGlideImages;
+        var tokens: usize = 0;
+        for (images) |image| tokens += 2 + (try decoder.imageGeometry(cfg, image.dtype, image.shape)).tokenCount();
+        retained +|= tokens *| questions.len *| @sizeOf(i32);
+        largest_image_prefix = @max(largest_image_prefix, tokens *| "<|vision_start|>".len);
+    };
     for (states) |state| {
         if (config.joint) {
             largest_text = @max(largest_text, prompt.jointBytes(state, questions));
@@ -184,7 +195,7 @@ pub fn prepare(
             largest_text = @max(largest_text, promptBytes(config.codes, state, question));
         }
     }
-    var permit = try session.admitHostPreprocess(retained +| largest_text *| 6);
+    var permit = try session.admitHostPreprocess(retained +| (largest_text +| largest_image_prefix) *| 6);
     errdefer permit.deinit();
     trace.mark("pipeline host admission");
 
@@ -215,10 +226,15 @@ pub fn prepare(
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(scratch);
     if (config.joint) {
-        try prompt.validateJointTokenizer(scratch, tok, config);
         const limit = @min(config.max_len, options.max_input_tokens orelse config.max_len);
         for (states, 0..) |state, item| {
-            try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, options.split_joint, control);
+            const images: []const Tensor = if (options.images.len > 0) options.images[item] else &.{};
+            var counts: [decoder.image_names.len]usize = undefined;
+            if (images.len != 0) {
+                const cfg = @import("../architectures/session_factory.zig").getGptConfig(session) orelse return error.UnsupportedGlideImages;
+                for (images, 0..) |image, i| counts[i] = (try decoder.imageGeometry(cfg, image.dtype, image.shape)).tokenCount();
+            }
+            try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, options.split_joint, control, images, counts[0..images.len]);
         }
     } else for (states, 0..) |state, item| for (questions) |question| {
         if (control) |active| try active.check();
@@ -249,22 +265,22 @@ pub fn prepare(
     return plan;
 }
 
-fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *const glide.DecisionConfig, state: []const u8, item: usize, questions: []const prompt.Question, result_start: usize, limit: usize, split_joint: bool, control: ?Control) !void {
+fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *const glide.DecisionConfig, state: []const u8, item: usize, questions: []const prompt.Question, result_start: usize, limit: usize, split_joint: bool, control: ?Control, images: []const Tensor, counts: []const usize) !void {
     if (control) |active| try active.check();
     const a = plan.scratch;
     text.clearRetainingCapacity();
-    try prompt.renderJoint(a, text, config.codes, state, questions);
+    try prompt.renderJointImages(a, text, config.codes, state, questions, counts);
     const ids = try tok.encode(a, text.items);
     if (ids.len > limit) {
         a.free(ids);
         if (!split_joint or questions.len == 1) return if (limit < config.max_len) error.InferenceInputTokensExceeded else error.GlidePromptTooLong;
         const middle = questions.len / 2;
-        try prepareJoint(plan, text, tok, config, state, item, questions[0..middle], result_start, limit, split_joint, control);
-        return prepareJoint(plan, text, tok, config, state, item, questions[middle..], result_start + middle, limit, split_joint, control);
+        try prepareJoint(plan, text, tok, config, state, item, questions[0..middle], result_start, limit, split_joint, control, images, counts);
+        return prepareJoint(plan, text, tok, config, state, item, questions[middle..], result_start + middle, limit, split_joint, control, images, counts);
     }
     errdefer a.free(ids);
     if (std.mem.countScalar(i32, ids, glide.marker_id) != questions.len) return error.InvalidGlideTokenizer;
-    plan.prepared[plan.prepared_count] = .{ .ids = ids, .images = &.{}, .image_group = 0, .result_start = result_start, .markers = questions.len };
+    plan.prepared[plan.prepared_count] = .{ .ids = ids, .images = images, .image_group = if (images.len != 0) item + 1 else 0, .result_start = result_start, .markers = questions.len };
     plan.prepared_count += 1;
     plan.item_tokens[item] += ids.len;
     plan.prompt_tokens += ids.len;

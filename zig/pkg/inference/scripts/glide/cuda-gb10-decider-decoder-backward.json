@@ -1,0 +1,243 @@
+{
+  "hardware": "GB10 SM 12.1. Torch 2.13.0+cu130, Transformers 5.22.1, Decider v1.2 fast=False. One device.",
+  "baseline": "Before is 338a84be8e, adding projection input gradients in forward order. After uses ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER=1 (reverse order). FP32 order is unchanged.",
+  "settings": "Native vision LoRA, rank 2, alpha 4, lr 0.0001, vision_precision=bf16, last vision block mlp.linear_fc2. Default attention and normalization, no activation cache. Relative L2 values are ratios.",
+  "branches": {
+    "method": "Two-page RVL-CDIP development request, pages 6 and 7. For each mixer use the publisher's projection output gradients and BF16 weights to reconstruct each contribution to the shared input gradient. Compare the two summation orders against autograd, rounding each partial sum. Flash uses native block inputs and output gradients. 27B uses streamed publisher blocks and gradients. This isolates the additions only.",
+    "columns": [
+      "layers",
+      "mean_relative_l2_before",
+      "mean_relative_l2_after",
+      "different_elements_before",
+      "different_elements_after"
+    ],
+    "flash_full": [8, 0.0027608, 0.0, 1604944, 0],
+    "flash_linear": [24, 0.0035066, 0.0, 7398175, 0],
+    "27b_full": [16, 0.002851, 0.0, 6833689, 0],
+    "27b_linear": [48, 0.00351803, 0.0, 29769806, 0]
+  },
+  "decoder": {
+    "method": "Single-request first updates on the same two pages or the first OCR request. All native block inputs and the incoming gradient at the last block were byte-identical before and after. Each pair of errors is ordered [before, after].",
+    "local": "At each native input, evaluate the corresponding Torch block with the same incoming gradient as the native block. Compare the resulting input gradients. The incoming gradients can differ between runs.",
+    "chained": "Start at the identical final gradient and propagate Torch input gradients to the preceding block, recomputing each block from its saved native input. This prevents decoder forward drift across layers. Report relative L2 at the first block input.",
+    "fixed_input": "Feed only the first native decoder input to the publisher and let the entire decoder recompute its activations and loss. In fixed_seed also replace the final incoming gradient. Publisher uses the unmodified reference, including the vision tower. Dense vision gradient refers to the last visual block mlp.linear_fc2 weight. These diagnostic comparisons are excluded from qualification.",
+    "matched_math": "Local control with explicit FP32 attention scores, softmax, repeated K/V heads and value reduction in place of SDPA. Recurrent blocks share the FP32 normalized Q and K gradient across value heads before rounding to BF16. Each control uses the revised native gradients. Local forward means compare Torch output to native (denominator native) in [publisher, control] order. Matched gradient means normalize by native, local and chained by Torch. This changes the reference and is excluded from qualification.",
+    "cases": {
+      "flash_pair": {
+        "chained": [0.01888611, 0.01666438],
+        "full": {
+          "mean": [0.00529069, 0.00523394],
+          "max": [0.00733076, 0.00722342],
+          "improved": 7,
+          "count": 8,
+          "forward_mean_publisher_and_control": [0.00217897, 0.00093931],
+          "matched_math_mean": 0.00240914
+        },
+        "linear": {
+          "mean": [0.00319123, 0.00291713],
+          "max": [0.00459495, 0.00411421],
+          "improved": 24,
+          "count": 24,
+          "forward_mean_publisher_and_control": [0.00087832, 0.00087832],
+          "matched_math_mean": 0.00285555
+        },
+        "publisher_decoder_input_gradient": [0.69577591, 0.69818053],
+        "publisher_dense_vision_gradient": [0.96026985, 0.96034599],
+        "fixed_input_decoder_input_gradient": [0.08676063, 0.08871005],
+        "fixed_seed_decoder_input_gradient": [0.08903154, 0.09184792]
+      },
+      "flash_ocr": {
+        "chained": [0.01772511, 0.01812511],
+        "full": {
+          "mean": [0.00520115, 0.00512069],
+          "max": [0.00652934, 0.00633868],
+          "improved": 7,
+          "count": 8,
+          "forward_mean_publisher_and_control": [0.00234488, 0.00101135],
+          "matched_math_mean": 0.00268916
+        },
+        "linear": {
+          "mean": [0.00324351, 0.0029404],
+          "max": [0.00445932, 0.00419917],
+          "improved": 23,
+          "count": 24,
+          "forward_mean_publisher_and_control": [0.00101476, 0.00101476],
+          "matched_math_mean": 0.00289668
+        },
+        "publisher_decoder_input_gradient": [0.10927556, 0.11127276],
+        "publisher_dense_vision_gradient": [0.15280528, 0.15325875],
+        "fixed_input_decoder_input_gradient": [0.08005232, 0.0793683],
+        "fixed_seed_decoder_input_gradient": [0.08098948, 0.07918331]
+      },
+      "27b_pair": {
+        "chained": [0.01620368, 0.01288188],
+        "full": {
+          "mean": [0.0036155, 0.00349682],
+          "max": [0.0053541, 0.00514758],
+          "improved": 13,
+          "count": 16,
+          "forward_mean_publisher_and_control": [0.00133051, 0.00072674],
+          "matched_math_mean": 0.00218435
+        },
+        "linear": {
+          "mean": [0.00273427, 0.002483],
+          "max": [0.00576483, 0.00486816],
+          "improved": 47,
+          "count": 48,
+          "forward_mean_publisher_and_control": [0.00066403, 0.00066403],
+          "matched_math_mean": 0.00242539
+        },
+        "publisher_decoder_input_gradient": [0.28183354, 0.28035784],
+        "publisher_dense_vision_gradient": [1.98881363, 2.00331683],
+        "fixed_input_decoder_input_gradient": [0.43269668, 0.43138005],
+        "fixed_seed_decoder_input_gradient": [0.27830039, 0.27723481]
+      },
+      "27b_ocr": {
+        "chained": [0.02758184, 0.02289848],
+        "full": {
+          "mean": [0.00359427, 0.00351234],
+          "max": [0.00491397, 0.00479233],
+          "improved": 14,
+          "count": 16,
+          "forward_mean_publisher_and_control": [0.00128611, 0.00070781],
+          "matched_math_mean": 0.00238788
+        },
+        "linear": {
+          "mean": [0.0026988, 0.00247463],
+          "max": [0.00463247, 0.00394834],
+          "improved": 48,
+          "count": 48,
+          "forward_mean_publisher_and_control": [0.00063265, 0.00063265],
+          "matched_math_mean": 0.00244797
+        },
+        "publisher_decoder_input_gradient": [0.488252, 0.48831007],
+        "publisher_dense_vision_gradient": [0.96572501, 0.96947518],
+        "fixed_input_decoder_input_gradient": [0.71837382, 0.71521645],
+        "fixed_seed_decoder_input_gradient": [0.75867253, 0.75598065]
+      }
+    }
+  },
+  "trajectory": {
+    "method": "Same OCR and split fixtures as cuda-gb10-decider-native-vision-bf16.json. Every update independently uses that run's native pre-update weights. Run check_decider_vision.py --trajectory --precision publisher, check_vision_training.py updates and qualify_decider.py reload. Publisher BF16 backward may vary slightly between replays.",
+    "limit": "Every nonzero dense and factor gradient must have relative L2 <= 0.05. Text-only updates require zero vision gradients.",
+    "columns": [
+      "dense",
+      "worse_factor"
+    ],
+    "cases": {
+      "flash": {
+        "before": [
+          [0.14950576, 0.15630308],
+          [0.0, 0.0],
+          [0.56156806, 0.58808503],
+          [0.18000664, 0.18539898],
+          [0.0, 0.0],
+          [0.55668121, 0.58954771]
+        ],
+        "after": [
+          [0.14981389, 0.15628492],
+          [0.0, 0.0],
+          [0.56710261, 0.62290364],
+          [0.26879496, 0.26988789],
+          [0.0, 0.0],
+          [0.6305196, 0.6646362]
+        ],
+        "failed_steps": [1, 3, 4, 6],
+        "cpu_replay_max_absolute": {
+          "gradient": 6.984919309616089e-10,
+          "weight": 7.450580596923828e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007564041419180959,
+          "nll_error": 2.224043989709453e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 3.4190852048243073e-05,
+          "passed": true
+        },
+        "peak_bytes": [11997078192, 12056249200],
+        "final_build_peak_bytes": [12056249200, 12056249200]
+      },
+      "split": {
+        "before": [
+          [0.16303427, 0.16847171],
+          [0.13621716, 0.13659572]
+        ],
+        "after": [
+          [0.16342022, 0.16881533],
+          [0.20449124, 0.20297453]
+        ],
+        "failed_steps": [1, 2],
+        "cpu_replay_max_absolute": {
+          "gradient": 6.83940015733242e-10,
+          "weight": 3.725290298461914e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007564269309794345,
+          "nll_error": 5.071320828741767e-06,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 1.412006420109524e-05,
+          "passed": true
+        },
+        "peak_bytes": [9646682032, 9640807408],
+        "final_build_peak_bytes": [9640807408, 9640807408]
+      },
+      "27b": {
+        "before": [
+          [0.97511375, 0.89973926],
+          [0.0, 0.0],
+          [1.02132762, 0.92805407],
+          [1.17548245, 1.21389834],
+          [0.0, 0.0],
+          [1.58376597, 2.29217141]
+        ],
+        "after": [
+          [0.97188021, 0.89454659],
+          [0.0, 0.0],
+          [1.12705157, 1.12578366],
+          [0.8820094, 0.82032291],
+          [0.0, 0.0],
+          [1.6349542, 3.61055048]
+        ],
+        "failed_steps": [1, 3, 4, 6],
+        "cpu_replay_max_absolute": {
+          "gradient": 2.3865140974521637e-09,
+          "weight": 7.450580596923828e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.00048385194458519813,
+          "nll_error": 6.485866047636901e-06,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 1.2364009810861276e-05,
+          "passed": true
+        },
+        "peak_bytes": [57182706480, 56955141296],
+        "final_build_peak_bytes": [56955141296, 56955141296]
+      }
+    },
+    "flash_default_fp32_identical_tensor_files": 9
+  },
+  "verification": {
+    "tests": "GB10, 90/90 CUDA tests and 85/85 Python tests passed. Flash BF16 vision attention selected cudnn_bf16.",
+    "replay": "The final trainer reproduced the captured losses and every tensor with the switch unset (before) and set (after) on all three BF16 trajectories. Flash FP32 with the switch set also reproduced the original FP32 run. Report flags checked for all seven jobs.",
+    "identical_tensor_files": 55,
+    "allocation": "CUDA allocator peak through the last update including setup. peak_bytes compares baseline and autograd-order builds. final_build_peak_bytes compares [unset, set] in the same final binary."
+  }
+}

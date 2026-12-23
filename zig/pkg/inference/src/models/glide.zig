@@ -338,6 +338,17 @@ pub const Head = struct {
     }
 
     pub fn applyOptions(self: *const Head, hidden_rows: []const f32, rows: usize, options: usize, logits: []f32) !void {
+        return self.project(hidden_rows, rows, options, logits, false);
+    }
+
+    /// Match BF16 vision training even when a prior readout merge stored
+    /// F32 weights. Keep the original weights available to other requests.
+    pub fn applyBf16(self: *const Head, hidden_rows: []const f32, rows: usize, logits: []f32) !void {
+        return self.project(hidden_rows, rows, max_options, logits, true);
+    }
+
+    fn project(self: *const Head, hidden_rows: []const f32, rows: usize, options: usize, logits: []f32, comptime bf16: bool) !void {
+        const round = @import("antfly_tile").fexpr.roundBf16Value;
         const h = self.hidden_size;
         if (options == 0 or options > max_options or hidden_rows.len != rows * h or logits.len != rows * options) return error.InvalidInputShape;
         for (0..rows) |r| {
@@ -348,12 +359,15 @@ pub const Head = struct {
                 var i: usize = 0;
                 while (i + 16 <= h) : (i += 16) {
                     const xv: @Vector(16, f32) = x[i..][0..16].*;
-                    const wv: @Vector(16, f32) = w[i..][0..16].*;
+                    var wv: @Vector(16, f32) = w[i..][0..16].*;
+                    if (bf16) {
+                        inline for (0..16) |lane| wv[lane] = round(wv[lane]);
+                    }
                     acc += xv * wv;
                 }
                 var sum = @reduce(.Add, acc);
-                while (i < h) : (i += 1) sum += x[i] * w[i];
-                logits[r * options + o] = sum;
+                while (i < h) : (i += 1) sum += x[i] * (if (bf16) round(w[i]) else w[i]);
+                logits[r * options + o] = if (bf16) round(sum) else sum;
             }
         }
     }

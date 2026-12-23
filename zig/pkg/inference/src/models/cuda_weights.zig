@@ -770,12 +770,28 @@ pub const PreparedCudaWeights = struct {
     }
 };
 
+/// A frozen lookup table can be narrowed once the training session has
+/// validated both splits. Keep the source owner alive until that point.
+/// Never publish a partial vocabulary in the resident weight namespace.
+pub const DeferredEmbedding = struct {
+    owner: ?@FieldType(host_weights.PreparedWeights, "weights") = null,
+    table: ?*const Tensor = null,
+    key: []const u8 = &.{},
+
+    pub fn deinit(self: *DeferredEmbedding) void {
+        if (self.owner) |*owner| owner.deinitOwned();
+        self.* = .{};
+    }
+};
+
 /// Construction-only policy resolved by load admission. Never retained as a
 /// pointer or re-read from mutable process policy after the session is built.
 pub const LoadOptions = struct {
     load_control: ?@import("../execution_control.zig").InferenceExecutionControl = null,
     // Training chooses explicitly. Serving resolves its opt-in at load time.
     glide_nf4: ?bool = null,
+    decider_bf16_training: bool = false,
+    frozen_embedding: ?*DeferredEmbedding = null,
     plane_host_admission: ?cuda_load_plan.PlaneHostAdmission = null,
     bf16_host_funded: bool = false,
     host_lease: ?*?runtime.tier.memory.AdmissionLease = null,
@@ -1037,7 +1053,7 @@ pub fn prepareWithOptions(
             const qualified_warp = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
             const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE");
             if (qualified_warp and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true)) {
-                cuda_compute.gemma4.temp_lru = true;
+                cuda_compute.temp_lru = true;
                 cuda_compute.configureBoundedTemporaryReuse();
             }
 
@@ -1086,6 +1102,11 @@ pub fn prepareWithOptions(
     if (glide_nf4 and !model_manifest.glide_declared) return error.ExpectedGlideModel;
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
     if (glide_nf4 and glide_fp32 and model_manifest.decider_joint) return error.IncompatibleGlidePrecision;
+    const multimodal_bf16 = model_manifest.decider_joint and !options.decider_bf16_training and
+        platform.env.getenvBool("ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16");
+    const preserve_bf16 = options.decider_bf16_training or multimodal_bf16;
+    cuda_compute.glide.multimodal_bf16 = multimodal_bf16;
+    if (preserve_bf16 and (!model_manifest.decider_joint or glide_fp32 or glide_nf4 or cuda_compute.ctx.info.compute_major < 8)) return error.IncompatibleGlidePrecision;
     cuda_compute.glide.cuda = model_manifest.glide_declared;
     cuda_compute.glide.grouped_chunk16 = model_manifest.decider_joint and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
@@ -1093,9 +1114,19 @@ pub fn prepareWithOptions(
     // Long 27B prompts alternate 4,096-row FFN tiles with the grouped
     // recurrent and attention activations. Publish the configured maximum
     // to the managed retention quota; shorter requests use its usual limit.
-    const gb10_glide_decoder = model_manifest.glide_midloop and !glide_fp32 and
-        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
-    cuda_compute.glide.gb10_vision_attention = gb10_glide_decoder and model_manifest.glide_vision;
+    const gb10 = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
+    const gb10_glide_decoder = model_manifest.glide_midloop and !glide_fp32 and gb10;
+    // Decider's bare vision tower uses the same 16 x 72 attention as GLiDE
+    // 27B. The dispatcher and workspace planner still check each image shape.
+    cuda_compute.glide.gb10_vision_attention = gb10 and !glide_fp32 and
+        (model_manifest.decider_joint or (model_manifest.glide_midloop and model_manifest.glide_vision));
+    cuda_compute.glide.bf16_vision_hd64 = model_manifest.decider_joint and platform.env.getenvBoolDefault("ANTFLY_DECIDER_CUDA_VISION_BF16", preserve_bf16);
+    // HD72 BF16 SDPA exceeds the Decider readout gradient tolerance on GB10.
+    cuda_compute.glide.vision_cudnn_default = !model_manifest.decider_joint;
+    // The shared multimodal graph follows the training patch and
+    // normalization schedule, including byte input statistics.
+    cuda_compute.glide.vision_byte_welford = multimodal_bf16 or options.decider_bf16_training and (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD") or
+        platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_VISION"));
     if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !glide_nf4) {
         cuda_compute.glide.gb10_long_temp_cache = true;
         cuda_compute.runtime_policy.temp_cache_mb = 4096;
@@ -1178,11 +1209,26 @@ pub fn prepareWithOptions(
         platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
     defer resident_uploads.deinit(allocator);
+    var deferred: ?struct { key: []const u8, table: *const Tensor } = null;
+    const defer_embedding = options.decider_bf16_training and model_manifest.decider_joint and options.frozen_embedding != null;
+    if (defer_embedding and options.frozen_embedding.?.owner != null) return error.InvalidCudaState;
     var it = host_weights_owner.weights.resident_weights.iterator();
     while (it.next()) |entry| {
         if (required_profile_override == .gemma4_training and
             !gemma4CudaTrainingUsesWeight(host_weights_owner.architecture, entry.key_ptr.*))
         {
+            continue;
+        }
+        if (defer_embedding and (std.mem.eql(u8, entry.key_ptr.*, "embed_tokens.weight") or
+            std.mem.eql(u8, entry.key_ptr.*, "model.embed_tokens.weight") or
+            std.mem.eql(u8, entry.key_ptr.*, "language_model.embed_tokens.weight") or
+            std.mem.eql(u8, entry.key_ptr.*, "model.language_model.embed_tokens.weight")))
+        {
+            if (deferred != null) return error.DuplicateWeight;
+            const weight = entry.value_ptr;
+            if (weight.quantized or weight.quantized_storage != null or weight.tensor.dtype != .bf16) return error.IncompatibleGlidePrecision;
+            _ = try weight.tensor.denseElementCount();
+            deferred = .{ .key = entry.key_ptr.*, .table = &weight.tensor };
             continue;
         }
         const span = loadedWeightMmapSpan(entry.value_ptr);
@@ -1208,7 +1254,7 @@ pub fn prepareWithOptions(
     }
     const packed_glide = model_manifest.glide_declared and !glide_nf4 and !glide_fp32 and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
-        try uploadPackedGlideWeights(cuda_compute, resident_uploads.items);
+        try uploadPackedGlideWeights(cuda_compute, resident_uploads.items, preserve_bf16, if (options.decider_bf16_training) profile_io else null);
     if (packed_glide) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
     const packed_q4_mirrors = if (!packed_glide and !model_manifest.glide_declared and
         (gliner_precision == .auto or gliner_precision == .fp32) and
@@ -1223,6 +1269,11 @@ pub fn prepareWithOptions(
     });
     var nf4_count: usize = 0;
     var nf4_bytes: usize = 0;
+    var staging: cuda_compute_mod.WeightStaging = if (glide_nf4)
+        try @import("../ops/cuda/offloaded_nf4.zig").initStaging(cuda_compute)
+    else
+        .{};
+    defer staging.deinit(cuda_compute);
     if (!packed_glide) for (resident_uploads.items) |upload| {
         if (load_control) |active| try active.check();
         const research_bf16 = model_manifest.memorilla_profile != null and memorilla_bf16_matrices and
@@ -1237,10 +1288,10 @@ pub fn prepareWithOptions(
         }
         if (glide_nf4 and isGlideProjectionWeight(upload.key, upload.loaded.tensor.shape.len)) {
             if (upload.loaded.quantized or upload.loaded.quantized_storage != null) return error.UnsupportedGlideCheckpoint;
-            nf4_bytes += try cuda_compute.insertOffloadedNf4(upload.key, &upload.loaded.tensor);
+            nf4_bytes += try cuda_compute.insertOffloadedNf4Staged(upload.key, &upload.loaded.tensor, &staging);
             nf4_count += 1;
         } else if (model_manifest.glide_declared)
-            try uploadGlideCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded, !glide_fp32)
+            try uploadGlideCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded, !glide_fp32, preserve_bf16)
         else if (research_bf16)
             try uploadMemorillaBf16Matrix(cuda_compute, upload.key, upload.loaded)
         else if (cuda_profile == .transformer_seq2seq)
@@ -1338,8 +1389,10 @@ pub fn prepareWithOptions(
     // independently seal the target owner after parsing its tokenizer snapshot.
     var resolved_arch_config = host_weights_owner.architecture;
     // Qwen3_5Model saves the bare language_model, without the generation wrapper.
-    if (model_manifest.decider_joint and resolved_arch_config == .gpt)
+    if (model_manifest.decider_joint and resolved_arch_config == .gpt) {
         resolved_arch_config.gpt.weight_prefix = "language_model";
+        resolved_arch_config.gpt.vision_byte_normalization = cuda_compute.glide.vision_byte_welford;
+    }
     const recurrent_execution: ?qwen35_execution.Decision = if (resolved_arch_config == .gpt and
         resolved_arch_config.gpt.isQwen35() and resolved_arch_config.gpt.qwen35_has_linear_attention)
     blk: {
@@ -1371,6 +1424,11 @@ pub fn prepareWithOptions(
             .owns_shape = false,
         };
         try cuda_compute.insertWeightFromTensor(try allocator.dupe(u8, glide.readout_weight), &tensor);
+    };
+    if (deferred) |source| options.frozen_embedding.?.* = .{
+        .table = source.table,
+        .key = source.key,
+        .owner = host_weights_owner.takeWeights(),
     };
     return .{
         .allocator = allocator,
@@ -1574,26 +1632,28 @@ fn uploadPackedMappedQ4Mirrors(compute: *cuda_compute_mod.CudaCompute, uploads: 
     return compute.tryUploadPackedMappedQ4Mirrors(candidates.items);
 }
 
-fn uploadPackedGlideWeights(compute: *cuda_compute_mod.CudaCompute, uploads: []const CudaResidentUpload) !bool {
+fn uploadPackedGlideWeights(compute: *cuda_compute_mod.CudaCompute, uploads: []const CudaResidentUpload, preserve_bf16: bool, io: ?std.Io) !bool {
     const plan = try compute.allocator.alloc(cuda_compute_mod.CudaCompute.Bf16WeightUpload, uploads.len);
     defer compute.allocator.free(plan);
     for (uploads, plan) |upload, *entry| {
         const weight = upload.loaded;
         if (weight.quantized or weight.quantized_storage != null) return false;
         const dtype = glidePackedDestination(upload.key, weight.tensor.shape.len, weight.tensor.dtype) orelse return false;
-        entry.* = .{ .key = upload.key, .tensor = &weight.tensor, .dtype = dtype };
+        if (preserve_bf16 and weight.tensor.dtype != .bf16) return error.IncompatibleGlidePrecision;
+        entry.* = .{ .key = upload.key, .tensor = &weight.tensor, .dtype = if (preserve_bf16 and dtype == .f16) .bf16 else dtype };
     }
-    return compute.tryUploadPackedBf16Weights(plan) catch |err| switch (err) {
+    return compute.tryUploadPackedBf16WeightsWithIo(plan, io) catch |err| switch (err) {
         error.NonFiniteWeight => error.UnsupportedGlideCheckpoint,
         else => err,
     };
 }
 
-fn uploadGlideCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u8, loaded: *const LoadedWeight, mixed: bool) !void {
+fn uploadGlideCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u8, loaded: *const LoadedWeight, mixed: bool, preserve_bf16: bool) !void {
     var transferred = false;
     errdefer if (!transferred) compute.allocator.free(name);
     if (loaded.quantized or loaded.quantized_storage != null) return error.UnsupportedGlideCheckpoint;
-    const projection = mixed and isGlideProjectionWeight(name, loaded.tensor.shape.len);
+    if (preserve_bf16 and loaded.tensor.dtype != .bf16) return error.IncompatibleGlidePrecision;
+    const projection = mixed and !preserve_bf16 and isGlideProjectionWeight(name, loaded.tensor.shape.len);
     if (mixed and !projection and loaded.tensor.shape.len >= 2 and loaded.tensor.dtype == .bf16) {
         transferred = true;
         return compute.insertGlideWeightFromTensor(name, &loaded.tensor);

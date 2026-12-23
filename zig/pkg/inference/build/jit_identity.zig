@@ -226,6 +226,7 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/kernels/wmma_tile_program.cuh",
         "src/ops/cuda/kernels/rotary_program.cuh",
         "src/ops/cuda/kernels/encoder_multimodal_programs.cuh",
+        "src/ops/cuda/kernels/online_attention_bf16.cuh",
         "src/ops/cuda/kernels/local_relative_attention_program.cuh",
         "src/ops/cuda/kernels/source_scalar_programs.cuh",
         "src/ops/cuda/kernels/score_softmax_bf16_program.cuh",

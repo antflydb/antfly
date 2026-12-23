@@ -1,0 +1,361 @@
+{
+  "hardware": "NVIDIA GB10, SM 12.1, NVCC 13.0.88, Torch 2.13.0+cu130, Transformers 5.22.1",
+  "method": "Zig CUDA, vision_precision=bf16, rank 2 alpha 4, lr 0.0001, last visual MLP fc2, no cache, training evaluation. Default deployment precision for merge and reload.",
+  "datasets": "decider_images_train.jsonl and decider_images_eval.jsonl, batch 3 for two epochs. Split case uses two supervised questions from one image request with teacher_weight=0.4, batch 1 for one epoch.",
+  "reference": "Publisher fast=False at native pre-step weights, including later epochs. 27B used pinned 8 MiB staging for weight transfers. Max relative L2 of dense and both factor gradients must be at most 0.05 for every update.",
+  "allocation": "CUDA allocator physical high-water mark through the last update, including setup. Flash ran alongside the independent 27B quality job. Times include concurrent work.",
+  "regression": "All nine Flash FP32 safetensors files identical to the archived FP32 job. Both Flash BF16 runs reproduced every snapshot and evaluation tensor after skipping the frozen attention tape.",
+  "kernel_checks": "Seed 2211. Direct CUDA launches on synthetic BF16 inputs and cotangents. Default mode matched the previous PTX bit for bit. BF16 errors against independent Torch operations. Register counts before and after, no spills. Median microseconds for original, revised default, BF16 at 320 rows over 11 groups of 50 launches, excluding two warmup groups.",
+  "kernels": {
+    "row_norm_f32_vjp": {
+      "checked_outputs": 6,
+      "max_absolute": 0.0,
+      "max_relative_l2": 0.0,
+      "registers_per_thread": [
+        28,
+        27
+      ],
+      "median_us": [
+        14.4205,
+        14.4179,
+        14.4192
+      ]
+    },
+    "activation_product_f32_vjp": {
+      "checked_outputs": 13,
+      "max_absolute": 0.0,
+      "max_relative_l2": 0.0,
+      "registers_per_thread": [
+        22,
+        18
+      ],
+      "median_us": [
+        275.9693,
+        275.584,
+        276.1939
+      ]
+    },
+    "delta_gates_f32": {
+      "checked_outputs": 1,
+      "max_absolute": 0.0,
+      "max_relative_l2": 0.0,
+      "registers_per_thread": [
+        16,
+        18
+      ],
+      "median_us": [
+        4.9024,
+        4.8678,
+        4.8915
+      ]
+    },
+    "causal_depthwise4_l2_f32_vjp": {
+      "checked_outputs": 2,
+      "max_absolute": 5.960464477539063e-08,
+      "max_relative_l2": 2.2161117385621765e-09,
+      "registers_per_thread": [
+        26,
+        24
+      ],
+      "median_us": [
+        58.249,
+        58.0742,
+        60.279
+      ]
+    },
+    "delta128_gate_adjoint_f32": {
+      "checked_outputs": 2,
+      "max_absolute": 0.0,
+      "max_relative_l2": 0.0,
+      "registers_per_thread": [
+        24,
+        25
+      ],
+      "median_us": [
+        30.0243,
+        30.8474,
+        32.7674
+      ]
+    },
+    "rotary_grouped_heads_f32": {
+      "checked_outputs": 4,
+      "max_absolute": 0.0,
+      "max_relative_l2": 0.0,
+      "registers_per_thread": [
+        40,
+        40
+      ],
+      "median_us": [
+        27.5725,
+        27.241,
+        28.6323
+      ]
+    }
+  },
+  "flash_fp32": {
+    "updates": 6,
+    "elapsed_seconds": 43.585511234,
+    "peak_bytes": 12293578352
+  },
+  "cases": {
+    "flash": {
+      "training_window": {
+        "updates": 6,
+        "elapsed_seconds": 24.493131788,
+        "peak_bytes": 11997078192
+      },
+      "attention": "cuda_vision_sdpa_f32_vjp",
+      "local_cpu_replay": {
+        "gradient": 6.693881005048752e-10,
+        "weight": 7.450580596923828e-09
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007562732034351257,
+        "nll_error": 1.890993653038168e-05,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 3.393017162156564e-05,
+        "passed": true
+      },
+      "steps": [
+        {
+          "step": 1,
+          "native_loss": 0.0010827529078500633,
+          "reference_loss": 0.001089725244275664,
+          "relative_l2": {
+            "dense": 0.14950575977457822,
+            "lora_A": 0.0,
+            "lora_B": 0.1563030815107139
+          },
+          "dense_cosine": 0.9890993366272783
+        },
+        {
+          "step": 2,
+          "native_loss": 0.0013807355233884158,
+          "reference_loss": 0.0014224248616835592,
+          "relative_l2": {
+            "dense": 0.0,
+            "lora_A": 0.0,
+            "lora_B": 0.0
+          },
+          "dense_cosine": null
+        },
+        {
+          "step": 3,
+          "native_loss": 0.0010298626093231545,
+          "reference_loss": 0.0010298626093231528,
+          "relative_l2": {
+            "dense": 0.5615680574016712,
+            "lora_A": 0.1969707005184376,
+            "lora_B": 0.5880850289448027
+          },
+          "dense_cosine": 0.8411530050333654
+        },
+        {
+          "step": 4,
+          "native_loss": 0.0010553496293296783,
+          "reference_loss": 0.0010400901318307909,
+          "relative_l2": {
+            "dense": 0.18000664254926285,
+            "lora_A": 0.034387133058062236,
+            "lora_B": 0.1853989827106337
+          },
+          "dense_cosine": 0.9841457295663364
+        },
+        {
+          "step": 5,
+          "native_loss": 0.0013807355233884158,
+          "reference_loss": 0.0014224248616835592,
+          "relative_l2": {
+            "dense": 0.0,
+            "lora_A": 0.0,
+            "lora_B": 0.0
+          },
+          "dense_cosine": null
+        },
+        {
+          "step": 6,
+          "native_loss": 0.0009503004440062949,
+          "reference_loss": 0.0009892824052043627,
+          "relative_l2": {
+            "dense": 0.5566812117667228,
+            "lora_A": 0.10225764287921217,
+            "lora_B": 0.5895477142637535
+          },
+          "dense_cosine": 0.8387860450649139
+        }
+      ],
+      "failed_steps": [
+        1,
+        3,
+        4,
+        6
+      ],
+      "archived_step_one_dense": {
+        "relative_l2": 0.15112128156568136,
+        "cosine": 0.988853688564844
+      }
+    },
+    "split": {
+      "training_window": {
+        "updates": 2,
+        "elapsed_seconds": 2.221831909,
+        "peak_bytes": 9646682032
+      },
+      "attention": "cuda_vision_sdpa_f32_vjp",
+      "local_cpu_replay": {
+        "gradient": 5.820766091346741e-10,
+        "weight": 3.725290298461914e-09
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.0007564393162649738,
+        "nll_error": 1.6222642645980032e-06,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 1.3841276108484714e-05,
+        "passed": true
+      },
+      "steps": [
+        {
+          "step": 1,
+          "native_loss": 0.004540588811162867,
+          "reference_loss": 0.004601945998997638,
+          "relative_l2": {
+            "dense": 0.1630342683259555,
+            "lora_A": 0.0,
+            "lora_B": 0.16847170853554072
+          },
+          "dense_cosine": 0.9914955098769385
+        },
+        {
+          "step": 2,
+          "native_loss": 0.0032508763569639512,
+          "reference_loss": 0.0032283415992359565,
+          "relative_l2": {
+            "dense": 0.13621715872981022,
+            "lora_A": 0.06268593622908902,
+            "lora_B": 0.13659572172873702
+          },
+          "dense_cosine": 0.9955844360303606
+        }
+      ],
+      "failed_steps": [
+        1,
+        2
+      ]
+    },
+    "27b": {
+      "training_window": {
+        "updates": 6,
+        "elapsed_seconds": 43.816211508,
+        "peak_bytes": 57182706480
+      },
+      "attention": "cuda_f32",
+      "local_cpu_replay": {
+        "gradient": 1.3969838619232178e-09,
+        "weight": 7.450580596923828e-09
+      },
+      "reload": {
+        "rows": 2,
+        "correct": 2,
+        "nll": 0.00048387866049658503,
+        "nll_error": 1.060421837235123e-05,
+        "flips": 0,
+        "margin_le_005": {
+          "rows": 0,
+          "flips": 0
+        },
+        "max_dprob": 2.0391145953979617e-05,
+        "passed": true
+      },
+      "steps": [
+        {
+          "step": 1,
+          "native_loss": 0.0004936540450004246,
+          "reference_loss": 0.0004871052849918168,
+          "relative_l2": {
+            "dense": 0.9751137527700003,
+            "lora_A": 0.0,
+            "lora_B": 0.8997392639180097
+          },
+          "dense_cosine": 0.5015380258935082
+        },
+        {
+          "step": 2,
+          "native_loss": 0.0007629355060466352,
+          "reference_loss": 0.0007922078950668055,
+          "relative_l2": {
+            "dense": 0.0,
+            "lora_A": 0.0,
+            "lora_B": 0.0
+          },
+          "dense_cosine": null
+        },
+        {
+          "step": 3,
+          "native_loss": 0.0008449457329083816,
+          "reference_loss": 0.0008449457329083532,
+          "relative_l2": {
+            "dense": 1.0213276185538809,
+            "lora_A": 0.7670228881880381,
+            "lora_B": 0.9280540665464501
+          },
+          "dense_cosine": 0.3940155395996322
+        },
+        {
+          "step": 4,
+          "native_loss": 0.0004782658351371152,
+          "reference_loss": 0.0004892326598285848,
+          "relative_l2": {
+            "dense": 1.1754824500623953,
+            "lora_A": 0.6909793534252227,
+            "lora_B": 1.2138983364157407
+          },
+          "dense_cosine": 0.6374992233477531
+        },
+        {
+          "step": 5,
+          "native_loss": 0.0007629355060466352,
+          "reference_loss": 0.0007922078950668055,
+          "relative_l2": {
+            "dense": 0.0,
+            "lora_A": 0.0,
+            "lora_B": 0.0
+          },
+          "dense_cosine": null
+        },
+        {
+          "step": 6,
+          "native_loss": 0.0008449457329083816,
+          "reference_loss": 0.0008076091330020626,
+          "relative_l2": {
+            "dense": 1.5837659667714132,
+            "lora_A": 2.292171414989845,
+            "lora_B": 1.5743597403285519
+          },
+          "dense_cosine": 0.13223594187344356
+        }
+      ],
+      "failed_steps": [
+        1,
+        3,
+        4,
+        6
+      ],
+      "archived_step_one_dense": {
+        "relative_l2": 0.9753855555491123,
+        "cosine": 0.5013418475791662
+      }
+    }
+  }
+}

@@ -13,12 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Softcapped sparse cross-entropy loss and its VJP over F32 additive
+//! Masked dense and softcapped sparse cross-entropy loss and its VJP over F32 additive
 //! logits, plus the small BF16/F32 convert, accumulate and zero helpers the
 //! training path stages around it. Relocated verbatim from the hand-written
 //! `ops/cuda/prototypes/softcapped_cross_entropy_f32.cu`.
 
 const std = @import("std");
+
+const CudaShuffle = @import("native_statistics.zig").CudaShuffle;
+const masked = struct {
+    const loop = "    for (int offset = 16; offset; offset >>= 1) ";
+    const maximum = (CudaShuffle{ .value = "peak", .loop = loop, .operation = .maximum }).native();
+    const sums = (CudaShuffle{ .value = "sum", .loop = loop, .operation = .sum }).native() ++
+        (CudaShuffle{ .value = "gap", .loop = loop, .operation = .sum }).native();
+};
 
 /// The CUDA program (`ops/cuda/prototypes/softcapped_cross_entropy_f32.cu`).
 pub const cuda_source =
@@ -165,12 +173,47 @@ pub const cuda_source =
     \\    }
     \\}
     \\
+    \\// One warp per row. Negative targets mask padding, zero is an active class.
+    \\// Keep the log-sum-exp and target gap in double precision until the VJP store.
+    \\extern "C" __global__ void antfly_masked_dense_cross_entropy_warp_f32(
+    \\    float* gradient, double* losses, const float* logits, const double* targets,
+    \\    unsigned width, double temperature
+    \\) {
+    \\    const size_t row = (size_t)blockIdx.x * width;
+    \\    const unsigned lane = threadIdx.x;
+    \\    float peak = -INFINITY;
+    \\    for (unsigned i = lane; i < width; i += 32)
+    \\        if (targets[row + i] >= 0) peak = fmaxf(peak, logits[row + i]);
+    \\
+++ masked.maximum ++
+    \\
+    \\    double sum = 0, gap = 0;
+    \\    for (unsigned i = lane; i < width; i += 32) {
+    \\        const double target = targets[row + i];
+    \\        if (target >= 0) {
+    \\            const double x = logits[row + i];
+    \\            sum += isfinite(x) ? exp((x - peak) / temperature) : NAN;
+    \\            gap += target * (peak - x);
+    \\        }
+    \\    }
+    \\
+++ masked.sums ++
+    \\    if (lane == 0) losses[blockIdx.x] = gap / temperature + log(sum);
+    \\    for (unsigned i = lane; i < width; i += 32) {
+    \\        const double target = targets[row + i];
+    \\        const double x = logits[row + i];
+    \\        gradient[row + i] = target < 0 ? 0.f :
+    \\            (float)((exp((x - peak) / temperature) / sum - target) / (temperature * gridDim.x));
+    \\    }
+    \\}
+    \\
 ;
 
 test "cross entropy CUDA source carries every expected entry" {
     inline for (.{
         "antfly_convert_bf16_f32",
         "antfly_convert_f32_bf16",
+        "antfly_masked_dense_cross_entropy_warp_f32",
         "antfly_accumulate_f32",
         "antfly_zero_f32",
         "antfly_softcapped_sparse_cross_entropy_f32",

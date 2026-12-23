@@ -345,17 +345,40 @@ pub const Block = enum {
 /// forward and input VJP share a prefix. Reverse mode needs both pre-gate
 /// values, but neither the product nor the final down projection.
 pub fn gatedBlock(a: Allocator, backward: bool) !Program(Block) {
+    return gatedBlockPlan(a, backward, false);
+}
+
+/// A retained forward publishes the residual and both pre-gate values.
+/// The reverse program borrows them instead of replaying the mixer and MLP.
+pub fn gatedBlockPlan(a: Allocator, backward: bool, retained: bool) !Program(Block) {
+    return checkpointedBlock(a, backward, if (retained) .full else .none);
+}
+
+pub const BlockCheckpoint = enum { none, residual, full };
+
+/// Keeping the post-mixer residual removes the mixer from the reverse
+/// prefix while still regenerating the MLP inputs from that residual.
+pub fn checkpointedBlock(a: Allocator, backward: bool, checkpoint: BlockCheckpoint) !Program(Block) {
     var r = Region(Block){ .graph = Graph.init(a) };
     defer r.graph.deinit();
     try r.input(.x, matrix);
     try r.input(.dy, matrix);
     for ([_]Block{ .input_norm, .mix, .post_norm, .gate_weight, .up_weight, .down_weight }) |w| try r.input(w, binding);
     try r.emit(.u, .rms, &.{ .x, .input_norm }, matrix);
-    try r.emit(.mixed, .mixer, &.{ .u, .mix }, matrix);
-    try r.emit(.res, .residual, &.{ .x, .mixed }, matrix);
-    try r.emit(.y, .rms, &.{ .res, .post_norm }, matrix);
-    try r.emit(.gate, .linear, &.{ .y, .gate_weight }, matrix);
-    try r.emit(.up, .linear, &.{ .y, .up_weight }, matrix);
+    if (backward and checkpoint != .none) {
+        try r.input(.res, matrix);
+    } else {
+        try r.emit(.mixed, .mixer, &.{ .u, .mix }, matrix);
+        try r.emit(.res, .residual, &.{ .x, .mixed }, matrix);
+    }
+    if (backward and checkpoint == .full) {
+        try r.input(.gate, matrix);
+        try r.input(.up, matrix);
+    } else {
+        try r.emit(.y, .rms, &.{ .res, .post_norm }, matrix);
+        try r.emit(.gate, .linear, &.{ .y, .gate_weight }, matrix);
+        try r.emit(.up, .linear, &.{ .y, .up_weight }, matrix);
+    }
     try r.emit(.product, .silu_product, &.{ .gate, .up }, matrix);
     try r.emit(.down, .linear, &.{ .product, .down_weight }, matrix);
     try r.emit(.output, .residual, &.{ .res, .down }, matrix);
@@ -369,7 +392,12 @@ pub fn gatedBlock(a: Allocator, backward: bool) !Program(Block) {
     try r.emit(.dmix, .mixer_vjp, &.{ .u, .mix, .dr }, matrix);
     try r.emit(.dinput, .rms_vjp, &.{ .x, .input_norm, .dmix }, matrix);
     try r.emit(.dx, .residual, &.{ .dr, .dinput }, matrix);
-    return r.compile(if (backward) &.{.dx} else &.{.output});
+    if (backward) return r.compile(&.{.dx});
+    return r.compile(switch (checkpoint) {
+        .none => &.{.output},
+        .residual => &.{ .output, .res },
+        .full => &.{ .output, .res, .gate, .up },
+    });
 }
 
 pub const Expert = enum { x, dy, gate_bank, down_bank, caps, gate, z, act, down, y, down_replay, da, dz, gate_replay, dx };
@@ -669,15 +697,23 @@ test "resident graph default pipeline respects result shapes and distinct layout
 }
 
 test "block plan retires every temporary once including shared adjoints" {
-    inline for (.{ false, true }) |backward| {
-        const program = try gatedBlock(std.testing.allocator, backward);
+    for (std.enums.values(BlockCheckpoint)) |mode| for ([_]bool{ false, true }) |backward| {
+        const program = try checkpointedBlock(std.testing.allocator, backward, mode);
         var live = std.EnumSet(Block).initMany(&.{ .x, .input_norm, .mix, .post_norm, .gate_weight, .up_weight, .down_weight });
+        const saved: []const Block = switch (mode) {
+            .none => &.{},
+            .residual => &.{.res},
+            .full => &.{ .res, .gate, .up },
+        };
+        if (backward) for (saved) |input| live.insert(input);
         if (backward) live.insert(.dy);
         const borrowed = live;
         for (program.steps()) |step| {
             for (step.args[0..step.op.arity()]) |arg| try std.testing.expect(live.contains(arg));
             try std.testing.expect(!live.contains(step.dst));
             if (backward) try std.testing.expect(step.dst != .product and step.dst != .down);
+            if (backward and mode != .none) try std.testing.expect(step.op != .mixer);
+            if (backward and mode == .full) try std.testing.expect(step.op != .linear);
             live.insert(step.dst);
             for (step.args, step.retire) |arg, retire| if (retire) {
                 try std.testing.expect(live.contains(arg) and !borrowed.contains(arg));
@@ -685,8 +721,10 @@ test "block plan retires every temporary once including shared adjoints" {
             };
         }
         try std.testing.expect(live.contains(if (backward) .dx else .output));
-        try std.testing.expectEqual(borrowed.count() + 1, live.count());
-    }
+        for (saved) |input| try std.testing.expect(live.contains(input));
+        const extra: usize = if (!backward) saved.len else 0;
+        try std.testing.expectEqual(borrowed.count() + 1 + extra, live.count());
+    };
 }
 
 test "physical releases skip transferred storage and duplicate operands" {

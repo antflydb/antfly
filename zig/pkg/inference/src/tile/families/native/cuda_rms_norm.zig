@@ -95,3 +95,253 @@ pub const source_1 =
     \\#endif
     \\
 ;
+
+/// Contiguous row reductions for BF16 training. Each lane accumulates four
+/// adjacent columns independently across the row, folds them left to right,
+/// then exchanges partials in descending warp order. Preserve separate FP32
+/// multiplies and adds in the standalone training image.
+pub const training = struct {
+    const plan = @import("../../cuda_standalone.zig").VectorRowNorm;
+    const fmt = @import("std").fmt.comptimePrint;
+    const f = @import("antfly_tile").fexpr;
+    const dx = f.operand("dy").times(f.operand("inv")).plus(f.operand("twice").times(f.operand("dsq")));
+    pub const source_0 = program.render(
+        \\struct AntflyRowMoments {
+        \\    float square[{{vec}}] = {}, dot[{{vec}}] = {};
+        \\    __device__ void add(unsigned j, float x, float dy) {
+        \\        square[j] += x * x;
+        \\        dot[j] += dy * x;
+        \\    }
+        \\    __device__ static float sum(const float* partial) {
+        \\        float value = partial[0];
+        \\        #pragma unroll
+        \\        for (unsigned j = 1; j < {{vec}}; ++j) value += partial[j];
+        \\        return warp_sum(value);
+        \\    }
+        \\    __device__ float inverse(float factor, float eps) const {
+        \\        return rsqrtf(sum(square) * factor + eps);
+        \\    }
+        \\    __device__ float square_grad(float inv, unsigned divisor) const {
+        \\        return (-0.5f * sum(dot)) * (inv * inv * inv) / divisor;
+        \\    }
+        \\    __device__ static float grad(float x, float dy, float inv, float dsq) {
+        \\        return {{gradient}};
+        \\    }
+        \\};
+        \\
+        \\// The SiLU quotient is evaluated in F32 even when the normalized
+        \\// activation and weighted product are published separately in BF16.
+        \\__device__ static float antfly_vec4_silu(float v) { return {{silu}}; }
+        \\__device__ static float antfly_vec4_rms_dy(
+        \\    const float* gate, unsigned i, float seed, float w) {
+        \\    return gate ? bf16(bf16(seed * antfly_vec4_silu(gate[i])) * w) : seed * w;
+        \\}
+        \\
+        \\template<class Input>
+        \\__device__ __forceinline__ void antfly_rms_vec4(
+        \\    const Input* input, const float* weight, const float* dy, float* out,
+        \\    unsigned width, float eps, float offset, const float* gate, float* dgate) {
+        \\    const unsigned row = blockIdx.x * width;
+        \\    const unsigned first = threadIdx.x * {{vec}};
+        \\    AntflyRowMoments moments;
+        \\    for (unsigned base = first; base < width; base += {{dim}}) {
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\            const unsigned i = base + j;
+        \\            const float d = dy ? antfly_vec4_rms_dy(gate, row+i, dy[row+i], weight[i] + offset) : 0.0f;
+        \\            moments.add(j, float(input[row+i]), d);
+        \\        }
+        \\    }
+        \\    const float inv = moments.inverse(1.0f / width, eps);
+        \\    const float dsq = dy ? moments.square_grad(inv, width) : 0.0f;
+        \\    for (unsigned i = threadIdx.x; i < width; i += {{threads}}) {
+        \\        const float x = input[row+i], w = weight[i] + offset;
+        \\        const float weighted = gate ? bf16(bf16(x * inv) * w) : (x * inv) * w;
+        \\        if (dy) {
+        \\            const float d = antfly_vec4_rms_dy(gate, row+i, dy[row+i], w);
+        \\            out[row+i] = bf16(moments.grad(x, d, inv, dsq));
+        \\            if (gate) dgate[row+i] = bf16((dy[row+i] * weighted) * silu_grad(gate[row+i]));
+        \\        } else out[row+i] = bf16(gate ? weighted * antfly_vec4_silu(gate[row+i]) : weighted);
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ void {{rms}}(
+        \\    const float* input, const float* weight, const float* dy, float* out,
+        \\    unsigned width, float eps, float offset, const float* gate, float* dgate) {
+        \\    antfly_rms_vec4(input, weight, dy, out, width, eps, offset, gate, dgate);
+        \\}
+        \\
+        \\extern "C" __global__ void {{rms_packed}}(
+        \\    const __nv_bfloat16* input, const float* weight, const float* dy, float* out,
+        \\    unsigned width, float eps, float offset) {
+        \\    antfly_rms_vec4(input, weight, dy, out, width, eps, offset, nullptr, nullptr);
+        \\}
+        \\
+        \\// The recurrence consumes full fragments, including a zero-padded
+        \\// suffix. Address a scalar in its warp-local accumulator layout.
+        \\__device__ static unsigned antfly_delta_fragment(unsigned t,unsigned d) {
+        \\    const unsigned tile=(t%64/16)*8+d/16, lane=(t%8)*4+d%8/2;
+        \\    return tile*256+lane*8+(d%16/8)*4+(t%16/8)*2+d%2;
+        \\}
+        \\
+        \\// The packed VJP produces its seed in matrix order and its gate
+        \\// derivative directly in projection order. Keep all four lanes live.
+        \\extern "C" __global__ void {{tile_norm}}(
+        \\    const __nv_bfloat16* x, const float* w, const __nv_bfloat16* gate,
+        \\    const __nv_bfloat16* dy, __nv_bfloat16* out, __nv_bfloat16* dz,
+        \\    unsigned n, unsigned heads, float eps) {
+        \\    const unsigned t=blockIdx.x/heads, h=blockIdx.x%heads, base=threadIdx.x*{{vec}};
+        \\    const unsigned tile=(t/64*heads+h)*64*{{dim}};
+        \\    const unsigned row=blockIdx.x*{{dim}};
+        \\    AntflyRowMoments moments;
+        \\    float input[{{vec}}], d[{{vec}}], z[{{vec}}], seed[{{vec}}];
+        \\    #pragma unroll
+        \\    for(unsigned j=0;j<{{vec}};j++) {
+        \\        const unsigned c=base+j, i=row+c;
+        \\        input[j]=x[tile+antfly_delta_fragment(t,c)];
+        \\        z[j]=t<n?float(gate[i]):0;
+        \\        seed[j]=dy && t<n?float(dy[i]):0;
+        \\        d[j]=bf16(bf16(seed[j]*antfly_vec4_silu(z[j]))*w[c]);
+        \\        moments.add(j,input[j],d[j]);
+        \\    }
+        \\    const float inv=moments.inverse(1.0f/{{dim}},eps);
+        \\    const float dsq=dy?moments.square_grad(inv,{{dim}}):0;
+        \\    #pragma unroll
+        \\    for(unsigned j=0;j<{{vec}};j++){
+        \\        const unsigned c=base+j,i=row+c;
+        \\        const float weighted=bf16(bf16(input[j]*inv)*w[c]);
+        \\        if(dy){
+        \\            out[tile+antfly_delta_fragment(t,c)]=t<n?moments.grad(input[j],d[j],inv,dsq):0;
+        \\            if(t<n) dz[i]=(seed[j]*weighted)*silu_grad(z[j]);
+        \\        } else if(t<n) out[i]=weighted*antfly_vec4_silu(z[j]);
+        \\    }
+        \\}
+        \\
+        \\template<bool tiled,class Input, class Output, class Grad>
+        \\__device__ void antfly_depthwise_l2(
+        \\    const Input* x, const float* taps, Output* out, const Grad* grad, const Grad* dv,
+        \\    unsigned kh, unsigned vh, unsigned copies, unsigned n) {
+        \\    const unsigned heads = 2 * kh + vh, width = heads * {{dim}};
+        \\    const unsigned head = blockIdx.x % heads, t = blockIdx.x / heads;
+        \\    const unsigned channel = head * {{dim}} + threadIdx.x * {{vec}};
+        \\    const unsigned start = t * width + channel;
+        \\    const unsigned repeats = head < 2 * kh ? copies : 1;
+        \\    const unsigned expanded = 2 * kh * copies + vh;
+        \\    const unsigned first = head < 2 * kh ? head * copies : head + expanded - heads;
+        \\    const unsigned base = (t * expanded + first) * {{dim}} + threadIdx.x * {{vec}};
+        \\    const float scale = head < kh ? {{scale}} : 1.0f;
+        \\    float conv[{{vec}}], z[{{vec}}], sum[{{vec}}] = {};
+        \\    AntflyRowMoments moments;
+        \\    #pragma unroll
+        \\    for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\        conv[j] = tiled && t >= n ? 0.0f : bf16(antfly_causal_depthwise<true,false,false,false,4>(
+        \\            x, taps, nullptr, t, channel+j, width, 4u, 0u));
+        \\        z[j] = bf16(antfly_vec4_silu(conv[j]));
+        \\        moments.add(j, z[j], 0.0f);
+        \\    }
+        \\    const float inv = head < 2 * kh ? moments.inverse(1.0f, 1e-6f) : 1.0f;
+        \\    // Each repeated head has an independent normalization adjoint.
+        \\    // Round each contribution before summing across the repeated axis.
+        \\    for (unsigned r = 0; r < repeats; ++r) {
+        \\        const unsigned row = base + r * {{dim}};
+        \\        if (!grad) {
+        \\            #pragma unroll
+        \\            for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\                const unsigned index = tiled ?
+        \\                    ((t/64*vh+(first+r)%vh)*3+(first+r)/vh)*64*{{dim}}+
+        \\                    antfly_delta_fragment(t,threadIdx.x*{{vec}}+j) : row+j;
+        \\                out[index] = (z[j] * inv) * scale;
+        \\            }
+        \\            continue;
+        \\        }
+        \\        float dz[{{vec}}];
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\            if constexpr (tiled) {
+        \\                const unsigned index = antfly_delta_fragment(t,threadIdx.x*{{vec}}+j);
+        \\                const unsigned tile = t/64*vh+(first+r)%vh;
+        \\                dz[j] = (head < 2*kh ? float(grad[(tile*2+(first+r)/vh)*64*{{dim}}+index])
+        \\                                      : float(dv[tile*64*{{dim}}+index])) * scale;
+        \\            } else dz[j] = grad[row+j] * scale;
+        \\            moments.dot[j] = dz[j] * z[j];
+        \\        }
+        \\        const float dsq = head < 2 * kh ? moments.square_grad(inv, 1) : 0.0f;
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j)
+        \\            sum[j] += bf16(moments.grad(z[j], dz[j], inv, dsq));
+        \\    }
+        \\    if (grad) {
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j)
+        \\            out[start+j] = bf16(bf16(sum[j]) * silu_grad(conv[j]));
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ void {{depthwise}}(
+        \\    const float* x, const float* taps, float* out, const float* grad,
+        \\    unsigned kh, unsigned vh, unsigned copies) {
+        \\    antfly_depthwise_l2<false>(x,taps,out,grad,grad,kh,vh,copies,0);
+        \\}
+        \\extern "C" __global__ void {{tile_depthwise}}(
+        \\    const __nv_bfloat16* x, const float* taps, __nv_bfloat16* out,
+        \\    const __nv_bfloat16* grad, const __nv_bfloat16* dv, unsigned kh, unsigned vh, unsigned n) {
+        \\    antfly_depthwise_l2<true>(x,taps,out,grad,dv,kh,vh,vh/kh,n);
+        \\}
+        \\
+        \\template<class Storage>
+        \\__device__ void antfly_depthwise4_input(const Storage* grad, const float* taps,
+        \\        Storage* dx, int width, int n) {
+        \\    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(i>=n) return;
+        \\    float z=0;
+        \\    #pragma unroll
+        \\    for(int j=0;j<4 && i+j*width<n;j++) z+=float(grad[i+j*width])*taps[4*(i%width)+3-j];
+        \\    dx[i]=z;
+        \\}
+        \\
+        \\extern "C" __global__ void {{conv_wide}}(const float* grad, const float* taps,
+        \\        float* dx, int width, int n) {
+        \\    antfly_depthwise4_input(grad,taps,dx,width,n);
+        \\}
+        \\extern "C" __global__ void {{conv_packed}}(const __nv_bfloat16* grad, const float* taps,
+        \\        __nv_bfloat16* dx, int width, int n) {
+        \\    antfly_depthwise4_input(grad,taps,dx,width,n);
+        \\}
+        \\
+    , .{
+        .conv_wide = @import("../../cuda_standalone.zig").bidirectional_delta_training_entries.causal_depthwise4_f32_adjoint,
+        .conv_packed = @import("../../cuda_standalone.zig").DeltaTensor.conv,
+        .rms = plan.rms,
+        .rms_packed = plan.rms_packed,
+        .tile_norm = @import("../../cuda_standalone.zig").DeltaTensor.norm,
+        .tile_depthwise = @import("../../cuda_standalone.zig").DeltaTensor.depthwise,
+        .depthwise = plan.depthwise,
+        .threads = fmt("{d}", .{plan.threads}),
+        .vec = fmt("{d}", .{plan.elements}),
+        .dim = fmt("{d}", .{plan.head_dim}),
+        .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.head_dim))}),
+        .gradient = dx.renderNative(.{}, .{ .dy = "dy", .inv = "inv", .twice = "(2.0f * x)", .dsq = "dsq" }, null),
+        .silu = f.operand("x").siluOf().renderNative(.{ .exp = "expf" }, .{ .x = "v" }, null),
+    });
+};
+
+/// Use the shared 128-lane Welford tree with the BF16 count grouping.
+pub const affine_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\#define ANTFLY_WELFORD_MOMENTS_ONLY
+        \\#include "../kernels/training_welford_layer_norm.cuh"
+        \\#undef ANTFLY_WELFORD_MOMENTS_ONLY
+        \\extern "C" __global__ void {{entry}}(
+        \\    float* out, const float* x, const float* gamma, const float* beta,
+        \\    unsigned width, float eps) {
+        \\    __shared__ float scratch[8];
+        \\    const unsigned start = blockIdx.x * width;
+        \\    const float2 stats = antfly_training_norm::moments<true>(x + start, width, eps, scratch);
+        \\    for (unsigned col = threadIdx.x; col < width; col += 128) {
+        \\        const float normalized = (x[start + col] - stats.x) * stats.y;
+        \\        out[start + col] = bf16(__fmaf_rn(normalized, gamma[col], beta[col]));
+        \\    }
+        \\}
+        \\
+    , .{ .entry = @import("../../cuda_standalone.zig").bidirectional_delta_training_entries.affine_vec4 });
+};

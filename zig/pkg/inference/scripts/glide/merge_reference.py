@@ -54,6 +54,7 @@ NF4 = torch.tensor(
 
 def nf4_base(weight):
     flat = weight.flatten()
+    codebook = NF4.to(weight.device)
     out = torch.empty_like(flat, dtype=torch.float16)
     for start in range(0, flat.numel(), 1 << 20):
         chunk = flat[start : start + (1 << 20)].float()
@@ -61,10 +62,14 @@ def nf4_base(weight):
         scale = padded.abs().amax(1, keepdim=True)
         scale.masked_fill_(scale == 0, 1.0)
         values = padded / scale
-        hi = torch.searchsorted(NF4, values).clamp_(1, 15)
+        hi = torch.searchsorted(codebook, values).clamp_(1, 15)
         lo = hi - 1
-        idx = torch.where((values - NF4[lo]).abs() <= (values - NF4[hi]).abs(), lo, hi)
-        out[start : start + len(chunk)] = (NF4[idx] * scale).flatten()[: len(chunk)]
+        idx = torch.where(
+            (values - codebook[lo]).abs() <= (values - codebook[hi]).abs(), lo, hi
+        )
+        out[start : start + len(chunk)] = (codebook[idx] * scale).flatten()[
+            : len(chunk)
+        ]
     return out.reshape(weight.shape)
 
 

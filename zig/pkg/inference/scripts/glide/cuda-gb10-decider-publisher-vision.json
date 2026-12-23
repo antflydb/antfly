@@ -1,0 +1,172 @@
+{
+  "27b_ocr": {
+    "archived_step_one_dense_relative_l2": 0.022954905405640602,
+    "cpu_replay": {
+      "gradient": 0.0,
+      "weight": 0.0
+    },
+    "final_eval": {
+      "correct": 2,
+      "nll": 0.00046087399225407203,
+      "rows": 2
+    },
+    "initial_eval": {
+      "correct": 2,
+      "nll": 0.000469274232990519,
+      "rows": 2
+    },
+    "max_step_gradient_relative_l2": [
+      0.03381460399642553,
+      0.0,
+      0.015768712122598828,
+      0.01982638752749025,
+      0.0,
+      0.0166076442521606
+    ],
+    "max_step_loss_error": 0.0,
+    "reload": {
+      "correct": 2,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 0
+      },
+      "max_dprob": 5.639399860900361e-05,
+      "nll": 0.00048228582097081005,
+      "nll_error": 2.1411828716738017e-05,
+      "passed": true,
+      "rows": 2
+    },
+    "target_weights": [
+      "visual.blocks.26.mlp.linear_fc2.weight"
+    ],
+    "updates": 6
+  },
+  "adamw": "CPU FP32, no weight decay, rank 2, alpha 4, learning rate 0.0001",
+  "comparison": "Separate publisher autograd replay at native initial factors and each preceding trained adapter. Maximum across dense, A and B at each step. All values are fractions.",
+  "flash_ocr": {
+    "archived_step_one_dense_relative_l2": 0.011887467466294765,
+    "cpu_replay": {
+      "gradient": 0.0,
+      "weight": 0.0
+    },
+    "final_eval": {
+      "correct": 2,
+      "nll": 0.0007446380347893849,
+      "rows": 2
+    },
+    "initial_eval": {
+      "correct": 2,
+      "nll": 0.0007786445818151787,
+      "rows": 2
+    },
+    "max_step_gradient_relative_l2": [
+      0.01299143006588615,
+      0.0,
+      0.021749588792932904,
+      0.014721764038726796,
+      0.0,
+      0.014276083030613135
+    ],
+    "max_step_loss_error": 0.0,
+    "reload": {
+      "correct": 2,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 0
+      },
+      "max_dprob": 1.3059293230699431e-05,
+      "nll": 0.0007556587423594782,
+      "nll_error": 1.1020707570093377e-05,
+      "passed": true,
+      "rows": 2
+    },
+    "target_weights": [
+      "visual.blocks.23.mlp.linear_fc2.weight"
+    ],
+    "updates": 6
+  },
+  "flash_split": {
+    "cpu_replay": {
+      "gradient": 0.0,
+      "weight": 0.0
+    },
+    "final_eval": {
+      "correct": 2,
+      "nll": 0.0007446380347893849,
+      "rows": 2
+    },
+    "initial_eval": {
+      "correct": 2,
+      "nll": 0.0007786445818151787,
+      "rows": 2
+    },
+    "max_step_gradient_relative_l2": [
+      0.012385699169710492,
+      0.013707783769540724
+    ],
+    "max_step_loss_error": 0.0,
+    "questions": [
+      {
+        "instruction": "What number follows Order?",
+        "kind": "choice",
+        "options": [
+          {
+            "description": "1042",
+            "key": "1042"
+          },
+          {
+            "description": "2048",
+            "key": "2048"
+          }
+        ],
+        "target": 0,
+        "teacher_probs": [
+          0.9987601951950157,
+          0.0012398048049842765
+        ]
+      },
+      {
+        "instruction": "Which product is listed?",
+        "kind": "choice",
+        "options": [
+          {
+            "description": "Pens",
+            "key": "pens"
+          },
+          {
+            "description": "Notebooks",
+            "key": "books"
+          }
+        ],
+        "target": 1,
+        "teacher_probs": [
+          0.0008351895985989663,
+          0.9991648104014011
+        ]
+      }
+    ],
+    "reload": {
+      "correct": 2,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 0
+      },
+      "max_dprob": 1.568956887598727e-05,
+      "nll": 0.0007573505345188945,
+      "nll_error": 1.2712499729509628e-05,
+      "passed": true,
+      "rows": 2
+    },
+    "target_weights": [
+      "visual.blocks.23.mlp.linear_fc2.weight"
+    ],
+    "updates": 2
+  },
+  "ocr": "decider_images_train.jsonl, 2 epochs, batch size 3, gold labels",
+  "reference": "GB10, Torch 2.13.0, released Decider v1.2 Transformers graph. 27B model upload used an 8 MiB pinned staging buffer.",
+  "split": "First training state with two decisions, one epoch, batch size 1, 40 percent teacher weight. Reproduced all tensor files and report in two fresh deterministic runs.",
+  "trainer": "publisher_torch_bf16"
+}

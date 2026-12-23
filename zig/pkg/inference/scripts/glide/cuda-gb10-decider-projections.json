@@ -1,0 +1,952 @@
+{
+  "hardware": "NVIDIA GB10 SM121, Linux aarch64",
+  "toolchain": "Nix Zig 0.17.0 ReleaseFast, NVCC 13.0.88",
+  "pytorch": "2.13.0+cu130, Transformers 5.22.1, Flash Linear Attention 0.5.2, causal-conv1d 1.7.0, deterministic",
+  "control_commit": "6a516f3dbe",
+  "controls": "cuda-gb10-decider-single-pass.json",
+  "projection_method": "BF16 input, weights and output. FP32 compute, alpha 1, beta 0, 32 MiB available. Seed 114. CUDA events on one stream. Each entry is the median microseconds per launch in 9 shuffled rounds after discarding one round. Each round repeats clamp(floor(250000000 / weight_elements), 6, 30) times. Pairs are [cuBLAS GemmEx algorithm 99, cuBLASLt algorithm 67]. The ratio is the median of 12 paired ratios. Separately checked every selected row count, including endpoints, against GemmEx on random inputs.",
+  "projections": [
+    {
+      "input_width": 2560,
+      "output_width": 8192,
+      "tile_id": 412,
+      "rows_checked": [
+        257,
+        320
+      ],
+      "mismatched_elements": 0,
+      "median_ratio": 0.92628,
+      "faster_pairs": 12,
+      "microseconds": {
+        "272": [
+          [
+            260.55,
+            252.45
+          ],
+          [
+            257.5,
+            234.57
+          ],
+          [
+            270.88,
+            244.07
+          ]
+        ],
+        "275": [
+          [
+            264.74,
+            254.87
+          ],
+          [
+            253.1,
+            234.57
+          ],
+          [
+            272.28,
+            245.93
+          ]
+        ],
+        "280": [
+          [
+            276.65,
+            257.69
+          ],
+          [
+            253.38,
+            235.41
+          ],
+          [
+            271.35,
+            246.3
+          ]
+        ],
+        "288": [
+          [
+            267.06,
+            260.22
+          ],
+          [
+            254.78,
+            235.87
+          ],
+          [
+            273.49,
+            245.75
+          ]
+        ]
+      }
+    },
+    {
+      "input_width": 2560,
+      "output_width": 9216,
+      "tile_id": 412,
+      "rows_checked": [
+        257,
+        320
+      ],
+      "mismatched_elements": 0,
+      "median_ratio": 0.93967,
+      "faster_pairs": 11,
+      "microseconds": {
+        "272": [
+          [
+            238.27,
+            238.37
+          ],
+          [
+            235.91,
+            226.49
+          ],
+          [
+            260.4,
+            249.94
+          ]
+        ],
+        "275": [
+          [
+            274.42,
+            270.12
+          ],
+          [
+            287.52,
+            261.42
+          ],
+          [
+            302.89,
+            278.51
+          ]
+        ],
+        "280": [
+          [
+            276.98,
+            269.19
+          ],
+          [
+            288.85,
+            262.03
+          ],
+          [
+            301.64,
+            276.98
+          ]
+        ],
+        "288": [
+          [
+            277.69,
+            270.22
+          ],
+          [
+            290.28,
+            263.46
+          ],
+          [
+            305.14,
+            278.92
+          ]
+        ]
+      }
+    },
+    {
+      "input_width": 17408,
+      "output_width": 5120,
+      "tile_id": 20,
+      "rows_checked": [
+        272,
+        288
+      ],
+      "mismatched_elements": 0,
+      "median_ratio": 0.94455,
+      "faster_pairs": 12,
+      "microseconds": {
+        "272": [
+          [
+            933.52,
+            892.05
+          ],
+          [
+            914.91,
+            866.44
+          ],
+          [
+            999.24,
+            915.76
+          ]
+        ],
+        "275": [
+          [
+            939.51,
+            897.01
+          ],
+          [
+            919.86,
+            868.85
+          ],
+          [
+            993.42,
+            912.87
+          ]
+        ],
+        "280": [
+          [
+            950.07,
+            906.55
+          ],
+          [
+            924.13,
+            871.39
+          ],
+          [
+            998.53,
+            914.57
+          ]
+        ],
+        "288": [
+          [
+            950.75,
+            899.05
+          ],
+          [
+            926.17,
+            874.81
+          ],
+          [
+            1015.26,
+            929.09
+          ]
+        ]
+      }
+    }
+  ],
+  "host_method": "CPU only. Distinct 256 MiB ranges of the 27B checkpoint at most 1% resident by mincore. Sequential mmap, eight 32 MiB windows copied by memmove into the same buffer. Serial uses MADV_POPULATE_READ. Parallel divides each window among direct readers. Forward, reverse, forward order. Milliseconds exclude CUDA. Two additional 8-reader prefetch variants omitted.",
+  "host_copy_ms": {
+    "1": [
+      593.16,
+      503.67,
+      488.43
+    ],
+    "8": [
+      138.58,
+      138.96,
+      128.9
+    ],
+    "12": [
+      100.38,
+      102.47,
+      100.37
+    ],
+    "16": [
+      88.69,
+      85.2,
+      82.83
+    ]
+  },
+  "method": "One epoch of the control document workload, 512 train, 128 validation, 32 updates, rank 4, training scores off. Pilot uses the first 16 and 1 pages. BF16 vision and decoder enabled. NVML sampled the process every 20 ms through exit. Prior runs in controls sampled at 50 ms. Cached fraction is Linux mincore immediately before launch across all model shards. Model load includes weight upload, excludes token selection after input validation. Process time includes both and scoring and export. Other CPU work and filesystem cache state vary. No sample showed another GPU process.",
+  "pilot_method": "base is the original binary. load changes only mapped uploads. prod also selects projection plans and narrows the frozen table.",
+  "pilots": {
+    "load-flash-0-short": {
+      "cached_fraction": 0.0,
+      "model_load_seconds": 4.732,
+      "weight_upload_seconds": 4.274,
+      "update_seconds": 4.045682239,
+      "process_seconds": 10.317,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 471,
+      "shared_samples": 0
+    },
+    "base-flash-0-short": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.633,
+      "weight_upload_seconds": 1.208,
+      "update_seconds": 3.973791449,
+      "process_seconds": 6.956,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 307,
+      "shared_samples": 0
+    },
+    "base-flash-0-short-b": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.606,
+      "weight_upload_seconds": 1.2,
+      "update_seconds": 3.971942943,
+      "process_seconds": 6.856,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 306,
+      "shared_samples": 0
+    },
+    "load-flash-0-short-b": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.432,
+      "weight_upload_seconds": 1.019,
+      "update_seconds": 3.974889256,
+      "process_seconds": 6.794,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 296,
+      "shared_samples": 0
+    },
+    "base-large-0-short": {
+      "cached_fraction": 0.1755,
+      "model_load_seconds": 98.92,
+      "weight_upload_seconds": 98.366,
+      "update_seconds": 19.870556072,
+      "process_seconds": 122.381,
+      "process_peak_gib": 49.80455,
+      "nvml_samples": 5812,
+      "shared_samples": 0
+    },
+    "load-large-0-short": {
+      "cached_fraction": 0.6609,
+      "model_load_seconds": 15.861,
+      "weight_upload_seconds": 15.375,
+      "update_seconds": 19.55808434,
+      "process_seconds": 38.084,
+      "process_peak_gib": 49.80455,
+      "nvml_samples": 1753,
+      "shared_samples": 0
+    },
+    "prod-flash-0-short": {
+      "cached_fraction": 0.9047,
+      "model_load_seconds": 1.399,
+      "weight_upload_seconds": 0.936,
+      "update_seconds": 4.007708602,
+      "process_seconds": 6.724,
+      "process_peak_gib": 8.089035,
+      "nvml_samples": 296,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1536
+    },
+    "prod-flash-0-short-b": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.322,
+      "weight_upload_seconds": 0.897,
+      "update_seconds": 3.981215843,
+      "process_seconds": 6.614,
+      "process_peak_gib": 8.089035,
+      "nvml_samples": 291,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1536
+    },
+    "prod-large-0-short": {
+      "cached_fraction": 0.266,
+      "model_load_seconds": 15.223,
+      "weight_upload_seconds": 14.718,
+      "update_seconds": 19.475155253,
+      "process_seconds": 37.035,
+      "process_peak_gib": 47.436386,
+      "nvml_samples": 1717,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1024
+    },
+    "base-flash-0-short-warm": {
+      "cached_fraction": 0.9047,
+      "model_load_seconds": 3.8,
+      "weight_upload_seconds": 3.394,
+      "update_seconds": 3.999851021,
+      "process_seconds": 9.131,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 413,
+      "shared_samples": 0
+    },
+    "base-flash-0-short-c": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.783,
+      "weight_upload_seconds": 1.362,
+      "update_seconds": 4.014721239,
+      "process_seconds": 7.148,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 317,
+      "shared_samples": 0
+    },
+    "prod-flash-0-short-c": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.338,
+      "weight_upload_seconds": 0.915,
+      "update_seconds": 4.018762338,
+      "process_seconds": 6.667,
+      "process_peak_gib": 8.089035,
+      "nvml_samples": 295,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1536
+    },
+    "prod-flash-0-short-d": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.333,
+      "weight_upload_seconds": 0.912,
+      "update_seconds": 4.01941251,
+      "process_seconds": 6.737,
+      "process_peak_gib": 8.089035,
+      "nvml_samples": 298,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1536
+    },
+    "base-flash-0-short-d": {
+      "cached_fraction": 1.0,
+      "model_load_seconds": 1.755,
+      "weight_upload_seconds": 1.358,
+      "update_seconds": 4.034605213,
+      "process_seconds": 7.19,
+      "process_peak_gib": 9.273117,
+      "nvml_samples": 315,
+      "shared_samples": 0
+    },
+    "base-large-0-short-warm": {
+      "cached_fraction": 0.9657,
+      "model_load_seconds": 17.841,
+      "weight_upload_seconds": 17.313,
+      "update_seconds": 22.071992005,
+      "process_seconds": 42.799,
+      "process_peak_gib": 49.804535,
+      "nvml_samples": 1803,
+      "shared_samples": 0
+    },
+    "base-large-0-short-c": {
+      "cached_fraction": 0.976,
+      "model_load_seconds": 94.986,
+      "weight_upload_seconds": 94.488,
+      "update_seconds": 20.499298289,
+      "process_seconds": 118.567,
+      "process_peak_gib": 49.804535,
+      "nvml_samples": 5439,
+      "shared_samples": 0
+    },
+    "prod-large-0-short-c": {
+      "cached_fraction": 0.7319,
+      "model_load_seconds": 9.155,
+      "weight_upload_seconds": 8.658,
+      "update_seconds": 18.968635969,
+      "process_seconds": 30.409,
+      "process_peak_gib": 47.436386,
+      "nvml_samples": 1386,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1024
+    },
+    "base-large-0-short-d": {
+      "cached_fraction": 0.9112,
+      "model_load_seconds": 20.485,
+      "weight_upload_seconds": 19.969,
+      "update_seconds": 19.358779418,
+      "process_seconds": 42.266,
+      "process_peak_gib": 49.80452,
+      "nvml_samples": 1956,
+      "shared_samples": 0
+    },
+    "load-large-0-short-d": {
+      "cached_fraction": 0.5075,
+      "model_load_seconds": 13.936,
+      "weight_upload_seconds": 13.325,
+      "update_seconds": 19.094088498,
+      "process_seconds": 35.518,
+      "process_peak_gib": 49.80455,
+      "nvml_samples": 1632,
+      "shared_samples": 0
+    },
+    "prod-large-0-short-d": {
+      "cached_fraction": 0.6422,
+      "model_load_seconds": 12.036,
+      "weight_upload_seconds": 11.538,
+      "update_seconds": 18.84521308,
+      "process_seconds": 33.239,
+      "process_peak_gib": 47.436386,
+      "nvml_samples": 1539,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 1024
+    }
+  },
+  "documents": {
+    "Flash": {
+      "reference_workload": "Flash_documents",
+      "initial_eval": {
+        "nll": 1.1881517124057925,
+        "correct": 84,
+        "rows": 128
+      },
+      "final_eval": {
+        "nll": 1.1025903901413783,
+        "correct": 85,
+        "rows": 128
+      },
+      "adapter_sha256": "6f6f6ec6bd1a57d76fb8c5ed61b14e6d9db55b99892fc77b014433c89225cf9d",
+      "measurements": {
+        "0": {
+          "cached_fraction": 1.0,
+          "model_load_seconds": 1.309,
+          "weight_upload_seconds": 0.903,
+          "update_seconds": 125.695529315,
+          "process_seconds": 155.273,
+          "process_peak_gib": 8.089035,
+          "nvml_samples": 7447,
+          "shared_samples": 0,
+          "embedding_rows": 97,
+          "bf16_gradient_projections": 49152,
+          "vision_cache_mib": 0,
+          "decoder_blocks_saved": 0,
+          "vision_cache_peak_bytes": 0
+        },
+        "896": {
+          "cached_fraction": 1.0,
+          "model_load_seconds": 1.311,
+          "weight_upload_seconds": 0.909,
+          "update_seconds": 113.411640905,
+          "process_seconds": 142.801,
+          "process_peak_gib": 8.523849,
+          "nvml_samples": 6878,
+          "shared_samples": 0,
+          "embedding_rows": 97,
+          "bf16_gradient_projections": 49152,
+          "vision_cache_mib": 896,
+          "decoder_blocks_saved": 16384,
+          "vision_cache_peak_bytes": 586572800
+        }
+      }
+    },
+    "27B": {
+      "reference_workload": "27B_documents",
+      "initial_eval": {
+        "nll": 1.2348806864299626,
+        "correct": 78,
+        "rows": 128
+      },
+      "final_eval": {
+        "nll": 1.18449129951093,
+        "correct": 83,
+        "rows": 128
+      },
+      "adapter_sha256": "2a010ca44c71793770fd0e0bd1fc6dbb4c6f0623d23c143fee8aac91fb5c28ab",
+      "measurements": {
+        "0": {
+          "cached_fraction": 0.9994,
+          "model_load_seconds": 5.532,
+          "weight_upload_seconds": 5.056,
+          "update_seconds": 605.582125723,
+          "process_seconds": 721.708,
+          "process_peak_gib": 47.436386,
+          "nvml_samples": 34863,
+          "shared_samples": 0,
+          "embedding_rows": 97,
+          "bf16_gradient_projections": 32768,
+          "vision_cache_mib": 0,
+          "decoder_blocks_saved": 0,
+          "vision_cache_peak_bytes": 0
+        },
+        "2304": {
+          "cached_fraction": 0.9245,
+          "model_load_seconds": 11.623,
+          "weight_upload_seconds": 11.044,
+          "update_seconds": 582.852026144,
+          "process_seconds": 711.583,
+          "process_peak_gib": 49.18277,
+          "nvml_samples": 34001,
+          "shared_samples": 0,
+          "embedding_rows": 97,
+          "bf16_gradient_projections": 32768,
+          "vision_cache_mib": 2304,
+          "decoder_blocks_saved": 32768,
+          "vision_cache_peak_bytes": 1948953600
+        }
+      }
+    }
+  },
+  "cached_check_method": "First 48 train and first 4 development pages from the 27B workload. Same 2304 MiB setting, 3 updates, scoring off. Control, current, current, control. All losses matched the first three full-epoch losses. Both models here refer to the same 27B checkpoint. The four runs exported byte-identical adapters and matched each other on development scores.",
+  "cached_check": {
+    "base-large-2304-check-a": {
+      "cached_fraction": 0.9549,
+      "model_load_seconds": 15.039,
+      "weight_upload_seconds": 14.544,
+      "update_seconds": 50.264930991,
+      "process_seconds": 70.594,
+      "process_peak_gib": 51.550949,
+      "nvml_samples": 3280,
+      "shared_samples": 0
+    },
+    "prod-large-2304-check-a": {
+      "cached_fraction": 0.9526,
+      "model_load_seconds": 8.001,
+      "weight_upload_seconds": 7.499,
+      "update_seconds": 50.224477023,
+      "process_seconds": 63.198,
+      "process_peak_gib": 49.182785,
+      "nvml_samples": 2942,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 3072
+    },
+    "prod-large-2304-check-b": {
+      "cached_fraction": 0.969,
+      "model_load_seconds": 5.926,
+      "weight_upload_seconds": 5.46,
+      "update_seconds": 50.095244365,
+      "process_seconds": 60.984,
+      "process_peak_gib": 49.182732,
+      "nvml_samples": 2847,
+      "shared_samples": 0,
+      "embedding_rows": 97,
+      "bf16_gradient_projections": 3072
+    },
+    "base-large-2304-check-b": {
+      "cached_fraction": 0.8503,
+      "model_load_seconds": 31.161,
+      "weight_upload_seconds": 30.622,
+      "update_seconds": 49.98309393,
+      "process_seconds": 86.123,
+      "process_peak_gib": 51.550949,
+      "nvml_samples": 4068,
+      "shared_samples": 0
+    }
+  },
+  "mixed_method": "Control mixed text/image jobs with training scores on, 6 epochs, 18 updates and rank 2. Both scoring passes, all step losses, target weights and exported adapter bytes match the prior native zero-cache run.",
+  "mixed": {
+    "Flash": {
+      "reference_workload": "Flash_mixed",
+      "adapter_sha256": "eb229e57e94c2f82c132923ab3f085e7987fbfb0108d54a3bf6d7fca47810de6",
+      "measurements": {
+        "zero": [
+          {
+            "cached_fraction": 1.0,
+            "model_load_seconds": 1.351,
+            "weight_upload_seconds": 0.923,
+            "update_seconds": 10.653285134,
+            "process_seconds": 14.962,
+            "process_peak_gib": 9.30278,
+            "nvml_samples": 702,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 0,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 0,
+            "vision_cache_peak_bytes": 0
+          },
+          {
+            "cached_fraction": 1.0,
+            "model_load_seconds": 1.258,
+            "weight_upload_seconds": 0.852,
+            "update_seconds": 10.643949213,
+            "process_seconds": 14.869,
+            "process_peak_gib": 9.30278,
+            "nvml_samples": 695,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 0,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 0,
+            "vision_cache_peak_bytes": 0
+          }
+        ],
+        "cached": [
+          {
+            "cached_fraction": 1.0,
+            "model_load_seconds": 1.258,
+            "weight_upload_seconds": 0.853,
+            "update_seconds": 9.207715899,
+            "process_seconds": 13.234,
+            "process_peak_gib": 12.749557,
+            "nvml_samples": 609,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 3072,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 384,
+            "vision_cache_peak_bytes": 3128294400
+          }
+        ],
+        "cached_pool": [
+          {
+            "cached_fraction": 0.7571,
+            "model_load_seconds": 2.912,
+            "weight_upload_seconds": 2.499,
+            "update_seconds": 8.197455027,
+            "process_seconds": 13.902,
+            "process_peak_gib": 14.110703,
+            "nvml_samples": 641,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 3072,
+            "temporary_pool_mib": 4096,
+            "decoder_blocks_saved": 384,
+            "vision_cache_peak_bytes": 3128294400
+          },
+          {
+            "cached_fraction": 0.2376,
+            "model_load_seconds": 3.992,
+            "weight_upload_seconds": 3.559,
+            "update_seconds": 8.230580514,
+            "process_seconds": 15.022,
+            "process_peak_gib": 14.110703,
+            "nvml_samples": 698,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 3072,
+            "temporary_pool_mib": 4096,
+            "decoder_blocks_saved": 384,
+            "vision_cache_peak_bytes": 3128294400
+          }
+        ]
+      }
+    },
+    "27B": {
+      "reference_workload": "27B_mixed",
+      "adapter_sha256": "28e592be398e61679187d10f5b9af356cc1d442cb3c68679702581885053a097",
+      "measurements": {
+        "zero": [
+          {
+            "cached_fraction": 0.9562,
+            "model_load_seconds": 6.276,
+            "weight_upload_seconds": 5.821,
+            "update_seconds": 40.468386466,
+            "process_seconds": 54.352,
+            "process_peak_gib": 50.015915,
+            "nvml_samples": 2491,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 0,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 0,
+            "vision_cache_peak_bytes": 0
+          },
+          {
+            "cached_fraction": 0.8902,
+            "model_load_seconds": 8.243,
+            "weight_upload_seconds": 7.753,
+            "update_seconds": 39.869979598,
+            "process_seconds": 55.928,
+            "process_peak_gib": 50.015915,
+            "nvml_samples": 2598,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 0,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 0,
+            "vision_cache_peak_bytes": 0
+          }
+        ],
+        "cached": [
+          {
+            "cached_fraction": 0.8472,
+            "model_load_seconds": 9.635,
+            "weight_upload_seconds": 9.048,
+            "update_seconds": 37.51984533,
+            "process_seconds": 54.716,
+            "process_peak_gib": 59.612473,
+            "nvml_samples": 2428,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 10240,
+            "temporary_pool_mib": null,
+            "decoder_blocks_saved": 768,
+            "vision_cache_peak_bytes": 10367751168
+          }
+        ],
+        "cached_pool": [
+          {
+            "cached_fraction": 0.6353,
+            "model_load_seconds": 12.019,
+            "weight_upload_seconds": 11.517,
+            "update_seconds": 33.134916478,
+            "process_seconds": 52.663,
+            "process_peak_gib": 62.695847,
+            "nvml_samples": 2405,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 10240,
+            "temporary_pool_mib": 4096,
+            "decoder_blocks_saved": 768,
+            "vision_cache_peak_bytes": 10367751168
+          },
+          {
+            "cached_fraction": 0.9086,
+            "model_load_seconds": 9.339,
+            "weight_upload_seconds": 8.856,
+            "update_seconds": 32.486973973,
+            "process_seconds": 49.477,
+            "process_peak_gib": 62.695847,
+            "nvml_samples": 2258,
+            "shared_samples": 0,
+            "embedding_rows": 100,
+            "bf16_gradient_projections": 0,
+            "vision_cache_mib": 10240,
+            "temporary_pool_mib": 4096,
+            "decoder_blocks_saved": 768,
+            "vision_cache_peak_bytes": 10367751168
+          }
+        ]
+      }
+    }
+  },
+  "excluded": [
+    {
+      "run": "Flash mixed 3072 MiB using default temporary pool, first attempt",
+      "shared_samples": 101
+    }
+  ],
+  "profile_method": "Separate Nsight Systems traces of one scored Flash update with a cache budget of 896 MiB. Kernel durations and launch counts within the pair of synchronizations matching the update timer.",
+  "profiles": {
+    "before": {
+      "allocations": 255,
+      "allocation_duration_ns": 66734928,
+      "window_ns": 3500530881,
+      "sync_pair_mismatch_ns": 943,
+      "groups": {
+        "replay": {
+          "launches": 768,
+          "duration_ns": 773473472
+        },
+        "conversion": {
+          "launches": 13248,
+          "duration_ns": 192000557
+        },
+        "activation": {
+          "launches": 1344,
+          "duration_ns": 79674558
+        },
+        "solve": {
+          "launches": 1920,
+          "duration_ns": 87265984
+        },
+        "matrix": {
+          "launches": 19122,
+          "duration_ns": 1569146144
+        },
+        "rms": {
+          "launches": 4128,
+          "duration_ns": 155363904
+        },
+        "add": {
+          "launches": 4015,
+          "duration_ns": 50775872
+        },
+        "all": {
+          "launches": 58123,
+          "duration_ns": 3240397451
+        }
+      }
+    },
+    "optimized": {
+      "allocations": 255,
+      "allocation_duration_ns": 72863648,
+      "window_ns": 3491618952,
+      "sync_pair_mismatch_ns": 8696,
+      "groups": {
+        "replay": {
+          "launches": 768,
+          "duration_ns": 778962240
+        },
+        "conversion": {
+          "launches": 13248,
+          "duration_ns": 193718674
+        },
+        "activation": {
+          "launches": 1344,
+          "duration_ns": 80819008
+        },
+        "solve": {
+          "launches": 1920,
+          "duration_ns": 87957600
+        },
+        "matrix": {
+          "launches": 19122,
+          "duration_ns": 1547054720
+        },
+        "rms": {
+          "launches": 4128,
+          "duration_ns": 157440160
+        },
+        "add": {
+          "launches": 4015,
+          "duration_ns": 51001184
+        },
+        "all": {
+          "launches": 58123,
+          "duration_ns": 3224003570
+        }
+      }
+    }
+  },
+  "regressions": {
+    "replay-27b": {
+      "updates": 6,
+      "files": 9,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-27b-skip": {
+      "updates": 6,
+      "files": 9,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-27ball": {
+      "updates": 2,
+      "files": 5,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-all": {
+      "updates": 2,
+      "files": 5,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-long": {
+      "updates": 12,
+      "files": 15,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-long-cache3072-a": {
+      "updates": 12,
+      "files": 15,
+      "prefix": 15,
+      "saved": 256
+    },
+    "replay-long-skip": {
+      "updates": 12,
+      "files": 15,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-multi": {
+      "updates": 4,
+      "files": 7,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-pair": {
+      "updates": 4,
+      "files": 7,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-split": {
+      "updates": 2,
+      "files": 5,
+      "prefix": 0,
+      "saved": 0
+    },
+    "replay-split-cache128-a": {
+      "updates": 2,
+      "files": 5,
+      "prefix": 3,
+      "saved": 18
+    },
+    "replay-split-cache128-skip": {
+      "updates": 2,
+      "files": 5,
+      "prefix": 1,
+      "saved": 18
+    }
+  }
+}

@@ -110,3 +110,48 @@ pub const gated = struct {
         \\
     , .{ .product = product });
 };
+
+pub const gated_training = struct {
+    const plan = @import("../../cuda_standalone.zig").GatedProduct;
+    pub const source_0 = program.render(
+        \\// The GEMMs already publish BF16 pairs. Consume and produce that layout
+        \\// directly, including both cotangents, without staging through F32 arrays.
+        \\extern "C" __global__ void {{silu}}(
+        \\        const __nv_bfloat162* gate, const __nv_bfloat162* up, const __nv_bfloat162* dy,
+        \\        __nv_bfloat162* out, __nv_bfloat162* other, unsigned pairs) {
+        \\    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
+        \\    if (i >= pairs) return;
+        \\    const float2 x = __bfloat1622float2(gate[i]), y = __bfloat1622float2(up[i]);
+        \\    const float2 act = make_float2(bf16(x.x*sigmoid(x.x)), bf16(x.y*sigmoid(x.y)));
+        \\    if (dy) {
+        \\        const float2 g = __bfloat1622float2(dy[i]);
+        \\        other[i] = __floats2bfloat162_rn(g.x*act.x, g.y*act.y);
+        \\        out[i] = __floats2bfloat162_rn(bf16(g.x*y.x)*silu_grad(x.x), bf16(g.y*y.y)*silu_grad(x.y));
+        \\    } else {
+        \\        out[i] = __floats2bfloat162_rn(act.x*y.x, act.y*y.y);
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ void {{add}}(const float* x, const float* y, float* out, unsigned n) {
+        \\    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
+        \\    if (i < n) out[i] = bf16(x[i]+y[i]);
+        \\}
+        \\
+        \\// Add a packed projection directly to a residual. The residual is
+        \\// wide at the embedding boundary and packed between decoder blocks.
+        \\extern "C" __global__ void {{residual}}(
+        \\    const void* residual, const __nv_bfloat162* projection, void* out,
+        \\    unsigned pairs, unsigned read_packed, unsigned write_packed) {
+        \\    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
+        \\    if (i >= pairs) return;
+        \\    const float2 x = read_packed
+        \\        ? __bfloat1622float2(static_cast<const __nv_bfloat162*>(residual)[i])
+        \\        : static_cast<const float2*>(residual)[i];
+        \\    const float2 y = __bfloat1622float2(projection[i]);
+        \\    const __nv_bfloat162 sum = __floats2bfloat162_rn(x.x+y.x, x.y+y.y);
+        \\    if (write_packed) static_cast<__nv_bfloat162*>(out)[i] = sum;
+        \\    else static_cast<float2*>(out)[i] = __bfloat1622float2(sum);
+        \\}
+        \\
+    , .{ .silu = plan.silu, .add = plan.add, .residual = plan.residual });
+};

@@ -1,0 +1,1412 @@
+{
+  "device": "NVIDIA GB10, SM121, one GPU",
+  "platform": "Linux aarch64",
+  "toolchain": "Nix Zig 0.17.0, ReleaseFast, CUDA 13.0",
+  "baseline": "aeff11f5d2",
+  "optimized": "2fb5e0c3c3",
+  "pytorch": "2.13.0+cu130",
+  "jobs": {
+    "flash-joint-readout": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.37941554,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.33827889,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.096770137,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.14848645,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 3.7103891e-06,
+          "weight": 7.4505806e-09,
+          "loss": 1.4451419e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 0.0,
+          "weight": 3.7252903e-09,
+          "loss": 2.220446e-16
+        }
+      },
+      "publisher": {
+        "passed": true,
+        "max_gradient_relative_l2": 0.013022878,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0066191889
+        },
+        "final": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0028139077
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.14848592,
+        "nll_error": 5.3342872e-07,
+        "flips": 0,
+        "max_dprob": 1.110223e-16
+      }
+    },
+    "flash-joint-lora": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.37941328,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.3754974,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.096770695,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.1022102,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 2.0593354e-08,
+          "gradient": 1.937151e-07,
+          "weight": 2.6395446e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 1.110223e-16,
+          "gradient": 2.9802322e-08,
+          "weight": 3.7252903e-09
+        }
+      },
+      "publisher": {
+        "passed": true,
+        "max_gradient_relative_l2": 0.0081357462,
+        "same_features_gradient_relative_l2": 8.9322075e-06,
+        "initial": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0066099463
+        },
+        "final": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0032344046
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.10221971,
+        "nll_error": 9.5016928e-06,
+        "flips": 0,
+        "max_dprob": 3.4238192e-05
+      }
+    },
+    "flash-joint-qlora": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.41383767,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.40673958,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.090771205,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.096393493,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 3.8703384e-10,
+          "gradient": 2.9802322e-08,
+          "weight": 1.4255056e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 2.220446e-16,
+          "gradient": 2.9802322e-08,
+          "weight": 3.7252903e-09
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.096404791,
+        "nll_error": 1.1298616e-05,
+        "flips": 0,
+        "max_dprob": 4.4062603e-05
+      }
+    },
+    "flash-48-readout": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.183695,
+        "correct": 4,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.25196748,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1495457,
+        "correct": 2,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.27870719,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 6.9022179e-05,
+          "weight": 2.0116568e-07,
+          "loss": 3.4341368e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 2.3841858e-06,
+          "weight": 7.4505806e-09,
+          "loss": 3.1118523e-07
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.031697087,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 36,
+          "flips": 3,
+          "max_dprob": 0.014403808
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0071902358
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "flash-48-lora": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.1837158,
+        "correct": 4,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.0049652568,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.149551,
+        "correct": 2,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.0096251318,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 1.5340481e-06,
+          "gradient": 3.5881996e-05,
+          "weight": 3.6107376e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 1.1920929e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.064884521,
+        "same_features_gradient_relative_l2": 2.7777307e-05,
+        "initial": {
+          "rows": 36,
+          "flips": 3,
+          "max_dprob": 0.014402718
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0044612079
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "flash-48-qlora": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.1428557,
+        "correct": 7,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.00044868163,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1196236,
+        "correct": 5,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.0081279145,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 6.4248355e-07,
+          "gradient": 1.6741455e-05,
+          "weight": 6.2298495e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 3.3306691e-16,
+          "gradient": 1.7881393e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "flash-96-readout": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.183695,
+        "correct": 4,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.096669725,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1495457,
+        "correct": 2,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.11924004,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 6.9022179e-05,
+          "weight": 3.054738e-07,
+          "loss": 3.4341368e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 2.3841858e-06,
+          "weight": 7.4505806e-09,
+          "loss": 3.1118523e-07
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.05667644,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 36,
+          "flips": 3,
+          "max_dprob": 0.014403808
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.007250802
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.11924034,
+        "nll_error": 2.9430698e-07,
+        "flips": 0,
+        "max_dprob": 1.110223e-16
+      }
+    },
+    "flash-96-lora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1837158,
+        "correct": 4,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 5.7166732e-05,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.149551,
+        "correct": 2,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.00027215186,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: step 62 language_model.layers.31.mlp.gate_proj.weight.lora_A gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 1 / 10240 (0.0%)",
+          "Greatest absolute difference: 3.21120023727417e-05 at index (1, 0) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.0011350191198289394 at index (1, 0) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 3.8146973e-06,
+          "weight": 7.4505806e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.063773699,
+        "same_features_gradient_relative_l2": 5.7793809e-06,
+        "initial": {
+          "rows": 36,
+          "flips": 3,
+          "max_dprob": 0.014402718
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 7.5841173e-05
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.00027225766,
+        "nll_error": 1.0580609e-07,
+        "flips": 0,
+        "max_dprob": 2.0821949e-06
+      }
+    },
+    "flash-96-qlora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1428557,
+        "correct": 7,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 5.7011106e-06,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1196236,
+        "correct": 5,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.00026131062,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 6.4248355e-07,
+          "gradient": 1.6741455e-05,
+          "weight": 6.2298495e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 3.3306691e-16,
+          "gradient": 1.7881393e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.0002628008,
+        "nll_error": 1.4901818e-06,
+        "flips": 0,
+        "max_dprob": 1.5029724e-05
+      }
+    },
+    "flash-default96-lora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1837158,
+        "correct": 4,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 1.0002438,
+        "correct": 16,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.149551,
+        "correct": 2,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.99952036,
+        "correct": 7,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 5.8600203e-07,
+          "gradient": 4.3213367e-07,
+          "weight": 3.3644028e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 6.6613381e-16,
+          "gradient": 1.1920929e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.053015854,
+        "same_features_gradient_relative_l2": 3.371606e-05,
+        "initial": {
+          "rows": 36,
+          "flips": 3,
+          "max_dprob": 0.014402718
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0082691914
+        }
+      }
+    },
+    "27b-joint-readout": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.36745657,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.34547955,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.041766468,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.047950302,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 1.1920929e-07,
+          "weight": 7.4505806e-09,
+          "loss": 1.7303376e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 0.0,
+          "weight": 7.4505806e-09,
+          "loss": 2.220446e-16
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.11368018,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0057597519
+        },
+        "final": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0054391923
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.047949999,
+        "nll_error": 3.0295231e-07,
+        "flips": 0,
+        "max_dprob": 1.7347235e-18
+      }
+    },
+    "27b-joint-lora": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.36747794,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.36678516,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.04177116,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.041050442,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 5.8870986e-10,
+          "gradient": 7.4505806e-09,
+          "weight": 1.4214311e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 1.110223e-16,
+          "gradient": 5.5879354e-09,
+          "weight": 3.7252903e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.14785691,
+        "same_features_gradient_relative_l2": 1.0884728e-05,
+        "initial": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0057379655
+        },
+        "final": {
+          "rows": 8,
+          "flips": 0,
+          "max_dprob": 0.0049926174
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.041023625,
+        "nll_error": 2.6817425e-05,
+        "flips": 0,
+        "max_dprob": 4.9689491e-05
+      }
+    },
+    "27b-joint-qlora": {
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.34351252,
+        "correct": 3,
+        "rows": 5
+      },
+      "final_train": {
+        "nll": 0.34321168,
+        "correct": 3,
+        "rows": 5
+      },
+      "initial_eval": {
+        "nll": 0.045325657,
+        "correct": 3,
+        "rows": 3
+      },
+      "final_eval": {
+        "nll": 0.046270593,
+        "correct": 3,
+        "rows": 3
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 8.003177e-08,
+          "gradient": 3.259629e-08,
+          "weight": 1.4650141e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 2.220446e-16,
+          "gradient": 3.7252903e-09,
+          "weight": 3.7252903e-09
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 3,
+        "correct": 3,
+        "nll": 0.046254378,
+        "nll_error": 1.6215158e-05,
+        "flips": 0,
+        "max_dprob": 3.4424555e-05
+      }
+    },
+    "27b-48-readout": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.1401535,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.35618718,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127881,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.45530973,
+        "correct": 11,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: update 12 gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 1 / 1305600 (0.0%)",
+          "Greatest absolute difference: 0.00011494755744934082 at index (1, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.00028817454585805535 at index (1, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 2.8871e-06,
+          "weight": 7.4505806e-09,
+          "loss": 3.1724424e-07
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.07889653,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014053663
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0082478419
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "27b-48-lora": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.1401669,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.25157281,
+        "correct": 23,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127941,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.35592859,
+        "correct": 10,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: step 37 language_model.layers.63.mlp.gate_proj.weight.lora_A gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 1 / 20480 (0.0%)",
+          "Greatest absolute difference: 2.796761691570282e-05 at index (3, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.0010619832901284099 at index (3, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 2.3841858e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.23368621,
+        "same_features_gradient_relative_l2": 3.5841316e-05,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014114721
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.018702444
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "27b-48-qlora": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 1.1389469,
+        "correct": 7,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.46805661,
+        "correct": 20,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1527776,
+        "correct": 4,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.85715395,
+        "correct": 9,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: step 39 language_model.layers.63.mlp.gate_proj.weight.lora_A gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 2 / 20480 (0.0%)",
+          "Greatest absolute difference: 0.00010064244270324707 at index (0, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.00048735758173279464 at index (3, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 2.3841858e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "matches_96_step_prefix": true
+    },
+    "27b-96-readout": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1401535,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.15477088,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127881,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.25659819,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: update 12 gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 1 / 1305600 (0.0%)",
+          "Greatest absolute difference: 0.00011494755744934082 at index (1, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.00028817454585805535 at index (1, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 2.8871e-06,
+          "weight": 7.4505806e-09,
+          "loss": 3.1724424e-07
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.12423169,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014053663
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.012591025
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.25659752,
+        "nll_error": 6.6904245e-07,
+        "flips": 0,
+        "max_dprob": 1.110223e-16
+      }
+    },
+    "27b-96-lora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1401669,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.0039038316,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127941,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.057010706,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: step 37 language_model.layers.63.mlp.gate_proj.weight.lora_A gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 1 / 20480 (0.0%)",
+          "Greatest absolute difference: 2.796761691570282e-05 at index (3, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.0010619832901284099 at index (3, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 4.7683716e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "publisher": {
+        "passed": true,
+        "max_gradient_relative_l2": 0.044468377,
+        "same_features_gradient_relative_l2": 1.5698735e-05,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014114721
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.039870193
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.056959262,
+        "nll_error": 5.1443644e-05,
+        "flips": 0,
+        "max_dprob": 0.00029537434
+      }
+    },
+    "27b-96-qlora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1389469,
+        "correct": 7,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.0012835785,
+        "correct": 24,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1527776,
+        "correct": 4,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.019102037,
+        "correct": 12,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": false,
+        "first_failure": "AssertionError: step 39 language_model.layers.63.mlp.gate_proj.weight.lora_A gradient: Tensor-likes are not close!",
+        "details": [
+          "Mismatched elements: 2 / 20480 (0.0%)",
+          "Greatest absolute difference: 0.00010064244270324707 at index (0, 3994) (up to 2e-05 allowed)",
+          "Greatest relative difference: 0.00048735758173279464 at index (3, 3994) (up to 0.0002 allowed)"
+        ]
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 4.4408921e-16,
+          "gradient": 4.7683716e-07,
+          "weight": 7.4505806e-09
+        }
+      },
+      "reload": {
+        "passed": true,
+        "rows": 12,
+        "correct": 12,
+        "nll": 0.019101886,
+        "nll_error": 1.5031311e-07,
+        "flips": 0,
+        "max_dprob": 2.2012023e-05
+      }
+    },
+    "27b-default96-readout": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1401535,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 0.77808656,
+        "correct": 23,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127881,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 0.80098182,
+        "correct": 9,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 2.5987625e-05,
+          "weight": 3.3818651e-07,
+          "loss": 2.2178962e-06
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "gradient": 3.5762787e-06,
+          "weight": 3.7252903e-09,
+          "loss": 2.3642335e-07
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.078594431,
+        "same_features_gradient_relative_l2": 0.0,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014053663
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0078591758
+        }
+      }
+    },
+    "27b-default96-lora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1401669,
+        "correct": 8,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 1.0739966,
+        "correct": 8,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1127941,
+        "correct": 6,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 1.0429948,
+        "correct": 7,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 3.9923232e-07,
+          "gradient": 4.7311187e-07,
+          "weight": 4.4039916e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 6.6613381e-16,
+          "gradient": 7.4505806e-08,
+          "weight": 3.7252903e-09
+        }
+      },
+      "publisher": {
+        "passed": false,
+        "max_gradient_relative_l2": 0.095062412,
+        "same_features_gradient_relative_l2": 4.7359677e-05,
+        "initial": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.014114721
+        },
+        "final": {
+          "rows": 36,
+          "flips": 0,
+          "max_dprob": 0.0083508826
+        }
+      }
+    },
+    "27b-default96-qlora": {
+      "updates": 96,
+      "initial_train": {
+        "nll": 1.1389469,
+        "correct": 7,
+        "rows": 24
+      },
+      "final_train": {
+        "nll": 1.0779167,
+        "correct": 9,
+        "rows": 24
+      },
+      "initial_eval": {
+        "nll": 1.1527776,
+        "correct": 4,
+        "rows": 12
+      },
+      "final_eval": {
+        "nll": 1.0702643,
+        "correct": 3,
+        "rows": 12
+      },
+      "trajectory": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 3.5359314e-07,
+          "gradient": 4.1723251e-07,
+          "weight": 4.3204636e-07
+        }
+      },
+      "local": {
+        "passed": true,
+        "max_absolute_error": {
+          "loss": 6.6613381e-16,
+          "gradient": 5.9604645e-08,
+          "weight": 3.7252903e-09
+        }
+      }
+    }
+  },
+  "comparison": {
+    "flash-joint-readout": {
+      "max_step_nll_delta": 1.110223e-16,
+      "tensor_files": 6,
+      "different_files": [],
+      "identical_final_export": true
+    },
+    "flash-joint-lora": {
+      "max_step_nll_delta": 1.110223e-16,
+      "tensor_files": 7,
+      "different_files": [],
+      "identical_final_export": true
+    },
+    "flash-joint-qlora": {
+      "max_step_nll_delta": 3.3306691e-16,
+      "tensor_files": 7,
+      "different_files": [],
+      "identical_final_export": true
+    },
+    "flash-96-lora": {
+      "max_step_nll_delta": 4.4408921e-16,
+      "tensor_files": 99,
+      "different_files": [
+        "step-68.safetensors"
+      ],
+      "gradient_elements_changed": 32,
+      "max_absolute_gradient_delta": 4.5474735e-13,
+      "identical_final_export": true
+    },
+    "27b-joint-readout": {
+      "max_step_nll_delta": 2.220446e-16,
+      "tensor_files": 6,
+      "different_files": [],
+      "identical_final_export": true
+    },
+    "27b-joint-lora": {
+      "max_step_nll_delta": 1.110223e-16,
+      "tensor_files": 7,
+      "different_files": [],
+      "identical_final_export": true
+    },
+    "27b-joint-qlora": {
+      "max_step_nll_delta": 3.3306691e-16,
+      "tensor_files": 7,
+      "different_files": [],
+      "identical_final_export": true
+    }
+  },
+  "update_windows": {
+    "flash-96-readout": {
+      "baseline_ms_per_update": [
+        0.249665,
+        0.253322,
+        0.20277
+      ],
+      "optimized_ms_per_update": [
+        0.232305,
+        0.229612,
+        0.223381
+      ],
+      "median_speedup": 1.087,
+      "paired_exports_identical": [
+        true,
+        true,
+        true
+      ]
+    },
+    "flash-96-lora": {
+      "baseline_ms_per_update": [
+        4.163376,
+        4.105347,
+        4.164761
+      ],
+      "optimized_ms_per_update": [
+        2.824976,
+        3.050799,
+        3.013945
+      ],
+      "median_speedup": 1.381,
+      "paired_exports_identical": [
+        true,
+        true,
+        true
+      ]
+    },
+    "flash-96-qlora": {
+      "baseline_ms_per_update": [
+        3.336803
+      ],
+      "optimized_ms_per_update": [
+        2.34826
+      ],
+      "median_speedup": 1.421,
+      "paired_exports_identical": [
+        true
+      ]
+    },
+    "27b-96-readout": {
+      "baseline_ms_per_update": [
+        0.234851
+      ],
+      "optimized_ms_per_update": [
+        0.23063
+      ],
+      "median_speedup": 1.018,
+      "paired_exports_identical": [
+        true
+      ]
+    },
+    "27b-96-lora": {
+      "baseline_ms_per_update": [
+        27.283831,
+        11.530168
+      ],
+      "optimized_ms_per_update": [
+        7.569869,
+        6.641463
+      ],
+      "median_speedup": 2.731,
+      "paired_exports_identical": [
+        true,
+        true
+      ]
+    }
+  },
+  "distributed": {
+    "ranks-flash-48-readout": {
+      "world_size": 2,
+      "max_step_nll_delta": 5.7589473e-07,
+      "identical_export": false,
+      "final_eval": {
+        "nll": 0.27870709,
+        "correct": 12,
+        "rows": 12
+      }
+    },
+    "nccl-flash-48-readout": {
+      "world_size": 1,
+      "max_step_nll_delta": 0.0,
+      "identical_export": true,
+      "final_eval": {
+        "nll": 0.27870719,
+        "correct": 12,
+        "rows": 12
+      }
+    },
+    "ranks-flash-48-lora": {
+      "world_size": 2,
+      "max_step_nll_delta": 2.8399322e-06,
+      "identical_export": false,
+      "final_eval": {
+        "nll": 0.0096252865,
+        "correct": 12,
+        "rows": 12
+      }
+    },
+    "nccl-flash-48-lora": {
+      "world_size": 1,
+      "max_step_nll_delta": 0.0,
+      "identical_export": true,
+      "final_eval": {
+        "nll": 0.0096251318,
+        "correct": 12,
+        "rows": 12
+      }
+    }
+  },
+  "driver": "580.178.04",
+  "gradient_weight_atol": 2e-05,
+  "gradient_weight_rtol": 0.0002,
+  "loss_atol": 2e-05,
+  "loss_rtol": 2e-05,
+  "publisher_gradient_relative_l2_limit": 0.05,
+  "publisher_max_dprob": 0.05,
+  "reload_max_dprob": 0.01,
+  "reload_max_nll_delta": 0.01,
+  "executable_sha256": {
+    "timing_baseline": "88a8a0ccda829aa8aed18b95bd5210edef2e074ec31423eb78b1975d3c5338d2",
+    "optimized": "a69fbb5be057eccd32e383d73dc3775f46f00a9851354d15d47637b2b770c428",
+    "trajectory_control": "c67671c2cae3bace1776fb0b3b14860a467ef3a4b4d6ea745cf3cfffcf4119ec",
+    "merge": "656f847a202b1db6d56424e2cf1cca4535a9fd5728b2ce1daebeed9b4f2b1147"
+  },
+  "transformers": "5.22.1",
+  "tokenizer_sha256": "2f4dd754486e96054d0c841ddde816748be0116cbbc8ba8b5311ae4853432a21",
+  "checkpoints": {
+    "flash": "281b36bf3a1107754a1c9ad5ae30851ac83579c3",
+    "27b": "9ae201ab9bf1314b805c19ac4e8d58edcae41a0a"
+  },
+  "checks": {
+    "joint": "Five training decisions with 27B teacher, three held out, two epochs, batch 3, rank 2, alpha 4, learning rate 0.0001",
+    "routing": "24 training decisions and 12 held out, batch 6, rank 4, alpha 3, learning rate 0.001 unless the job name contains default96 (0.0001)",
+    "trajectory": "Independent PyTorch CPU readout or CUDA adapter updates on captured features",
+    "local": "PyTorch at native weights with identical gradients passed to AdamW",
+    "publisher": "Raw BF16 backbone, last-batch gradient and decision parity for dense methods",
+    "reload": "Fresh native teacher process on the exported checkpoint. Absent for jobs without this check.",
+    "ranks": "Two processes using a simulated transport on one GPU",
+    "nccl": "One real NCCL rank on one GPU"
+  }
+}

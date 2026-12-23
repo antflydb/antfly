@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Mean sparse cross-entropy and the fused F32 logit VJP after tanh softcapping.
+//! Sparse and masked dense cross-entropy with fused F32 logit VJPs.
 const std = @import("std");
 const buffer = @import("buffer.zig");
 const Context = @import("context.zig").CudaContext;
@@ -81,6 +81,20 @@ pub const Module = struct {
         var elements = count;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &elements };
         try self.program.launch(ctx, entry, (count - 1) / threads + 1, 1, threads, &args);
+    }
+
+    /// F32 logits and mean VJP, F64 targets and per-row losses. Negative
+    /// targets mask padding. The caller validates unit mass before upload.
+    pub fn maskedDenseVjp(self: *Module, ctx: *Context, gradient: Buffer, losses: Buffer, logits: Buffer, targets: Buffer, rows: u32, width: u32, temperature: f64) !void {
+        if (rows == 0 or rows > std.math.maxInt(i32) or width == 0 or width > std.math.maxInt(u32) - 32 or !std.math.isFinite(temperature) or temperature <= 0) return error.InvalidShape;
+        const bytes = try std.math.mul(usize, @as(usize, rows) * width, 8);
+        try buffer.validateRegions(4, .{ logits, targets, gradient, losses }, .{ bytes / 2, bytes, bytes / 2, @as(usize, rows) * 8 }, .{ 4, 8, 4, 8 }, 2);
+        try self.program.init(ctx);
+        var addresses = [_]u64{ gradient.ptr, losses.ptr, logits.ptr, targets.ptr };
+        var columns = width;
+        var scale = temperature;
+        var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &columns, &scale };
+        try self.program.launch(ctx, .masked_vjp, rows, 1, 32, &args);
     }
 
     /// Writes per-row losses and replaces additive with the gradient of their mean.

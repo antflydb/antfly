@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
 
+from measure_decider_vision import gpu_sample
 from measure_process import (
     gpu_inventory,
     main,
@@ -41,6 +42,19 @@ from measure_process import (
 
 
 class GpuMemoryTests(unittest.TestCase):
+    def test_vision_trainer_sharing_does_not_inflate_memory(self):
+        trainer = SimpleNamespace(pid=42, usedGpuMemory=100)
+        peer = SimpleNamespace(pid=43, usedGpuMemory=900)
+        self.assertEqual(gpu_sample([trainer], 42), (100, False))
+        self.assertEqual(gpu_sample([peer, trainer], 42), (100, True))
+        self.assertEqual(gpu_sample([peer], 42), (None, True))
+        peer.usedGpuMemory = None
+        self.assertEqual(gpu_sample([trainer, peer], 42), (100, True))
+        for invalid in (-1, 2**64 - 1):
+            trainer.usedGpuMemory = invalid
+            with self.assertRaisesRegex(ValueError, "Invalid NVML"):
+                gpu_sample([trainer], 42)
+
     devices: ClassVar = [
         (0, {"uuid": "GPU-first", "name": "first"}),
         (1, {"uuid": "GPU-second", "name": "second"}),

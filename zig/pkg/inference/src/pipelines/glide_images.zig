@@ -70,14 +70,15 @@ pub fn prepare(a: std.mem.Allocator, scratch: std.mem.Allocator, session: sessio
             try appendImage(&media, scratch, session, cfg, i, bytes, image.mime, &prefix, &pixels, max_decoded_pixels, image_control);
         }
         row.* = media.tensors[first..media.count];
-        if (row.*.len > 0) state.* = try std.fmt.allocPrint(a, "{s}\n{s}", .{ prefix.items, item.input });
+        if (row.*.len > 0 and !std.mem.eql(u8, cfg.weight_prefix, "language_model"))
+            state.* = try std.fmt.allocPrint(a, "{s}\n{s}", .{ prefix.items, item.input });
     }
     return media;
 }
 
 /// Training paths resolve against the JSONL split and feed the same patch
 /// pipeline as inline requests. Decode one source at a time for large rows.
-pub fn prepareFiles(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, session: sessions.Session, config: ?Config, file: []const u8, paths: []const []const u8, state: *[]const u8) !Media {
+pub fn prepareFiles(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, session: sessions.Session, config: ?Config, file: []const u8, paths: []const []const u8, state: ?*[]const u8) !Media {
     if (paths.len == 0) return .{};
     if (paths.len > decoder.image_names.len) return error.ImageLimitExceeded;
     const cfg = config orelse return error.UnsupportedGlideImages;
@@ -93,15 +94,16 @@ pub fn prepareFiles(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io
         const resolved = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(a, &.{ root, path });
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, resolved, scratch, .limited(decoder.image_limits.max_encoded_image_bytes));
         defer scratch.free(bytes);
-        try appendImage(&media, scratch, session, cfg, i, bytes, null, &prefix, &pixels, null, .{});
+        try appendImage(&media, scratch, session, cfg, i, bytes, null, if (state != null) &prefix else null, &pixels, null, .{});
     }
     media.rows[0] = media.tensors;
-    state.* = try std.fmt.allocPrint(a, "{s}\n{s}", .{ prefix.items, state.* });
+    if (state) |text| text.* = try std.fmt.allocPrint(a, "{s}\n{s}", .{ prefix.items, text.* });
     return media;
 }
 
-fn appendImage(media: *Media, scratch: std.mem.Allocator, session: sessions.Session, cfg: Config, index: usize, bytes: []const u8, mime: ?[]const u8, prefix: *std.ArrayList(u8), pixels: *u64, max_decoded_pixels: ?u64, image_control: ImageControl) !void {
-    const inspected = try projector.PromptImages.inspect(&.{bytes}, decoder.image_limits);
+fn appendImage(media: *Media, scratch: std.mem.Allocator, session: sessions.Session, cfg: Config, index: usize, bytes: []const u8, mime: ?[]const u8, prefix: ?*std.ArrayList(u8), pixels: *u64, max_decoded_pixels: ?u64, image_control: ImageControl) !void {
+    const limits = decoder.imageLimits(cfg);
+    const inspected = try projector.PromptImages.inspect(&.{bytes}, limits);
     if (mime) |declared| try @import("image.zig").validateEncodedMimeEssence(declared, bytes);
     pixels.* = try std.math.add(u64, pixels.*, try inspected.dimensions[0].pixels());
     if (max_decoded_pixels) |limit| if (pixels.* > limit) return error.InferenceDecodedPixelsExceeded;
@@ -112,13 +114,19 @@ fn appendImage(media: *Media, scratch: std.mem.Allocator, session: sessions.Sess
     defer work_permit.deinit();
     var patch_permit = try session.admitHostPreprocess(patch_bytes);
     errdefer patch_permit.deinit();
-    var prepared = try projector.prepareProjectedImageResident(scratch, cfg, bytes, decoder.image_limits, image_control);
+    var prepared = try projector.prepareProjectedImageResident(scratch, cfg, bytes, limits, image_control);
     defer prepared.deinit();
     if (prepared.geometry.tokenCount() != estimate.visual_tokens or prepared.patch_rows.len != patch_bytes / @sizeOf(f32)) return error.InvalidPreparedImage;
-    publishPixels(prepared.patch_rows);
-    try prefix.appendSlice(scratch, "<|vision_start|>");
-    for (0..estimate.visual_tokens) |_| try prefix.appendSlice(scratch, "<|image_pad|>");
-    try prefix.appendSlice(scratch, "<|vision_end|>");
+    if (std.mem.eql(u8, cfg.weight_prefix, "language_model")) {
+        for (prepared.patch_rows) |*pixel| pixel.* = @import("antfly_tile").fexpr.roundBf16Value(pixel.*);
+    } else {
+        publishPixels(prepared.patch_rows);
+    }
+    if (prefix) |out| {
+        try out.appendSlice(scratch, "<|vision_start|>");
+        for (0..estimate.visual_tokens) |_| try out.appendSlice(scratch, "<|image_pad|>");
+        try out.appendSlice(scratch, "<|vision_end|>");
+    }
     const shape = [_]i64{ @intCast(prepared.geometry.grid_y), @intCast(prepared.geometry.grid_x), @as(i64, cfg.vision_patch_size) * cfg.vision_patch_size * 3 };
     media.tensors[media.count] = try Tensor.initFloat32Owned(scratch, decoder.image_names[index], &shape, prepared.patch_rows);
     prepared.patch_rows = &.{};

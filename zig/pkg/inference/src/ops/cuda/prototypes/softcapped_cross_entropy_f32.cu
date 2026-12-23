@@ -155,3 +155,36 @@ extern "C" __global__ void antfly_softcapped_log_softmax_nll_vjp_wide_f32(
         additive[row + i] = d_tanh * inverse_cap;
     }
 }
+
+// One warp per row. Negative targets mask padding, zero is an active class.
+// Keep the log-sum-exp and target gap in double precision until the VJP store.
+extern "C" __global__ void antfly_masked_dense_cross_entropy_warp_f32(
+    float* gradient, double* losses, const float* logits, const double* targets,
+    unsigned width, double temperature
+) {
+    const size_t row = (size_t)blockIdx.x * width;
+    const unsigned lane = threadIdx.x;
+    float peak = -INFINITY;
+    for (unsigned i = lane; i < width; i += 32)
+        if (targets[row + i] >= 0) peak = fmaxf(peak, logits[row + i]);
+    for (int offset = 16; offset; offset >>= 1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,offset));
+
+    double sum = 0, gap = 0;
+    for (unsigned i = lane; i < width; i += 32) {
+        const double target = targets[row + i];
+        if (target >= 0) {
+            const double x = logits[row + i];
+            sum += isfinite(x) ? exp((x - peak) / temperature) : NAN;
+            gap += target * (peak - x);
+        }
+    }
+    for (int offset = 16; offset; offset >>= 1) sum+=__shfl_xor_sync(0xffffffffu,sum,offset);
+    for (int offset = 16; offset; offset >>= 1) gap+=__shfl_xor_sync(0xffffffffu,gap,offset);
+    if (lane == 0) losses[blockIdx.x] = gap / temperature + log(sum);
+    for (unsigned i = lane; i < width; i += 32) {
+        const double target = targets[row + i];
+        const double x = logits[row + i];
+        gradient[row + i] = target < 0 ? 0.f :
+            (float)((exp((x - peak) / temperature) / sum - target) / (temperature * gridDim.x));
+    }
+}

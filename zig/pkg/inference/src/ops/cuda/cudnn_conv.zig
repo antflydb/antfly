@@ -33,6 +33,9 @@ const Table = struct {
     cudnnSetStream: *const fn (Desc, ?*anyopaque) callconv(.c) Status,
     cudnnCreateTensorDescriptor: *const fn (*Desc) callconv(.c) Status,
     cudnnDestroyTensorDescriptor: *const fn (Desc) callconv(.c) Status,
+    cudnnSetTensorNdDescriptor: *const fn (Desc, c_int, c_int, [*]const c_int, [*]const c_int) callconv(.c) Status,
+    cudnnSetFilterNdDescriptor: *const fn (Desc, c_int, c_int, c_int, [*]const c_int) callconv(.c) Status,
+    cudnnSetConvolutionNdDescriptor: *const fn (Desc, c_int, [*]const c_int, [*]const c_int, [*]const c_int, c_int, c_int) callconv(.c) Status,
     cudnnSetTensor4dDescriptor: *const fn (Desc, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) Status,
     cudnnCreateFilterDescriptor: *const fn (*Desc) callconv(.c) Status,
     cudnnDestroyFilterDescriptor: *const fn (Desc) callconv(.c) Status,
@@ -72,9 +75,18 @@ pub const Key = struct {
     kernel: usize,
     stride: usize,
     padding: usize,
+    /// A nonzero depth describes independent NCTHW patches. Each filter
+    /// spans a complete patch, producing one vector per batch element.
+    patch_depth: usize = 0,
 
     pub fn eligible(k: Key) bool {
         if (k.route == .backend_graph and (k.storage != .bf16 or !std.math.isPowerOfTwo(k.alignment) or k.alignment < 2 or k.alignment > 32)) return false;
+        if (k.patch_depth != 0) {
+            return k.route == .legacy and k.storage == .bf16 and k.bias == .none and
+                k.patch_depth <= 64 and k.batch > 0 and k.batch <= 65536 and k.inputs > 0 and k.inputs <= 1024 and
+                k.outputs > 0 and k.outputs <= 65536 and k.padding == 0 and k.stride == k.kernel and
+                k.kernel > 0 and k.kernel <= 64 and k.height == k.kernel and k.width == k.kernel;
+        }
         if (k.batch == 0 or k.batch > 64 or k.height == 0 or k.width == 0 or k.height > 4096 or k.width > 4096) return false;
         if (k.inputs == 0 or k.outputs == 0 or k.inputs > 65536 or k.outputs > 65536) return false;
         if (k.storage == .bf16) return k.kernel == 3 and k.stride == 2 and k.padding == 1;
@@ -276,8 +288,9 @@ pub const SourceWorkspace = struct {
         if (key.storage != .bf16 or !key.eligible()) return error.UnsupportedSourceArithmeticGeometry;
         const mul = std.math.mul;
         const scalar = @sizeOf(u16);
-        const input = try mul(usize, try mul(usize, key.batch, key.inputs), try mul(usize, key.height, key.width));
-        const weights = try mul(usize, try mul(usize, key.outputs, key.inputs), key.kernel * key.kernel);
+        const depth = @max(key.patch_depth, 1);
+        const input = try mul(usize, try mul(usize, key.batch, key.inputs), depth * key.height * key.width);
+        const weights = try mul(usize, try mul(usize, key.outputs, key.inputs), depth * key.kernel * key.kernel);
         const output = try mul(usize, try mul(usize, key.batch, key.outputs), try mul(usize, key.outHeight(), key.outWidth()));
         return resolve(try mul(usize, input, scalar), try mul(usize, weights, scalar), try mul(usize, output, scalar), if (key.bias == .add) key.outputs * scalar else 0, vendor_bytes);
     }
@@ -317,8 +330,8 @@ pub const Bindings = struct {
     fn validateExtents(b: Bindings, key: Key, workspace_bytes: usize, source: ?SourceWorkspace) !void {
         if (!key.eligible() or workspace_bytes > Module.workspace_limit) return error.InvalidCudnnBuffer;
         const alignment = if (key.route == .backend_graph) key.alignment else 2;
-        const input = try checked(b.input, if (source) |layout| layout.input.bytes else try product(&.{ key.batch, key.inputs, key.height, key.width, 2 }), alignment);
-        const weight = try checked(b.weight, if (source) |layout| layout.weight.bytes else try product(&.{ key.outputs, key.inputs, key.kernel, key.kernel, 2 }), alignment);
+        const input = try checked(b.input, if (source) |layout| layout.input.bytes else try product(&.{ key.batch, key.inputs, @max(key.patch_depth, 1), key.height, key.width, 2 }), alignment);
+        const weight = try checked(b.weight, if (source) |layout| layout.weight.bytes else try product(&.{ key.outputs, key.inputs, @max(key.patch_depth, 1), key.kernel, key.kernel, 2 }), alignment);
         const output = try checked(b.output, if (source) |layout| layout.output.bytes else try product(&.{ key.batch, key.outputs, key.outHeight(), key.outWidth(), 2 }), alignment);
         const bias = try checked(b.bias, if (source) |layout| layout.bias.bytes else if (key.bias == .add) try product(&.{ key.outputs, 2 }) else 0, 2);
         const workspace = try checked(b.workspace, workspace_bytes, 256);
@@ -474,11 +487,23 @@ pub const Module = struct {
         try check(m.f.cudnnCreateConvolutionDescriptor(&p.convolution));
         // NCHW storage, F32 accumulation and cross-correlation are cache-key contracts.
         const dtype: c_int = if (key.storage == .bf16) 9 else 2;
-        try check(m.f.cudnnSetTensor4dDescriptor(p.x, 0, dtype, @intCast(key.batch), @intCast(key.inputs), @intCast(key.height), @intCast(key.width)));
-        try check(m.f.cudnnSetTensor4dDescriptor(p.y, 0, dtype, @intCast(key.batch), @intCast(key.outputs), @intCast(key.outHeight()), @intCast(key.outWidth())));
-        try check(m.f.cudnnSetTensor4dDescriptor(p.bias, 0, dtype, 1, @intCast(key.outputs), 1, 1));
-        try check(m.f.cudnnSetFilter4dDescriptor(p.weight, dtype, 0, @intCast(key.outputs), @intCast(key.inputs), @intCast(key.kernel), @intCast(key.kernel)));
-        try check(m.f.cudnnSetConvolution2dDescriptor(p.convolution, @intCast(key.padding), @intCast(key.padding), @intCast(key.stride), @intCast(key.stride), 1, 1, 1, 0));
+        if (key.patch_depth != 0) {
+            const n: c_int = @intCast(key.batch);
+            const c: c_int = @intCast(key.inputs);
+            const t: c_int = @intCast(key.patch_depth);
+            const k: c_int = @intCast(key.kernel);
+            const o: c_int = @intCast(key.outputs);
+            try check(m.f.cudnnSetTensorNdDescriptor(p.x, dtype, 5, &.{ n, c, t, k, k }, &.{ c * t * k * k, t * k * k, k * k, k, 1 }));
+            try check(m.f.cudnnSetTensorNdDescriptor(p.y, dtype, 5, &.{ n, o, 1, 1, 1 }, &.{ o, 1, 1, 1, 1 }));
+            try check(m.f.cudnnSetFilterNdDescriptor(p.weight, dtype, 0, 5, &.{ o, c, t, k, k }));
+            try check(m.f.cudnnSetConvolutionNdDescriptor(p.convolution, 3, &.{ 0, 0, 0 }, &.{ t, k, k }, &.{ 1, 1, 1 }, 1, 0));
+        } else {
+            try check(m.f.cudnnSetTensor4dDescriptor(p.x, 0, dtype, @intCast(key.batch), @intCast(key.inputs), @intCast(key.height), @intCast(key.width)));
+            try check(m.f.cudnnSetTensor4dDescriptor(p.y, 0, dtype, @intCast(key.batch), @intCast(key.outputs), @intCast(key.outHeight()), @intCast(key.outWidth())));
+            try check(m.f.cudnnSetTensor4dDescriptor(p.bias, 0, dtype, 1, @intCast(key.outputs), 1, 1));
+            try check(m.f.cudnnSetFilter4dDescriptor(p.weight, dtype, 0, @intCast(key.outputs), @intCast(key.inputs), @intCast(key.kernel), @intCast(key.kernel)));
+            try check(m.f.cudnnSetConvolution2dDescriptor(p.convolution, @intCast(key.padding), @intCast(key.padding), @intCast(key.stride), @intCast(key.stride), 1, 1, 1, 0));
+        }
         try check(m.f.cudnnSetConvolutionMathType(p.convolution, 1));
         var candidates: [8]Perf = undefined;
         var count: c_int = 0;
@@ -487,6 +512,9 @@ pub const Module = struct {
         var found = false;
         for (candidates[0..@intCast(count)]) |candidate| {
             if (candidate.status != 0 or candidate.memory > workspace_limit or candidate.determinism != 1) continue;
+            // Patches require IMPLICIT_PRECOMP_GEMM. A different accumulation
+            // order can change the BF16 value before channel bias is added.
+            if (key.patch_depth != 0 and candidate.algo != 1) continue;
             p.algorithm = candidate.algo;
             p.workspace_bytes = candidate.memory;
             try check(m.f.cudnnSetConvolutionMathType(p.convolution, candidate.math_type));
@@ -856,6 +884,33 @@ test "graph convolution prepared replay allocates nothing rejects address change
     // Explicit completion authority is a caller contract, never inferred by run.
     module.retireBindingsAfterCompletion(plan);
     try module.prepareBindings(plan, moved, false);
+}
+
+test "BF16 NCTHW patch plans account for every temporal plane and exclude fused bias" {
+    const key = Key{ .storage = .bf16, .bias = .none, .patch_depth = 2, .batch = 320, .inputs = 3, .outputs = 1152, .height = 16, .width = 16, .kernel = 16, .stride = 16, .padding = 0 };
+    try std.testing.expect(key.eligible());
+    const spans = try SourceWorkspace.forKey(key, 256);
+    try std.testing.expectEqual(320 * 3 * 2 * 16 * 16 * 2, spans.input.bytes);
+    try std.testing.expectEqual(1152 * 3 * 2 * 16 * 16 * 2, spans.weight.bytes);
+    try std.testing.expectEqual(320 * 1152 * 2, spans.output.bytes);
+    try std.testing.expectEqual(0, spans.bias.bytes);
+    var buffers = Bindings{
+        .input = .{ .ptr = 0x100000, .bytes = spans.input.bytes },
+        .weight = .{ .ptr = 0x200000, .bytes = spans.weight.bytes },
+        .output = .{ .ptr = 0x800000, .bytes = spans.output.bytes },
+    };
+    try buffers.validate(key, 0);
+    buffers.weight.bytes /= 2;
+    try std.testing.expectError(error.InvalidCudnnBuffer, buffers.validate(key, 0));
+    var invalid = key;
+    invalid.bias = .add;
+    try std.testing.expect(!invalid.eligible());
+    invalid = key;
+    invalid.route = .backend_graph;
+    try std.testing.expect(!invalid.eligible());
+    invalid = key;
+    invalid.stride = 1;
+    try std.testing.expect(!invalid.eligible());
 }
 
 test "CUDA backend convolution BF16 NCHW primitive preserves center filters tails and separate bias publication" {

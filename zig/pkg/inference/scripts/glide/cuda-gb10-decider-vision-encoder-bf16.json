@@ -1,0 +1,872 @@
+{
+  "platform": "GB10 SM 12.1, Nix Zig 0.17, NVCC 13.0.88, PyTorch 2.13.0+cu130, Transformers 5.22.1. Decider v1.2, fast=False.",
+  "baseline": "820f370f17, vision_precision=bf16, ANTFLY_CUDA_TRAINING_BF16_DECODER=1. Native single-GPU training. Relative L2 errors are ratios.",
+  "candidate": "Same requests and settings plus ANTFLY_CUDA_TRAINING_BF16_VISION=1. No teacher gradient injection or saved publisher activations in native updates.",
+  "kernels": {
+    "sha256": "9bbf63d9adbbd5649df08122a959bbba63c51b3cd1c1b698868e1947b5b661f5",
+    "oracle": "check_cuda_delta_training.py, seed 2881. Exact BF16 affine LayerNorm, axial rotary and transpose, Flash SDPA. Six lengths at each width including partial and full key tiles. Output guards intact.",
+    "registers_sm121": {
+      "rotary": 40,
+      "affine": 29,
+      "attention_64": 124,
+      "attention_72": 116
+    },
+    "spills_bytes": 0,
+    "microseconds": {
+      "method": "GB10 CUDA events, median of 21 alternating graph replays each containing ten calls, 320 rows, 16 heads. Attention compares PyTorch Flash SDPA with the generated HSD kernel on packed BF16. Norm compares existing F32 Welford before separate publication with the new BF16 forward. Rotary compares previous axial with generated axial. No host transfer or allocation. Shared machine.",
+      "columns": [
+        "reference",
+        "candidate"
+      ],
+      "values": {
+        "att_64": [
+          9.75,
+          100.79
+        ],
+        "norm_64": [
+          4.64,
+          4.43
+        ],
+        "rotary_64": [
+          11.15,
+          7.92
+        ],
+        "att_72": [
+          13.64,
+          143.78
+        ],
+        "norm_72": [
+          5.01,
+          4.88
+        ],
+        "rotary_72": [
+          12.21,
+          8.94
+        ]
+      }
+    },
+    "checks": "96 required-device CUDA tests, 85 Python tests, 24 Tile tests, 127 execution batch tests, focused NCTHW extent test, generator ownership and freshness. NVCC reproduced the training PTX byte for byte. Of 22 existing PTX entries, 21 retained the same instructions modulo local label numbering."
+  },
+  "encoder": {
+    "method": "First training state on RVL-CDIP development pages 6 and 7, and first OCR fixture. Compare native training activations and publisher BF16 SDPA independently from decoded images. The local comparison gives each publisher block the same BF16 inputs the native block received. Accumulated comparison starts with the publisher image processor and includes all blocks plus the merger. No decoder input replacement.",
+    "controls": "On the Flash pair, separate publisher merger projections changed 136638 values relative to concatenating the pages. At the output of the Flash OCR merger, a 32 MiB cuBLASLt workspace instead of 1 MiB changed 120093 values. The first 27B OCR MLP contraction changed 194435. The 32 MiB trial matched the native 32 MiB output exactly in both cases.",
+    "columns": [
+      "different_values",
+      "relative_l2",
+      "maximum_absolute_error"
+    ],
+    "cases": {
+      "flash_pair": {
+        "blocks": 24,
+        "rows": [
+          320,
+          320
+        ],
+        "baseline": {
+          "pixels": [
+            1050,
+            1.1041818197554676e-06,
+            3.0517578125e-05
+          ],
+          "patch": [
+            143,
+            7.991566963028163e-05,
+            0.015625
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            132,
+            7.917726179584861e-05,
+            0.015625
+          ],
+          "local_exact_blocks": 0,
+          "accumulated_exact_blocks": 0,
+          "first_different_block_zero_based": 0,
+          "last_block": [
+            599339,
+            0.050163015723228455,
+            1040.0
+          ],
+          "merger_local": [
+            6843,
+            0.00017602788284420967,
+            0.001953125
+          ],
+          "image_embeddings": [
+            389576,
+            0.12539060413837433,
+            2.4609375
+          ]
+        },
+        "candidate": {
+          "pixels": [
+            0,
+            0.0,
+            0.0
+          ],
+          "patch": [
+            0,
+            0.0,
+            0.0
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            0,
+            0.0,
+            0.0
+          ],
+          "local_exact_blocks": 24,
+          "accumulated_exact_blocks": 24,
+          "first_different_block_zero_based": null,
+          "last_block": [
+            0,
+            0.0,
+            0.0
+          ],
+          "merger_local": [
+            0,
+            0.0,
+            0.0
+          ],
+          "image_embeddings": [
+            0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "flash_ocr": {
+        "blocks": 24,
+        "rows": [
+          384
+        ],
+        "baseline": {
+          "pixels": [
+            192,
+            5.541340328818478e-07,
+            3.0517578125e-05
+          ],
+          "patch": [
+            10,
+            2.8663731427513994e-05,
+            0.0078125
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            10,
+            2.8361173463054e-05,
+            0.0078125
+          ],
+          "local_exact_blocks": 0,
+          "accumulated_exact_blocks": 0,
+          "first_different_block_zero_based": 0,
+          "last_block": [
+            326435,
+            0.034966763108968735,
+            968.0
+          ],
+          "merger_local": [
+            84353,
+            0.002502995077520609,
+            0.015625
+          ],
+          "image_embeddings": [
+            225646,
+            0.030899694189429283,
+            0.140625
+          ]
+        },
+        "candidate": {
+          "pixels": [
+            0,
+            0.0,
+            0.0
+          ],
+          "patch": [
+            0,
+            0.0,
+            0.0
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            0,
+            0.0,
+            0.0
+          ],
+          "local_exact_blocks": 24,
+          "accumulated_exact_blocks": 24,
+          "first_different_block_zero_based": null,
+          "last_block": [
+            0,
+            0.0,
+            0.0
+          ],
+          "merger_local": [
+            0,
+            0.0,
+            0.0
+          ],
+          "image_embeddings": [
+            0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "27b_pair": {
+        "blocks": 27,
+        "rows": [
+          320,
+          320
+        ],
+        "baseline": {
+          "pixels": [
+            1050,
+            1.1041818197554676e-06,
+            3.0517578125e-05
+          ],
+          "patch": [
+            176,
+            6.422048318199813e-05,
+            0.0078125
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            162,
+            6.509257946163416e-05,
+            0.0078125
+          ],
+          "local_exact_blocks": 0,
+          "accumulated_exact_blocks": 0,
+          "first_different_block_zero_based": 0,
+          "last_block": [
+            642112,
+            0.03225819021463394,
+            976.0
+          ],
+          "merger_local": [
+            12079,
+            0.00011087786697316915,
+            0.03125
+          ],
+          "image_embeddings": [
+            763227,
+            0.03388463705778122,
+            17.0
+          ]
+        },
+        "candidate": {
+          "pixels": [
+            0,
+            0.0,
+            0.0
+          ],
+          "patch": [
+            0,
+            0.0,
+            0.0
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            0,
+            0.0,
+            0.0
+          ],
+          "local_exact_blocks": 27,
+          "accumulated_exact_blocks": 27,
+          "first_different_block_zero_based": null,
+          "last_block": [
+            0,
+            0.0,
+            0.0
+          ],
+          "merger_local": [
+            0,
+            0.0,
+            0.0
+          ],
+          "image_embeddings": [
+            0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "27b_ocr": {
+        "blocks": 27,
+        "rows": [
+          384
+        ],
+        "baseline": {
+          "pixels": [
+            192,
+            5.541340328818478e-07,
+            3.0517578125e-05
+          ],
+          "patch": [
+            13,
+            3.096284490311518e-05,
+            0.0078125
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            13,
+            3.140830449410714e-05,
+            0.0078125
+          ],
+          "local_exact_blocks": 0,
+          "accumulated_exact_blocks": 0,
+          "first_different_block_zero_based": 0,
+          "last_block": [
+            367728,
+            0.021099140867590904,
+            448.0
+          ],
+          "merger_local": [
+            10477,
+            0.000161232179380022,
+            0.0078125
+          ],
+          "image_embeddings": [
+            447854,
+            0.05477463826537132,
+            7.0
+          ]
+        },
+        "candidate": {
+          "pixels": [
+            0,
+            0.0,
+            0.0
+          ],
+          "patch": [
+            0,
+            0.0,
+            0.0
+          ],
+          "position": [
+            0,
+            0.0,
+            0.0
+          ],
+          "first_block_input": [
+            0,
+            0.0,
+            0.0
+          ],
+          "local_exact_blocks": 27,
+          "accumulated_exact_blocks": 27,
+          "first_different_block_zero_based": null,
+          "last_block": [
+            0,
+            0.0,
+            0.0
+          ],
+          "merger_local": [
+            0,
+            0.0,
+            0.0
+          ],
+          "image_embeddings": [
+            0,
+            0.0,
+            0.0
+          ]
+        }
+      }
+    }
+  },
+  "trajectories": {
+    "method": "Vision LoRA on the final block MLP output. Rank 2, alpha 4, lr 0.0001. Six steps each for Flash and 27B on decider_images; two batch-size-one updates on a Flash split request with teacher weight 0.4. Independent check_decider_vision.py --trajectory --precision publisher at each native pre-update checkpoint. 27B uses pinned transfer staging and decoder activation recomputation. CPU optimizer replay and fresh merged reload.",
+    "gradient_limit": 0.05,
+    "error_columns": [
+      "dense",
+      "worst_factor"
+    ],
+    "cosine_columns": [
+      "dense",
+      "A",
+      "B"
+    ],
+    "cases": {
+      "split": {
+        "baseline": [
+          [
+            0.157564914,
+            0.163491284
+          ],
+          [
+            0.189444347,
+            0.186478315
+          ]
+        ],
+        "candidate": [
+          [
+            0.012216974,
+            0.012821352
+          ],
+          [
+            0.013871992,
+            0.014045821
+          ]
+        ],
+        "cosine": [
+          [
+            0.999925375,
+            null,
+            0.999917809
+          ],
+          [
+            0.999909247,
+            0.999999072,
+            0.999907074
+          ]
+        ],
+        "failed_steps": [],
+        "peak_bytes": [
+          9678135088,
+          9795681344
+        ],
+        "step_nll": [
+          [
+            0.004540588811162867,
+            0.003207223734333355
+          ],
+          [
+            0.0046019459989976655,
+            0.0032283415992359755
+          ]
+        ],
+        "update_max_abs": {
+          "gradient": 2.1827872842550278e-11,
+          "weight": 3.725290298461914e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007574099986401056,
+          "nll_error": 6.05438848941286e-06,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 1.570544042084343e-05,
+          "passed": true
+        },
+        "reference_loss": [
+          0.004601945998997638,
+          0.0032283415992359565
+        ],
+        "max_loss_difference": 0.0,
+        "training_window_seconds": [
+          2.5378687650000002,
+          1.162162214
+        ]
+      },
+      "flash": {
+        "baseline": [
+          [
+            0.155835271,
+            0.163286072
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.502719762,
+            0.523048658
+          ],
+          [
+            0.237204257,
+            0.246271798
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.559544956,
+            0.583696456
+          ]
+        ],
+        "candidate": [
+          [
+            0.023841849,
+            0.024353194
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.014492183,
+            0.047342977
+          ],
+          [
+            0.018979276,
+            0.019490133
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.015748594,
+            0.016095593
+          ]
+        ],
+        "cosine": [
+          [
+            0.999768211,
+            null,
+            0.999762634
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [
+            0.999895108,
+            0.999716894,
+            0.999885536
+          ],
+          [
+            0.999843914,
+            0.999999839,
+            0.999834834
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [
+            0.999880234,
+            0.999999424,
+            0.999873991
+          ]
+        ],
+        "failed_steps": [],
+        "peak_bytes": [
+          12027374940,
+          12010195648
+        ],
+        "step_nll": [
+          [
+            0.001055975151707274,
+            0.0014224248616835763,
+            0.0010298626093231545,
+            0.001044910602647749,
+            0.0014224248616835763,
+            0.0010298626093231545
+          ],
+          [
+            0.0011132340591717424,
+            0.0014224248616835763,
+            0.0010298626093231545,
+            0.0010674934103511158,
+            0.0014224248616835763,
+            0.0010298626093231545
+          ]
+        ],
+        "update_max_abs": {
+          "gradient": 6.693881005048752e-10,
+          "weight": 3.725290298461914e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007557543679656683,
+          "nll_error": 2.2890213849522095e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 3.4958155590958384e-05,
+          "passed": true
+        },
+        "reference_loss": [
+          0.001089725244275664,
+          0.0014224248616835592,
+          0.0010298626093231528,
+          0.0010794839666033952,
+          0.0014224248616835592,
+          0.0010298626093231528
+        ],
+        "max_loss_difference": 2.3509e-05,
+        "training_window_seconds": [
+          14.153466015000001,
+          10.42510363
+        ]
+      },
+      "27b": {
+        "baseline": [
+          [
+            1.470875027,
+            1.574370865
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            1.060906607,
+            1.266174632
+          ],
+          [
+            1.176368203,
+            1.650100231
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            1.492449488,
+            1.180833374
+          ]
+        ],
+        "candidate": [
+          [
+            0.020578543,
+            0.025404285
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.017490923,
+            0.025991062
+          ],
+          [
+            0.037796687,
+            0.034069784
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.017057224,
+            0.016935666
+          ]
+        ],
+        "cosine": [
+          [
+            0.999798391,
+            null,
+            0.999678152
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [
+            0.99986993,
+            0.99966361,
+            0.999888454
+          ],
+          [
+            0.999679771,
+            0.999989979,
+            0.999651787
+          ],
+          [
+            null,
+            null,
+            null
+          ],
+          [
+            0.999873699,
+            0.999957886,
+            0.999859055
+          ]
+        ],
+        "failed_steps": [],
+        "peak_bytes": [
+          57275842764,
+          57266062024
+        ],
+        "step_nll": [
+          [
+            0.0004759892234015926,
+            0.000792207895066804,
+            0.0008449457329083816,
+            0.0004782658351371152,
+            0.000792207895066804,
+            0.0008840076793608239
+          ],
+          [
+            0.0004871052849917796,
+            0.000792207895066804,
+            0.0009042104089480552,
+            0.00046946010963056075,
+            0.000792207895066804,
+            0.0008260666042723645
+          ]
+        ],
+        "update_max_abs": {
+          "gradient": 8.003553375601768e-10,
+          "weight": 7.450580596923828e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0004819911088454243,
+          "nll_error": 3.815332743021697e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 4.931698697114835e-05,
+          "passed": true
+        },
+        "reference_loss": [
+          0.0004871052849918168,
+          0.0007922078950668055,
+          0.0009042104089480756,
+          0.0004752094847131766,
+          0.0007922078950668055,
+          0.0008260666042724023
+        ],
+        "max_loss_difference": 5.749e-06,
+        "training_window_seconds": [
+          59.003478442,
+          35.326366899
+        ]
+      }
+    },
+    "window_columns": [
+      "decoder_only",
+      "encoder_and_decoder"
+    ],
+    "window_method": "Native training window diagnostics from one run per configuration on a shared machine. Times exclude checkpoint initialization. These runs were collected separately and are unsuitable for speedup claims. The same column order applies to peak_bytes and step_nll."
+  },
+  "controls": {
+    "method": "Byte comparison of all safetensors and exact step losses against 820f370f17. Prior BF16 decoder-only and FP32 with both switches requested.",
+    "default_identical_files": 9,
+    "flash_identical_files": 9,
+    "split_identical_files": 5,
+    "merger_cache": {
+      "vision_modules": [
+        "merger.linear_fc2"
+      ],
+      "cache_mib": 128,
+      "prefix_hits": 6,
+      "identical_files": 5,
+      "updates": 2
+    },
+    "mixed_cache": {
+      "vision_modules": [
+        "merger.linear_fc1",
+        "mlp.linear_fc2"
+      ],
+      "cache_mib": 128,
+      "prefix_hits": 6,
+      "identical_files": 5,
+      "updates": 2
+    }
+  },
+  "merger_checks": {
+    "method": "Two Flash updates on RVL-CDIP development pages 6 and 7 per configuration. Independent publisher trajectory checks with cache disabled. Repeat native training with 128 MiB cache and compare saved tensors and losses.",
+    "cases": {
+      "merger": {
+        "relative_l2": [
+          {
+            "visual.merger.linear_fc2.weight": 0.013479711,
+            "visual.merger.linear_fc2.weight.lora_B": 0.013330073,
+            "visual.merger.linear_fc2.weight.lora_A": 0.0
+          },
+          {
+            "visual.merger.linear_fc2.weight": 0.014,
+            "visual.merger.linear_fc2.weight.lora_B": 0.014206018,
+            "visual.merger.linear_fc2.weight.lora_A": 0.002858115
+          }
+        ],
+        "failed_steps": [],
+        "peak_bytes": 9822483784,
+        "step_nll": [
+          0.02549763768022968,
+          0.024509014589375683
+        ],
+        "reference_loss": [
+          0.025497637680229675,
+          0.0245090145893757
+        ],
+        "update_max_abs": {
+          "gradient": 1.4551915228366852e-09,
+          "weight": 3.725290298461914e-09
+        }
+      },
+      "mixed": {
+        "relative_l2": [
+          {
+            "visual.blocks.23.mlp.linear_fc2.weight": 0.015740217,
+            "visual.blocks.23.mlp.linear_fc2.weight.lora_B": 0.015988024,
+            "visual.blocks.23.mlp.linear_fc2.weight.lora_A": 0.0,
+            "visual.merger.linear_fc1.weight": 0.014427026,
+            "visual.merger.linear_fc1.weight.lora_B": 0.013863081,
+            "visual.merger.linear_fc1.weight.lora_A": 0.0
+          },
+          {
+            "visual.blocks.23.mlp.linear_fc2.weight": 0.012924406,
+            "visual.blocks.23.mlp.linear_fc2.weight.lora_B": 0.013098029,
+            "visual.blocks.23.mlp.linear_fc2.weight.lora_A": 0.001332728,
+            "visual.merger.linear_fc1.weight": 0.012990056,
+            "visual.merger.linear_fc1.weight.lora_B": 0.011644162,
+            "visual.merger.linear_fc1.weight.lora_A": 0.003574152
+          }
+        ],
+        "failed_steps": [],
+        "peak_bytes": 9990347272,
+        "step_nll": [
+          0.02549763768022968,
+          0.024708112534745412
+        ],
+        "reference_loss": [
+          0.025497637680229675,
+          0.024708112534745426
+        ],
+        "update_max_abs": {
+          "gradient": 5.587935447692871e-09,
+          "weight": 3.725290298461914e-09
+        }
+      }
+    }
+  }
+}

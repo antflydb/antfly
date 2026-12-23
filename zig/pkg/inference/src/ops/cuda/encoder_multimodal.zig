@@ -228,7 +228,7 @@ pub const Bf16BshdPrefixRfAttention = struct {
     }
 };
 
-fn attentionSharedMemoryBytes(schedule: AttentionSchedule, dim: u32) !u32 {
+pub fn attentionSharedMemoryBytes(schedule: AttentionSchedule, dim: u32) !u32 {
     const keys: u32 = if (schedule == .flash_bf16) 64 else 128;
     const query_bytes = try std.math.mul(u32, 16 * 2, dim);
     const score_bytes = 16 * keys * 4;

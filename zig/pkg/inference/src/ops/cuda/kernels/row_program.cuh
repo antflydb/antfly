@@ -231,15 +231,15 @@ __device__ __forceinline__ float antfly_attention_exp2_bf16(float x) {
     return exp2f(x);
 }
 template<AntflyAttentionSchedule Schedule>
-__device__ __forceinline__ float antfly_attention_exponent_bf16(float score, float maximum) {
+__device__ __forceinline__ float antfly_attention_exponent_bf16(float score, float maximum, float flash_log2_scale) {
     if (Schedule == AntflyAttentionSchedule::FlashBF16)
-        return antfly_attention_exp2_bf16(__fsub_rn(antfly_attention_log2_score(score), antfly_attention_log2_score(maximum)));
+        return antfly_attention_exp2_bf16(__fsub_rn(__fmul_rn(score, flash_log2_scale), __fmul_rn(maximum, flash_log2_scale)));
     return antfly_attention_exp2_bf16(__fsub_rn(score, maximum));
 }
 template<AntflyAttentionSchedule Schedule>
-__device__ __forceinline__ float antfly_attention_rescale_bf16(float previous, float maximum) {
+__device__ __forceinline__ float antfly_attention_rescale_bf16(float previous, float maximum, float flash_log2_scale) {
     const float delta = __fsub_rn(previous, maximum);
-    return antfly_attention_exp2_bf16(Schedule == AntflyAttentionSchedule::FlashBF16 ? antfly_attention_log2_score(delta) : delta);
+    return antfly_attention_exp2_bf16(Schedule == AntflyAttentionSchedule::FlashBF16 ? __fmul_rn(delta, flash_log2_scale) : delta);
 }
 
 // CUTLASS-compatible BF16 K8 accumulator quantum. This is deliberately not a

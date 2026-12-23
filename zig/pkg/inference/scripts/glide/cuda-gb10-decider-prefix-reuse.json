@@ -1,0 +1,439 @@
+{
+  "hardware": "NVIDIA GB10 SM121, Linux aarch64",
+  "toolchain": "Nix Zig 0.17.0 ReleaseFast, NVCC 13.0.88",
+  "ptx": "79ed3f4295c22acad524d49c08d03e281ff6a26b04f960d28fc01e24fc64084f",
+  "workspace_limit_bytes": 268435456,
+  "previous": "cuda-gb10-decider-sustained-vision.json",
+  "measurement": "One trainer per process. The tracked peak uses the CUDA training allocator. Where available, the training window includes forward, backward and AdamW. Process peak includes setup and scoring. Both timing and process peak are omitted for any shared GPU sample or missing NVML sampling. Payload counters use bytes.",
+  "documents": {
+    "input": "Same RVL-CDIP manifest as the sustained run. Smaller multi-target subset takes the first four training pages and two validation pages per class in manifest order.",
+    "optimization": "Rank 4, alpha 4, learning rate 0.0002, batch size 16, no teacher, native BF16 vision and decoder."
+  },
+  "partial_prefix": {
+    "fixture": "First 16 training pages, first development page, one Flash update. All budgets match the zero-cache control and the prior one-update run.",
+    "targets": [
+      "visual.blocks.23.mlp.linear_fc2.weight"
+    ],
+    "step_nll": [
+      1.2657164730668036
+    ],
+    "initial_eval": {
+      "nll": 0.04478287236195973,
+      "correct": 1,
+      "rows": 1
+    },
+    "final_eval": {
+      "nll": 0.0446596053284882,
+      "correct": 1,
+      "rows": 1
+    },
+    "adapter_sha256": "5060b38237cf194c643fef3bf0b7fe80a4952e088d95cd899592656d62f09fc3",
+    "runs": [
+      {
+        "updates": 1,
+        "vision_cache_mib": 0,
+        "vision_frozen_bytes": 0,
+        "vision_cache_peak_bytes": 0,
+        "vision_prefix_hits": 0,
+        "decoder_blocks_saved": 0,
+        "decoder_replay_checkpoint_peak_bytes": 175718400
+      },
+      {
+        "updates": 1,
+        "vision_cache_mib": 1,
+        "vision_frozen_bytes": 655360,
+        "vision_cache_peak_bytes": 655360,
+        "vision_prefix_hits": 2,
+        "decoder_blocks_saved": 0,
+        "decoder_replay_checkpoint_peak_bytes": 175718400
+      },
+      {
+        "updates": 1,
+        "vision_cache_mib": 896,
+        "vision_frozen_bytes": 10485760,
+        "vision_cache_peak_bytes": 597058560,
+        "vision_prefix_hits": 32,
+        "decoder_blocks_saved": 512,
+        "decoder_replay_checkpoint_peak_bytes": 0
+      }
+    ]
+  },
+  "multi_target": {
+    "epochs": 2,
+    "train_pages": 64,
+    "eval_pages": 32,
+    "checks": "Each cached run matched all losses, training and validation metrics and 11 files byte for byte against its uncached control. All six trained factors changed. All captured values finite. Gradients for every factor nonzero after the first step.",
+    "Flash": {
+      "targets": [
+        "visual.blocks.23.attn.qkv.weight",
+        "visual.blocks.23.mlp.linear_fc2.weight",
+        "visual.merger.linear_fc2.weight"
+      ],
+      "step_nll": [
+        1.2657164730668036,
+        0.9884797752480052,
+        2.1989575950852402,
+        1.2356074110824933,
+        1.2199876811312749,
+        0.9571014921826118,
+        2.0858511885161994,
+        1.180007518847884
+      ],
+      "initial_eval": {
+        "nll": 0.7928018528621353,
+        "correct": 24,
+        "rows": 32
+      },
+      "final_eval": {
+        "nll": 0.7856477103162417,
+        "correct": 24,
+        "rows": 32
+      },
+      "adapter_sha256": "2df30028931b9976b48815f877dd7bfdebf3cb5781dd77949949d13917095592",
+      "runs": [
+        {
+          "updates": 8,
+          "vision_cache_mib": 0,
+          "vision_frozen_bytes": 0,
+          "vision_cache_peak_bytes": 0,
+          "vision_prefix_hits": 0,
+          "decoder_blocks_saved": 0,
+          "decoder_replay_checkpoint_peak_bytes": 175718400,
+          "nvml_samples": 2363,
+          "shared_samples": 2363,
+          "tracked_peak_gib": 9.210033267736435
+        },
+        {
+          "updates": 8,
+          "vision_cache_mib": 64,
+          "vision_frozen_bytes": 41943040,
+          "vision_cache_peak_bytes": 57712640,
+          "vision_prefix_hits": 192,
+          "decoder_blocks_saved": 128,
+          "decoder_replay_checkpoint_peak_bytes": 175718400,
+          "nvml_samples": 2246,
+          "shared_samples": 2246,
+          "tracked_peak_gib": 9.615468136966228
+        }
+      ]
+    },
+    "27B": {
+      "targets": [
+        "visual.blocks.26.attn.qkv.weight",
+        "visual.blocks.26.mlp.linear_fc2.weight",
+        "visual.merger.linear_fc2.weight"
+      ],
+      "step_nll": [
+        1.1997675861635686,
+        0.8146826609499724,
+        1.9911122677236701,
+        1.639627527104831,
+        1.1930923896224006,
+        0.8057431167816408,
+        1.961767736889024,
+        1.6164194443296438
+      ],
+      "initial_eval": {
+        "nll": 0.7840160948216099,
+        "correct": 25,
+        "rows": 32
+      },
+      "final_eval": {
+        "nll": 0.7756408292518953,
+        "correct": 25,
+        "rows": 32
+      },
+      "adapter_sha256": "05626f507a0733b1380457f22ef7d5fa05e543b0e77c219514cb1ec6efc0264c",
+      "runs": [
+        {
+          "updates": 8,
+          "vision_cache_mib": 0,
+          "vision_frozen_bytes": 0,
+          "vision_cache_peak_bytes": 0,
+          "vision_prefix_hits": 0,
+          "decoder_blocks_saved": 0,
+          "decoder_replay_checkpoint_peak_bytes": 128409600,
+          "nvml_samples": 12530,
+          "shared_samples": 12530,
+          "tracked_peak_gib": 49.96600728482008
+        },
+        {
+          "updates": 8,
+          "vision_cache_mib": 64,
+          "vision_frozen_bytes": 47185920,
+          "vision_cache_peak_bytes": 47185920,
+          "vision_prefix_hits": 192,
+          "decoder_blocks_saved": 0,
+          "decoder_replay_checkpoint_peak_bytes": 128409600,
+          "nvml_samples": 12551,
+          "shared_samples": 12551,
+          "tracked_peak_gib": 50.24601608142257
+        }
+      ]
+    }
+  },
+  "flash_epoch": {
+    "train_pages": 512,
+    "eval_pages": 128,
+    "epochs": 1,
+    "targets": [
+      "visual.blocks.23.mlp.linear_fc2.weight"
+    ],
+    "step_nll": [
+      1.2657164730668036,
+      0.9910681102183927,
+      1.872275590933126,
+      1.6646919882935594,
+      1.0279143231049186,
+      1.9810261405175873,
+      0.7943651994792985,
+      0.936576953968551,
+      0.9714330476875441,
+      1.9326028134896214,
+      1.5356549678473495,
+      1.1563231181818716,
+      0.6112460723843922,
+      2.1282836175022397,
+      1.0409720233556503,
+      1.0108112983654833,
+      1.943169228073597,
+      1.187841937150314,
+      0.954309776746014,
+      1.2225998916151577,
+      0.942055961403535,
+      1.8448941740625424,
+      1.2136043209218124,
+      1.0084419276403938,
+      1.3647986027246763,
+      1.130629358679764,
+      1.7194330078922258,
+      1.3460041918659913,
+      0.994361506429855,
+      1.3162219266057709,
+      1.2450717775106883,
+      1.6441168225957643
+    ],
+    "initial_eval": {
+      "nll": 1.1881517124057925,
+      "correct": 84,
+      "rows": 128
+    },
+    "final_eval": {
+      "nll": 1.1025903901413783,
+      "correct": 85,
+      "rows": 128
+    },
+    "adapter_sha256": "6f6f6ec6bd1a57d76fb8c5ed61b14e6d9db55b99892fc77b014433c89225cf9d",
+    "runs": {
+      "new-flash-896": {
+        "updates": 32,
+        "vision_cache_mib": 896,
+        "vision_frozen_bytes": 335544320,
+        "vision_cache_peak_bytes": 922117120,
+        "vision_prefix_hits": 1024,
+        "decoder_blocks_saved": 16384,
+        "decoder_replay_checkpoint_peak_bytes": 0,
+        "nvml_samples": 9721,
+        "shared_samples": 9721,
+        "tracked_peak_gib": 9.999843709170818
+      }
+    }
+  },
+  "captures": {
+    "replay-27b": {
+      "updates": 6,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 0,
+      "nvml_samples": 3330,
+      "shared_samples": 3330,
+      "tracked_peak_gib": 52.21857985854149,
+      "identical_files": 9,
+      "previous_replay_bytes": 143101952,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 52.314557168632746
+    },
+    "replay-27ball": {
+      "updates": 2,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 123432960,
+      "nvml_samples": 2998,
+      "shared_samples": 2998,
+      "tracked_peak_gib": 50.109915655106306,
+      "identical_files": 5,
+      "previous_replay_bytes": 123432960,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 50.109915655106306
+    },
+    "replay-all": {
+      "updates": 2,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 162226176,
+      "nvml_samples": 229,
+      "shared_samples": 229,
+      "tracked_peak_gib": 9.350283026695251,
+      "identical_files": 5,
+      "previous_replay_bytes": 162226176,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 9.350283026695251
+    },
+    "replay-long": {
+      "updates": 12,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 0,
+      "nvml_samples": 456,
+      "shared_samples": 456,
+      "tracked_peak_gib": 10.303787887096405,
+      "identical_files": 15,
+      "previous_replay_bytes": 186654720,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 10.435041837394238
+    },
+    "replay-long-cache3072-a": {
+      "updates": 12,
+      "vision_cache_mib": 3072,
+      "vision_frozen_bytes": 11993088,
+      "vision_cache_peak_bytes": 3128294400,
+      "vision_prefix_hits": 15,
+      "decoder_blocks_saved": 256,
+      "decoder_replay_checkpoint_peak_bytes": 0,
+      "nvml_samples": 407,
+      "shared_samples": 407,
+      "tracked_peak_gib": 13.692131388932467,
+      "identical_files": 15,
+      "previous_replay_bytes": 0,
+      "previous_cache_bytes": 3140287488,
+      "previous_tracked_peak_gib": 13.694145549088717
+    },
+    "replay-multi": {
+      "updates": 4,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 107397120,
+      "nvml_samples": 194,
+      "shared_samples": 194,
+      "tracked_peak_gib": 9.470951307564974,
+      "identical_files": 7,
+      "previous_replay_bytes": 107397120,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 9.470951307564974
+    },
+    "replay-pair": {
+      "updates": 4,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 162226176,
+      "nvml_samples": 156,
+      "shared_samples": 156,
+      "tracked_peak_gib": 9.050898179411888,
+      "identical_files": 7,
+      "previous_replay_bytes": 162226176,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 9.050898179411888
+    },
+    "replay-split": {
+      "updates": 2,
+      "vision_cache_mib": 0,
+      "vision_frozen_bytes": 0,
+      "vision_cache_peak_bytes": 0,
+      "vision_prefix_hits": 0,
+      "decoder_blocks_saved": 0,
+      "decoder_replay_checkpoint_peak_bytes": 186654720,
+      "nvml_samples": 118,
+      "shared_samples": 118,
+      "tracked_peak_gib": 9.147065408527851,
+      "identical_files": 5,
+      "previous_replay_bytes": 186654720,
+      "previous_cache_bytes": 0,
+      "previous_tracked_peak_gib": 9.147065408527851
+    },
+    "replay-split-cache128-a": {
+      "updates": 2,
+      "vision_cache_mib": 128,
+      "vision_frozen_bytes": 786432,
+      "vision_cache_peak_bytes": 128944896,
+      "vision_prefix_hits": 3,
+      "decoder_blocks_saved": 18,
+      "decoder_replay_checkpoint_peak_bytes": 191987712,
+      "nvml_samples": 119,
+      "shared_samples": 119,
+      "tracked_peak_gib": 9.784830931574106,
+      "identical_files": 5,
+      "previous_replay_bytes": 191987712,
+      "previous_cache_bytes": 129731328,
+      "previous_tracked_peak_gib": 9.784098509699106
+    }
+  },
+  "mixed_27b": {
+    "setup": "Six epochs of the mixed text and OCR fixture, rank 2, alpha 4, batch size 3, learning rate 0.0001. Baseline before replay, current with per-request replay, updated with the longest training scan reserved.",
+    "runs": {
+      "updated-large-equivalence": {
+        "updates": 18,
+        "vision_cache_mib": 0,
+        "vision_frozen_bytes": 0,
+        "vision_cache_peak_bytes": 0,
+        "vision_prefix_hits": 0,
+        "decoder_blocks_saved": 0,
+        "decoder_replay_checkpoint_peak_bytes": 0,
+        "nvml_samples": 4711,
+        "shared_samples": 4711,
+        "tracked_peak_gib": 52.21857985854149
+      }
+    },
+    "targets": [
+      "visual.blocks.26.mlp.linear_fc2.weight"
+    ],
+    "step_nll": [
+      0.0004871052849917796,
+      0.000792207895066804,
+      0.0009042104089480552,
+      0.00046946010963056075,
+      0.000792207895066804,
+      0.0008260666042723645,
+      0.0004715874844673186,
+      0.000792207895066804,
+      0.0008260666042723645,
+      0.0004715874844673186,
+      0.000792207895066804,
+      0.0009042104089480552,
+      0.0004892326598285375,
+      0.000792207895066804,
+      0.0008076091330020279,
+      0.000465966528314838,
+      0.000792207895066804,
+      0.0008260666042723645
+    ],
+    "initial_eval": {
+      "nll": 0.0004438377814152073,
+      "correct": 2,
+      "rows": 2
+    },
+    "final_eval": {
+      "nll": 0.00047600072282925844,
+      "correct": 2,
+      "rows": 2
+    },
+    "adapter_sha256": "28e592be398e61679187d10f5b9af356cc1d442cb3c68679702581885053a097"
+  }
+}

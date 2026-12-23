@@ -1,0 +1,340 @@
+{
+  "hardware": "NVIDIA GB10 SM 12.1. Torch 2.13.0+cu130, Transformers 5.22.1, publisher fast=False.",
+  "baseline": "7167bc5279. BF16 vision LoRA, last visual block mlp.linear_fc2, rank 2, alpha 4, lr 0.0001, single device, no cache.",
+  "control": "Set ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD=1 with vision_precision=bf16 for the revised column. Leave both attention overrides unset, except for the cuDNN control which sets ANTFLY_GLIDE_VISION_CUDNN=1.",
+  "limit": "At each pre-update adapter, every nonzero dense and factor gradient must have relative L2 <= 0.05. Text-only updates require zero vision gradients. All relative errors are ratios.",
+  "layer_norm": {
+    "method": "Seed 2211. Per width, 4096 rows of CUDA randn input, scale, bias and incoming gradient rounded to BF16, widened to F32. Compare BF16 outputs with torch.nn.functional.layer_norm and autograd, eps=1e-6. Counts are differing elements before and after reusing the 128-thread Welford kernel.",
+    "flash": {
+      "width": 1024,
+      "forward": [128, 0],
+      "dx": [114, 0]
+    },
+    "27b": {
+      "width": 1152,
+      "forward": [145, 2],
+      "dx": [151, 4]
+    }
+  },
+  "attention": {
+    "method": "First Flash vision block on four development pages, 320 patches each. Apply publisher rotary embeddings to saved publisher QKV, then supply identical BF16 inputs to Torch FlashAttention, Torch cuDNN SDPA and the native reverse kernel. Compare BF16 context to the captured publisher input to the output projection.",
+    "pages": [6, 7, 8, 9],
+    "elements_per_page": 327680,
+    "columns": [
+      "different_elements",
+      "relative_l2"
+    ],
+    "measurements": {
+      "FLASH_ATTENTION": [
+        [0, 0.0],
+        [0, 0.0],
+        [0, 0.0],
+        [0, 0.0]
+      ],
+      "CUDNN_ATTENTION": [
+        [35596, 0.000883591],
+        [47191, 0.0008612574],
+        [28731, 0.0008792008],
+        [35011, 0.0008159268]
+      ],
+      "reverse": [
+        [12, 2.34011e-05],
+        [26, 1.29338e-05],
+        [18, 4.23762e-05],
+        [27, 1.06113e-05]
+      ]
+    }
+  },
+  "trace": {
+    "fixture": "Single-request first step, no teacher. OCR uses the first request of decider_images_train.jsonl. Pages 6-7 and 8-9 are two distinct two-page requests from the RVL-CDIP development split. Each marker sees both pages.",
+    "method": "Temporary device snapshots in the native forward and backward passes and hooks on the matching publisher modules. Compare widened BF16 tensors with the publisher using double-precision norms. No raw image, activation or gradient data retained in this report.",
+    "columns": [
+      "pixel_differences_all_images",
+      "post_patch_and_position_first_image",
+      "after_block_1_first_image",
+      "decoder_input",
+      "decoder_input_gradient",
+      "dense_gradient"
+    ],
+    "variants": "pixels changes normalization alone. welford_cudnn adds Welford with cuDNN forced on. revised includes Welford and uses reverse key tiles on Flash and FP32 attention on 27B.",
+    "cases": {
+      "flash_pages_6_7": {
+        "baseline": [525, 7.4353e-05, 0.002147096, 0.124971736, 0.697312583, 0.960936512],
+        "pixels": [0, 4.5358e-05, 0.002113528, 0.111604402, 0.843797713, 1.111774331],
+        "welford_cudnn": [0, 4.5358e-05, 0.002112004, 0.179061034, 0.668943676, 1.03488899],
+        "revised": [0, 4.5358e-05, 0.0014153, 0.102473767, 0.700708328, 0.998987573]
+      },
+      "flash_pages_8_9": {
+        "baseline": [258, 4.6907e-05, 0.002133685, 0.09539136, 0.327954467, 1.356263509],
+        "pixels": [0, 3.795e-05, 0.00208402, 0.098490119, 0.257213039, 0.967955383],
+        "welford_cudnn": [0, 3.795e-05, 0.002055728, 0.136089281, 0.497681341, 2.426788421],
+        "revised": [0, 3.795e-05, 0.001193646, 0.116205693, 0.364646314, 1.25223808]
+      },
+      "flash_ocr": {
+        "baseline": [96, 2.8361e-05, 0.001858661, 0.030023955, 0.109816293, 0.153190567],
+        "pixels": [0, 1.3136e-05, 0.001856198, 0.025953267, 0.152871642, 0.286407593],
+        "welford_cudnn": [0, 1.3136e-05, 0.001849283, 0.030179768, 0.117057305, 0.132704615],
+        "revised": [0, 1.3136e-05, 0.000653173, 0.023632737, 0.115376433, 0.140933188]
+      },
+      "27b_pages_6_7": {
+        "baseline": [525, 5.1419e-05, 0.001956479, 0.033883008, 0.287143826, 1.99248408],
+        "pixels": [0, 5.9787e-05, 0.001903102, 0.032834871, 0.33808964, 0.940231949],
+        "revised": [0, 5.9787e-05, 0.001901689, 0.030881995, 0.347987979, 0.818288535]
+      },
+      "27b_ocr": {
+        "baseline": [96, 3.1408e-05, 0.004571444, 0.054733654, 0.486408694, 0.967368115],
+        "pixels": [0, 6.619e-06, 0.004566127, 0.046337666, 0.330106705, 0.517700847],
+        "revised": [0, 6.619e-06, 0.004564443, 0.05702366, 1.535211744, 2.166614681]
+      }
+    }
+  },
+  "decoder_control": {
+    "method": "Replace only the publisher decoder input with the original native input, retaining an identity derivative. Compare native and Torch input gradients before and after substitution within the same replay. This intervention measures sensitivity and is excluded from qualification. Torch backwards may vary slightly across runs.",
+    "columns": [
+      "baseline",
+      "same_decoder_input"
+    ],
+    "cases": {
+      "flash_pages_6_7": [0.6954476, 0.0887454],
+      "flash_pages_8_9": [0.328306, 0.0942235],
+      "flash_ocr": [0.1080827, 0.083943],
+      "27b_pages_6_7": [0.2886581, 0.4243868],
+      "27b_ocr": [0.4870793, 0.7198682]
+    }
+  },
+  "rejected_global_pixel_change": {
+    "method": "Apply byte normalization to all Decider paths. Record worst per-tensor relative L2 over six updates against publisher with check_decider_publisher.py check --trajectory. Flash used BF16 vision with cuDNN and 27B used ordered FP32 attention. The deployed normalization remains unchanged.",
+    "errors": {
+      "27b-ordered-lora": {
+        "matched": 0.0908468,
+        "publisher": 0.0693473
+      },
+      "27b-ordered-qlora": {
+        "matched": 0.0333775
+      },
+      "27b-ordered-readout": {
+        "matched": 0.0834172,
+        "publisher": 0.0607476
+      },
+      "flash-images-lora": {
+        "matched": 0.0383944,
+        "publisher": 0.0776145
+      },
+      "flash-images-qlora": {
+        "matched": 0.0120472
+      },
+      "flash-images-readout": {
+        "matched": 0.0331265,
+        "publisher": 0.0643076
+      },
+      "flash-mixed-readout": {
+        "matched": 0.040645,
+        "publisher": 0.0995655
+      }
+    }
+  },
+  "trajectory": {
+    "method": "Same OCR and teacher splits as cuda-gb10-decider-native-vision-bf16.json. check_decider_vision.py --trajectory --precision publisher, check_vision_training.py updates and qualify_decider.py reload. 27B uses pinned weight staging. Peak bytes are tracked CUDA allocations through the final update, including setup.",
+    "columns": [
+      "dense",
+      "worse_factor"
+    ],
+    "cases": {
+      "flash": {
+        "baseline": [
+          [0.1495058, 0.1563031],
+          [0, 0],
+          [0.5615681, 0.588085],
+          [0.1800066, 0.185399],
+          [0, 0],
+          [0.5566812, 0.5895477]
+        ],
+        "welford_cudnn": [
+          [0.1348988, 0.1391794],
+          [0, 0],
+          [0.6809919, 1.5581443],
+          [0.2622947, 0.2624214],
+          [0, 0],
+          [0.6621829, 0.698525]
+        ],
+        "revised": [
+          [0.1410614, 0.1457606],
+          [0, 0],
+          [0.4334032, 0.459783],
+          [0.2919415, 0.2935746],
+          [0, 0],
+          [0.5419169, 0.5684733]
+        ],
+        "peak_bytes": 11997182640,
+        "cpu_max_absolute": {
+          "gradient": 7.275957614183426e-10,
+          "weight": 1.1175870895385742e-08
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007561112890648737,
+          "nll_error": 2.6065026150179815e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 3.427293281721422e-05,
+          "passed": true
+        }
+      },
+      "split": {
+        "baseline": [
+          [0.1630343, 0.1684717],
+          [0.1362172, 0.1365957]
+        ],
+        "welford_cudnn": [
+          [0.1639926, 0.1688501],
+          [0.2530267, 0.257354]
+        ],
+        "revised": [
+          [0.1836089, 0.1895297],
+          [0.4756384, 0.4757161]
+        ],
+        "peak_bytes": 9645354928,
+        "cpu_max_absolute": {
+          "gradient": 6.693881005048752e-10,
+          "weight": 3.725290298461914e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0007566605740859534,
+          "nll_error": 1.5281386999707798e-05,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 1.6188581355558625e-05,
+          "passed": true
+        }
+      },
+      "27b": {
+        "baseline": [
+          [0.9751138, 0.8997393],
+          [0, 0],
+          [1.0213276, 0.9280541],
+          [1.1754825, 1.2138983],
+          [0, 0],
+          [1.583766, 2.2921714]
+        ],
+        "revised": [
+          [2.182001, 1.8210054],
+          [0, 0],
+          [1.8422091, 7.0930767],
+          [2.3604307, 4.607712],
+          [0, 0],
+          [1.8839988, 5.5013124]
+        ],
+        "peak_bytes": 57182706480,
+        "cpu_max_absolute": {
+          "gradient": 3.754394128918648e-09,
+          "weight": 7.450580596923828e-09
+        },
+        "reload": {
+          "rows": 2,
+          "correct": 2,
+          "nll": 0.0004819064583347428,
+          "nll_error": 1.9055263717881327e-06,
+          "flips": 0,
+          "margin_le_005": {
+            "rows": 0,
+            "flips": 0
+          },
+          "max_dprob": 1.7205965226743756e-05,
+          "passed": true
+        }
+      }
+    }
+  },
+  "regression_checks": {
+    "method": "Frozen vision features, same six-step jobs and attention preferences as the rejected global control, with normalization restricted to BF16 vision training. QLoRA only has a matched reference.",
+    "errors": {
+      "27b-ordered-lora": {
+        "matched": 0.0709574,
+        "publisher": 0.0483357
+      },
+      "27b-ordered-qlora": {
+        "matched": 0.0249165
+      },
+      "27b-ordered-readout": {
+        "matched": 0.0714116,
+        "publisher": 0.0477071
+      },
+      "flash-images-lora": {
+        "matched": 0.0116388,
+        "publisher": 0.0517936
+      },
+      "flash-images-qlora": {
+        "matched": 0.0100475
+      },
+      "flash-images-readout": {
+        "matched": 0.0104037,
+        "publisher": 0.0406212
+      },
+      "flash-mixed-readout": {
+        "matched": 0.012553,
+        "publisher": 0.0646515
+      }
+    }
+  },
+  "two_page_frozen_controls": {
+    "method": "Four groups of three two-page requests starting at pages 6, 12, 18 and 24. Both Flash decoder LoRA and readout. Maximum publisher trajectory error and probability difference across all eight jobs per setting.",
+    "baseline": {
+      "reverse": {
+        "max_relative_l2": 0.408458,
+        "max_probability_error": 0.2048001,
+        "winner_changes": 0,
+        "reloads_passed": 8
+      },
+      "cudnn": {
+        "max_relative_l2": 0.6920134,
+        "max_probability_error": 0.1752939,
+        "winner_changes": 0,
+        "reloads_passed": 8
+      }
+    },
+    "rejected_global_change": {
+      "reverse": {
+        "max_relative_l2": 0.546939,
+        "max_probability_error": 0.1824609,
+        "winner_changes": 0,
+        "reloads_passed": 8
+      },
+      "cudnn": {
+        "max_relative_l2": 0.3408636,
+        "max_probability_error": 0.0484155,
+        "winner_changes": 0,
+        "reloads_passed": 8
+      }
+    }
+  },
+  "reproduction": {
+    "method": "Final binary, diagnostic switch unset and set. Compare each run to its respective capture using exact step losses and byte comparison of all safetensors. The default Flash FP32 job uses the same baseline for both settings. Counts are identical files per run.",
+    "matched_files": {
+      "flash": {
+        "baseline": 9,
+        "revised": 9
+      },
+      "split": {
+        "baseline": 5,
+        "revised": 5
+      },
+      "27b": {
+        "baseline": 9,
+        "revised": 9
+      },
+      "default": {
+        "baseline": 9,
+        "revised": 9
+      }
+    }
+  }
+}

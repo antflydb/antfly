@@ -17,8 +17,8 @@
 // One native causal stencil owner. Layout, history, activation and separate
 // product rounding and independent coordinate/address widths are static; each caller retains its launch and storage ABI.
 #define ANTFLY_DEPTHWISE_PROGRAM \
-template<bool ChannelMajor,bool History,bool Silu,bool ExplicitMultiplyAdd,unsigned FixedKernel=0,typename Index,typename Address=Index> \
-ANTFLY_GPU_FUNCTION float antfly_causal_depthwise(ANTFLY_GPU_DEVICE const float*input, \
+template<bool ChannelMajor,bool History,bool Silu,bool ExplicitMultiplyAdd,unsigned FixedKernel=0,typename Index,typename Address=Index,typename Input=float> \
+ANTFLY_GPU_FUNCTION float antfly_causal_depthwise(ANTFLY_GPU_DEVICE const Input*input, \
     ANTFLY_GPU_DEVICE const float*weight,ANTFLY_GPU_DEVICE const float*history, \
     Index time,unsigned channel,unsigned channels,unsigned kernel_size,unsigned initialized,unsigned start=0){ \
     const unsigned size=FixedKernel?FixedKernel:kernel_size;float sum=0.0f; \
