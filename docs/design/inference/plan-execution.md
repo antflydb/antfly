@@ -1003,11 +1003,13 @@ places, so four host costs are gone:
 
 - **Request body.** `std.json` scans a string a byte at a time, and the
   base64 audio of a 180 s recording took about 17 ms to scan. `chunkText`
-  lifts the first string literal of 64 KiB or more that is printable ASCII
-  with no backslash out of the body, parses the rest with a nonce token in
-  its place and puts the slice back as the media input's `data`
-  (`LiftedJsonString`). A token that lands anywhere else, or any parse
-  failure, falls back to parsing the whole body.
+  lifts the first string literal of 64 KiB or more made only of standard
+  base64 characters (`A-Z a-z 0-9 + / =`) out of the body, parses the rest
+  with a nonce token in its place and puts the slice back as the media
+  input's `data` (`LiftedJsonString`). A literal with any other byte stays
+  with the JSON scanner. A token that lands anywhere else, or any parse
+  failure, falls back to parsing the whole body, so the same requests are
+  accepted and a rejected one gets the whole-body parse's error.
   `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` always parses the whole body.
 - **Checkpoints.** Every second analysis window published a checkpoint to
   the memory cache and wrote it to disk (two hashes, a write and an fsync:
@@ -1017,9 +1019,13 @@ places, so four host costs are gone:
   writes at every boundary) and always at the end of the analysis.
 - **Uploads.** A host input over 64 KiB goes to a private buffer through a
   blit, which used to be committed and waited for on its own: the features
-  of every advance and the embeddings of every step. Outside a frame a copy
-  of up to 4 MiB is now committed without a wait; the queue runs it before
-  the frame that reads it. This applies to every Metal model.
+  of every advance and the embeddings of every step. A runtime can opt in
+  (`MetalCompute.setUnwaitedUploads`, set by the diarizer only) to commit a
+  copy of up to 4 MiB outside a frame without a wait; the queue runs it
+  before the frame that reads it. The runtime keeps the copy's command
+  buffer until a later wait has seen its status: a failed copy fails the
+  wait of the next frame, the next host read or the next command buffer
+  taken outside a frame, whichever comes first.
   `ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD=1` restores the wait.
 - **Device wake.** After a few milliseconds of idle the device starts a
   command buffer about half a millisecond after its commit. The analyzer's
