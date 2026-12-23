@@ -117,7 +117,7 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, grantKey str
 		// The visibility record never moves. Verify the original approval
 		// before staging children and fence it again at the grant commit.
 		var acl tenantVisibility
-		if err := c.readTenantPage(ctx, grant.AccessDigest, &acl); err != nil {
+		if err := c.readTenantVisibility(ctx, grant.AccessDigest, &acl); err != nil {
 			return err
 		}
 		if acl.GrantKey != grantKey || acl.Publication != pub.Digest || acl.Revision != grant.Revision || acl.Expires != grant.AccessExpires || acl.Expires <= time.Now().Unix() {

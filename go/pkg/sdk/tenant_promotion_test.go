@@ -396,6 +396,16 @@ func TestTenantPromotion(t *testing.T) {
 				original := *grant.Publication
 				bitmap, deadline := grant.AccessDigest, grant.AccessExpires
 				record := pages["p1/"+bitmap]
+				// A valid binding and digest alone do not make the record
+				// readable. The serving reader limits each ACL to 32 KiB.
+				oversized := record + strings.Repeat(" ", (32<<10)+1-len(record))
+				grant.AccessDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(oversized)))
+				pages["p1/"+grant.AccessDigest] = oversized
+				if _, err = c.MoveTenantIndex(ctx, target.TenantID, target.Principal, version, true); err == nil || commits != 3 || relocationBatches != 0 {
+					t.Fatal("relocated with an unreadable visibility record", err)
+				}
+				delete(pages, "p1/"+grant.AccessDigest)
+				grant.AccessDigest = bitmap
 				delete(pages, "p1/"+bitmap)
 				if _, err = c.MoveTenantIndex(ctx, target.TenantID, target.Principal, version, true); err == nil || commits != 3 || relocationBatches != 0 {
 					t.Fatal("copied without a visibility record", err)

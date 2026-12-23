@@ -123,8 +123,19 @@ type tenantVisibility struct {
 
 type tenantPageReader func(context.Context, string, any) error
 
-func (c *AntflyClient) readTenantPage(ctx context.Context, digest string, dst any) error {
-	return c.pageReader("", TenantPublication{})(ctx, digest, dst)
+const maxTenantVisibilityBytes = 32 << 10
+
+// Visibility stays with the grant even when its publication moves. Verify
+// the serving reader's separate record limit before approving a move.
+func (c *AntflyClient) readTenantVisibility(ctx context.Context, digest string, dst *tenantVisibility) error {
+	raw, err := c.verifiedIndexPage(ctx, "p1/", digest)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxTenantVisibilityBytes {
+		return errors.New("tenant visibility record exceeds limit")
+	}
+	return jsonv2.Unmarshal([]byte(raw), dst, jsonv2.RejectUnknownMembers(true))
 }
 
 func (c *AntflyClient) pageReader(tenant string, pub TenantPublication) tenantPageReader {
@@ -250,7 +261,7 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version uint64, grant TenantGrant, bits []byte) (uint64, error) {
 	encoding, allow := encodeTenantVisibility(ctx, bits)
 	raw, err := json.Marshal(tenantVisibility{Version: encoding, GrantKey: key, Revision: grant.Revision, Expires: grant.AccessExpires, Publication: grant.Publication.Digest, Allow: allow})
-	if err != nil || len(raw) > 32<<10 {
+	if err != nil || len(raw) > maxTenantVisibilityBytes {
 		return 0, errors.New("tenant visibility record exceeds limit")
 	}
 	h := sha256.Sum256(raw)
@@ -366,7 +377,7 @@ func (c *AntflyClient) restrictTenantContributions(ctx context.Context, tenant, 
 	// of exactly the same immutable snapshot and preserve that location.
 	pub = *grant.Publication
 	var current tenantVisibility
-	if err = c.readTenantPage(ctx, grant.AccessDigest, &current); err != nil {
+	if err = c.readTenantVisibility(ctx, grant.AccessDigest, &current); err != nil {
 		return 0, err
 	}
 	if current.GrantKey != key || current.Publication != pub.Digest || current.Expires != grant.AccessExpires || current.Revision != grant.Revision {
