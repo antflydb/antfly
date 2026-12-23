@@ -119,8 +119,20 @@ requires a version 2 backup recovery receipt, independent per-range voter roster
 row count and digest, and a replacement key distinct from the archived wrapping
 keys and the fleet retirement targets. Run the cold restore on an isolated
 cluster. The local receipt issuer checks the pinned controller report
-offline. Reusing a restored envelope for a second retained copy, omitting a
-voter or supplying only success flags prevents fleet clearance.
+offline and rejects a destination envelope shared across restore jobs.
+Fleet replay also checks each destination against the source envelopes
+of every audited native primary archive. A Cloud KMS family reference or
+a possible project alias that leaves the source and replacement keys
+indistinguishable blocks clearance. Explicitly different key versions can
+establish separation. Omitting a voter or supplying only success flags
+also prevents clearance.
+
+Stripped Debug CLI `22d00c94fdd7` passed the local QuePaxa document and
+relational rotation drills and both six-voter native archive cases with
+the shared envelope checks. For both populated and empty middle ranges,
+fleet replay withheld the manifest when a destination voter reported a
+source envelope. The original receipt passed and the retained archive
+continued to block retirement of its historical key.
 
 Stripped Debug CLI `eeb3eabe94c8` passed the QuePaxa document and relational
 data-key rotation drills with the local receipt issuer and fleet manifest

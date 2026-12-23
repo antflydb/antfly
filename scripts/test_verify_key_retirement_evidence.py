@@ -3565,6 +3565,11 @@ def backup_plan(voter_plan, tmp_path):
         "extra_pin",
         "other_group",
         "old_envelope",
+        "other_source_envelope",
+        "source_family",
+        "source_alias",
+        "source_unversioned",
+        "different_version",
         "reused_drill",
         "source_key",
         "archive_key",
@@ -3579,8 +3584,18 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
     document = json.loads(inventory.read_bytes())
     local = reports["local"]
     refs = ("daily", "offline")
+    family = "projects/my-project/locations/us/keyRings/r/cryptoKeys/primary"
+    source_key = {
+        "source_family": family + "/cryptoKeyVersions/7",
+        "source_alias": family + "/cryptoKeyVersions/7",
+        "source_unversioned": family,
+        "different_version": family + "/cryptoKeyVersions/7",
+    }.get(fault, "primary")
+    cross_copy = fault == "other_source_envelope"
     for item in document["copies"]:
         if item["ref"] in refs:
+            if cross_copy and item["ref"] == "offline":
+                item["sha256"] = "bb" * 32
             item.update(
                 format="native_primary_afe",
                 native_primary_owners=[dict(group_id=7, owner="node")],
@@ -3599,11 +3614,14 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
                 native_primaries=[
                     dict(
                         group_id=7,
-                        wrapping_key_id="primary",
+                        wrapping_key_id=source_key,
                         envelope_sha256="cd34" * 16,
                     )
                 ],
             )
+            if cross_copy and copy["ref"] == "offline":
+                copy.update(expected_sha256="bb" * 32, object_id="bc" * 16)
+                copy["native_primaries"][0]["envelope_sha256"] = "dd" * 32
             if fault == "conflicting_counts" and copy["ref"] == "offline":
                 copy["row_count"] += 1
             if fault == "missing_count":
@@ -3618,7 +3636,14 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
             continue
         row["inventory_sha256"] = local["inventory_sha256"]
         ref = row["source"]["ref"]
+        if cross_copy and ref == "offline":
+            row["sha256"] = "bb" * 32
         dest = {
+            "source_family": family,
+            "source_alias": family.replace("my-project", "12345")
+            + "/cryptoKeyVersions/7",
+            "source_unversioned": family + "/cryptoKeyVersions/7",
+            "different_version": family + "/cryptoKeyVersions/8",
             "source_key": "primary",
             "archive_key": "new",
             "retiring_key": plan["fleet_retiring_keys"][0],
@@ -3683,7 +3708,7 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
     for scope_row in result["scopes"]:
         assert scope_row["status"] != evidence.UNVERIFIED, scope_row.get("reason")
     recovery = result["fleet"]["backup_recovery"]
-    if fault:
+    if fault and fault != "different_version":
         assert recovery["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result
         assert all(

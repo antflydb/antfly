@@ -162,7 +162,9 @@ def recover_copy(options, copy, source, probe, observed):
     return scan
 
 
-def verify_primary_observation(report, probe, *, identity, scope_id, digest, copy):
+def verify_primary_observation(
+    report, probe, *, identity, scope_id, digest, copy, reserved_envelopes
+):
     """Bind the controller's cold reads to this exact local archive inventory."""
     pins = {"destination_key", "rows_sha256", "row_count", "voter_rosters"}
     require_fields(probe, pins | {"report", "report_sha256"})
@@ -186,6 +188,7 @@ def verify_primary_observation(report, probe, *, identity, scope_id, digest, cop
         proof,
         {field: probe[field] for field in pins},
         native_primary_owner_groups(copy["native_primary_owners"]),
+        reserved_envelopes,
     )
     return report["recovered_at"], {"native_primary_restore": proof}
 
@@ -206,6 +209,7 @@ def verify(options):
     ):
         raise ValueError("invalid recovery plan")
     rows = []
+    reserved_envelopes = set()
     for scope_id, scope in plan["scopes"].items():
         require_fields(scope, {"inventory", "inventory_sha256", "probes"})
         path = options.plan.absolute().parent / scope["inventory"]
@@ -230,6 +234,7 @@ def verify(options):
                     scope_id=scope_id,
                     digest=digest,
                     copy=copy,
+                    reserved_envelopes=reserved_envelopes,
                 )
             elif copy["format"] == "native_repository":
                 recovered_at = verify_native(

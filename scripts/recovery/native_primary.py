@@ -185,7 +185,7 @@ def _verify_group(group, roster, key, envelopes):
     return pairs
 
 
-def verify_primary_restore(proof, probe, groups):
+def verify_primary_restore(proof, probe, groups, reserved_envelopes=None):
     """Bind all voter scans to the pinned inventory across one cold restart."""
     rosters = _rosters(probe)
     source_groups = _source_groups(groups)
@@ -229,6 +229,14 @@ def verify_primary_restore(proof, probe, groups):
         raise ValueError("reused native primary voter process")
     if len(set(destinations)) != len(destinations):
         raise ValueError("duplicate native primary destination group")
+
+    # A physical envelope may be shared among voters in one restored
+    # group. It must be fresh across all other groups and restore jobs.
+    # Reserve only after the complete receipt has passed validation.
+    if reserved_envelopes is not None:
+        if not reserved_envelopes.isdisjoint(envelopes):
+            raise ValueError("reused native primary restore envelope")
+        reserved_envelopes.update(envelopes)
 
     return {
         "job_id": proof["job_id"],

@@ -1065,9 +1065,14 @@ and `report_sha256` for the controller observation file. The file has
 The local verifier replays the pinned observations offline. The fleet
 verifier compares the receipt with the audited source groups, keys and
 complete archive row count. Regenerate audits without a complete count
-and receipts that only checked one probe row. Retiring destination keys
-and reused restored envelopes across groups or retained copies prevent
-clearance. The manifest keeps the job ID, source and destination groups,
+and receipts that only checked one probe row. Voters in the same restored
+group may share an envelope. The local verifier rejects reuse across
+groups or copies before writing a receipt. Fleet replay also rejects
+destination envelopes found in any audited native primary source.
+Use a non-retiring replacement key that can be distinguished from the
+archive and its primary keys. For a rotation within one Cloud KMS key
+family, supply explicit, distinct versions. An unresolved project alias
+or missing version cannot prove separation. The manifest keeps the job ID, source and destination groups,
 row count and verified voter count. The controller remains responsible
 for the cold restart and scans.
 

@@ -56,6 +56,7 @@ import re
 import sys
 from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 
 from recovery import gcs_native, tenant_backups
@@ -2303,7 +2304,7 @@ def match_backup_recovery(
     scans = {}
     native = native_probes(recovery)
     primary = native_primary_probes(recovery)
-    restored_envelopes = set()
+    reserved_envelopes = set()
     observed = sources if sources is not None else []
     # Derive the required set from the independently reconciled inventories.
     # A manifest represents the complete repository restore, not one blob.
@@ -2328,6 +2329,12 @@ def match_backup_recovery(
                 if rolling and version != 2:
                     raise ValueError(
                         "rolling local backup recovery requires version 2 receipts"
+                    )
+                # Index all sources before reading any restore observations.
+                # A destination cannot reuse another retained copy's envelope.
+                if version == 2 and copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+                    reserved_envelopes.update(
+                        member["envelope_sha256"] for member in copy["native_primaries"]
                     )
                 source = {"ref": copy["ref"]}
                 digest = copy["expected_sha256"]
@@ -2378,28 +2385,28 @@ def match_backup_recovery(
             proof = row.get("native_primary_restore")
             pin = primary.pop((row["scope_id"], local["ref"]), None)
             primary_summary = verify_primary_restore(
-                proof, pin, (member["group_id"] for member in local["native_primaries"])
+                proof,
+                pin,
+                (member["group_id"] for member in local["native_primaries"]),
+                reserved_envelopes,
             )
-            # A second retained copy needs its own isolated cold restore.
-            # Voters of one restore may share a physical envelope.
             if local.get("row_count") != primary_summary["row_count"]:
                 raise ValueError(
                     "native primary recovery count differs from archive inspection"
                 )
-            envelopes = {
-                member["envelope_sha256"]
-                for group in proof["destination_groups"]
-                for member in group["voters"]
-            }
-            if restored_envelopes.intersection(envelopes):
-                raise ValueError("reused native primary restore envelope")
-            restored_envelopes.update(envelopes)
-            if pin["destination_key"] == local["wrapping_key_id"] or any(
-                member["wrapping_key_id"] == pin["destination_key"]
-                or member["envelope_sha256"] in envelopes
-                for member in local["native_primaries"]
-            ):
-                raise ValueError("native primary recovery reused source protection")
+            # Family-only references and possible project aliases cannot
+            # establish that the replacement key differs from the source.
+            destination = RetirementTargets([pin["destination_key"]])
+            source_keys = (
+                member["wrapping_key_id"] for member in local["native_primaries"]
+            )
+            used, unknown = destination.application(
+                chain((local["wrapping_key_id"],), source_keys)
+            )
+            if used or unknown:
+                raise ValueError(
+                    "native primary recovery reused or could not distinguish source protection"
+                )
         elif version == 2 and fmt == "managed_afe":
             expected_fields = fields | {"managed_restore"}
             bindings = local_managed_bindings(row.get("managed_restore"), local)

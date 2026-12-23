@@ -303,6 +303,7 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         "after_sha256",
         "before_count",
         "after_count",
+        "duplicate_destination",
         "replaced",
     ],
 )
@@ -354,7 +355,19 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
         recovered_at="2025-01-01T00:00:00Z",
         native_primary_restore=proof,
     )
-    if fault == "version":
+    if fault == "duplicate_destination":
+        mirror = dict(row, ref="two", path="mirror.afe")
+        pin = scope["inventory_sha256"] = write(
+            inventory, {"version": 1, "copies": [row, mirror]}
+        )
+        report["inventory_sha256"] = pin
+        other = inventory.parent / "second.json"
+        scope["probes"]["two"] = dict(
+            probe,
+            report=other.name,
+            report_sha256=write(other, dict(report, ref="two")),
+        )
+    elif fault == "version":
         report["version"] = True
     elif fault == "future":
         report["recovered_at"] = "2999-01-01T00:00:00Z"
@@ -396,6 +409,15 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
     if fault:
         assert run() == 2
         assert not capsys.readouterr().out
+        if fault == "duplicate_destination":
+            # The same two pinned copies succeed with independent envelopes.
+            for voter in group["voters"]:
+                voter["envelope_sha256"] = "c" * 64
+            scope["probes"]["two"]["report_sha256"] = write(
+                other, dict(report, ref="two")
+            )
+            assert run() == 0
+            assert len(json.loads(capsys.readouterr().out)["copies"]) == 2
         return
     assert run() == 0
     result = json.loads(capsys.readouterr().out)

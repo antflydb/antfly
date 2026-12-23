@@ -10193,6 +10193,21 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
         assert result.returncode == exit_code, (result.stdout, result.stderr)
         return json.loads(result.stdout)
 
+    # Pin a structurally valid receipt that reuses one audited source
+    # envelope. Even a matching row digest and roster cannot prove rekeying.
+    reused = json.loads(receipts.read_bytes())
+    destination = reused["copies"][0]["native_primary_restore"]["destination_groups"]
+    destination[-1]["voters"][0]["envelope_sha256"] = report["copies"][0][
+        "native_primaries"
+    ][0]["envelope_sha256"]
+    receipts.write_text(json.dumps(reused))
+    plan["backup_recovery"]["sha256"] = file_sha256(receipts).hex()
+    rejected = verify(2)
+    assert "dependency_manifest" not in rejected
+    assert rejected["fleet"]["backup_recovery"]["status"] == "unverified"
+    receipts.write_text(json.dumps(issued))
+    plan["backup_recovery"]["sha256"] = file_sha256(receipts).hex()
+
     # Keep the same union of voter IDs while assigning voters to the wrong
     # ranges. A fleet-wide headcount cannot detect this mismatch.
     rosters = probe["voter_rosters"]

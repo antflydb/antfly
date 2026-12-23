@@ -324,3 +324,24 @@ def test_empty_group_digest_must_match_count():
         rows_digest([dict(empty, row_count=1)])
     with pytest.raises(ValueError, match="empty group"):
         rows_digest([dict(empty, rows_sha256="ab" * 32)])
+
+
+def test_envelope_reservations_are_atomic_across_multiple_ranges(probe, proof):
+    first, last = proof["destination_groups"]
+    # Voters of a single restored group may use the same physical envelope.
+    first["voters"][1]["envelope_sha256"] = first["voters"][0]["envelope_sha256"]
+    retained = last["voters"][1]["envelope_sha256"]
+    reserved = {retained}
+    with pytest.raises(ValueError, match="reused native primary restore envelope"):
+        verify_primary_restore(proof, probe, [1, 2], reserved)
+    assert reserved == {retained}
+    last["voters"][1]["envelope_sha256"] = "ff" * 32
+    verify_primary_restore(proof, probe, [1, 2], reserved)
+    assert reserved == {
+        retained,
+        first["voters"][0]["envelope_sha256"],
+        last["voters"][0]["envelope_sha256"],
+        "ff" * 32,
+    }
+    with pytest.raises(ValueError, match="reused native primary restore envelope"):
+        verify_primary_restore(proof, probe, [1, 2], reserved)
