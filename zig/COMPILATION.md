@@ -382,7 +382,15 @@ The [Linux x86_64 symbol build](https://github.com/antflydb/antfly/actions/runs/
 peaked at 19.51 GB for the API, 18.46 GB for storage and 12.96 GB for
 inference. Their 20, 19 and 14 GiB reservations keep each compiler at
 least 10% above its observed peak. Each can run alongside the 11 GiB
-distributed compiler within the 32 GiB scheduling budget.
+distributed compiler even within a 32 GiB scheduling budget.
+
+The [Darwin cross-build with symbols](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158024974679)
+peaked at 34.06 GB for the API, 32.17 GB for storage and 4.36 GB for
+the CLI. Linux x86_64 hosts targeting macOS ARM64 reserve 35, 33 and
+5 GiB respectively for these steps. Use a 36 GiB Zig budget in a
+48 GiB release pod. This keeps the two largest compilations separate
+and leaves 12 GiB for peaks and other processes. The SDK-specific
+stripped profile continues to use its own measurements.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification

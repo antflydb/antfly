@@ -14,27 +14,45 @@
 // limitations under the License.
 
 const std = @import("std");
+pub const runtime = @import("pkg/antfly/build/runtime_memory.zig");
+pub const embedded = @import("build_support/embedded/shared_library.zig");
+
+const gib = 1024 * 1024 * 1024;
+const release_budget = 36 * gib;
+
+test "Linux to Darwin server symbol build covers measured peaks within the release runner budget" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
+    const profile: runtime.CompileMemoryProfile = .{ .host = host, .target = target, .optimize = .fast, .strip = false, .cpu_inference = false };
+    const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
+    const storage = embedded.nativeStorageCompileMaxRss(host, target, .fast, false, 24 * gib);
+    const cli = runtime.runtimeCompileMaxRss(.cli, profile);
+    try std.testing.expect(api >= 34_062_696_448 * 11 / 10);
+    try std.testing.expect(storage >= 32_173_969_408 * 11 / 10);
+    try std.testing.expect(cli >= 4_358_946_816 * 11 / 10);
+    try std.testing.expect(@max(api, storage) <= release_budget);
+    try std.testing.expect(@min(api, storage) + cli > release_budget);
+    try std.testing.expectEqual(16 * gib, embedded.nativeStorageCompileMaxRss(host, target, .fast, true, 16 * gib));
+    try std.testing.expectEqual(24 * gib, embedded.nativeStorageCompileMaxRss(target, target, .fast, false, 24 * gib));
+}
 
 test "native Linux x86_64 symbol build covers observed peaks and preserves overlap" {
-    const runtime_memory = @import("pkg/antfly/build/runtime_memory.zig");
-    const providers = @import("build_support/embedded/shared_library.zig");
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .linux, .abi = .gnu });
-    const gib = 1024 * 1024 * 1024;
-    const profile: runtime_memory.CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = false, .cpu_inference = true };
-    const api = runtime_memory.runtimeCompileMaxRss(.api_kernel, profile);
-    const storage = providers.nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib);
-    const inference = providers.nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = false }, 12 * gib);
+    const profile: runtime.CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = false, .cpu_inference = true };
+    const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
+    const storage = embedded.nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib);
+    const inference = embedded.nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = false }, 12 * gib);
     // RC.2 run 51164809789. Reserve at least 10% above each actual peak.
     try std.testing.expect(api >= 19_511_058_432 * 11 / 10);
     try std.testing.expect(storage >= 18_458_963_968 * 11 / 10);
     try std.testing.expect(inference >= 12_960_313_344 * 11 / 10);
-    try std.testing.expect(@max(api, storage, inference) + runtime_memory.runtimeCompileMaxRss(.distributed, profile) <= 32 * gib);
-    try std.testing.expect(api + storage > 32 * gib);
-    try std.testing.expectEqual(16 * gib, providers.nativeStorageCompileMaxRss(linux, linux, .fast, true, 16 * gib));
-    try std.testing.expectEqual(12 * gib, providers.nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib));
+    try std.testing.expect(@max(api, storage, inference) + runtime.runtimeCompileMaxRss(.distributed, profile) <= 32 * gib);
+    try std.testing.expect(api + storage > release_budget);
+    try std.testing.expectEqual(16 * gib, embedded.nativeStorageCompileMaxRss(linux, linux, .fast, true, 16 * gib));
+    try std.testing.expectEqual(12 * gib, embedded.nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib));
 }
 
 test {
-    _ = @import("pkg/antfly/build/runtime_memory.zig");
-    _ = @import("build_support/embedded/shared_library.zig");
+    _ = runtime;
+    _ = embedded;
 }
