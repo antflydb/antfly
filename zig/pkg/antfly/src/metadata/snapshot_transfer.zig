@@ -16,7 +16,6 @@
 //! Bounded, immutable metadata snapshot transfers. A token names one encoded
 //! view; consumers never combine pages from different projection generations.
 const std = @import("std");
-const api = @import("api.zig");
 pub const path = "/internal/v1/snapshots/read";
 pub const peer_path = "/internal/v1/snapshots/peers";
 pub const planning_path = "/internal/v1/snapshots/planning";
@@ -124,41 +123,50 @@ pub const Cache = struct {
     }
 };
 
-/// Peer and planning pages use the same decoder as an admin snapshot.
-/// Only omit empty projection counts the decoder already defaults to zero.
-/// Full control and diagnostic pages retain their original representation.
-const CompactSnapshot = struct {
-    value: *const api.AdminSnapshot,
+const api = @import("api.zig");
 
-    pub fn jsonStringify(self: @This(), out: *std.json.Stringify) std.Io.Writer.Error!void {
-        @setEvalBranchQuota(10_000);
-        try out.beginObject();
+/// Internal peer and planning pages use the AdminSnapshot wire format. Omit
+/// only zero counters that readers already default to zero. Preserve required
+/// fields, nonzero observations, and the full catalog and diagnostic formats.
+const CompactView = struct {
+    snapshot: *const api.AdminSnapshot,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
         inline for (@typeInfo(api.AdminSnapshot).@"struct".field_names) |name| {
-            try out.objectField(name);
+            try writer.objectField(name);
             if (comptime std.mem.eql(u8, name, "status")) {
-                try out.beginObject();
-                const fields = @typeInfo(api.MetadataStatus).@"struct";
-                inline for (fields.field_names, fields.field_types, fields.field_attrs) |key, T, attrs| {
-                    const value = @field(self.value.status, key);
-                    const omit = if (comptime std.mem.startsWith(u8, key, "projected_") and @typeInfo(T) == .int and attrs.defaultValue(T) == 0) value == 0 else false;
-                    if (!omit) {
-                        try out.objectField(key);
-                        try out.write(value);
-                    }
-                }
-                try out.endObject();
+                try self.writeStatus(writer);
             } else {
-                try out.write(@field(self.value, name));
+                try writer.write(@field(self.snapshot, name));
             }
         }
-        try out.endObject();
+        try writer.endObject();
+    }
+
+    fn writeStatus(self: @This(), writer: anytype) !void {
+        @setEvalBranchQuota(10_000);
+        const info = @typeInfo(api.MetadataStatus).@"struct";
+        try writer.beginObject();
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            const value = @field(self.snapshot.status, name);
+            const omit = switch (@typeInfo(Field)) {
+                .int => if (comptime attrs.defaultValue(Field)) |default| default == 0 and value == 0 else false,
+                else => false,
+            };
+            if (!omit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
     }
 };
 
-pub fn encodeSnapshot(alloc: std.mem.Allocator, snapshot: *const api.AdminSnapshot, limit: usize) ![]u8 {
+pub fn encodeAdminBounded(alloc: std.mem.Allocator, snapshot: *const api.AdminSnapshot, limit: usize) ![]u8 {
     if (snapshot.peer_view or snapshot.planning_view)
-        return encodeBounded(alloc, CompactSnapshot{ .value = snapshot }, limit);
-    return encodeBounded(alloc, snapshot.*, limit);
+        return encodeBounded(alloc, CompactView{ .snapshot = snapshot }, limit);
+    return encodeBounded(alloc, snapshot, limit);
 }
 
 pub fn encode(alloc: std.mem.Allocator, value: anytype) ![]u8 {

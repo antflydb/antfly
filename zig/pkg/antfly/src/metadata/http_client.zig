@@ -1293,9 +1293,11 @@ pub const MetadataHttpClient = struct {
         );
     }
 
+    pub const sql_snapshot_header = "x-antfly-catalog-sql-snapshots";
     pub const sql_scope_supersession_header = "x-antfly-sql-scope-supersession";
 
     pub const CatalogRead = struct {
+        sql_snapshot_version: u8 = 0,
         sql_scope_supersession_ready: bool = false,
         body: []u8,
         metadata_group_id: u64,
@@ -1433,26 +1435,30 @@ pub const MetadataHttpClient = struct {
         const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
         if (budget_ms == 0) return error.Timeout;
         if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
-        defer self.alloc.free(body);
+        // A read may cross many elections or saturated peers inside one
+        // request arena. Release each exchange independently, preserving
+        // the caller's budget. Only the successful body escapes below.
+        const scratch = @import("antfly_local_sources").sql_memory_budget.reclaimingAllocator(self.alloc);
+        const body = try std.json.Stringify.valueAlloc(scratch, input, .{});
+        defer scratch.free(body);
         if (body.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-        const uri = try join(self.alloc, base_uri, "/internal/v1/system-catalog");
-        defer self.alloc.free(uri);
+        const uri = try join(scratch, base_uri, "/internal/v1/system-catalog");
+        defer scratch.free(uri);
         var remaining_buf: [10]u8 = undefined;
         const authority = @import("../system_catalog/setting_authority.zig");
         // Publication status is a principal-independent stamp. The internal
         // service credential authenticates this read; it must not require the
         // separate setting administrator/read grant used for policy contents.
-        const grant = if (input.requiresAdministrativeGrant() or input.requiresSettingAuthorityReadGrant()) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (input.requiresAdministrativeGrant()) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
-        defer if (grant) |value| self.alloc.free(value);
+        const grant = if (input.requiresAdministrativeGrant() or input.requiresSettingAuthorityReadGrant()) try authority.sign(scratch, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (input.requiresAdministrativeGrant()) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
+        defer if (grant) |value| scratch.free(value);
         const headers = [_]http_common.RequestHeader{
             .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{budget_ms}) },
             .{ .name = routes.Routes.raft_mutation_forwards_remaining_header, .value = "0" },
             .{ .name = routes.Routes.raft_mutation_campaign_allowed_header, .value = "false" },
             .{ .name = authority.header_name, .value = grant orelse "" },
         };
-        var response = try internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, budget_ms), .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service);
-        defer response.deinit(self.alloc);
+        var response = try internal_service_auth.executeRequest(scratch, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, budget_ms), .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service);
+        defer response.deinit(scratch);
         if (input.isSchemaValidationCall()) {
             if (response.status != 200) {
                 if (input == .scope_retirement_prepare or input == .scope_retirement_work or input == .scope_retirement_manifest or input == .scope_retirement_observation) {
@@ -1550,6 +1556,7 @@ pub const MetadataHttpClient = struct {
         return .{
             .metadata_group_id = group_id,
             .metadata_incarnation = incarnation,
+            .sql_snapshot_version = if (input.requiresSqlSnapshotCapability()) sqlSnapshotVersion(response) else 0,
             .sql_scope_supersession_ready = input == .sql_prepared_read and std.mem.eql(u8, responseHeader(response, sql_scope_supersession_header) orelse "", "1"),
             .body = try self.alloc.dupe(u8, response.body),
         };
@@ -2763,6 +2770,17 @@ pub const MetadataHttpClient = struct {
         return responseHasHeaderValueAnyStatus(resp, name, value);
     }
 
+    fn sqlSnapshotVersion(resp: http_common.HttpResponse) u8 {
+        var version: u8 = 0;
+        for (resp.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, sql_snapshot_header)) continue;
+            const value = std.mem.trim(u8, header.value, " \t");
+            if (version != 0 or value.len != 1 or (value[0] != '1' and value[0] != '2')) return 0;
+            version = value[0] - '0';
+        }
+        return version;
+    }
+
     fn responseHeader(resp: http_common.HttpResponse, name: []const u8) ?[]const u8 {
         // Real executors lift standard media into its dedicated response
         // field; custom executors may retain it in headers instead. Authority
@@ -3829,17 +3847,17 @@ fn consumerTests() type {
                         service_headers += 1;
                         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
                     }
-                    // Check the route contract independently of the client's
-                    // classifier. Both head reads are private, including GET.
+                    // Use the route contract as the oracle. Both head
+                    // selectors now require service authority.
                     if (std.mem.endsWith(u8, req.uri, routes.Routes.health)) {
                         self.public_calls += 1;
                         try std.testing.expectEqual(@as(usize, 0), service_headers);
-                        return .{ .status = 200, .body = try alloc.dupe(u8, "ok") };
+                    } else {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.head) or
+                            std.mem.endsWith(u8, req.uri, routes.Routes.internal_linearizable_head));
+                        self.internal_calls += 1;
+                        try std.testing.expectEqual(@as(usize, 1), service_headers);
                     }
-                    try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.head) or
-                        std.mem.endsWith(u8, req.uri, routes.Routes.internal_linearizable_head));
-                    self.internal_calls += 1;
-                    try std.testing.expectEqual(@as(usize, 1), service_headers);
                     return .{
                         .status = 200,
                         .content_type = try alloc.dupe(u8, "application/json"),
@@ -3855,11 +3873,55 @@ fn consumerTests() type {
             _ = client.withInternalServiceAuth("metadata-client-test-service-secret", "cluster-a");
             _ = try client.fetchHead("http://127.0.0.1:9000");
             _ = try client.fetchLinearizableHead("http://127.0.0.1:9000");
-            var health = try client.executeWithRetryBudget(.{ .method = .GET, .uri = "http://127.0.0.1:9000" ++ routes.Routes.health }, null);
-            defer health.deinit(std.testing.allocator);
-            try std.testing.expectEqualStrings("ok", health.body);
+            var health = try client.executeWithRetry(.{ .method = .GET, .uri = "http://127.0.0.1:9000" ++ routes.Routes.health });
+            defer health.deinit(client.alloc);
             try std.testing.expectEqual(@as(usize, 1), executor.public_calls);
             try std.testing.expectEqual(@as(usize, 2), executor.internal_calls);
+        }
+
+        test "metadata http client releases catalog retry scratch under the caller budget" {
+            const Executor = struct {
+                fn execute(_: *anyopaque, a: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    // Headers allocated last prevent a region's last-allocation
+                    // fast path from reclaiming the body when the response dies.
+                    const body = try a.alloc(u8, 16 * 1024);
+                    errdefer a.free(body);
+                    @memset(body, 'x');
+                    const headers = try a.alloc(http_common.Header, 1);
+                    errdefer a.free(headers);
+                    const key = try a.dupe(u8, "server");
+                    errdefer a.free(key);
+                    headers[0] = .{ .name = key, .value = try a.dupe(u8, "test") };
+                    return .{ .status = 503, .body = body, .headers = headers };
+                }
+            };
+            var ignored: u8 = 0;
+            var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = std.testing.allocator, .limit = 64 * 1024 };
+            var request = std.heap.ArenaAllocator.init(memory.allocator());
+            defer request.deinit();
+            var client = MetadataHttpClient.init(request.allocator(), .{ .ptr = &ignored, .vtable = &.{ .execute = Executor.execute } });
+            for (0..32) |_| {
+                try std.testing.expectError(error.NotLeader, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
+            }
+            try std.testing.expectEqual(@as(usize, 0), memory.live);
+            memory.limit = 8 * 1024;
+            try std.testing.expectError(error.OutOfMemory, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
+            try std.testing.expectEqual(@as(usize, 0), memory.live);
+        }
+
+        test "metadata http client requires a unique recognized SQL snapshot version" {
+            var headers = [_]http_common.Header{
+                .{ .name = @constCast("X-Antfly-Catalog-SQL-Snapshots"), .value = @constCast(" 2\t") },
+                .{ .name = @constCast(MetadataHttpClient.sql_snapshot_header), .value = @constCast("2") },
+            };
+            try std.testing.expectEqual(@as(u8, 0), MetadataHttpClient.sqlSnapshotVersion(.{ .status = 200 }));
+            try std.testing.expectEqual(@as(u8, 2), MetadataHttpClient.sqlSnapshotVersion(.{ .status = 200, .headers = headers[0..1] }));
+            try std.testing.expectEqual(@as(u8, 0), MetadataHttpClient.sqlSnapshotVersion(.{ .status = 200, .headers = &headers }));
+            for ([_][]const u8{ "1", "", "0", "3", "1, 2", "02" }) |value| {
+                headers[0].value = @constCast(value);
+                const expected: u8 = if (std.mem.eql(u8, value, "1")) 1 else 0;
+                try std.testing.expectEqual(expected, MetadataHttpClient.sqlSnapshotVersion(.{ .status = 200, .headers = headers[0..1] }));
+            }
         }
 
         test "metadata http client v0.2 snapshot fallback preserves proof budget and cancellation" {

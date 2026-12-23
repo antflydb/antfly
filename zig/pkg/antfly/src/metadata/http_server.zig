@@ -279,6 +279,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
 
 pub const AdminSource = struct {
     ptr: *anyopaque,
+    quorum_ranked_sql: bool = false,
     vtable: *const VTable,
     source_scopes: ?@import("../api/source_scope_metadata.zig").Port = null,
     changefeeds: ?@import("../api/changefeed_metadata.zig").Port = null,
@@ -2364,7 +2365,8 @@ pub const MetadataHttpServer = struct {
         var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
         context.setting_admin = admin_grant;
         if (input == .native_memory_create or input == .native_memory_drop) context.native_service = .memory;
-        context.row_policy_install_authority = cursor_read or input == .policy_install_snapshot or input == .policy_publication_status or input == .policy_publication_work or input == .policy_publication_mutate or input == .policy_publication_begin;
+        context.row_policy_install_authority = cursor_read or input == .policy_install_snapshot or input == .policy_publication_status or input == .policy_publication_work or input == .policy_publication_mutate or input == .policy_publication_begin or
+            (admin_grant and input == .policy_definition_mutate and input.policy_definition_mutate.enable_on_put);
         context.fk_generation_publication_authority = fk_publication_read or input == .sql_completion_reference_mutate or input == .fk_generation_publication_begin or input == .fk_generation_publication_mutate or input == .fk_initial_create_begin or input == .fk_initial_create_mutate;
         context.index_publication_authority = input.isRelationalIndexOwnerCall();
         context.schema_validation_authority = input.isSchemaValidationCall();
@@ -2401,6 +2403,9 @@ pub const MetadataHttpServer = struct {
             var group_buf: [20]u8 = undefined;
             try ctx.setHeader("x-antfly-catalog-metadata-group", try std.fmt.bufPrint(&group_buf, "{d}", .{after.metadata_group_id}));
             try ctx.setHeader("x-antfly-catalog-metadata-incarnation", &incarnation);
+            // Only acknowledge a completed, identity-stable read. A QuePaxa
+            // owner has checked the complete live membership at this cut.
+            if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, if (self.source.quorum_ranked_sql) "2" else "1");
             if (scope_supersession_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_scope_supersession_header, "1");
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);
@@ -3257,7 +3262,7 @@ pub const MetadataHttpServer = struct {
             else
                 try self.source.adminSnapshot();
             defer self.source.freeAdminSnapshot(&snapshot);
-            const bytes = try snapshot_transfer.encodeSnapshot(self.alloc, &snapshot, transfer.snapshot_limit);
+            const bytes = try snapshot_transfer.encodeAdminBounded(self.alloc, &snapshot, transfer.snapshot_limit);
             errdefer self.alloc.free(bytes);
             try requestContext(ctx).ensureActive();
             try transfer.publish(bytes, request.token, platform_time.monotonicNs());

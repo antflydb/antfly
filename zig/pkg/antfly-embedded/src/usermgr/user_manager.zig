@@ -1646,6 +1646,17 @@ pub const UserManager = struct {
         return self.credentialSnapshotUnlocked(record.key.username, key_id);
     }
 
+    /// Resolve an operator-enrolled job principal. This only locates the
+    /// incarnation. Admission still requires delegatedCredentialSnapshot.
+    pub fn jobOwner(self: *UserManager, a: std.mem.Allocator, principal: []const u8) !struct { username: []const u8, instance: [16]u8 } {
+        var receiver = try self.io_borrow.receive();
+        self.mutation_mutex.lockUncancelable(receiver.io());
+        defer self.mutation_mutex.unlock(receiver.io());
+        const name = if (std.mem.startsWith(u8, principal, "basic:")) principal[6..] else if (std.mem.startsWith(u8, principal, "api-key:")) (self.api_keys.get(principal[8..]) orelse return error.ApiKeyNotFound).key.username else return error.Forbidden;
+        const instance = self.user_instances.get(name) orelse return error.UserNotFound;
+        return .{ .username = try a.dupe(u8, name), .instance = instance };
+    }
+
     /// Rebuild the authority of an admitted credential at a single policy revision.
     pub fn delegatedCredentialSnapshot(self: *UserManager, username: []const u8, instance: [16]u8, principal: []const u8) !ValidatedApiKey {
         var receiver = try self.io_borrow.receive();

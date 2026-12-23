@@ -76,11 +76,8 @@ const usermgr = @import("../usermgr/mod.zig");
 const casbin = @import("antfly_casbin");
 
 const LeanVoprAllocator = std.heap.SafeAllocator;
-// Public API VOPR fixtures can open DBs and hosted indexes from the listener
-// request thread. Debug x86_64 index construction exceeds the partitioned
-// runtime's 4 MiB floor, so match the production HTTP request stack instead
-// of intermittently entering the guard page while opening query-only DBs.
-const lean_vopr_thread_stack_size = 8 * 1024 * 1024;
+// Cold hosted index opens must fit the same request stack as production.
+const lean_vopr_thread_stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size;
 fn leanVoprHttpAllocator() std.mem.Allocator {
     return std.heap.smp_allocator;
 }
@@ -5257,13 +5254,13 @@ pub const MetadataHttpClusterVopr = struct {
         {
             self.reconcile_lease_update_in_flight = true;
             defer self.reconcile_lease_update_in_flight = false;
-            self.node(index).upsertReconcileLease(desired) catch |err| switch (err) {
-                error.NotLeader, error.UnknownGroup => {},
-                // A partition can make an admitted lease proposal uncertain.
-                // Keep it pending and re-observe the committed lease before
-                // retrying; this does not grant authority from an unknown ack.
-                error.MetadataMutationOutcomeUnknown => {},
-                else => return err,
+            self.node(index).upsertReconcileLease(desired) catch |err| {
+                // A transferring leader can still report itself as leader,
+                // but no log index was assigned. Re-observe next round.
+                if (err == error.UnknownGroup or @import("authority.zig").isMutationNotAdmittedError(err)) return false;
+                // An uncertain acknowledgement stays pending and grants no
+                // new authority until the lease is observed in the projection.
+                if (err != error.MetadataMutationOutcomeUnknown) return err;
             };
             self.pending_reconcile_leases[index] = desired;
             self.pending_reconcile_lease_retry_at_ms[index] = now_ms + pendingReconcileLeaseRetryMs(self.reconcile_leases[index].config.lease_ttl_ms);
@@ -5283,6 +5280,8 @@ pub const MetadataHttpClusterVopr = struct {
 
         if (!containsLocalIntent(local, self.metadata_group_id)) {
             if (sim.runtime.svc.host.http_host.host.raftStatus(self.metadata_group_id)) |status| {
+                const peers = try allocPeerNodeIdsExcludingSelf(self.alloc, status.conf_state.voters, local_node_id);
+                errdefer self.alloc.free(peers);
                 const expanded = try self.alloc.alloc(raft_reconciler.PlacementIntent, local.len + 1);
                 @memcpy(expanded[0..local.len], local);
                 self.alloc.free(local);
@@ -5294,11 +5293,17 @@ pub const MetadataHttpClusterVopr = struct {
                         .local_node_id = local_node_id,
                         .bootstrap_mode = .persisted,
                     },
-                    .peer_node_ids = try allocPeerNodeIdsExcludingSelf(self.alloc, status.conf_state.voters, local_node_id),
+                    .peer_node_ids = peers,
                 };
             }
         }
 
+        try self.installPlacementIntents(index, local);
+    }
+
+    fn installPlacementIntents(self: *MetadataHttpClusterVopr, index: usize, local: []const raft_reconciler.PlacementIntent) !void {
+        const sim = self.cluster.node(index);
+        const local_node_id = self.cluster.configs[index].host.http.host.local_node_id;
         const local_hash = hashPlacementIntentSlice(local);
         if (self.placement_intent_hash_valid[index] and
             self.placement_intent_hashes[index] == local_hash)
@@ -5312,29 +5317,35 @@ pub const MetadataHttpClusterVopr = struct {
         }
 
         const base_uris = try self.alloc.alloc([]u8, self.cluster.nodes.len);
+        var initialized: usize = 0;
         defer {
-            for (base_uris) |uri| self.alloc.free(uri);
+            for (base_uris[0..initialized]) |uri| self.alloc.free(uri);
             self.alloc.free(base_uris);
         }
-        for (0..self.cluster.nodes.len) |i| base_uris[i] = try self.nodeBaseUri(self.alloc, i);
+        for (base_uris, 0..) |*uri, i| {
+            uri.* = try self.nodeBaseUri(self.alloc, i);
+            initialized += 1;
+        }
 
         for (local) |intent| {
-            for (intent.peer_node_ids) |node_id| {
-                if (node_id == local_node_id) continue;
-                const peer_index = self.indexForNodeId(node_id) orelse continue;
-                try sim.runtime.svc.host.apply(.{
-                    .peer_route = .{
-                        .upsert = .{
-                            .group_id = intent.record.group_id,
-                            .node_id = node_id,
-                            .endpoints = &.{.{
-                                .protocol = .http,
-                                .address = base_uris[peer_index],
-                                .metadata = "",
-                            }},
+            for ([_][]const u64{ intent.peer_node_ids, intent.learner_node_ids }) |members| {
+                for (members) |node_id| {
+                    if (node_id == local_node_id) continue;
+                    const peer_index = self.indexForNodeId(node_id) orelse continue;
+                    try sim.runtime.svc.host.apply(.{
+                        .peer_route = .{
+                            .upsert = .{
+                                .group_id = intent.record.group_id,
+                                .node_id = node_id,
+                                .endpoints = &.{.{
+                                    .protocol = .http,
+                                    .address = base_uris[peer_index],
+                                    .metadata = "",
+                                }},
+                            },
                         },
-                    },
-                });
+                    });
+                }
             }
         }
 
@@ -5389,46 +5400,7 @@ pub const MetadataHttpClusterVopr = struct {
             }
         }
 
-        const local_hash = hashPlacementIntentSlice(selected);
-        if (self.placement_intent_hash_valid[index] and
-            self.placement_intent_hashes[index] == local_hash)
-        {
-            _ = try sim.runtime.svc.host.reconcileOnce();
-            return;
-        }
-
-        const base_uris = try self.alloc.alloc([]u8, self.cluster.nodes.len);
-        defer {
-            for (base_uris) |uri| self.alloc.free(uri);
-            self.alloc.free(base_uris);
-        }
-        for (0..self.cluster.nodes.len) |peer_index|
-            base_uris[peer_index] = try self.nodeBaseUri(self.alloc, peer_index);
-
-        for (selected) |intent| {
-            for (intent.peer_node_ids) |node_id| {
-                if (node_id == local_node_id) continue;
-                const peer_index = self.indexForNodeId(node_id) orelse continue;
-                try sim.runtime.svc.host.apply(.{
-                    .peer_route = .{
-                        .upsert = .{
-                            .group_id = self.metadata_group_id,
-                            .node_id = node_id,
-                            .endpoints = &.{.{
-                                .protocol = .http,
-                                .address = base_uris[peer_index],
-                                .metadata = "",
-                            }},
-                        },
-                    },
-                });
-            }
-        }
-
-        try sim.runtime.svc.host.replacePlacementIntents(selected);
-        _ = try sim.runtime.svc.host.reconcileOnce();
-        self.placement_intent_hashes[index] = local_hash;
-        self.placement_intent_hash_valid[index] = true;
+        try self.installPlacementIntents(index, selected);
     }
 
     fn refreshLocalTransitions(self: *MetadataHttpClusterVopr, index: usize) !void {
@@ -5799,6 +5771,10 @@ fn hashPlacementIntent(hasher: *std.hash.Wyhash, intent: raft_reconciler.Placeme
     hashPlacementU64(hasher, intent.relocation_applied_sequence);
     hashPlacementU64(hasher, intent.peer_node_ids.len);
     for (intent.peer_node_ids) |node_id| hashPlacementU64(hasher, node_id);
+    if (intent.learner_node_ids.len != 0) {
+        hashPlacementU64(hasher, intent.learner_node_ids.len);
+        for (intent.learner_node_ids) |node_id| hashPlacementU64(hasher, node_id);
+    }
 
     if (intent.record.snapshot_bootstrap) |snapshot| {
         hashPlacementU64(hasher, 1);
@@ -5817,9 +5793,7 @@ fn hashPlacementIntent(hasher: *std.hash.Wyhash, intent: raft_reconciler.Placeme
 
     if (intent.record.backup_restore_bootstrap) |backup| {
         hashPlacementU64(hasher, 1);
-        hasher.update(backup.backup_id);
-        hasher.update(backup.location);
-        hasher.update(backup.snapshot_path);
+        std.hash.autoHashStrat(hasher, backup, .Deep);
     } else {
         hashPlacementU64(hasher, 0);
     }
@@ -5830,50 +5804,13 @@ fn hashPlacementU64(hasher: *std.hash.Wyhash, value: u64) void {
     hasher.update(std.mem.asBytes(&numeric));
 }
 
-fn placementIntentEquals(
-    left: raft_reconciler.PlacementIntent,
-    right: raft_reconciler.PlacementIntent,
-) bool {
-    if (left.record.group_id != right.record.group_id) return false;
-    if (left.record.replica_id != right.record.replica_id) return false;
-    if (left.record.local_node_id != right.record.local_node_id) return false;
-    if (left.record.bootstrap_mode != right.record.bootstrap_mode) return false;
-    if (left.record.metadata_version != right.record.metadata_version) return false;
-    if ((left.record.snapshot_bootstrap == null) != (right.record.snapshot_bootstrap == null)) return false;
-    if ((left.record.backup_restore_bootstrap == null) != (right.record.backup_restore_bootstrap == null)) return false;
-    if (left.record.snapshot_bootstrap) |snapshot| {
-        const other = right.record.snapshot_bootstrap.?;
-        if (snapshot.from_node_id != other.from_node_id) return false;
-        if (snapshot.term != other.term) return false;
-        if (snapshot.effectiveFormat() != other.effectiveFormat()) return false;
-        if (!std.mem.eql(u8, snapshot.snapshot_id, other.snapshot_id)) return false;
-        if (!std.mem.eql(u8, snapshot.uri, other.uri)) return false;
-    }
-    if (left.record.backup_restore_bootstrap) |backup| {
-        const other = right.record.backup_restore_bootstrap.?;
-        if (!std.mem.eql(u8, backup.backup_id, other.backup_id)) return false;
-        if (!std.mem.eql(u8, backup.location, other.location)) return false;
-        if (!std.mem.eql(u8, backup.snapshot_path, other.snapshot_path)) return false;
-    }
-    if (left.store_id != right.store_id) return false;
-    if (left.serving_state != right.serving_state) return false;
-    if (left.relocation_generation != right.relocation_generation) return false;
-    if (left.relocation_source_node_id != right.relocation_source_node_id) return false;
-    if (left.relocation_source_store_id != right.relocation_source_store_id) return false;
-    if (left.relocation_doc_count_watermark != right.relocation_doc_count_watermark) return false;
-    if (left.relocation_disk_bytes_watermark != right.relocation_disk_bytes_watermark) return false;
-    if (left.relocation_target_sequence != right.relocation_target_sequence) return false;
-    if (left.relocation_applied_sequence != right.relocation_applied_sequence) return false;
-    return std.mem.eql(u64, left.peer_node_ids, right.peer_node_ids);
-}
-
 fn containsProjectedPlacementIntent(
     projected_intents: []const raft_reconciler.PlacementIntent,
     expected: raft_reconciler.PlacementIntent,
 ) bool {
     for (projected_intents) |intent| {
         if (intent.record.group_id != expected.record.group_id) continue;
-        if (placementIntentEquals(intent, expected)) return true;
+        if (metadata_reconciler.placementIntentsEqual(intent, expected)) return true;
     }
     return false;
 }
@@ -6772,6 +6709,7 @@ const PublicApiStatusSource = struct {
                 .drop_table = dropTable,
                 .drop_table_exact = dropTableExact,
                 .update_schema = updateSchema,
+                .mutate_schema = mutateSchema,
                 .create_index = createIndex,
                 .drop_index = dropIndex,
             },
@@ -6858,6 +6796,30 @@ const PublicApiStatusSource = struct {
     ) !metadata_table_topology_mutations.DropResult {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         return try applyDropTableMutation(self.node, alloc, table_name);
+    }
+
+    fn mutateSchema(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        mode: api_tables.SchemaMutationMode,
+        body: []const u8,
+        expected_version: ?u32,
+    ) !api_tables.SchemaMutationResult {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const target = currentMetadataMutationNode(self.node);
+        var snapshot = try target.adminSnapshot();
+        defer target.freeAdminSnapshot(&snapshot);
+        const table = api_tables.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+        if (expected_version) |version| if (try api_tables.schemaVersion(table.schema_json) != version)
+            return error.SchemaVersionChanged;
+        const updated = try api_tables.applySchemaMutationRecord(alloc, table, mode, body);
+        defer metadata_table_manager.freeTable(alloc, updated);
+        const version = try api_tables.schemaVersion(updated.schema_json);
+        const response_schema = try alloc.dupe(u8, updated.schema_json);
+        errdefer alloc.free(response_schema);
+        try target.replaceTableDefinition(table.*, updated);
+        return .{ .version = version, .schema_json = response_schema };
     }
 
     pub fn updateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
@@ -9399,8 +9361,9 @@ fn finishBootstrappedMetadataCluster(
     const leader_index = (try cluster.waitForMetadataLeader(leader_wait_rounds)) orelse return error.TestExpectedEqual;
     try cluster.node(leader_index).campaignMetadataGroup();
     try cluster.stepAll();
+    // Placement CAS needs the node lifecycle even for tests that register
+    // only a subset of the available stores or use custom health and roles.
     try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
     if (publish_stores) try cluster.publishClusterStores(leader_index);
     return leader_index;
 }
@@ -11507,6 +11470,18 @@ fn requestNodeShutdownViaVoprAdmin(
     try client.requestNodeShutdown(base_uri, node_id, "{\"type\":\"remove\",\"reason\":\"sim\"}");
 }
 
+test "metadata VOPR http cluster observes learner changes without a voter change" {
+    const original: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 7, .replica_id = 1, .local_node_id = 1 },
+        .peer_node_ids = &.{ 1, 2 },
+        .learner_node_ids = &.{3},
+    };
+    var replacement = original;
+    replacement.learner_node_ids = &.{4};
+    try std.testing.expect(!containsProjectedPlacementIntent(&.{original}, replacement));
+    try std.testing.expect(hashPlacementIntentSlice(&.{original}) != hashPlacementIntentSlice(&.{replacement}));
+}
+
 test "metadata VOPR http cluster drives table placement convergence" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13162,7 +13137,17 @@ test "metadata VOPR http cluster uses remote live median key when metadata leade
     }
     const forced_leader = remote_metadata_leader orelse return error.TestExpectedEqual;
 
-    try cluster.node(forced_leader).campaignMetadataGroup();
+    // An ordinary campaign can be rejected while the leader lease is
+    // valid. Let the leader catch up the non-host and hand off explicitly.
+    {
+        cluster.scheduler_gate.lock();
+        defer cluster.scheduler_gate.unlock();
+        const current = cluster.currentMetadataLeaderIndex() orelse return error.TestExpectedEqual;
+        if (current != forced_leader) {
+            const target_id = cluster.cluster.configs[forced_leader].host.http.host.local_node_id;
+            try cluster.node(current).sim().transferLeader(cluster.metadata_group_id, target_id);
+        }
+    }
     try std.testing.expect(try waitForMetadataLeaderIndex(&cluster, forced_leader, 96));
     try std.testing.expect(cluster.node(forced_leader).status(45113) != .active);
 
@@ -16395,8 +16380,27 @@ test "metadata VOPR http cluster reconverges placement from committed node membe
     try std.testing.expect(try cluster.waitForNodeGroupStatus(1, 4701, .active, 1));
     try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, cluster.node(2).status(4701));
 
-    try cluster.node(leader_index).removeNode(1);
-    try cluster.node(leader_index).upsertNode(.{ .node_id = 3, .role = "data" });
+    // Removing a node invalidates an outstanding placement CAS. Preserve
+    // its existing serving state until an explicit drain can be committed.
+    const leader = cluster.node(leader_index);
+    {
+        const before = try leader.listProjectedPlacementIntents(std.testing.allocator);
+        defer leader.freeProjectedPlacementIntents(std.testing.allocator, before);
+        const original = for (before) |intent| {
+            if (intent.record.local_node_id == 1) break intent;
+        } else return error.MissingRelocationSource;
+        try leader.removeNode(1);
+        var stale = original;
+        stale.serving_state = .draining;
+        const version = original.record.metadata_version;
+        try leader.upsertReplicaIntent(stale, version, version, false);
+        const after = try leader.listProjectedPlacementIntents(std.testing.allocator);
+        defer leader.freeProjectedPlacementIntents(std.testing.allocator, after);
+        try std.testing.expect(containsProjectedPlacementIntent(after, original));
+    }
+    try leader.registerNode(.{ .node_id = 1, .role = "data" });
+    try leader.requestNodeShutdown(1);
+    try leader.upsertNode(.{ .node_id = 3, .role = "data" });
     try cluster.stepAll();
 
     const reconcile_summary = try requireLeasedReconcile(cluster.node(leader_index), workflow.controlLoop());
@@ -16423,14 +16427,16 @@ test "metadata VOPR http cluster reconverges placement from committed node membe
 
     const nodes = try cluster.node(leader_index).listProjectedNodes(std.testing.allocator);
     defer cluster.node(leader_index).freeProjectedNodes(std.testing.allocator, nodes);
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
+    try std.testing.expectEqual(3, nodes.len);
+    var saw_one = false;
     var saw_two = false;
     var saw_three = false;
     for (nodes) |record| {
+        if (record.node_id == 1) saw_one = std.mem.eql(u8, record.lifecycle, metadata_table_manager.node_lifecycle_draining);
         if (record.node_id == 2) saw_two = true;
         if (record.node_id == 3) saw_three = true;
-        try std.testing.expect(record.node_id != 1);
     }
+    try std.testing.expect(saw_one);
     try std.testing.expect(saw_two);
     try std.testing.expect(saw_three);
 }
@@ -16476,12 +16482,8 @@ test "metadata VOPR http cluster reconverges placement from committed live store
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4700, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true });
@@ -16670,12 +16672,8 @@ test "metadata VOPR http cluster ignores live stores without available capacity"
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4800, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{
         .store_id = 1,
@@ -16776,12 +16774,8 @@ test "metadata VOPR http cluster rebalances after store capacity churn" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4900, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 700 });
@@ -16873,12 +16867,8 @@ test "metadata VOPR http cluster survives leader restart after reported store st
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4950, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 700 });
@@ -17643,12 +17633,8 @@ test "metadata VOPR http cluster rebalances away from high lease pressure" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4960, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 950, .lease_pressure = 5, .read_load = 10, .write_load = 8 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900, .lease_pressure = 8, .read_load = 12, .write_load = 8 });
@@ -17772,12 +17758,8 @@ test "metadata VOPR http cluster repairs replica count after store recovery" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5000, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 700 });
@@ -17866,12 +17848,8 @@ test "metadata VOPR http cluster spreads multi-range placement across stores" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5100, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 850 });
@@ -17965,12 +17943,8 @@ test "metadata VOPR http cluster preserves valid placement when a better store a
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5200, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 700 });
@@ -18044,12 +18018,8 @@ test "metadata VOPR http cluster rotates replica pairs across tables and ranges"
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5300, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
@@ -18166,12 +18136,8 @@ test "metadata VOPR http cluster rebalances one table while preserving another v
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5400, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 850 });
@@ -18306,12 +18272,8 @@ test "metadata VOPR http cluster prefers healthy stores before degraded ones" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5500, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .health_class = "degraded", .live = true, .capacity_bytes = 1024, .available_bytes = 980 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .health_class = "healthy", .live = true, .capacity_bytes = 1024, .available_bytes = 700 });
@@ -18402,12 +18364,8 @@ test "metadata VOPR http cluster prefers cross-domain placement for a range" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5600, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
@@ -18486,12 +18444,8 @@ test "metadata VOPR http cluster mixes health domain and minimal-movement policy
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5700, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "data", .health_class = "healthy", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "data", .health_class = "healthy", .failure_domain = "rack-b", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
@@ -18621,12 +18575,8 @@ test "metadata VOPR http cluster respects table placement roles under churn" {
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5800, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "hot", .health_class = "healthy", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "hot", .health_class = "healthy", .failure_domain = "rack-b", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
@@ -18782,12 +18732,8 @@ test "metadata VOPR http cluster repairs only when a matching placement role app
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 5900, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "hot", .health_class = "healthy", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "cold", .health_class = "healthy", .failure_domain = "rack-b", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
@@ -18873,12 +18819,8 @@ test "metadata VOPR http cluster rebalances after store class promotion and demo
 
     var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 6000, configs[0..], deps[0..]);
     defer cluster.deinit();
-    try cluster.startAll();
     defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
+    const leader_index = try startBootstrappedMetadataCluster(&cluster, 24, false);
 
     try cluster.node(leader_index).upsertStore(.{ .store_id = 1, .node_id = 1, .role = "serving", .health_class = "healthy", .failure_domain = "rack-a", .live = true, .capacity_bytes = 1024, .available_bytes = 950 });
     try cluster.node(leader_index).upsertStore(.{ .store_id = 2, .node_id = 2, .role = "bulk", .health_class = "healthy", .failure_domain = "rack-b", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
