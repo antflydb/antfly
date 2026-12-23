@@ -2387,7 +2387,7 @@ pub fn retainPreparedEmbeddingF32(runtime: *RawMetalDecodeRuntime, key: Embeddin
 /// in `mapped`, a file mapping the model owner keeps open past the runtime,
 /// is aliased in place and the mapping stays its only copy. Any other table
 /// is copied into a device buffer once.
-fn prepareF32TableValue(runtime: *RawMetalDecodeRuntime, table: [*c]const f32, rows: usize, dim: usize, key: EmbeddingTableIdentity, mapped: ?[]const u8) c_int {
+pub fn prepareF32TableValue(runtime: *RawMetalDecodeRuntime, table: [*c]const f32, rows: usize, dim: usize, key: EmbeddingTableIdentity, mapped: ?[]const u8) c_int {
     if (mapped) |mapping| aliased: {
         const expected = std.math.mul(usize, std.math.mul(usize, rows, dim) catch break :aliased, @sizeOf(f32)) catch break :aliased;
         const bytes = @as([*]const u8, @ptrCast(table))[0..expected];

@@ -41345,15 +41345,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (plane.descriptor.resident_backend == .metal) return true;
         const source = toBuf(value);
         const identity = embeddingTableIdentity(source) orelse return false;
-        const status = metal_runtime.antfly_metal_decode_runtime_prepare_embedding_table_value(
-            self.provider_impl.raw_decode_runtime,
-            source.data.ptr,
-            @intCast(shape.dim(0)),
-            @intCast(shape.dim(1)),
-            identity.value,
-            identity.revision,
-        );
-        return status == 0;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        const rows: usize = @intCast(shape.dim(0));
+        const dim: usize = @intCast(shape.dim(1));
+        if (source.data.len != rows * dim) return false;
+        return metal_runtime.prepareF32TableValue(runtime, source.data.ptr, rows, dim, identity, self.modelF32TableMap(source)) == 0;
     }
 
     fn denseDecoderProjectionInto(ctx: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor, inputs: []const CT, destination: CT, mode: @import("kernel_backend.zig").ProjectionMode) !bool {
