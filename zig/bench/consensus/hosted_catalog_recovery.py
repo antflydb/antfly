@@ -4945,6 +4945,7 @@ def assert_initial_placement(
     voter_replacement=None,
     snapshot_repair_mib=0,
     snapshot_repair_pressure=False,
+    snapshot_repair_relay=False,
     data_voters=3,
     previous_replacement_data_binary=None,
 ):
@@ -6182,7 +6183,7 @@ def assert_initial_placement(
         )
 
     def assert_live_voter_snapshot_repair(stores, group, storage_name):
-        donor, witness, *_, lagging = ids
+        donor, witness, spare, downstream, lagging = ids
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
 
@@ -6353,10 +6354,10 @@ def assert_initial_placement(
                     flush=True,
                 )
 
-        def check_increment(identity):
+        def check_increment(identity, voter=lagging):
             started = time.monotonic()
             status, body = json_request(
-                stores[lagging]["api_url"] + batch_path,
+                stores[voter]["api_url"] + batch_path,
                 "POST",
                 increment,
                 headers=identity,
@@ -6381,34 +6382,88 @@ def assert_initial_placement(
             check_count(voter, 3)
         assert processes[lagging].pid == receiver_pid
         assert processes[lagging].poll() is None
+
+        def verify_local_documents(voter, expected_count):
+            # A public lookup may route to the donor. Require the repaired
+            # voter's own projection to supply every byte after reopening.
+            base = (
+                stores[voter]["api_url"]
+                + f"/internal/v1/groups/{group}/tables/{quote(storage_name, safe='')}/documents/"
+            )
+
+            def local_read(key):
+                status, body = json_request(
+                    base + key + "?consistency=read_index",
+                    "GET",
+                    timeout=request_timeout,
+                    headers={
+                        "X-Antfly-Trusted-Principal": service_token(cluster.credentials)
+                    },
+                )
+                assert status == 200, (key, status, body[:512])
+                return json.loads(body)
+
+            assert local_read("first")["count"] == expected_count
+            for batch in range(snapshot_repair_mib):
+                for i in range(4):
+                    key = f"snapshot-{batch}-{i}"
+                    assert local_read(key)["payload"] == payload(key), key
+            print(
+                f"Verified {snapshot_repair_mib * 4} documents after cold restart on voter {voter}.",
+                flush=True,
+            )
+
         if snapshot_repair_mib:
             processes[lagging].kill()
             processes[lagging].wait(timeout=15)
             start_data(lagging)
             stores = await_data_restarts(stores, (lagging,), read_path, 3)
-            # A public lookup may route to the donor. Require the repaired
-            # voter's own projection to supply every byte after reopening.
-            base = (
-                stores[lagging]["api_url"]
-                + f"/internal/v1/groups/{group}/tables/{quote(storage_name, safe='')}/documents/"
+            verify_local_documents(lagging, 3)
+        if snapshot_repair_relay:
+            # The downstream voter missed the fresh increment. Move the
+            # checkpoint past that command before asking it to catch up.
+            check_increment({"Idempotency-Key": f"{group}:relay-boundary"})
+            start_data(spare)
+            stores = await_data_restarts(stores, (spare,), read_path, 4)
+            # A compactor needs three *other* live voters throughout cutover.
+            processes[lagging].kill()
+            processes[lagging].wait(timeout=15)
+            start_data(lagging, compact_group=group)
+            stores = await_data_restarts(stores, (lagging,), read_path, 4)
+            newer, newer_size = await_selector(lagging, (b"QWG1", b"QWG3"))
+            assert int.from_bytes(newer[60:68], "little") > int.from_bytes(
+                installed[60:68], "little"
             )
-            for batch in range(snapshot_repair_mib):
-                for i in range(4):
-                    key = f"snapshot-{batch}-{i}"
-                    status, body = json_request(
-                        base + key + "?consistency=read_index",
-                        "GET",
-                        timeout=request_timeout,
-                        headers={
-                            "X-Antfly-Trusted-Principal": service_token(
-                                cluster.credentials
-                            )
-                        },
-                    )
-                    assert status == 200, (key, status, body[:512])
-                    assert json.loads(body)["payload"] == payload(key), key
+            # Leave the cold receiver as the sole source of the new snapshot.
+            for voter in (donor, witness, spare):
+                processes[voter].kill()
+                processes[voter].wait(timeout=15)
+            start_data(downstream)
+            stores = await_data_restarts(stores, (downstream,))
+            relayed, relayed_size = await_selector(downstream, (b"QWG2",))
+            assert relayed[60:100] == newer[60:100]
+            assert relayed_size == newer_size, (relayed_size, newer_size)
+            start_data(witness)
+            stores = await_data_restarts(
+                stores, (witness,), read_path, 4, rebuilding_index=True
+            )
+            processes[downstream].kill()
+            processes[downstream].wait(timeout=15)
+            start_data(downstream)
+            stores = await_data_restarts(stores, (downstream,), read_path, 4)
+            verify_local_documents(downstream, 4)
+            check_increment(headers, downstream)
+            check_increment(
+                {"Idempotency-Key": f"{group}:after-snapshot-repair"}, downstream
+            )
+            check_count(downstream, 4)
+            check_increment(
+                {"Idempotency-Key": f"{group}:after-snapshot-relay"}, downstream
+            )
+            for voter in (lagging, witness, downstream):
+                check_count(voter, 5)
             print(
-                f"Verified {snapshot_repair_mib * 4} documents after cold restart.",
+                "The restarted receiver repaired a second voter without the original donor.",
                 flush=True,
             )
         print(
@@ -11408,6 +11463,7 @@ def exercise_placed(
     voter_replacement=None,
     snapshot_repair_mib=0,
     snapshot_repair_pressure=False,
+    snapshot_repair_relay=False,
     previous_replacement_metadata_binary=None,
     mixed_metadata_crash=False,
     **workload,
@@ -11471,6 +11527,7 @@ def exercise_placed(
             voter_replacement=voter_replacement,
             snapshot_repair_mib=snapshot_repair_mib,
             snapshot_repair_pressure=snapshot_repair_pressure,
+            snapshot_repair_relay=snapshot_repair_relay,
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
@@ -12089,6 +12146,11 @@ if __name__ == "__main__":
         help="Replace one reserved successor root after sealing and recover with the other two",
     )
     parser.add_argument(
+        "--snapshot-repair-relay",
+        action="store_true",
+        help="Require a restarted snapshot receiver to repair another lagging voter alone",
+    )
+    parser.add_argument(
         "--snapshot-repair-pressure",
         action="store_true",
         help="Block index rebuild on an isolated receiver filesystem, then release space",
@@ -12426,6 +12488,10 @@ if __name__ == "__main__":
         help="Sample data and metadata voter CPU and RSS during --mixed-rows (requires psutil)",
     )
     args = parser.parse_args()
+    if args.snapshot_repair_relay and not args.snapshot_repair_mib:
+        parser.error(
+            "--snapshot-repair-relay requires --snapshot-repair-mib for a cold receiver"
+        )
     if args.snapshot_repair_pressure and (
         sys.platform not in ("darwin", "linux")
         or args.root is None
@@ -12811,6 +12877,7 @@ if __name__ == "__main__":
                 voter_rejoin=args.voter_rejoin,
                 snapshot_repair_mib=args.snapshot_repair_mib,
                 snapshot_repair_pressure=args.snapshot_repair_pressure,
+                snapshot_repair_relay=args.snapshot_repair_relay,
                 voter_replacement=five_voter_modes.get(
                     args.voter_replacement, args.voter_replacement
                 ),

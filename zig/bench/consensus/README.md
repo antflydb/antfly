@@ -2168,6 +2168,23 @@ lost-reply retry and a fresh write, then restarts the repaired voter. It
 checks every document directly on that voter's group endpoint using the
 physical table name. A gateway could otherwise read from the donor.
 
+Add `--snapshot-repair-relay` with `--snapshot-repair-mib N` to test a
+second repair. The first receiver restarts and serves every document
+locally. Three other voters stay online while it compacts past a new
+increment. Those three stop before the second stale voter starts.
+The second voter must install the newer snapshot from the first receiver
+alone. A witness then restores quorum. After another cold restart, the
+second receiver must serve the updated counter and every document from
+its own projection. It replays increments from both sides of the first
+checkpoint, then commits a new increment with the original donor offline.
+
+On December 23 the macOS arm64 stripped ReleaseFast server at `09e9e2c6f9`
+passed with 16 MiB of fields. Voter 104 installed the 16,840,045-byte
+checkpoint at slot 21 from voter 100. Voter 103 installed the 16,843,185-byte
+checkpoint at slot 24 from voter 104. Both recovered 64 documents locally.
+The two retries left the counter at four and all three surviving voters
+returned five after the fresh increment.
+
 The size test measures recovery separately from request latency. For N MiB
 it allows 60 + N seconds for a reopen and 60 + 3N seconds for quorum
 recovery during the full-text rebuild. Individual post-install checks
