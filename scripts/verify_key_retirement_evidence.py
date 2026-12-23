@@ -1388,6 +1388,10 @@ def match_local_artifact(item, row):
         if "control_ref" in item:
             fields += ("control_ref",)
         if fmt == "directory_index_control":
+            if ("authority_sha256" in item) != ("authority_sha256" in row) or item.get(
+                "authority_sha256"
+            ) != row.get("authority_sha256"):
+                raise ValueError("posting authority differs from inventory")
             index_control_members(item, row)
         if fmt == "directory_index_wal":
             validated_index_wal_counts(row)

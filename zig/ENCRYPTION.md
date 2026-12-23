@@ -5324,9 +5324,21 @@ Keep the inventory outside the snapshot. Each sealed LSM receipt covers
 its manifest and runs together. Text segments have separate receipts.
 Exit status 1 from verification indicates a remaining key dependency
 and 2 indicates incomplete verification. This scoped audit must accompany
-full native archive verification. Use native archive inspection for
-archived vector projections and LEANN graphs. Inventory external indexes
-separately.
+full native archive verification. Inventory external indexes separately.
+
+For sealed vector projections the collector binds exact vector blocks,
+source vectors, posting segments and their WALs to the archived primary
+and the corresponding checkpoint. The native verifier authenticates the
+32-byte posting `AUTHORITY` marker. The `CURRENT` receipt pins its digest
+as `authority_sha256`, which the mounted recovery check verifies again.
+Sealed posting stores require both files. For a sealed `leann.store` the
+collector records the authenticated writer role (standalone or replica).
+Subsequent verification requires that exact role and index name.
+
+The encrypted APFS resident vector cold-restart cases passed on Raft and
+QuePaxa with stripped Debug CLI `14bbef28ac9c`. Both cases exported a
+native snapshot and reconciled the sealed vector and sparse dependencies
+against the retiring key. These local runs do not qualify hosted disks.
 
 Local [cold-restart tests](e2e/antfly/test_backup_restore.py) on encrypted
 APFS with the stripped Debug CLI `8e0f23c14403` exercised graph indexes,

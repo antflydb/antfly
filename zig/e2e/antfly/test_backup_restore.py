@@ -5127,6 +5127,109 @@ def _wait_vector_files(cluster, groups):
             )
 
 
+def _audit_vector_snapshot(cluster, session, group, table):
+    work = cluster.root
+    location = work / "vector-snapshot"
+    backup_id = "vector-snapshot"
+    backup = _create_native_archive(
+        cluster,
+        session,
+        {
+            "backup_id": backup_id,
+            "location": _file_location(location),
+            "connection": BACKUP_CONNECTION,
+            "format": "native",
+            "table_names": [table],
+        },
+    )
+    assert backup["status"] == "completed", backup
+    (entry,) = json.loads(
+        (location / f"{backup_id}-cluster-metadata.json").read_text()
+    )["tables"]
+    (shard,) = json.loads(
+        (location / f"{entry['table_backup_id']}-metadata.json").read_text()
+    )["shards"]
+    snapshot = (location / shard["snapshot_path"]).resolve()
+    primary = snapshot / "primary-lsm"
+    key = (primary / "directory.key").read_bytes()
+    owners = []
+    for node in cluster.data_node_ids:
+        root = cluster.root / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        store, owner = _table_directory_stores(root, group, identity, cluster.backend)[
+            0
+        ]
+        if (store / "directory.key").read_bytes() == key:
+            owners.append(owner)
+    (owner,) = owners
+    ring = Path(
+        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    )
+    scripts = REPO_ROOT.parent / "scripts"
+    candidate = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            scripts / "collect_vector_inventory.py",
+            "--sealed-indexes",
+            "--primary",
+            primary,
+            "--owner",
+            owner,
+            "--antfly",
+            cluster.cli_binary,
+            "--keyring",
+            ring,
+            "--recovery-profile",
+            "original",
+        ],
+        capture_output=True,
+        timeout=90,
+    )
+    assert candidate.returncode == 0, candidate.stderr
+    copies = json.loads(candidate.stdout)["copies"]
+    assert {"exact_vector", "hbc_posting"} <= {row.get("kind") for row in copies}
+    assert "sparse" in {row.get("lsm_scope") for row in copies}
+    (posting,) = [
+        row
+        for row in copies
+        if row["format"] == "directory_index_control" and row["kind"] == "hbc_posting"
+    ]
+    authority = Path(posting["path"]).with_name("AUTHORITY")
+    assert posting["authority_sha256"] == file_sha256(authority).hex()
+    assert {
+        Path(row["path"]) for row in copies if row.get("kind") == "exact_vector_block"
+    } == set((snapshot / "indexes/vector-blocks").glob("*.afvb"))
+    inventory = work / "vector-snapshot.json"
+    inventory.write_bytes(candidate.stdout)
+    profiles = work / "vector-snapshot-profiles.json"
+    profiles.write_text(json.dumps({"original": {"keyring": str(ring)}}))
+    retiring = json.loads(ring.read_text())["active"]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            scripts / "verify_retained_backup_keys.py",
+            inventory,
+            "--antfly",
+            cluster.cli_binary,
+            "--directory-envelope-root",
+            snapshot,
+            "--retiring-key",
+            retiring,
+            "--keyring-profiles",
+            profiles,
+            "--require-key-descriptors",
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 1, (result.stderr, result.stdout[:512])
+    report = json.loads(result.stdout)
+    assert all(row["status"] == "requires_key" for row in report["copies"])
+    _check_voter_fleet(inventory, [snapshot], report, [retiring], 1)
+
+
 def _exercise_encrypted_vectors(cluster, session, admission):
     preexisting = admission == "backfill"
     table = f"vectors_{time.time_ns()}"
@@ -5293,6 +5396,8 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             write(order)
         check(order)
         _wait_vector_files(cluster, (group,))
+        if admission == "resident" and previous is None:
+            _audit_vector_snapshot(cluster, session, group, table)
         previous = _restart_index_voters(
             cluster,
             group,

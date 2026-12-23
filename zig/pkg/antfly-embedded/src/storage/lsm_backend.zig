@@ -12734,6 +12734,26 @@ fn implementationTests() type {
                 defer a.free(control_report);
                 const metadata = try std.json.parseFromSlice(std.json.Value, a, control_report, .{});
                 defer metadata.deinit();
+                try std.testing.expect(!metadata.value.object.contains("authority_sha256"));
+                if (is_posting) {
+                    const store = @import("posting_segment_store.zig");
+                    const receipt = store.authorityReceipt(posting.Scope.init(&parent, "profiles"));
+                    try tmp.dir.writeFile(io, .{ .sub_path = "CURRENT", .data = control_wire });
+                    try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = receipt.bytes() });
+                    var current = control_request;
+                    const current_path = try tmp.dir.realPathFileAlloc(io, "CURRENT", a);
+                    defer a.free(current_path);
+                    current.path = current_path;
+                    const verified = try backups.verifyDirectoryIndexControl(a, io, current, 4096);
+                    defer a.free(verified);
+                    const decoded = try std.json.parseFromSlice(std.json.Value, a, verified, .{});
+                    defer decoded.deinit();
+                    std.crypto.hash.sha2.Sha256.hash(receipt.bytes(), &digest, .{});
+                    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), decoded.value.object.get("authority_sha256").?.string);
+                    const other = store.authorityReceipt(posting.Scope.init(&parent, "unrelated"));
+                    try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = other.bytes() });
+                    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, backups.verifyDirectoryIndexControl(a, io, current, 4096));
+                }
                 const active = metadata.value.object.get("active_extent").?.object;
                 try std.testing.expectEqual(@as(i64, generation + 1), active.get("generation").?.integer);
                 try std.testing.expectEqual(@as(i64, second.len), active.get("committed_bytes").?.integer);

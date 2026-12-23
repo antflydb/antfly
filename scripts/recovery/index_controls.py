@@ -362,7 +362,13 @@ def secondary_commitment(root, base, copies, results):
             continue
         path = Path(os.path.abspath(base / item["path"]))
         primary = next((p for p in path.parents if p in primaries), None)
-        if primary is None or "indexes" not in path.relative_to(primary).parts:
+        if primary is None:
+            continue
+        relative = path.relative_to(primary).parts
+        if "indexes" not in relative and relative[:1] not in (
+            ("source-vectors",),
+            ("vector-blocks",),
+        ):
             continue
         parent = primaries[primary]
         if (
@@ -373,6 +379,21 @@ def secondary_commitment(root, base, copies, results):
             or item.get("recovery_profile") != parent.get("recovery_profile")
         ):
             raise ValueError("index member differs from audited primary")
+        if Path(parent["path"]).parent.name == "primary-lsm":
+            identity = native_member(path)
+            if identity is not None:
+                if (
+                    identity["format"]
+                    in ("directory_index_wal", "directory_index_artifact")
+                    and "control_ref" not in item
+                ):
+                    raise ValueError("unreferenced sealed vector member")
+                if (
+                    identity
+                    == {"format": "directory_index_control", "kind": "hbc_posting"}
+                    and "authority_sha256" not in item
+                ):
+                    raise ValueError("missing sealed posting authority")
         name = str(path.relative_to(root))
         if name in members:
             raise ValueError("duplicate physical index member")
@@ -386,7 +407,16 @@ def check_detached_indexes(root, generations):
     """A detached sealed projection has no live metadata or repair lanes."""
     indexes = root / "indexes"
     families = {}
+    source = root / "source-vectors"
     for path in generations:
+        if path.is_relative_to(source):
+            if path != source and (
+                path.parent != source or not native_member(path) or path.is_dir()
+            ):
+                raise ValueError("unexpected sealed source vector member")
+            if source / "CURRENT" not in generations:
+                raise ValueError("missing sealed source vector checkpoint")
+            continue
         if not path.is_relative_to(indexes) or path == indexes:
             continue
         parts = path.relative_to(indexes).parts
@@ -394,8 +424,24 @@ def check_detached_indexes(root, generations):
         lanes = families.setdefault(name, set())
         if path.is_dir():
             continue
-        if parts[1:] == ("manifest.bin",):
-            lanes.add("sparse")
+        if (name == "vector-blocks" and len(parts) == 2) or (
+            len(parts) == 3 and parts[1] == "posting-segments"
+        ):
+            if (
+                not (native_member(path) or posting_authority(path))
+                or path.with_name("CURRENT") not in generations
+            ):
+                raise ValueError(f"unexpected sealed vector member: {path}")
+            if (
+                parts[1] == "posting-segments"
+                and path.with_name("AUTHORITY") not in generations
+            ):
+                raise ValueError("missing sealed posting authority")
+            lanes.add("blocks" if name == "vector-blocks" else "posting")
+        elif parts[1:] == ("leann.store",):
+            lanes.add("leann")
+        elif parts[1:] == ("manifest.bin",):
+            lanes.add("lsm")
         elif (
             len(parts) == 3
             and parts[2] == "manifest.bin"
@@ -411,7 +457,17 @@ def check_detached_indexes(root, generations):
         else:
             raise ValueError(f"unexpected sealed index member: {path}")
     if not families or any(
-        lanes not in ({"sparse"}, {"index", "wal"}, {"forward", "reverse"})
+        lanes
+        not in (
+            {"lsm"},
+            {"index", "wal"},
+            {"forward", "reverse"},
+            {"blocks"},
+            {"posting"},
+            {"lsm", "posting"},
+            {"leann"},
+            {"lsm", "leann"},
+        )
         for lanes in families.values()
     ):
         raise ValueError("incomplete sealed index family")
@@ -470,6 +526,15 @@ class SecondaryInventory:
             if len(declared.get(path, ())) != 1:
                 raise ValueError("missing or duplicated index member")
             ((source, item, result),) = declared[path]
+            if (
+                identity.get("kind") == "leann_graph"
+                and parent["path"].parent.name == "primary-lsm"
+            ):
+                if type(item.get("artifact_id")) is not int or item[
+                    "artifact_id"
+                ] not in (0, 1):
+                    raise ValueError("unknown sealed LEANN writer")
+                expected["artifact_id"] = item["artifact_id"]
             if identity.get("kind") == "journal":
                 # An authenticated link binds the next ID. The number of verified
                 # frames determines that journal's first valid sequence.
@@ -492,6 +557,25 @@ class SecondaryInventory:
                 raise ValueError("secondary index member differs from primary")
 
 
+def posting_authority(path):
+    return path.name == "AUTHORITY" and path.parent.name == "posting-segments"
+
+
+def validate_authority_pin(item):
+    if "authority_sha256" not in item:
+        return
+    digest = item["authority_sha256"]
+    if (
+        item["format"] != "directory_index_control"
+        or item.get("kind") != "hbc_posting"
+        or not posting_authority(Path(item["path"]).with_name("AUTHORITY"))
+        or Path(item["path"]).name != "CURRENT"
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("invalid posting authority pin")
+
+
 def native_member(path):
     """Return the native file identity within a vector store, independent of CURRENT."""
     kind = INDEX_DIRECTORIES.get(path.parent.name)
@@ -505,7 +589,7 @@ def native_member(path):
     if (
         separator
         and (
-            base == "CURRENT"
+            base in ("CURRENT", "AUTHORITY")
             or base in SOURCE_CONTROL_NAMES
             or base.endswith(VECTOR_SUFFIXES)
         )
@@ -653,6 +737,7 @@ class VectorInventory:
         self.links = {}
         self.required = {}
         self.empty_active = set()
+        self.authorities = {}
 
     def validate(self):
         # Check within each scope before combining overlapping live mounts.
@@ -674,6 +759,13 @@ class VectorInventory:
         if self.links.setdefault(path, control) != control:
             raise ValueError("conflicting mounted vector membership")
         if identity["format"] == "directory_index_control":
+            if identity["kind"] == "hbc_posting" and path.name == "CURRENT":
+                digest = item.get("authority_sha256")
+                if audit.get("authority_sha256") != digest:
+                    raise ValueError("posting authority differs from inventory")
+                marker = path.with_name("AUTHORITY")
+                if self.authorities.setdefault(marker, digest) != digest:
+                    raise ValueError("conflicting posting authority pins")
             for member, descriptor in checkpoint_members(
                 path, identity, audit, include_empty_active=True
             ):

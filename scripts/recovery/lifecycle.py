@@ -161,12 +161,21 @@ def _load(path, secret, initial, *, directory=None):
         return state
 
 
+def _generation(path, directory):
+    _check_directory(path, directory)
+    try:
+        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return file_generation(info)
+
+
 def _save(path, directory, state, secret):
     expected = json.dumps(dict(state, tag=_tag(state, secret))).encode()
     if len(expected) > 4096:
         raise ValueError("oversized lifecycle checkpoint")
     # Keep staging, replacement and sync on the same locked directory.
-    _check_directory(path, directory)
+    prior = _generation(path, directory)
     name = ".lifecycle-" + secrets.token_hex(16)
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     with os.fdopen(fd, "w+b") as stream:
@@ -174,7 +183,10 @@ def _save(path, directory, state, secret):
             stream.write(expected)
             stream.flush()
             os.fsync(fd)
-            _check_directory(path, directory)
+            _require(
+                _generation(path, directory) == prior,
+                "lifecycle checkpoint changed during staging",
+            )
             os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
             with suppress(FileNotFoundError):
@@ -466,6 +478,7 @@ def advance(
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        generation = _generation(path, directory)
         state = _load(path, operator_secret, initial, directory=directory)
         if verify_phase is not None:
             # The fleet may have spent time reopening a store. Verify the
@@ -477,18 +490,33 @@ def advance(
         def check():
             if check_current is not None:
                 check_current()
+            # Directory locking serializes cooperating runners. Also detect
+            # replacement, rollback or removal by an external publisher.
+            _require(
+                _generation(path, directory) == generation,
+                "lifecycle checkpoint changed during operation",
+            )
 
         def save(progress):
+            nonlocal generation
             # A native page may have run while an input was replaced. Leave
             # the prior cursor intact so a retry can reconcile native progress.
             check()
-            return _save(path, directory, progress, operator_secret)
+            saved = _save(path, directory, progress, operator_secret)
+            generation = _generation(path, directory)
+            _require(
+                generation is not None
+                and _load(path, operator_secret, initial) == saved,
+                "lifecycle checkpoint changed after publication",
+            )
+            check()
+            return saved
 
         def confirm_intent():
             check()
             if before_reclaim is not None:
                 before_reclaim()
-            _check_directory(path, directory)
+                check()
             intent = _load(path, operator_secret, initial)
             _require(
                 intent == dict(state, phase="reclaiming"), "reclaim intent changed"

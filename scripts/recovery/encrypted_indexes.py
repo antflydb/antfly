@@ -23,7 +23,7 @@ from functools import partial, wraps
 from pathlib import Path
 
 from .generations import current_generations, recovery_generation, root_generation
-from .index_controls import checkpoint_members, native_member
+from .index_controls import checkpoint_members, native_member, posting_authority
 from .key_dependency import EnvelopeDependency
 
 
@@ -221,6 +221,8 @@ def native_vector_files(primary):
     # the whole stopped primary, including repair shadows with no CURRENT.
     files = {}
     for path in primary.rglob("*"):
+        if posting_authority(path) and not path.with_name("CURRENT").is_file():
+            raise ValueError("posting authority without current checkpoint")
         identity = native_member(path)
         if identity is not None:
             if not path.is_file():

@@ -63,6 +63,8 @@ from recovery.index_controls import (
     SecondaryInventory,
     directory_scope_members,
     secondary_commitment,
+    posting_authority,
+    validate_authority_pin,
     require_secondary_roots,
     wal_member_path,
     VectorInventory,
@@ -341,6 +343,7 @@ def inventory(raw):
             "[0-9a-f]{64}", copy["sha256"]
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        validate_authority_pin(copy)
         if "secondary_index_version" in copy and (
             type(copy["secondary_index_version"]) is not int
             or copy["secondary_index_version"] != 1
@@ -1809,6 +1812,24 @@ def verify_directory_artifact(
         observed.extend(
             ((source, file_generation(initial)), (envelope, file_generation(key_stat)))
         )
+        if (
+            is_index_control
+            and copy["kind"] == "hbc_posting"
+            and source.name == "CURRENT"
+        ):
+            marker = source.with_name("AUTHORITY")
+            try:
+                info = marker.lstat()
+            except FileNotFoundError:
+                observed.append((marker, None))
+            else:
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_size != 32
+                    or "authority_sha256" not in copy
+                ):
+                    raise ValueError("unlisted posting authority")
+                observed.append((marker, file_generation(info)))
         command = [
             args.antfly,
             "storage",
@@ -1876,6 +1897,14 @@ def verify_directory_artifact(
             details = {"control_cipher": suite}
             if is_index_control:
                 try:
+                    if ("authority_sha256" in copy) != (
+                        "authority_sha256" in report
+                    ) or copy.get("authority_sha256") != report.get("authority_sha256"):
+                        raise ValueError(
+                            "posting authority differs from native receipt"
+                        )
+                    if "authority_sha256" in copy:
+                        details["authority_sha256"] = copy["authority_sha256"]
                     details.update(index_control_members(copy, report))
                 except ValueError:
                     return {"status": "unverified", "reason": "invalid_identity"}
@@ -3451,6 +3480,8 @@ def check_vector_coverage(root, generations, copies, results, inventory_dir):
         # Whole-generation receipts already authenticate their own trees.
         if aggregates and any(parent in aggregates for parent in path.parents):
             continue
+        if posting_authority(path) and inventory.authorities.get(path) is None:
+            raise ValueError("unlisted posting authority")
         if identity := native_member(path):
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:

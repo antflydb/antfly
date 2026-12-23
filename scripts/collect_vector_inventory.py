@@ -198,11 +198,15 @@ class ReplicaIndexes:
             ring = self.profiles[profile]["keyring"]
             if ring not in self.inputs:
                 self.inputs.update([recovery_generation(ring)])
+            envelope_root = Path(row["path"]).parent
+            if envelope_root != primary and envelope_root != primary / "primary-lsm":
+                raise ValueError("vector primary differs from replica enrollment")
             parent, *members = collect(
                 self.binary,
                 primary,
                 row["owner"],
                 ring,
+                sealed=envelope_root != primary,
                 retained=self.retained,
                 profile=profile,
                 ref_prefix=row["ref"] + "/",
@@ -227,6 +231,13 @@ class ReplicaIndexes:
                 _, digest = pin_inventory_file(
                     path, generations[path], self.secondary_files
                 )
+            if (
+                identity.get("kind") == "leann_graph"
+                and Path(parent["path"]).parent.name == "primary-lsm"
+            ):
+                identity["artifact_id"] = self.sealed_graph_id(
+                    path, parent, identity["index_name"], digest
+                )
             if identity.get("kind") == "checkpoint" and "sequence" not in identity:
                 pin = self.checkpoints.pop(path, None)
                 if pin is None or pin[0] != digest:
@@ -247,13 +258,56 @@ class ReplicaIndexes:
                 )
             )
 
-    def sealed_digest(self, path, parent, identity):
+    def sealed_graph_id(self, path, parent, name, digest):
+        # Native snapshots use leann.store for both writer roles. Match the
+        # archive inspector's two authenticated identities, then pin exactly
+        # one for subsequent verification. Live paths retain fixed IDs.
+        ring = self.sealed_ring(parent)
+        for role in (0, 1):
+            try:
+                report = native_report(
+                    [
+                        self.binary,
+                        "storage",
+                        "verify-directory-index-artifact",
+                        path,
+                        parent["path"],
+                        parent["owner"],
+                        ring,
+                        "leann_graph",
+                        str(role),
+                        name,
+                    ],
+                    120,
+                )
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == 1 and role == 0:
+                    continue
+                raise
+            if (
+                report.get("format") != "directory_index_artifact"
+                or report.get("kind") != "leann_graph"
+                or type(report.get("artifact_id")) is not int
+                or report["artifact_id"] != role
+                or report.get("index_name") != name
+                or report.get("index_cipher") != "aes256-gcm"
+                or report.get("sha256") != digest
+                or report.get("envelope_sha256") != parent["sha256"]
+            ):
+                raise ValueError("sealed graph differs from physical owner")
+            return role
+
+    def sealed_ring(self, parent):
         profile = parent["recovery_profile"]
         if self.binary is None or profile not in self.profiles:
             raise ValueError("sealed index checkpoint needs CLI and recovery profile")
         ring = self.profiles[profile]["keyring"]
         if ring not in self.inputs:
             self.inputs.update([recovery_generation(ring)])
+        return ring
+
+    def sealed_digest(self, path, parent, identity):
+        ring = self.sealed_ring(parent)
         report = native_report(
             [
                 self.binary,
@@ -288,11 +342,20 @@ class ReplicaIndexes:
 
 @_stable_index_scan
 def collect(
-    binary, primary, owner, ring, *, profile=None, ref_prefix="", retained=None
+    binary,
+    primary,
+    owner,
+    ring,
+    *,
+    profile=None,
+    ref_prefix="",
+    retained=None,
+    sealed=False,
 ):
     if not primary.is_absolute() or primary.resolve(strict=True) != primary:
         raise ValueError("expected a physical absolute primary path")
-    envelope = primary / "directory.key"
+    key_root = primary / "primary-lsm" if sealed else primary
+    envelope = key_root / "directory.key"
     digest = file_sha256(envelope).hex()
     common = dict(owner=owner)
     if profile is not None:
@@ -331,8 +394,21 @@ def collect(
         rows[path] = item
         if identity["format"] != "directory_index_control":
             continue
-        report = _probe(binary, primary, owner, ring, item, "index-control")
+        report = _probe(binary, key_root, owner, ring, item, "index-control")
         item["sha256"] = report["sha256"]
+        if item["kind"] == "hbc_posting":
+            marker = path.with_name("AUTHORITY")
+            if not path_absent(marker):
+                if (
+                    marker.lstat().st_size != 32
+                    or report.get("authority_sha256") != file_sha256(marker).hex()
+                ):
+                    raise ValueError(
+                        "posting authority differs from authenticated control"
+                    )
+                item["authority_sha256"] = report["authority_sha256"]
+            elif "authority_sha256" in report:
+                raise ValueError("posting authority disappeared during verification")
         for member, descriptor in checkpoint_members(
             path, identity, report, include_empty_active=True
         ):
@@ -347,6 +423,12 @@ def collect(
     for path, item in rows.items():
         if path in linked:
             item["control_ref"] = linked[path][0]
+        elif (
+            sealed
+            and item["format"] in ("directory_index_artifact", "directory_index_wal")
+            and path not in empty_active
+        ):
+            raise ValueError(f"unreferenced sealed vector member: {path}")
         if item["format"] == "directory_index_wal":
             if path not in linked:
                 if not path.stat().st_size:
@@ -364,7 +446,7 @@ def collect(
             item["committed_bytes"] = length
             report = _probe(
                 binary,
-                primary,
+                key_root,
                 owner,
                 ring,
                 item,
@@ -425,8 +507,6 @@ def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
         or root / "indexes" not in generations
     ):
         raise ValueError("expected one sealed index owner")
-    if any(native_member(path) for path in generations):
-        raise ValueError("use native archive inspection for vector projections")
     check_detached_indexes(root, generations)
     indexes = ReplicaIndexes.for_keyring(binary, profile, ring)
     _, digest = pin_inventory_file(envelope, generations[envelope], {})
@@ -442,8 +522,21 @@ def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
     indexes.extend(copies, generations, {root: row})
     indexes.finish()
     if len(copies) == 1 or any(
-        item["format"] != "directory_index_checkpoint"
-        and item.get("kind") != "text_segment"
+        item["format"]
+        not in (
+            "directory_index_checkpoint",
+            "directory_index_control",
+            "directory_source_control",
+            "directory_index_wal",
+        )
+        and item.get("kind")
+        not in (
+            "text_segment",
+            "leann_graph",
+            "hbc_posting_segment",
+            "exact_vector_block",
+            "source_vector_block",
+        )
         for item in copies[1:]
     ):
         raise ValueError("expected sealed secondary index files")

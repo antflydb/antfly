@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 
 import pytest
 
@@ -177,7 +178,37 @@ def test_native_vector_inventory_and_inherited_journal(tmp_path, capsys):
             {primary: "restored"}, {"restored"}, pins.envelopes, inventory=pins
         )
 
-    assert check()["verified_payloads"] == len(rows)
+    (posting,) = [
+        row
+        for row in rows
+        if row.get("kind") == "hbc_posting" and Path(row["path"]).name == "CURRENT"
+    ]
+    authority = Path(posting["path"]).with_name("AUTHORITY")
+    original = authority.read_bytes()
+    assert len(original) == 32
+    digest = hashlib.sha256(original).hexdigest()
+    assert posting["authority_sha256"] == digest
+    assert check()["verified_payloads"] == len(rows) + 1
+    del posting["authority_sha256"]
+    source.write_text(json.dumps(manifest))
+    assert retention.main(args) == 2
+    capsys.readouterr()
+    with pytest.raises(ValueError):
+        fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
+    posting["authority_sha256"] = digest
+    source.write_text(json.dumps(manifest))
+    authority.unlink()
+    assert retention.main(args) == 2
+    capsys.readouterr()
+    authority.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    with pytest.raises(ValueError, match="differs from audit"):
+        check()
+    assert retention.main(args) == 2
+    capsys.readouterr()
+    with pytest.raises(subprocess.CalledProcessError):
+        collector.collect(binary, primary, "primary", ring)
+    authority.write_bytes(original)
+    assert check()["verified_payloads"] == len(rows) + 1
     marker.write_bytes(bytes(64))
     with pytest.raises(ValueError, match="differs from audit"):
         check()
@@ -531,6 +562,22 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
             )
     finally:
         offline.rename(primary)
+    archive = root / "snapshot"
+    archived = archive / "primary-lsm"
+    archived.mkdir(parents=True)
+    (archived / "directory.key").write_bytes(envelope.read_bytes())
+    projection = archive / "indexes/profiles/leann.store"
+    projection.parent.mkdir(parents=True)
+    projection.write_bytes(graph.read_bytes())
+    sealed = collector.collect_sealed_indexes(
+        binary, archived, "primary", ring, "current", "cut/"
+    )
+    assert sealed["copies"][1]["artifact_id"] == 0
+    source.write_text(json.dumps(sealed))
+    sealed_args = [str(archive) if arg == str(primary) else arg for arg in args]
+    assert retention.main(sealed_args) == 1
+    receipt = json.loads(capsys.readouterr().out)
+    fleet.match_local_inventory(source.read_bytes(), receipt, inventory_dir=root)
     member["artifact_id"] = 1
     assert audit()[0] == 2
     copies.remove(member)
@@ -600,3 +647,68 @@ def test_native_dense_retained_manifest_pair(tmp_path, fault):
         ("checkpoint", 30, "hbc_compatibility"),
         ("journal", 31, "hbc_compatibility"),
     ]
+
+
+@pytest.mark.parametrize("fault", [None, "identity", "digest", "exit"])
+def test_sealed_graph_replica_identity(tmp_path, monkeypatch, fault):
+    ring = tmp_path / "ring"
+    ring.touch(mode=0o600)
+    (tmp_path / "antfly").touch()
+    indexes = collector.ReplicaIndexes.for_keyring(tmp_path / "antfly", "current", ring)
+    parent = dict(
+        recovery_profile="current",
+        owner="primary",
+        path="directory.key",
+        sha256="aa" * 32,
+    )
+    roles = []
+
+    def native(command, timeout):
+        role = int(command[-2])
+        roles.append(role)
+        if fault == "exit" or role == 0:
+            raise subprocess.CalledProcessError(2 if fault == "exit" else 1, command)
+        return dict(
+            format="directory_index_artifact",
+            kind="leann_graph",
+            artifact_id=0 if fault == "identity" else role,
+            index_name="profiles",
+            index_cipher="aes256-gcm",
+            sha256="cc" * 32 if fault == "digest" else "bb" * 32,
+            envelope_sha256=parent["sha256"],
+        )
+
+    monkeypatch.setattr(collector, "native_report", native)
+
+    def resolve():
+        return indexes.sealed_graph_id(
+            tmp_path / "leann.store", parent, "profiles", "bb" * 32
+        )
+
+    if fault == "exit":
+        with pytest.raises(subprocess.CalledProcessError):
+            resolve()
+        assert roles == [0]
+        return
+    if fault:
+        with pytest.raises(ValueError, match="physical owner"):
+            resolve()
+    else:
+        assert resolve() == 1
+    assert roles == [0, 1]
+
+
+def test_detached_posting_requires_both_control_files(tmp_path):
+    from recovery.index_controls import check_detached_indexes
+
+    root = tmp_path.resolve()
+    store = root / "indexes/dense/posting-segments"
+    store.mkdir(parents=True)
+    current = store / "CURRENT"
+    marker = store / "AUTHORITY"
+    current.touch()
+    marker.touch()
+    check_detached_indexes(root, {current, marker})
+    for missing in (current, marker):
+        with pytest.raises(ValueError, match="sealed"):
+            check_detached_indexes(root, {current, marker} - {missing})

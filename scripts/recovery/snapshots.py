@@ -25,7 +25,12 @@ from itertools import chain
 from pathlib import Path
 
 from recovery.archives import repository_member_digest
-from recovery.index_controls import SecondaryInventory, VectorInventory, native_member
+from recovery.index_controls import (
+    SecondaryInventory,
+    VectorInventory,
+    native_member,
+    posting_authority,
+)
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     MANAGED_PRIMARY_FORMAT,
@@ -407,6 +412,7 @@ class SnapshotPaths:
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
         for target, pins in (
+            (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
@@ -468,6 +474,12 @@ class SnapshotPaths:
         self.secondary.register(base, item, audit)
         if identity := native_member(path):
             self.vectors.register(path, identity, item, audit)
+            if "authority_sha256" in item:
+                marker = path.with_name("AUTHORITY")
+                pin = item["authority_sha256"]
+                if self.payloads.setdefault(marker, pin) != pin:
+                    raise ValueError("conflicting mounted posting authority")
+                self.paths.add(marker)
         if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
             self.paths.add(base / item["envelope"])
         if item["format"] in {
@@ -639,6 +651,12 @@ def verify_mounted_files(
             if aggregate is not None or not directory:
                 raise ValueError("invalid mounted inventory root")
             aggregate = trees[path]
+        if (
+            aggregate is None
+            and posting_authority(path)
+            and inventory.vectors.authorities.get(path) is None
+        ):
+            raise ValueError("unlisted mounted posting authority")
         if aggregate is None and (member := native_member(path)):
             inventory.vectors.check_file(path, member, info.st_size, directory)
         if inventory.raft_snapshots:

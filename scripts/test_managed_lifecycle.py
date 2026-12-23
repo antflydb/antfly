@@ -157,6 +157,82 @@ def test_lifecycle_requires_durable_resume_before_next_page(
     table.rekey_field.assert_called_once()
 
 
+@pytest.mark.parametrize("during", ["native", "staging", "preflight"])
+@pytest.mark.parametrize("fault", ["replace", "delete", "rewrite"])
+def test_resume_never_overwrites_changed_cursor(tmp_path, monkeypatch, during, fault):
+    db = Mock()
+    table = db.protected_table.return_value
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "cursor"
+    plan = rotation()
+    receipt = dict(
+        rows_copied=2, cancelled=False, complete=False, file_id=plan["expected_file_id"]
+    )
+    table.rekey_field.return_value = receipt
+    assert advance(db, plan, path, operator_secret=secret)["rows"] == 2
+    original = path.read_bytes()
+    table.rekey_field.reset_mock()
+
+    def change():
+        if fault == "delete":
+            path.unlink()
+        elif fault == "rewrite":
+            path.write_bytes(original + b" ")
+        else:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(original)
+            replacement.chmod(0o600)
+            replacement.replace(path)
+
+    def next_page(**kwargs):
+        if during == "native":
+            change()
+        return dict(receipt, rows_copied=4)
+
+    sync = os.fsync
+
+    def after_sync(fd):
+        sync(fd)
+        if during == "staging" and table.rekey_field.called:
+            change()
+
+    table.rekey_field.side_effect = next_page
+    monkeypatch.setattr(os, "fsync", after_sync)
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            check_current=change if during == "preflight" else None,
+        )
+    assert table.rekey_field.call_count == int(during != "preflight")
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    if fault == "delete":
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == original + (b" " if fault == "rewrite" else b"")
+
+
+def test_lost_initial_intent_stops_before_native_operation(tmp_path, monkeypatch):
+    from recovery import lifecycle
+
+    db = Mock()
+    save = lifecycle._save
+
+    def remove_after_sync(path, *args):
+        saved = save(path, *args)
+        path.unlink()
+        return saved
+
+    monkeypatch.setattr(lifecycle, "_save", remove_after_sync)
+    with pytest.raises(ValueError, match="checkpoint changed after publication"):
+        advance(
+            db, rotation(), tmp_path / "cursor", operator_secret=secrets.token_bytes(32)
+        )
+    db.protected_table.assert_not_called()
+
+
 @pytest.mark.parametrize("rows", [True, 0, 129])
 def test_invalid_page(tmp_path, rows):
     with pytest.raises(ValueError, match="batch size"):

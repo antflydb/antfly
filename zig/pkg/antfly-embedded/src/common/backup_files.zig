@@ -339,6 +339,32 @@ pub const DirectoryIndexControl = struct {
     index_name: ?[]const u8 = null,
 };
 
+/// A native posting publication may include a MAC beside CURRENT. It
+/// inherits the posting scope and has no independent encryption envelope.
+fn postingAuthorityDigest(alloc: Allocator, io: std.Io, request: DirectoryIndexControl, artifact: *const DirectoryArtifact, remaining: u64) !?[64]u8 {
+    if (request.kind != .hbc_posting or !std.mem.eql(u8, std.fs.path.basename(request.path), "CURRENT")) return null;
+    const posting = @import("../storage/posting_segment_store.zig");
+    const dir = std.fs.path.dirname(request.path) orelse ".";
+    const path = try std.fs.path.join(alloc, &.{ dir, posting.authority_name });
+    defer alloc.free(path);
+    const file = Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    const initial = try file.stat(io);
+    var actual: [32]u8 = undefined;
+    if (initial.kind != .file or initial.size != actual.len) return error.BackupArtifactIntegrityMismatch;
+    if (initial.size > remaining) return error.BackupInputLimitExceeded;
+    if (try file.readPositionalAll(io, &actual, 0) != actual.len) return error.SourceFileChanged;
+    const expected = posting.authorityReceipt(posting.DirectoryScope.init(&artifact.protection, request.index_name orelse return error.InvalidArgument));
+    if (expected.length != actual.len or !std.crypto.timing_safe.eql([32]u8, expected.data, actual)) return error.BackupArtifactIntegrityMismatch;
+    try verifySourcePath(io, path, initial);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&actual, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: DirectoryIndexControl, max_input: u64) ![]u8 {
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
@@ -411,9 +437,11 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
             break :block verified.suite;
         },
     };
+    const authority_digest = try postingAuthorityDigest(alloc, io, request, &artifact, max_input - artifact.envelope_stat.size - artifact.file_stat.size);
     try artifact.recheck(io, request);
     return artifact.dependency.reportJson(alloc, .directory, .{
         .format = "directory_index_control",
+        .authority_sha256 = authority_digest,
         .kind = request.kind,
         .index_name = request.index_name,
         .control_cipher = suite.name(),
