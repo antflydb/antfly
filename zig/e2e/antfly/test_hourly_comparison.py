@@ -324,7 +324,7 @@ def test_control_rejects_torn_bins_and_wrong_mode():
 def test_hourly_comparison(stateful_api):
     api = stateful_api
     arm = os.environ["ANTFLY_COMPARISON_ARM"]
-    assert arm in ("upstream", "off", "migrate")
+    assert arm in ("upstream", "v03", "off", "migrate")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
@@ -580,6 +580,7 @@ def test_hourly_comparison(stateful_api):
         completed=outcomes.total(),
         missed=scheduled - outcomes.total() if period else None,
         workload=workload,
+        confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
         writer_seconds=(clock[1] - writer_start) / 1e9,
         reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,
         writer_window=None

@@ -77,6 +77,11 @@ def main():
     parser.add_argument(
         "--size", choices=("small", "medium", "release"), default="small"
     )
+    parser.add_argument(
+        "--release-line",
+        type=Path,
+        help="additional clean origin/v0.3.x checkout for upgrade comparisons",
+    )
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument(
         "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
@@ -120,10 +125,21 @@ def main():
         or git(ROOT, "merge-base", base, candidate) != base
     ):
         parser.error("Use a clean candidate containing the baseline commit")
+    controls = {"upstream": (baseline, base)}
+    if args.release_line:
+        release = args.release_line.resolve()
+        revision = git(ROOT, "rev-parse", "origin/v0.3.x")
+        if git(release, "rev-parse", "HEAD") != revision or git(
+            release, "status", "--porcelain"
+        ):
+            parser.error("Release-line control must be clean and match origin/v0.3.x")
+        controls["v03"] = (release, revision)
+    arms = (("v03",) if args.release_line else ()) + ARMS
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
     manifest = dict(
         upstream=base,
+        release_line=controls["v03"][1] if args.release_line else None,
         candidate=candidate,
         size=args.size,
         workload="serial"
@@ -164,17 +180,26 @@ def main():
 
     save()
     failed = False
-    for arm in ARMS:
+    for arm in arms:
         dest = output / arm
         dest.mkdir()
-        source = baseline if arm == "upstream" else ROOT
+        source = controls[arm][0] if arm in controls else ROOT
         cmd = ["zig", "build", "antfly", "-Dstrip=true", "-j1"]
-        if arm != "upstream":
+        if arm not in controls:
             cmd.append(f"-Dstatement-timeline={arm}")
             if arm == "off":
                 cmd.append("-Dstatement-ordered-apply=true")
         binary = dest / "antfly"
-        if prior:
+        # A prior three-arm run can supply the identical candidate and
+        # main binaries while the additional release control builds fresh.
+        reuse = prior is not None and arm in prior["binaries"]
+        if (
+            reuse
+            and arm == "v03"
+            and prior.get("release_line") != manifest["release_line"]
+        ):
+            parser.error("Release-line revision changed")
+        if reuse:
             copy_binary(args.reuse / arm / "antfly", binary)
         else:
             print(arm, *cmd, flush=True)
@@ -195,12 +220,12 @@ def main():
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         artifact = dict(sha256=digest, build=cmd)
-        if prior and prior["binaries"][arm] != artifact:
+        if reuse and prior["binaries"][arm] != artifact:
             parser.error(f"{arm} digest or build options changed")
         manifest["binaries"][arm] = artifact
         save()
     # Never spend a release run on duplicate or missing executables.
-    if len({item["sha256"] for item in manifest["binaries"].values()}) != len(ARMS):
+    if len({item["sha256"] for item in manifest["binaries"].values()}) != len(arms):
         failed = True
         if args.size == "release":
             manifest["complete"] = False
@@ -208,7 +233,7 @@ def main():
             return 1
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
-    order = ARMS + ARMS[::-1] if args.size in ("medium", "release") else ARMS
+    order = arms + arms[::-1] if args.size in ("medium", "release") else arms
     for index, arm in enumerate(order):
         if arm not in manifest["binaries"]:
             continue
@@ -290,7 +315,7 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    for path, expected in ((baseline, base), (ROOT, candidate)):
+    for path, expected in (*controls.values(), (ROOT, candidate)):
         if git(path, "rev-parse", "HEAD") != expected or git(
             path, "status", "--porcelain"
         ):
