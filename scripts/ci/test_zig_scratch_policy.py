@@ -1972,6 +1972,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )[0],
         )
 
+    def test_generated_windows_and_retries_inherit_grants(self):
+        root = ROOT / "antfly-embedded/src"
+        decision = (root / "functions/runtime.zig").read_text()
+        setup = function_flow(decision, "generateBatchPartial")
+        self.assertIn("engine.invocation_guard=", setup)
+        self.assertIn(".check=authorizeInvocation", setup)
+        self.assertIn(
+            "tryself.checkRelease();", function_flow(decision, "authorizeInvocation")
+        )
+        provider = (root / "generating/constrained_runtime.zig").read_text()
+        flow = function_flow(provider, "invoke")
+        retry = flow.index("while(true){")
+        guard = flow.index(
+            "if(self.runtime.invocation_guard)|guard|tryguard.check(guard.ptr);", retry
+        )
+        self.assertLess(guard, flow.index("generating.executeChainWithOptions("))
+        self.assertEqual(flow.count("generating.executeChainWithOptions("), 1)
+
     def test_restore_graph_progress_inherits_mounted_storage(self):
         db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
         mount = "self.core.primary_store_owner.storageMount()"

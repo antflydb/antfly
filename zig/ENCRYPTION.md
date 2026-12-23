@@ -12848,8 +12848,17 @@ python scripts/managed_lifecycle.py --directory data --options keys/options.json
   --operator-secret-file keys/operator inspect >state/reports.json
 ```
 
-For each approved missing predecessor supply `--reclaimed-envelope` with its
-signed envelope digest. Inspection requires a complete set of managed named
+For each missing predecessor, supply `--reclaimed PLAN CHECKPOINT` with the
+original retirement plan and its completed checkpoint. The inspector verifies
+the operator authentication tag, store identity, plan digest, table, version
+and signed envelope digest. A verification-only checkpoint or a bare digest
+cannot account for a missing file. Keep those records after subsequent
+rotations. A retry of a completed lifecycle step rechecks the current file
+and refuses stale success if the successor changed or a reclaimed file
+returned. Cancelled candidates have a separate signed catalog record.
+A candidate still on disk counts against both wrapping keys until cleanup.
+
+Inspection requires a complete set of managed named
 tables, verifies present predecessors and rejects pending migrations, unknown
 files and unresolved generations. In a v3 or later local fleet scope with
 `fleet_retiring_keys`, add a `managed_directories` array. Each entry contains
@@ -15155,7 +15164,9 @@ restore tests passed, including tampering and bounded replay. The plaintext
 cursor remains available for plaintext stores.
 
 The decision coordinator rechecks a derived grant around each worker window,
-named embedding batch and generated batch. Revocation stops cascade fallback
+named embedding batch and generated batch. Generated requests also recheck the
+grant before each split window, repair or execution lease retry.
+Revocation stops cascade fallback
 and partial results. The 112 decision and provider tests passed using local
 mock servers. These checks cannot recall inputs a provider already received.
 

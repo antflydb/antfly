@@ -55,6 +55,11 @@ pub const Runtime = struct {
     /// Invocation-local allowance checked before each window/repair call.
     input_token_limit: ?u64 = null,
     required_media: bool = false,
+    /// Reauthorize each physical call, including repair and lease refresh.
+    invocation_guard: ?struct {
+        ptr: *anyopaque,
+        check: *const fn (*anyopaque) anyerror!void,
+    } = null,
     invocation_usage: ?struct {
         ptr: *anyopaque,
         record: *const fn (*anyopaque, []const constrained.Item, constrained.Usage) void,
@@ -289,6 +294,7 @@ pub const Runtime = struct {
             try self.runtime.bindExecutionLease(a, &cfg, shape);
             var refreshed = false;
             var result = while (true) {
+                if (self.runtime.invocation_guard) |guard| try guard.check(guard.ptr);
                 const generated = generating.executeChainWithOptions(a, self.runtime.http, &.{.{ .generator = cfg }}, .{
                     .antfly_provider = self.runtime.options.antfly_provider,
                     .provider_runtime = self.runtime.options.provider_runtime,

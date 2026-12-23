@@ -367,11 +367,17 @@ pub const Runtime = struct {
         return false;
     }
 
+    fn authorizeInvocation(ptr: *anyopaque) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        try self.checkRelease();
+    }
+
     fn generateBatchPartial(self: *Runtime, a: std.mem.Allocator, cfg: decisions.DeciderConfig, requests: []const decisions.Request, remaining_input_tokens: u64) !GeneratedBatch {
         const source_table = if (requests[0].source_table.len > 0) requests[0].source_table else self.source_table;
         const media = batchHasImages(requests);
         const resolved = try self.resolveGenerator(requests[0].decider, source_table, media);
         var engine = self.constrainedRuntime(&resolved.cache);
+        if (self.derived_release != null) engine.invocation_guard = .{ .ptr = self, .check = authorizeInvocation };
         if (resolved.http) |*client| engine.http = client;
         engine.capability_snapshot = resolved.capabilities;
         engine.required_media = media;
@@ -700,6 +706,10 @@ pub const Runtime = struct {
             if (policy.tokens_per_minute != 0 and estimate > policy.tokens_per_minute) return error.DecisionLimitExceeded;
             estimated = std.math.add(u64, estimated, estimate) catch return error.DecisionLimitExceeded;
             if (estimated > cfg.max_input_tokens) return error.DecisionLimitExceeded;
+            // A generated job can split or retry a provider call. Keep its
+            // borrowed grant on the coordinator even for heterogeneous jobs.
+            // Compatible generated requests still use the packed path below.
+            if (self.derived_release != null and cfg.decision_method == .generated) batch_size = 1;
             batch_size = @min(batch_size, cfg.batch_size);
         }
         self.estimated_input_tokens +|= estimated - budget.estimated_input_tokens;
@@ -1989,6 +1999,10 @@ test "decision functions native generated batches pack media limits and preserve
     try registry.registerDeciderConfig("vision", .{ .decision_method = .generated, .generator = .{ .provider = .antfly, .model = "vision", .url = "" }, .probabilities = .verdict_only, .max_image_input_tokens = 100 });
     const Fake = struct {
         calls: usize = 0,
+        fn allowFirstWindow(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls > 0) return error.Forbidden;
+        }
         fn generate(ptr: *anyopaque, alloc: std.mem.Allocator, bytes: []const u8, _: ?execution.RequestContext) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -2026,6 +2040,28 @@ test "decision functions native generated batches pack media limits and preserve
     try std.testing.expect(result.values[0] != null and result.values[1] != null);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqual(@as(u64, 20), runtime.input_tokens);
+
+    // Each image group forces its own physical provider call. Revocation
+    // during the first call must prevent dispatch of the second group.
+    var guarded_fake = Fake{};
+    var guarded_provider = runtime.antfly_provider.?;
+    guarded_provider.ptr = &guarded_fake;
+    var guarded = Runtime{
+        .registry = &registry,
+        .resolution_allocator = a,
+        .http = &client,
+        .io = std.testing.io,
+        .antfly_provider = guarded_provider,
+        .derived_release = .{ .ptr = &guarded_fake, .check = Fake.allowFirstWindow },
+    };
+    defer guarded.deinit();
+    const windows = [2]decisions.Request{
+        .{ .decider = "vision", .questions = questions, .input = input },
+        .{ .decider = "vision", .questions = questions, .input = input },
+    };
+    try std.testing.expectError(error.Forbidden, guarded.evaluatePartial(scratch, &windows));
+    try std.testing.expectEqual(@as(usize, 1), guarded_fake.calls);
+
     for (0..4) |_| try parts.array.append(image);
     const large = try decisions.Input.fromJson(raw);
     const partial = try runtime.evaluatePartial(scratch, &.{ .{ .decider = "vision", .questions = questions, .input = large }, .{ .decider = "vision", .questions = questions, .input = .{ .text = "Valid sibling" } } });
