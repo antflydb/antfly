@@ -11692,10 +11692,29 @@ must receive SQLSTATE `53300` on BEGIN before and after crashing all
 metadata voters. The replacement quorum excludes the original issuer and
 must admit a new transaction after expiry without operator intervention.
 
+Run both session cases alone with the same evidence checks as the full
+replica suite.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-session-expiry --binary zig/zig-out/bin/antfly
+```
+
+The `raft_session_expiry` and `quepaxa_session_expiry` results identify the
+original voter and the voter that accepted the next transaction by their
+pgwire ports. Times are nanoseconds since the original BEGIN request.
+The report requires quota denial before and after the restart, a different
+admitting voter, and at least 60 seconds before admission. Admission must
+occur within 150 seconds of polling for Raft and 90 seconds for QuePaxa.
+The QuePaxa case also records a later successful BEGIN on a fresh client.
+These are observed admission times, including polling and network latency.
+
 Stripped Debug CLI `13a4b2df0c62` passed both encrypted APFS cases.
-Raft probes with fresh connections. QuePaxa polls on one connection and
-then verifies admission from a fresh client after rollback. Repeated
-QuePaxa reconnects during cleanup remain unqualified. Earlier runs saw
+Raft probed with fresh connections and moved from voter 2 to voter 3,
+admitting a transaction at 124.72 seconds after 33 quota denials.
+QuePaxa moved from voter 1 to voter 2, admitting the persistent probe at
+61.93 seconds after 30 denials and a fresh client at 62.19 seconds.
+Repeated QuePaxa reconnects during cleanup remain unqualified. Earlier runs saw
 a quota timeout and a pgwire startup error. A separate Raft probe held
 open across another rollback retention interval received a non-retryable
 connection scope error. The passing tests do not establish continuity

@@ -32,6 +32,20 @@ TIMINGS = {
 }
 
 
+def expiry_metrics(backend):
+    return dict(
+        original_voter=1,
+        admitting_voter=3,
+        initial_denial_ns=12,
+        restart_denial_ns=30,
+        poll_start_ns=40,
+        admitted_ns=60_000_000_000,
+        quota_denials=2,
+        probe="fresh" if backend == "raft" else "persistent",
+        **({"fresh_admitted_ns": 60_000_000_001} if backend == "quepaxa" else {}),
+    )
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -49,6 +63,14 @@ def results(path, names, *, volume=False):
                 ),
                 value=local.volume_profile(),
             )
+        if name in local.SESSION_BACKENDS:
+            for key, value in expiry_metrics(local.SESSION_BACKENDS[name]).items():
+                ET.SubElement(
+                    case.find("properties"),
+                    "property",
+                    name="session_expiry_" + key,
+                    value=str(value),
+                )
         if name == local.TENANT_INCREMENTAL_CASE:
             properties = case.find("properties")
             if properties is None:
@@ -326,6 +348,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-replica-recovery", 37, {"antfly"}),
+        ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
@@ -388,6 +411,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         mounted = focus in (
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
+            local.SESSION_FOCUS,
             local.NATIVE_FOCUS,
             local.TENANT_FOCUS,
             local.OWNER_FOCUS,
@@ -397,6 +421,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             if focus
             in (
                 local.REPLICA_FOCUS,
+                local.SESSION_FOCUS,
                 local.NATIVE_FOCUS,
                 local.PEER_FOCUS,
                 local.OWNER_FOCUS,
@@ -453,6 +478,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }
     else:
         assert "tenant_restore" not in report
+    if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
+        assert report["raft_session_expiry"] == expiry_metrics("raft")
+        assert report["quepaxa_session_expiry"] == expiry_metrics("quepaxa")
+        assert "signed_recovery" not in report
     if focus in local.VOLUME_FOCUSES:
         assert report["volume_recovery"] == {
             "profile": local.volume_profile(),
@@ -642,3 +671,56 @@ def test_sdk_focus_requires_explicit_probe(tools, monkeypatch, focus, setting):
     monkeypatch.delenv(setting, raising=False)
     with pytest.raises(ValueError, match=setting):
         local.qualify_focused(tools[0], focus)
+
+
+@pytest.mark.parametrize(
+    "backend,field,value",
+    [
+        ("raft", "original_voter", "3"),
+        ("raft", "admitting_voter", "4"),
+        ("raft", "initial_denial_ns", "30"),
+        ("raft", "restart_denial_ns", "41"),
+        ("raft", "poll_start_ns", "60000000000"),
+        ("raft", "admitted_ns", "59999999999"),
+        ("raft", "admitted_ns", "150000000041"),
+        ("raft", "quota_denials", "1"),
+        ("raft", "probe", "persistent"),
+        ("raft", "original_voter", "01"),
+        ("raft", "original_voter", "duplicate"),
+        ("quepaxa", "admitted_ns", "90000000041"),
+        ("quepaxa", "fresh_admitted_ns", "60000000000"),
+        ("quepaxa", "fresh_admitted_ns", None),
+        ("quepaxa", "probe", "fresh"),
+        ("quepaxa", "poll_start_ns", "-1"),
+    ],
+)
+def test_session_quota_evidence(tmp_path, backend, field, value):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.SESSION_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    props = suite.find(
+        f"./testcase[@name='test_encrypted_{backend}_session_expiry']/properties"
+    )
+    node = props.find(f"property[@name='session_expiry_{field}']")
+    if value is None:
+        props.remove(node)
+    elif value == "duplicate":
+        props.append(node)
+    else:
+        node.set("value", value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+def test_expiry_evidence_must_come_from_a_session_case(tmp_path):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    props = suite.find(
+        "./testcase[@name='test_encrypted_quepaxa_metadata_sessions']/properties"
+    )
+    ET.SubElement(props, "property", name="session_expiry_probe", value="fresh")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)

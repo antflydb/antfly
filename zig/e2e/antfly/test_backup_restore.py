@@ -7686,16 +7686,25 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             abandoned = cluster.connect()
             try:
-                started = time.monotonic()
+                started = time.monotonic_ns()
                 abandoned.execute("BEGIN")
                 owner = cluster.current_issuer()
-                assert owner is not None
+                assert owner == cluster.pgwire_ports.index(abandoned.info.port)
+                denials = []
+                admissions = []
 
                 def begin_if_available(db):
                     try:
                         db.execute("BEGIN")
                     except psycopg.errors.TooManyConnections:
+                        denials.append(time.monotonic_ns() - started)
                         return False
+                    admissions.append(
+                        (
+                            time.monotonic_ns() - started,
+                            cluster.pgwire_ports.index(db.info.port),
+                        )
+                    )
                     db.execute("ROLLBACK")
                     return True
 
@@ -7711,7 +7720,9 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
             finally:
                 abandoned.close()
             assert not begin_on_new_connection(), "cold restart lost the occupied slot"
-            assert cluster.current_issuer() != owner
+            replacement = cluster.current_issuer()
+            assert replacement is not None and replacement != owner
+            polling = time.monotonic_ns() - started
             if backend == "raft":
                 # A native abort decision can occupy the slot for another
                 # full TTL. Use fresh clients across connection lease expiry.
@@ -7725,13 +7736,29 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend):
                     assert wait_until(
                         lambda: begin_if_available(probe), timeout_s=90, interval_s=2
                     ), cluster.debug_logs()
-            assert time.monotonic() - started >= 60, "slot released before expiry"
+            released, issuer = admissions[0]
+            assert issuer != owner
+            assert released >= 60_000_000_000, "slot released before expiry"
             if backend == "quepaxa":
                 assert begin_on_new_connection(), (
                     "released slot unavailable to a new client"
                 )
         finally:
             cluster.stop()
+    observations = {
+        "original_voter": owner + 1,
+        "admitting_voter": issuer + 1,
+        "initial_denial_ns": denials[0],
+        "restart_denial_ns": denials[1],
+        "poll_start_ns": polling,
+        "admitted_ns": released,
+        "quota_denials": len(denials),
+        "probe": "fresh" if backend == "raft" else "persistent",
+    }
+    if backend == "quepaxa":
+        observations["fresh_admitted_ns"] = admissions[1][0]
+    for key, value in observations.items():
+        request.node.user_properties.append(("session_expiry_" + key, value))
     record_volume_evidence(request)
 
 

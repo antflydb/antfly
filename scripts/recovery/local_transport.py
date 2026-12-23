@@ -59,6 +59,11 @@ MANAGED_CHECKPOINTS = managed_cases(
     "relational-aes-strict-pq-compacted-catchup",
 )
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
+SESSION_FOCUS = "encrypted-session-expiry"
+SESSION_CASES = {
+    f"test_encrypted_{backend}_session_expiry": (None,)
+    for backend in ("raft", "quepaxa")
+}
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 PEER_FOCUS = "consensus-peer-tls"
@@ -68,6 +73,7 @@ GO_TLS_FOCUS = "go-sdk-ingress"
 VOLUME_FOCUSES = (
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    SESSION_FOCUS,
     NATIVE_FOCUS,
     TENANT_FOCUS,
     OWNER_FOCUS,
@@ -109,6 +115,7 @@ OWNER_CASES = {
     )
 }
 FOCUSED = {
+    SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
     TENANT_FOCUS: {
@@ -145,8 +152,7 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
-            "test_encrypted_quepaxa_session_expiry": (None,),
-            "test_encrypted_raft_session_expiry": (None,),
+            **SESSION_CASES,
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
@@ -349,8 +355,69 @@ TENANT_METRICS = {
 }
 
 
+SESSION_BACKENDS = {
+    f"test_backup_restore.py::test_encrypted_{backend}_session_expiry": backend
+    for backend in ("raft", "quepaxa")
+}
+
+
+def session_measurements(case, name):
+    backend = SESSION_BACKENDS.get(name)
+    fields = {
+        "original_voter",
+        "admitting_voter",
+        "initial_denial_ns",
+        "restart_denial_ns",
+        "poll_start_ns",
+        "admitted_ns",
+        "quota_denials",
+        "probe",
+    }
+    if backend == "quepaxa":
+        fields.add("fresh_admitted_ns")
+    observed = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("session_expiry_"):
+            continue
+        field = key.removeprefix("session_expiry_")
+        if not backend or field not in fields or field in observed:
+            raise ValueError(f"unexpected session expiry measurement: {key}")
+        raw = prop.get("value", "")
+        if field == "probe":
+            if raw != ("fresh" if backend == "raft" else "persistent"):
+                raise ValueError("incorrect session expiry probe")
+            observed[field] = raw
+        elif raw.isascii() and raw.isdecimal() and len(raw) <= 20 and raw[0] != "0":
+            observed[field] = int(raw)
+        else:
+            raise ValueError(f"invalid session expiry measurement: {key}")
+    if not backend:
+        return {}
+    if observed.keys() != fields:
+        raise ValueError(f"missing session expiry measurements for {backend}")
+    voters = {observed["original_voter"], observed["admitting_voter"]}
+    admitted = observed["admitted_ns"]
+    start = observed["poll_start_ns"]
+    deadline = (150 if backend == "raft" else 90) * 1_000_000_000
+    if (
+        len(voters) != 2
+        or not voters <= {1, 2, 3}
+        or observed["quota_denials"] < 2
+        or not observed["initial_denial_ns"]
+        < observed["restart_denial_ns"]
+        <= start
+        < admitted
+        or admitted < 60_000_000_000
+        or admitted - start > deadline
+        or (backend == "quepaxa" and observed["fresh_admitted_ns"] <= admitted)
+    ):
+        raise ValueError(f"inconsistent session expiry measurements for {backend}")
+    return {f"{backend}_session_expiry": observed}
+
+
 def recovery_timings(case, name):
-    timings = {}
+    timings = session_measurements(case, name)
     measurements = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name")
@@ -434,6 +501,7 @@ def verify_results(path, matrix, *, require_volume=False):
         marker = archive_marker
     elif require_volume or matrix in (
         FOCUSED[REPLICA_FOCUS],
+        FOCUSED[SESSION_FOCUS],
         FOCUSED[TENANT_FOCUS],
         FOCUSED[OWNER_FOCUS],
     ):
@@ -556,7 +624,11 @@ def report_run(scope, tools, builds, started, cases, timings):
         "passed": cases,
     }
     if timings:
-        if "tenant_restore" in timings or "tenant_cold_recovery" in timings:
+        if (
+            "tenant_restore" in timings
+            or "tenant_cold_recovery" in timings
+            or any(key.endswith("_session_expiry") for key in timings)
+        ):
             report.update(timings)
         else:
             report["signed_recovery"] = timings
@@ -588,7 +660,7 @@ def qualify_focused(binary, focus):
             ("go_tls", "ANTFLY_GO_TLS_PROBE"),
         )
     env = local_environment(tools, required)
-    if focus in (REPLICA_FOCUS, NATIVE_FOCUS, PEER_FOCUS, OWNER_FOCUS):
+    if focus in (REPLICA_FOCUS, SESSION_FOCUS, NATIVE_FOCUS, PEER_FOCUS, OWNER_FOCUS):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
