@@ -1627,6 +1627,7 @@ pub const AntflyApiHandler = struct {
         const result = tenant_docs.execute(region.allocator(), self.api_server, identity, context, route, ctx.request.uri.query orelse "", body) catch |err| {
             if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant request exceeds memory budget");
             return switch (err) {
+                error.SqlMutationOutcomeUnknown => jsonErrorResponse(ctx, 503, "tenant mutation outcome unknown"),
                 error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
                 error.TransactionPrepareAbortedRowPolicyDenied, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
                 error.CursorExpired, error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),

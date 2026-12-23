@@ -1863,6 +1863,10 @@ def test_tenant_transaction(tenant_cluster):
     ]
     command(commit, {"id": "default-limit", "statements": oversized}, 400)
     for item, expected in (
+        # Consecutive statements may share a compiled template. Arity and
+        # tenant ownership still apply to each new parameter set.
+        ({**one, "parameters": ["missing-key"]}, 400),
+        ({**one, "parameters": ["foreign", _native_key("t1", "a")]}, 403),
         (one, 400),
         ({**two, "parameters": [key, "t1"]}, 403),
         ({**two, "parameters": [_native_key("t1", "a"), "t0"]}, 403),
