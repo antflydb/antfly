@@ -19,7 +19,7 @@
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
 const request_identity = @import("../replication/request_identity.zig");
-const writes = @import("../api/table_writes.zig");
+const writes = @import("antfly_source_root").antfly_sources.table_writes;
 const catalog = @import("../api/table_catalog.zig");
 const group_ops = @import("../api/internal_group_operations.zig");
 const operation = @import("antfly_local_sources").api_operation;
