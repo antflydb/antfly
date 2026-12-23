@@ -444,7 +444,7 @@ pub const GeneratedRecordBatch = derived_types.DerivedBatch;
 
 pub const ArtifactUnitTurnCommit = struct {
     ptr: *anyopaque,
-    commit: *const fn (*anyopaque, ?*const @import("../artifact_unit_jobs.zig").DocumentTurn, ?*const @import("../artifact_unit_jobs.zig").WorkTurn) anyerror!void,
+    commit: *const fn (*anyopaque, ?*const @import("../artifact_unit_jobs.zig").DocumentTurn, ?*const @import("../artifact_unit_jobs.zig").WorkTurn, []const *const @import("../artifact_unit_jobs.zig").Retirement) anyerror!void,
 };
 /// Captured from the media pass that produced the terminal result. The
 /// current primary and the exact media checkpoint must both survive until the
@@ -19054,6 +19054,14 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
         null;
     defer if (budget) |*tracked| tracked.deinit();
     const work_alloc = if (budget) |*tracked| tracked.allocator() else runtime.alloc;
+    // A worker and a maintenance sweep share the same fairness cursor.
+    // Resolve this page before advancing it, even if the sweep is blocked
+    // waiting for another producer on the same document.
+    var retirements: std.ArrayListUnmanaged(unit_jobs.Retirement) = .empty;
+    defer {
+        for (retirements.items) |*retirement| retirement.deinit();
+        retirements.deinit(work_alloc);
+    }
     var stale_parent = false;
     var document_turn: ?unit_jobs.DocumentTurn = null;
     var work: ?unit_jobs.WorkTurn = null;
@@ -19098,15 +19106,22 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
                         else => return err,
                     }
                 }
+                if (!stale_parent) try work.?.prepareRetirements(work_alloc, &read, document, plan.plan(), &retirements);
                 parent_request = try enrichment_types.cloneGeneratedRequest(runtime.alloc, parent);
             }
         }
     }
     const commit = runtime.artifact_unit_turn_commit.?;
+    const pointers = try work_alloc.alloc(*const unit_jobs.Retirement, retirements.items.len);
+    defer work_alloc.free(pointers);
+    for (retirements.items, pointers) |*retirement, *pointer| pointer.* = retirement;
     var first_error: ?anyerror = null;
     if (work) |*turn| {
-        for (turn.page.items) |item| {
+        jobs: for (turn.page.items) |item| {
             if (stale_parent) break;
+            for (retirements.items) |retirement| {
+                if (std.mem.eql(u8, &retirement.key, &item.key)) continue :jobs;
+            }
             try guard.check();
             if (!std.mem.eql(u8, item.job.document, document) or
                 !std.mem.eql(u8, item.job.child, turn.page.items[0].job.child)) return error.ArtifactCatalogCorrupt;
@@ -19122,7 +19137,7 @@ pub fn servicePendingArtifactUnitJobs(runtime: *EnrichmentRuntime, document: []c
         }
     }
     const work_ptr: ?*const unit_jobs.WorkTurn = if (work) |*turn| turn else null;
-    try commit.commit(commit.ptr, &document_turn.?, work_ptr);
+    try commit.commit(commit.ptr, &document_turn.?, work_ptr, pointers);
     if (first_error) |err| return err;
     if (stale_parent) {
         refresh.?.* = try runtime.alloc.dupe(u8, requestArtifactName(parent_request.?));

@@ -46168,24 +46168,7 @@ pub const DB = struct {
             if (turn.selected) |selected| {
                 work = try unit_jobs.prepareTurn(scratch, &read, self.root_incarnation, selected, .{ .visits = 8 });
             }
-            if (work != null and work.?.page.items.len != 0) {
-                const child = work.?.page.items[0].job.child;
-                if (unit_jobs.retirementSession(scratch, &read, self.root_incarnation, document, child, plan)) |session_value| {
-                    var session = session_value;
-                    defer session.deinit();
-                    for (work.?.page.items) |item| {
-                        if (!std.mem.eql(u8, item.job.document, document) or !std.mem.eql(u8, item.job.child, child)) return error.ArtifactCatalogCorrupt;
-                        if (try session.preparePageItem(scratch, item)) |prepared| {
-                            var retirement = prepared;
-                            errdefer retirement.deinit();
-                            try retirements.append(scratch, retirement);
-                        }
-                    }
-                } else |err| switch (err) {
-                    error.ArtifactPublicationPending, error.EnrichmentSourceChanged => {},
-                    else => return err,
-                }
-            }
+            if (work) |*page| try page.prepareRetirements(scratch, &read, document, plan, &retirements);
         }
         const pointers = try scratch.alloc(*const unit_jobs.Retirement, retirements.items.len);
         defer scratch.free(pointers);
@@ -46477,35 +46460,8 @@ pub const DB = struct {
     /// list; every retirement carries its own current accepted-result fence.
     pub fn finishArtifactUnitWorkPage(self: *DB, document: ?*const @import("artifact_unit_jobs.zig").DocumentTurn, work: ?*const @import("artifact_unit_jobs.zig").WorkTurn, retirements: []const *const @import("artifact_unit_jobs.zig").Retirement) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        if (document == null and work == null and retirements.len == 0) return error.InvalidBatchRequest;
-        if (retirements.len > 128) return error.InvalidBatchRequest;
-        if (document) |selected| if (work) |turn| {
-            if (selected.selected == null or !std.mem.eql(u8, &selected.selected.?, &turn.selected)) return error.InvalidBatchRequest;
-        };
-        for (retirements) |retirement| {
-            if (retirement.root != self.root_incarnation) return error.DurableRootIncarnationUnavailable;
-            if (!std.mem.eql(u8, &retirement.selected, &retirements[0].selected) or
-                !std.mem.eql(u8, &retirement.document_scope, &retirements[0].document_scope)) return error.InvalidBatchRequest;
-            if (work) |turn| if (!std.mem.eql(u8, &retirement.selected, &turn.selected)) return error.InvalidBatchRequest;
-            if (document) |turn| {
-                if (turn.selected == null or !std.mem.eql(u8, &retirement.selected, &turn.selected.?) or
-                    !std.mem.eql(u8, &retirement.document_scope, &turn.document)) return error.InvalidBatchRequest;
-            }
-        }
         var ctx = self.batchContext();
-        var replication_mutation = acquireReplicationMutationSharedContext(&ctx);
-        defer if (replication_mutation) |*lease| lease.release();
-        try enforceReplicationWriteGateOptional(ctx.replication_write_gate);
-        var snapshot_replay = try acquireSnapshotReplayContext(&ctx);
-        defer if (snapshot_replay) |*lease| lease.release();
-        try lockApplyForPortableRuntimeContext(&ctx);
-        defer ctx.apply_mutex.unlockExclusive();
-        var writer = try self.core.store.beginWriteTxn();
-        errdefer writer.abort();
-        if (work) |turn| _ = try turn.stage(&writer, self.root_incarnation);
-        if (document) |turn| try turn.stage(&writer, self.root_incarnation);
-        for (retirements) |retirement| _ = try retirement.stage(&writer, self.root_incarnation);
-        try writer.commit();
+        return commitArtifactUnitPage(&ctx, self.root_incarnation, document, work, retirements);
     }
 
     pub fn advanceArtifactProducerBaselinePage(self: *DB) !bool {
@@ -72696,26 +72652,42 @@ fn appendDerivedBatchFromEnrichmentWithProducerFence(ctx: *EnrichmentAppendConte
     return sequence;
 }
 
-fn commitArtifactUnitTurnFromEnrichment(ptr: *anyopaque, document: ?*const @import("artifact_unit_jobs.zig").DocumentTurn, work: ?*const @import("artifact_unit_jobs.zig").WorkTurn) !void {
+fn commitArtifactUnitTurnFromEnrichment(ptr: *anyopaque, document: ?*const @import("artifact_unit_jobs.zig").DocumentTurn, work: ?*const @import("artifact_unit_jobs.zig").WorkTurn, retirements: []const *const @import("artifact_unit_jobs.zig").Retirement) !void {
     const owner: *EnrichmentAppendContext = @ptrCast(@alignCast(ptr));
     if (owner.read_only) return error.ReadOnly;
-    if (owner.root_incarnation == 0) return error.DurableRootIncarnationUnavailable;
-    if (document == null and work == null) return error.InvalidBatchRequest;
+    var ctx = owner.batchContext();
+    return commitArtifactUnitPage(&ctx, owner.root_incarnation, document, work, retirements);
+}
+
+fn commitArtifactUnitPage(ctx: *BatchExecutionContext, root: u128, document: ?*const @import("artifact_unit_jobs.zig").DocumentTurn, work: ?*const @import("artifact_unit_jobs.zig").WorkTurn, retirements: []const *const @import("artifact_unit_jobs.zig").Retirement) !void {
+    if (root == 0) return error.DurableRootIncarnationUnavailable;
+    if (document == null and work == null and retirements.len == 0) return error.InvalidBatchRequest;
+    if (retirements.len > 128) return error.InvalidBatchRequest;
     if (document) |selected| if (work) |turn| {
         if (selected.selected == null or !std.mem.eql(u8, &selected.selected.?, &turn.selected)) return error.InvalidBatchRequest;
     };
-    var ctx = owner.batchContext();
-    var replication_mutation = acquireReplicationMutationSharedContext(&ctx);
+    for (retirements) |retirement| {
+        if (retirement.root != root) return error.DurableRootIncarnationUnavailable;
+        if (!std.mem.eql(u8, &retirement.selected, &retirements[0].selected) or
+            !std.mem.eql(u8, &retirement.document_scope, &retirements[0].document_scope)) return error.InvalidBatchRequest;
+        if (work) |turn| if (!std.mem.eql(u8, &retirement.selected, &turn.selected)) return error.InvalidBatchRequest;
+        if (document) |turn| {
+            if (turn.selected == null or !std.mem.eql(u8, &retirement.selected, &turn.selected.?) or
+                !std.mem.eql(u8, &retirement.document_scope, &turn.document)) return error.InvalidBatchRequest;
+        }
+    }
+    var replication_mutation = acquireReplicationMutationSharedContext(ctx);
     defer if (replication_mutation) |*lease| lease.release();
     try enforceReplicationWriteGateOptional(ctx.replication_write_gate);
-    var snapshot_replay = try acquireSnapshotReplayContext(&ctx);
+    var snapshot_replay = try acquireSnapshotReplayContext(ctx);
     defer if (snapshot_replay) |*lease| lease.release();
-    try lockApplyForPortableRuntimeContext(&ctx);
+    try lockApplyForPortableRuntimeContext(ctx);
     defer ctx.apply_mutex.unlockExclusive();
     var writer = try ctx.store.beginWriteTxn();
     errdefer writer.abort();
-    if (work) |turn| _ = try turn.stage(&writer, owner.root_incarnation);
-    if (document) |turn| try turn.stage(&writer, owner.root_incarnation);
+    if (work) |turn| _ = try turn.stage(&writer, root);
+    if (document) |turn| try turn.stage(&writer, root);
+    for (retirements) |retirement| _ = try retirement.stage(&writer, root);
     try writer.commit();
 }
 

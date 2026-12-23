@@ -2037,7 +2037,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
             const original = runtime.artifact_unit_turn_commit;
             defer runtime.artifact_unit_turn_commit = original;
             const Refuse = struct {
-                fn commit(_: *anyopaque, _: ?*const unit_jobs.DocumentTurn, _: ?*const unit_jobs.WorkTurn) !void {
+                fn commit(_: *anyopaque, _: ?*const unit_jobs.DocumentTurn, _: ?*const unit_jobs.WorkTurn, _: []const *const unit_jobs.Retirement) !void {
                     return error.TestTurnCommitRefused;
                 }
             };
@@ -2047,16 +2047,6 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
             defer reader.abort();
             try std.testing.expectEqual(before_worker, (try unit_jobs.prepareDocumentTurn(&reader, db.root_incarnation, "doc")).?.expected_revision);
             _ = try reader.get(&wake_admission.jobs[0].key);
-        }
-        // The replay wake carries only the document. Obsolete generation jobs
-        // are skipped without provider I/O, while the fair turn is durable and
-        // the replay stays pending until receipt retirement removes the queue.
-        try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
-        try std.testing.expectEqual(@as(usize, 0), dispatched.calls);
-        {
-            var reader = try db.core.store.beginReadTxn();
-            defer reader.abort();
-            try std.testing.expectEqual(before_worker + 1, (try unit_jobs.prepareDocumentTurn(&reader, db.root_incarnation, "doc")).?.expected_revision);
         }
         var stale = blk: {
             var reader = try db.core.store.beginReadTxn();
@@ -2178,19 +2168,17 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectEqualStrings(unit_key, accepted_child.command.producer_scope_key);
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = accepted_child.command }, .{ .term = 1, .index = 17 });
         const before_accepted_retry = dispatched.calls;
-        for (0..3) |_| try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
-        try std.testing.expectEqual(before_accepted_retry, dispatched.calls);
-        {
-            var reader = try db.core.store.beginReadTxn();
-            defer reader.abort();
-            _ = try reader.get(&fresh_admission.jobs[0].key);
-        }
+        // No producer maintenance sweep runs here. A replay pass can
+        // retire the accepted job, but only the next empty turn may finish.
+        const unit_replay = @import("enrichment/enrichment_runtime.zig");
         for (0..4) |_| {
-            if (!try db.advanceArtifactUnitReceiptPage(alloc, "doc", retirement_plan.plan())) break;
-            var reader = try db.core.store.beginReadTxn();
-            defer reader.abort();
-            if ((try unit_jobs.prepareDocumentTurn(&reader, db.root_incarnation, "doc")) == null) break;
-        }
+            unit_replay.servicePendingArtifactUnitJobs(runtime, "doc", .{}, null) catch |err| switch (err) {
+                error.ArtifactPublicationPending => continue,
+                else => return err,
+            };
+            break;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(before_accepted_retry, dispatched.calls);
         {
             var reader = try db.core.store.beginReadTxn();
             defer reader.abort();
