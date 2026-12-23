@@ -11055,3 +11055,30 @@ def test_tenant_roots_shared_base_hashed_once(inventories, tmp_path, monkeypatch
     assert local["tenant_backup_files"] == 3
     assert local["tenant_backup_count"] == local["tenant_backup_root_count"] == 2
     assert reads.count(tmp_path / first["base"]) == 1
+
+
+@pytest.mark.parametrize("provider", ["local", "s3"])
+def test_scope_recomputes_archive_kms_family_without_fleet_index(retirement, provider):
+    plan, reports, write, now = retirement
+    family = "projects/my-project/locations/us/keyRings/r/cryptoKeys/archive"
+    scope = next(s for s in plan["scopes"] if s["id"] == provider)
+    scope["retiring_keys"] = [family]
+    report = reports[provider]
+    report.pop("retiring_key", None)
+    report["retiring_keys"] = [family]
+    copy = report["copies"][0]
+    row, field = (
+        (copy, "wrapping_key_id")
+        if provider == "local"
+        else (copy["managed_tables"][1], "field_wrapping_key_id")
+    )
+    row[field] = family + "/cryptoKeyVersions/7"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    report["status"] = evidence.DEPENDENCY
+    if provider == "local":
+        copy["status"] = "requires_key"
+    else:
+        copy["required_retiring_keys"] = [family]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+    row[field] = row[field].replace("my-project", "12345")
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED

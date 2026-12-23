@@ -5704,3 +5704,33 @@ def test_local_archive_mirrors_reconcile_before_retirement(
     else:
         assert code == 2 and report["status"] == "unverified"
         assert report["reason"] == "conflicting_retained_evidence"
+
+
+@pytest.mark.parametrize(
+    "project,observed,target,status",
+    [
+        ("my-project", "/cryptoKeyVersions/7", "", "requires_key"),
+        ("my-project", "/cryptoKeyVersions/7", "/cryptoKeyVersions/7", "requires_key"),
+        (
+            "my-project",
+            "/cryptoKeyVersions/7",
+            "/cryptoKeyVersions/8",
+            "verified_other_key",
+        ),
+        ("my-project", "", "/cryptoKeyVersions/7", "unverified"),
+        ("12345", "/cryptoKeyVersions/7", "/cryptoKeyVersions/7", "unverified"),
+        ("12345", "/cryptoKeyVersions/7", "/cryptoKeyVersions/8", "verified_other_key"),
+    ],
+)
+def test_retained_key_versions(project, observed, target, status):
+    family = "projects/my-project/locations/us/keyRings/r/cryptoKeys/archive"
+    key = family.replace("my-project", project) + observed
+    result = retention.retirement_result(
+        SimpleNamespace(retiring_keys=[family + target]),
+        {"format": "directory_key"},
+        {"wrapping_key_id": key},
+    )
+    assert result["status"] == status
+    assert result["wrapping_key_id"] == key
+    if status == "unverified":
+        assert result["reason"] == "unresolved_key_reference"

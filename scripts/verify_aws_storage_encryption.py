@@ -1043,7 +1043,7 @@ def verify_s3_retirement(audit, recover, args):
         if args.archive_keyring is None:
             raise VerificationError("missing S3 archive keyring for ordinary copies")
         keyring = Path(args.archive_keyring).resolve(strict=True)
-    retiring_keys = set(args.retiring_key)
+    targets = RetirementTargets(args.retiring_key)
 
     def snapshot():
         verify_bucket_key(audit, scope, args.bucket_key_arn)
@@ -1060,7 +1060,7 @@ def verify_s3_retirement(audit, recover, args):
             f"{len(copies.keys() - versions.keys())} absent from S3)"
         )
     identity = recovery_identity(recover, args.recovery_role_id)
-    used, unresolved = RetirementTargets(retiring_keys).match_all(
+    used, unresolved = targets.match_all(
         provider_dependencies(S3, (args.bucket_key_arn,), default=True)
     )
     if unresolved:
@@ -1165,7 +1165,10 @@ def verify_s3_retirement(audit, recover, args):
             archive.unlink()
             remaining_seconds(args.deadline)
             args.deadline = None
-            required_keys = sorted(retiring_keys & retained.keys)
+            try:
+                required_keys = sorted(targets.required_keys(retained.components))
+            except ValueError as exc:
+                raise VerificationError("unresolved S3 archive key reference") from exc
             uses_cipher = bool(set(args.retiring_archive_cipher) & retained.ciphers)
             in_use |= bool(required_keys) or uses_cipher
             results.append(
@@ -1201,7 +1204,7 @@ def verify_s3_retirement(audit, recover, args):
         ],
         "inventory_sha256": hashlib.sha256(raw).hexdigest(),
         "region": args.region,
-        "retiring_keys": sorted(retiring_keys),
+        "retiring_keys": sorted(targets.keys),
         "retiring_archive_ciphers": sorted(set(args.retiring_archive_cipher)),
         "copies": results,
     }

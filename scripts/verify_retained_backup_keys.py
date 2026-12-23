@@ -41,6 +41,7 @@ from recovery.archives import (
 )
 from recovery.evidence import canonical_json_sha256 as recovery_json_sha256
 from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
+from recovery.retirement_targets import RetirementTargets
 from recovery.key_dependency import (
     MANAGED_CIPHERS,
     PRIMARY_CIPHERS,
@@ -735,6 +736,33 @@ class RetainedDependencies:
             cipher for component in self.components for cipher in component.ciphers
         } | self.directory_ciphers
 
+    def local_verdict(self, fmt, targets, retiring_ciphers):
+        """Recompute the scope verdict independently of wider fleet targets."""
+        matches = sorted(self.ciphers.intersection(retiring_ciphers))
+        required, unresolved = targets.match_all(self.components)
+        if unresolved:
+            status = "unverified"
+        elif required:
+            status = "requires_key"
+        elif matches:
+            status = "uses_retiring_archive_cipher"
+        elif retiring_ciphers and self.cipher_scope_complete is False:
+            status = "unverified"
+        else:
+            status = "verified_other_key" if targets.keys else "verified"
+        result = {"status": status}
+        if retiring_ciphers:
+            result["matched_archive_ciphers"] = matches
+            if fmt in PARTIAL_CIPHER_FORMATS:
+                result["cipher_scope_complete"] = self.cipher_scope_complete
+        if status == "unverified":
+            result["reason"] = (
+                "unresolved_key_reference"
+                if unresolved
+                else "archive_cipher_unverified"
+            )
+        return result
+
 
 def archive_ciphers(protection, *, require_envelope=True, require_payload=True):
     """Project only authenticated suites. Older key-only reports can omit them."""
@@ -1182,23 +1210,13 @@ def retirement_result(args, copy, evidence):
         )
     except (ValueError, TypeError, KeyError):
         return {"status": "unverified", "reason": "verification_failed"}
-    matches = sorted(dependencies.ciphers.intersection(retiring_ciphers))
-    if dependencies.keys.intersection(args.retiring_keys):
-        status = "requires_key"
-    elif matches:
-        status = "uses_retiring_archive_cipher"
-    elif dependencies.cipher_scope_complete is False:
-        status = "unverified"
-    else:
-        status = "verified_other_key" if args.retiring_keys else "verified"
-    result = {**evidence, "status": status}
-    if retiring_ciphers:
-        result["matched_archive_ciphers"] = matches
-        if copy["format"] in PARTIAL_CIPHER_FORMATS:
-            result["cipher_scope_complete"] = dependencies.cipher_scope_complete
-    if status == "unverified":
-        result["reason"] = "archive_cipher_unverified"
-    return result
+    targets = getattr(args, "retirement_targets", None)
+    if targets is None:
+        targets = RetirementTargets(args.retiring_keys)
+    return {
+        **evidence,
+        **dependencies.local_verdict(copy["format"], targets, retiring_ciphers),
+    }
 
 
 def native_objects(manifest):
@@ -3833,6 +3851,7 @@ def main(argv=None):
         parser.error("supply a retiring key or archive cipher")
     retiring_keys = list(dict.fromkeys(args.retiring_keys))
     args.retiring_keys = frozenset(retiring_keys)
+    args.retirement_targets = RetirementTargets(args.retiring_keys)
     started_at = audit_timestamp()
     try:
         inventory_generation = recovery_generation(args.inventory.absolute())

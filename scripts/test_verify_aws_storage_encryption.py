@@ -1505,8 +1505,14 @@ class AwsEncryptionTest(unittest.TestCase):
                 ).encode()
             ).hexdigest()
 
+            # Use a versioned application reference independent of S3's
+            # provider key. The local keyring supplies the test material.
+            family = "projects/my-project/locations/us/keyRings/r/cryptoKeys/archive"
+            archive_id = family + "/cryptoKeyVersions/7"
+
             def new_keyring(name):
                 path = root / f"{name}.json"
+                name = archive_id if name == "archive" else name
                 path.touch(mode=0o600)
                 path.write_text(
                     json.dumps(
@@ -1745,7 +1751,7 @@ class AwsEncryptionTest(unittest.TestCase):
                             size_bytes=len(retained),
                             sha256=digest,
                             object_id=archive["stream_id"],
-                            wrapping_key_id="archive",
+                            wrapping_key_id=archive_id,
                             cipher="aes256-gcm",
                             envelope_cipher="aes256-gcm",
                             key_dependency=archive["key_dependency"],
@@ -1775,7 +1781,7 @@ class AwsEncryptionTest(unittest.TestCase):
                         "scope": "antfly/backup-stream-key/v1",
                         "member": archive["stream_id"],
                         "revision": 1,
-                        "key_reference": "archive",
+                        "key_reference": archive_id,
                         "key_version": None,
                         "cipher": "aes256-gcm",
                         "recovery": "restore_and_read",
@@ -1801,7 +1807,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     "sha256": digest,
                     "cipher": "aes256-gcm",
                     "envelope_cipher": "aes256-gcm",
-                    "wrapping_key_id": "archive",
+                    "wrapping_key_id": archive_id,
                 },
             )
             self.assertEqual(
@@ -2037,14 +2043,21 @@ class AwsEncryptionTest(unittest.TestCase):
                 report["copies"][0]["required_retiring_keys"], [historical_key]
             )
             self.assertEqual(report["copies"][1]["required_retiring_keys"], [])
-            status, report, _ = retire("--retiring-key", "archive")
-            self.assertEqual(status, 1)
-            self.assertTrue(
-                all(
-                    copy["required_retiring_keys"] == ["archive"]
-                    for copy in report["copies"]
+            for target in (archive_id, family):
+                status, report, _ = retire("--retiring-key", target)
+                self.assertEqual(status, 1)
+                self.assertEqual(
+                    [copy["required_retiring_keys"] for copy in report["copies"]],
+                    [[target], [target]],
                 )
+            status, report, _ = retire(
+                "--retiring-key", family + "/cryptoKeyVersions/8"
             )
+            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+            status, report, _ = retire(
+                "--retiring-key", family.replace("my-project", "12345")
+            )
+            self.assertEqual((status, report), (2, {"status": "unverified"}))
             status, report, _ = retire("--retiring-archive-cipher", "aes256-gcm")
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
             for copy in report["copies"]:

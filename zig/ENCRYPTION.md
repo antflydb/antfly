@@ -237,6 +237,12 @@ The [retirement target index](../scripts/recovery/retirement_targets.py)
 matches application references, Cloud Storage generations, Compute Engine
 copies and rolling voter recovery keys. It groups potential project aliases
 by resource path and version. Unresolved aliases prevent clearance.
+Local and S3 audits apply the same matching to application wrapping
+keys, including nested table and field keys. A versioned Cloud KMS
+reference blocks retirement of its parent key. A family-only reference
+leaves a version-specific retirement unverified. Local audit generation
+and reconciliation derive the copy verdict from the same key and
+cipher evidence, even when a fleet plan requests additional checks.
 Use `matched_retiring_keys` to locate each affected component. For verified
 backups the resource's `backup_recovery` links the pinned report digest and
 recovery time to the exact local reference, S3 version or GCS generation.

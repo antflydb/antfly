@@ -433,6 +433,17 @@ policy changes, and lifecycle actions that affect the prefix paused while
 collecting evidence and until the retirement decision takes effect.
 [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
 
+For application wrapping keys, the local and S3 auditors use the same
+target matching as fleet reconciliation. A Cloud KMS reference ending
+in `/cryptoKeyVersions/7` blocks retirement of version 7 and its parent
+key. It does not block version 8 of that key. If the archive only names
+the parent and you select a particular version, the result is
+`unverified`. A possible project ID and project number alias also
+prevents clearance. Resolve the reference and repeat the audit.
+Other application IDs and AWS KMS key ARNs match exactly. S3
+`required_retiring_keys` lists the matching targets from your request.
+Regenerate earlier reports if they omitted a parent key match.
+
 The S3 audit records one entry in `latest_versions` for every listed key,
 including keys whose current version is a delete marker. Each entry
 contains `object_key`, `version_id` and the boolean `delete_marker`.

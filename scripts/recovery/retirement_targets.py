@@ -116,6 +116,13 @@ class RetirementTargets:
             unresolved.update(unknown)
         return matched, unresolved - matched
 
+    def required_keys(self, components):
+        """Scope reports have no unresolved-key list. Never emit a partial verdict."""
+        matched, unresolved = self.match_all(components)
+        if unresolved:
+            raise ValueError("unresolved archive key version or project alias")
+        return matched
+
     def cloud(self, key, *, bucket_default=False):
         components = provider_dependencies(GCS, (key,), default=bucket_default)
         matched, unknown = self.match_all(components)

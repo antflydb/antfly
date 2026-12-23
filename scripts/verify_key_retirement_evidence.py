@@ -973,6 +973,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
 
 
 def local_status(report, scope, keys, ciphers, fleet):
+    targets = RetirementTargets(keys)
     for field, expected in (
         ("repository_coverage", scope["repository_roots"]),
         ("directory_envelope_coverage", scope["directory_envelope_roots"]),
@@ -1012,8 +1013,6 @@ def local_status(report, scope, keys, ciphers, fleet):
         dependencies = application_dependencies(
             local_components, copy, ciphers, fleet and fleet.fleet_ciphers
         )
-        references, suites = dependencies.keys, dependencies.ciphers
-        complete = dependencies.cipher_scope_complete is not False
         if fleet:
             fleet.components(
                 dependencies,
@@ -1024,21 +1023,15 @@ def local_status(report, scope, keys, ciphers, fleet):
                 ref=copy["ref"],
                 format=copy["format"],
             )
-        matched = ciphers & suites
+        verdict = dependencies.local_verdict(copy["format"], targets, ciphers)
+        expected = verdict["status"]
+        if expected == UNVERIFIED:
+            raise ValueError(verdict["reason"])
         if ("matched_archive_ciphers" in copy) != bool(ciphers) or string_set(
             copy.get("matched_archive_ciphers", [])
-        ) != matched:
+        ) != set(verdict.get("matched_archive_ciphers", [])):
             raise ValueError("local retirement cipher evidence is inconsistent")
-        if keys & references:
-            expected = "requires_key"
-            dependency = True
-        elif matched:
-            expected = "uses_retiring_archive_cipher"
-            dependency = True
-        elif ciphers and not complete:
-            raise ValueError("incomplete local cipher coverage")
-        else:
-            expected = "verified_other_key" if keys else "verified"
+        dependency |= expected in ("requires_key", "uses_retiring_archive_cipher")
         if copy["status"] != expected:
             raise ValueError("local copy status differs from its evidence")
     return DEPENDENCY if dependency else CLEAR
@@ -1228,7 +1221,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             if copy["uses_retiring_archive_cipher"] is not used:
                 raise ValueError("S3 retirement cipher evidence is inconsistent")
             # S3 archive evidence also includes application envelopes.
-            # Its wire verdict uses the exact IDs returned by the archive.
+            # Report the approved targets matching those envelopes.
             if fleet:
                 fleet.components(
                     dependencies,
@@ -1236,7 +1229,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                     object_key=copy["object_key"],
                     version_id=copy["version_id"],
                 )
-            expected = keys.intersection(dependencies.keys)
+            expected = targets.required_keys(dependencies.components)
             if string_set(copy["required_retiring_keys"]) != expected:
                 raise ValueError("cloud retirement key evidence is inconsistent")
             matches.extend((bool(expected), used))
