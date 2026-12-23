@@ -4350,7 +4350,16 @@ pub const DB = struct {
     /// installing the value at its final address.
     pub fn open(alloc: Allocator, path: []const u8, requested_opts: OpenOptions) !DB {
         if (comptime storage_engine.enabled) return storage_engine.call("open", .{ alloc, path, requested_opts });
-        return blk: {
+        var db: DB = undefined;
+        try openInto(&db, alloc, path, requested_opts);
+        return db;
+    }
+
+    // Keep the large success value out of every error return in Debug.
+    // Opening a cold dense index runs on the same bounded HTTP worker stack.
+    // Publish the completed DB only after all fallible setup has succeeded.
+    fn openInto(destination: *DB, alloc: Allocator, path: []const u8, requested_opts: OpenOptions) !void {
+        destination.* = blk: {
             var opts = requested_opts;
             // Provider interfaces are move-only. Keep them in the mutable
             // options until a runtime has adopted them so partial opens have
@@ -4565,9 +4574,8 @@ pub const DB = struct {
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
-                var failed_primary = opened_primary;
-                failed_primary.store.close();
-                failed_primary.owner.close(alloc);
+                opened_primary.store.close();
+                opened_primary.owner.close(alloc);
             };
             // Process-owned row durability is a property of the physical
             // catalog, not a caller-selected WAL switch. Never reinterpret an
