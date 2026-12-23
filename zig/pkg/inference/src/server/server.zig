@@ -17282,6 +17282,8 @@ pub const Node = struct {
         const uses_attachment_envelope = requestUsesAttachmentEnvelope(ctx);
         var attachment_envelope: ?httpx.attachment_envelope.Envelope = null;
         defer if (attachment_envelope) |*envelope| envelope.deinit();
+        var lifted_string: ?LiftedJsonString = null;
+        defer if (lifted_string) |*lifted| lifted.deinit(ctx.allocator);
         var parsed = if (uses_attachment_envelope) blk: {
             attachment_envelope = parseRequestAttachmentEnvelope(ctx, .{
                 .max_metadata_bytes = ctx.max_request_body_size,
@@ -17297,9 +17299,25 @@ pub const Node = struct {
                     .@"error" = "INVALID_REQUEST",
                     .message = "attachment envelope metadata must be a valid chunk request",
                 });
-        } else (ctx.parseJson(api.ChunkRequest) catch |err|
-            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkRequestParseErrorMessage(err) })) orelse
-            return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+        } else blk: {
+            // A base64 media payload is lifted out of the body before the
+            // JSON scanner sees it (`LiftedJsonString`).
+            // `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` parses the whole body.
+            const parse_started = requestStageStart();
+            defer requestStageEnd("chunk_parse", parse_started);
+            if (!platform.env.getenvBool("ANTFLY_DISABLE_REQUEST_STRING_LIFT")) lift: {
+                const raw = (ctx.body() catch break :lift) orelse break :lift;
+                var nonce: [8]u8 = undefined;
+                ctx.io.random(&nonce);
+                lifted_string = (LiftedJsonString.init(ctx.allocator, raw, std.mem.readInt(u64, &nonce, .little)) catch break :lift) orelse break :lift;
+                var reduced = std.json.parseFromSlice(api.ChunkRequest, ctx.allocator, lifted_string.?.reduced, .{ .ignore_unknown_fields = true }) catch break :lift;
+                if (lifted_string.?.restoreMediaData(&reduced.value.input)) break :blk reduced;
+                reduced.deinit();
+            }
+            break :blk (ctx.parseJson(api.ChunkRequest) catch |err|
+                return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkRequestParseErrorMessage(err) })) orelse
+                return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+        };
         defer parsed.deinit();
         const body = parsed.value;
         const admission_units = self.estimateHttpRequestAdmissionUnits(ctx);
@@ -17309,6 +17327,7 @@ pub const Node = struct {
         self.metrics.incRequest("chunk");
         defer self.metrics.decActive();
 
+        const input_started = requestStageStart();
         var input = parseChunkRequestInputWithAttachments(
             ctx.allocator,
             body.input,
@@ -17316,6 +17335,7 @@ pub const Node = struct {
         ) catch |err|
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkInputParseErrorMessage(err) });
         defer input.deinit(ctx.allocator);
+        requestStageEnd("chunk_input", input_started);
 
         var config = lib_chunker.FixedChunkConfig{};
         if (body.config) |cfg| {
@@ -43797,6 +43817,151 @@ fn chunkInputWorkingAdmission(
     };
 }
 
+/// `ANTFLY_REQUEST_STAGE_TRACE=1` prints one line per request stage of the
+/// chunk endpoint and of each speaker analysis step.
+fn requestStageStart() u64 {
+    return if (platform.env.getenvBool("ANTFLY_REQUEST_STAGE_TRACE")) platform.time.monotonicNs() else 0;
+}
+
+fn requestStageEnd(comptime name: []const u8, start: u64) void {
+    if (start == 0) return;
+    const now = platform.time.monotonicNs();
+    std.debug.print("request_stage: name=" ++ name ++ " start_ms={d:.3} ms={d:.3}\n", .{ @as(f64, @floatFromInt(start)) / std.time.ns_per_ms, @as(f64, @floatFromInt(now -| start)) / std.time.ns_per_ms });
+}
+
+/// One long string literal taken out of a JSON body before it is parsed.
+/// The JSON scanner reads a string a byte at a time, which for a base64
+/// media payload of several megabytes costs more than every other host
+/// stage of the request together. A literal of printable ASCII with no
+/// quote or backslash equals its value, so it needs no scan beyond finding
+/// its end.
+const LiftedJsonString = struct {
+    /// The literal's content inside the original body.
+    value: []const u8,
+    /// The body with the literal's content replaced by `token`.
+    reduced: []u8,
+    /// Printable ASCII built around a per-request nonce, so no client can
+    /// put this value into a body itself.
+    token: [token_len]u8,
+
+    const token_len = 39;
+    const minimum_len = 64 * 1024;
+
+    fn deinit(self: *LiftedJsonString, allocator: std.mem.Allocator) void {
+        allocator.free(self.reduced);
+        self.* = undefined;
+    }
+
+    /// The first string literal of at least `minimum_len` plain bytes, or
+    /// null. Outside string literals JSON has no quote, so every quote met
+    /// between literals opens one; a malformed body yields null or a body
+    /// that is malformed in the same way.
+    fn find(raw: []const u8) ?struct { start: usize, end: usize } {
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, raw, pos, '"')) |open| {
+            var close = open + 1;
+            while (true) {
+                close = std.mem.indexOfScalarPos(u8, raw, close, '"') orelse return null;
+                var escapes: usize = 0;
+                while (close - 1 - escapes > open and raw[close - 1 - escapes] == '\\') escapes += 1;
+                if (escapes % 2 == 0) break;
+                close += 1;
+            }
+            if (close - (open + 1) >= minimum_len and plain(raw[open + 1 .. close])) return .{ .start = open + 1, .end = close };
+            pos = close + 1;
+        }
+        return null;
+    }
+
+    /// Every byte is printable ASCII other than a backslash.
+    fn plain(bytes: []const u8) bool {
+        const Block = @Vector(32, u8);
+        var i: usize = 0;
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const block: Block = bytes[i..][0..32].*;
+            const bad = (block < @as(Block, @splat(0x20))) | (block > @as(Block, @splat(0x7e))) | (block == @as(Block, @splat('\\')));
+            if (@reduce(.Or, bad)) return false;
+        }
+        for (bytes[i..]) |byte| if (byte < 0x20 or byte > 0x7e or byte == '\\') return false;
+        return true;
+    }
+
+    fn init(allocator: std.mem.Allocator, raw: []const u8, nonce: u64) !?LiftedJsonString {
+        const range = find(raw) orelse return null;
+        var token: [token_len]u8 = undefined;
+        _ = std.fmt.bufPrint(&token, "#antfly-lifted-string-{x:0>16}#", .{nonce}) catch unreachable;
+        const reduced = try allocator.alloc(u8, range.start + token.len + (raw.len - range.end));
+        @memcpy(reduced[0..range.start], raw[0..range.start]);
+        @memcpy(reduced[range.start..][0..token.len], &token);
+        @memcpy(reduced[range.start + token.len ..], raw[range.end..]);
+        return .{ .value = raw[range.start..range.end], .reduced = reduced, .token = token };
+    }
+
+    /// Put the lifted value back where the parsed request holds the token:
+    /// the `data` of a media input. False when the token landed anywhere
+    /// else, in which case the caller parses the original body.
+    fn restoreMediaData(self: *const LiftedJsonString, input: *std.json.Value) bool {
+        if (input.* != .object) return false;
+        const kind = input.object.get("type") orelse return false;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "media")) return false;
+        const data = input.object.getPtr("data") orelse return false;
+        if (data.* != .string or !std.mem.eql(u8, data.string, &self.token)) return false;
+        data.* = .{ .string = self.value };
+        return true;
+    }
+};
+
+test "a long plain JSON string is lifted and restored as media data" {
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, LiftedJsonString.minimum_len + 7);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i % 64];
+    const body = try std.fmt.allocPrint(a, "{{\"note\":\"a \\\"quoted\\\\\\\" word\",\"input\":{{\"type\":\"media\",\"mime_type\":\"audio/wav\",\"data\":\"{s}\"}},\"tail\":[1,\"x\"]}}", .{payload});
+    defer a.free(body);
+    var lifted = (try LiftedJsonString.init(a, body, 0x0123456789abcdef)).?;
+    defer lifted.deinit(a);
+    try std.testing.expectEqualStrings(payload, lifted.value);
+    try std.testing.expect(lifted.reduced.len < 256);
+    try std.testing.expectEqual(@as(usize, LiftedJsonString.token_len), std.mem.indexOfScalarPos(u8, &lifted.token, 1, '#').? + 1);
+    const Shape = struct { note: []const u8, input: std.json.Value, tail: std.json.Value };
+    var parsed = try std.json.parseFromSlice(Shape, a, lifted.reduced, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("a \"quoted\\\" word", parsed.value.note);
+    try std.testing.expect(lifted.restoreMediaData(&parsed.value.input));
+    try std.testing.expectEqualStrings(payload, parsed.value.input.object.get("data").?.string);
+    // The same literal as a text input is not media data: the caller
+    // parses the original body.
+    const text_body = try std.fmt.allocPrint(a, "{{\"input\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}", .{payload});
+    defer a.free(text_body);
+    var text_lifted = (try LiftedJsonString.init(a, text_body, 1)).?;
+    defer text_lifted.deinit(a);
+    var text_parsed = try std.json.parseFromSlice(struct { input: std.json.Value }, a, text_lifted.reduced, .{});
+    defer text_parsed.deinit();
+    try std.testing.expect(!text_lifted.restoreMediaData(&text_parsed.value.input));
+    // A client that writes a token of its own cannot have it restored: the
+    // nonce differs.
+    const forged = try std.fmt.allocPrint(a, "{{\"input\":{{\"type\":\"media\",\"data\":\"#antfly-lifted-string-0000000000000001#\"}},\"pad\":\"{s}\"}}", .{payload});
+    defer a.free(forged);
+    var forged_lifted = (try LiftedJsonString.init(a, forged, 2)).?;
+    defer forged_lifted.deinit(a);
+    var forged_parsed = try std.json.parseFromSlice(struct { input: std.json.Value, pad: []const u8 }, a, forged_lifted.reduced, .{});
+    defer forged_parsed.deinit();
+    try std.testing.expect(!forged_lifted.restoreMediaData(&forged_parsed.value.input));
+    // Escapes, control bytes, non-ASCII bytes and short literals stay.
+    payload[100] = '\\';
+    payload[101] = 'n';
+    const escaped = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+    defer a.free(escaped);
+    try std.testing.expect(try LiftedJsonString.init(a, escaped, 3) == null);
+    payload[100] = 0xc3;
+    payload[101] = 0xa9;
+    const accented = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+    defer a.free(accented);
+    try std.testing.expect(try LiftedJsonString.init(a, accented, 4) == null);
+    try std.testing.expect(try LiftedJsonString.init(a, "{\"data\":\"short\"}", 5) == null);
+    try std.testing.expect(try LiftedJsonString.init(a, "{\"data\":\"unterminated", 6) == null);
+}
+
 fn parseChunkRequestInputWithAttachments(
     allocator: std.mem.Allocator,
     input: std.json.Value,
@@ -55551,6 +55716,9 @@ const MediaOutputExecution = struct {
     speaker_provider: ?audio_providers.Provider = null,
     speaker_fork: ?audio_providers.Fork = null,
     speaker_scratch: std.mem.Allocator = undefined,
+    /// When this execution last wrote a speaker checkpoint to disk, or
+    /// started its first analysis step (`durableSpeakerCheckpointDue`).
+    speaker_checkpoint_at_ns: u64 = 0,
     speaker_cache_admission: ?@import("../pipelines/media_index_cache.zig").Cache.Admission = null,
     frame_arena: ?std.heap.ArenaAllocator = null,
     prepared_frames: [16][32]?[]const f32 = @splat(@splat(null)),
@@ -56766,7 +56934,7 @@ const MediaOutputExecution = struct {
                 if (work != null) self.retireSupersededParked(state);
             }
             if (count == 0) return;
-            if ((next_window + 1) % (speaker_checkpoint_frames / speakerStepFrames()) == 0) checkpointSpeakers(self, true);
+            if ((next_window + 1) % (speaker_checkpoint_frames / speakerStepFrames()) == 0) checkpointSpeakers(self, self.durableSpeakerCheckpointDue());
         }
     }
 
@@ -56782,6 +56950,23 @@ const MediaOutputExecution = struct {
     /// Spectrogram frames between speaker checkpoints.
     const speaker_checkpoint_frames: u64 = 2048;
 
+    /// Whether the checkpoint at this boundary also goes to disk. Every
+    /// boundary publishes to the memory cache, where waiters on the same
+    /// source read it. The disk copy exists to bound the work a crash loses,
+    /// and a disk write (two hashes of the snapshot, a write and an fsync)
+    /// costs about as much as a twentieth of the 20 s of audio it covers on
+    /// an accelerator, so it is taken at most once per
+    /// `ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS` of wall time (default 250; 0
+    /// writes at every boundary). The end of the analysis always writes.
+    fn durableSpeakerCheckpointDue(self: *MediaOutputExecution) bool {
+        const interval_ms: u64 = if (platform.env.getenv("ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS")) |value| std.fmt.parseInt(u64, value, 10) catch 250 else 250;
+        if (interval_ms == 0) return true;
+        const now = platform.time.monotonicNs();
+        if (now -| self.speaker_checkpoint_at_ns < interval_ms * std.time.ns_per_ms) return false;
+        self.speaker_checkpoint_at_ns = now;
+        return true;
+    }
+
     /// One analysis step: read the source audio the next frames need,
     /// resample it to 16 kHz exactly as a whole-recording pass would, push it
     /// through the diarizer and append the regions it finalizes.
@@ -56791,8 +56976,12 @@ const MediaOutputExecution = struct {
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
         const step_frames = speakerStepFrames();
+        if (self.speaker_checkpoint_at_ns == 0) self.speaker_checkpoint_at_ns = platform.time.monotonicNs();
+        const read_started = requestStageStart();
         const step = try analysis.readStep(analyzer, provider, scratch, step_frames);
         defer scratch.free(step.pcm);
+        requestStageEnd("speaker_read", read_started);
+        const advance_started = requestStageStart();
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
         defer regions.deinit(self.allocator);
@@ -56805,6 +56994,9 @@ const MediaOutputExecution = struct {
             };
             break;
         }
+        requestStageEnd("speaker_advance", advance_started);
+        const encode_started = requestStageStart();
+        defer requestStageEnd("speaker_encode", encode_started);
         for (regions.items) |region| try self.appendSpeakerWorkSpan(state, region, work);
         const encoded = try analyzer.encode(self.allocator);
         self.allocator.free(state.analysis);
@@ -56889,6 +57081,8 @@ const MediaOutputExecution = struct {
     fn checkpointSpeakers(raw: *anyopaque, durable: bool) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const provider = self.speaker_provider orelse return;
+        const started = requestStageStart();
+        defer if (durable) requestStageEnd("speaker_checkpoint_durable", started) else requestStageEnd("speaker_checkpoint", started);
         for (self.speaker_states, 0..) |maybe_state, i| if (maybe_state) |state| {
             if (!self.leader(i) or !state.valid or !state.cacheable or state.next_window == 0) continue;
             const snapshot = state.snapshot(provider.sample_rate);
