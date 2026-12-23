@@ -71,11 +71,13 @@ SESSION_CASES = {
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
+ROTATION_FOCUS = "encrypted-managed-rotation"
 PEER_FOCUS = "consensus-peer-tls"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 VOLUME_FOCUSES = (
+    ROTATION_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
     SESSION_FOCUS,
@@ -121,6 +123,11 @@ OWNER_CASES = {
     )
 }
 FOCUSED = {
+    ROTATION_FOCUS: {
+        "test_managed_enrollment": {
+            "test_live_replica_rotation_waits_for_quorum": (None,),
+        }
+    },
     SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
     CONTINUITY_FOCUS: {
         "test_backup_restore": {name: (None,) for name in CONTINUITY_CASES}
@@ -535,6 +542,7 @@ def verify_results(path, matrix, *, require_volume=False):
     if matrix == FOCUSED[NATIVE_FOCUS]:
         marker = archive_marker
     elif require_volume or matrix in (
+        FOCUSED[ROTATION_FOCUS],
         FOCUSED[REPLICA_FOCUS],
         FOCUSED[SESSION_FOCUS],
         FOCUSED[CONTINUITY_FOCUS],

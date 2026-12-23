@@ -371,6 +371,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
+        ("encrypted-managed-rotation", 1, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
@@ -427,6 +428,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.ROTATION_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
             local.SESSION_FOCUS,
@@ -562,7 +564,13 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
 
 
 @pytest.mark.parametrize(
-    "focus", ["managed-encrypted-checkpoints", local.REPLICA_FOCUS, local.NATIVE_FOCUS]
+    "focus",
+    [
+        "managed-encrypted-checkpoints",
+        local.REPLICA_FOCUS,
+        local.NATIVE_FOCUS,
+        local.ROTATION_FOCUS,
+    ],
 )
 def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
     path = tmp_path / "results.xml"

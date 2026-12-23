@@ -10030,6 +10030,24 @@ and sampled public redaction. The 257-row run took 143 seconds and the
 4,097-row run took 535 seconds, including setup and teardown. Retained
 copies still have their own key dependencies.
 
+Run the packaged managed Raft rotation drill from the repository root.
+The focused runner requires an encrypted volume marker from the test
+and records the binary digest, operating system kernel and filesystem.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-managed-rotation --binary zig/zig-out/bin/antfly
+```
+
+The macOS arm64 package `b3534d78db02` passed this rotation scenario on
+encrypted APFS with 257 history rows and 64 suffix rows. Each data API
+has its own user store. The drill provisions the reader on all three,
+withdraws the decrypt role from each and verifies that public reads still
+work while explicit decryption returns HTTP 403. It repeats these checks
+after restarting all data voters, then restores each grant and reads the
+protected values again. This covers independent local role changes and
+does not establish synchronized revocation across external identity providers.
+
 Stripped Debug package `decae1018581` passed live replica rotation with
 quorum loss and the document checkpoint catch-up drill using HAProxy
 3.2.28 and OpenSSL 3.5.9. In the strict relational AES drill the

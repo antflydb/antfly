@@ -2052,7 +2052,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                     path.stat().st_dev == device for path in cluster.data_volumes
                 )
                 assert cluster.primary_keyrings.stat().st_dev == device
-                if strict_pq:
+                if strict_pq or rotation:
                     assert cluster.snapshot_keyrings.stat().st_dev == device
                     record_volume_evidence(request)
                 if wide_join:
@@ -5718,27 +5718,35 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     leader = cluster.checkpoint_data_leader(group)
     target, other = sorted({4, 5, 6} - {leader})
     target_api = cluster.data_api_urls[target - 4]
-    target_root = target_api.removesuffix("/db/v1")
-    table_url = target_api + f"/databases/default/namespaces/public/tables/{name}"
+    table_path = f"/databases/default/namespaces/public/tables/{name}"
+    table_url = target_api + table_path
     user = "rotation_client"
     password = secrets.token_hex(20)
-    user_url = target_root + f"/auth/v1/users/{user}"
-    requests.post(
-        user_url,
-        auth=admin,
-        json={
-            "password": password,
-            "initial_policies": [
-                {"resource_type": "table", "table_target": table_target, "type": access}
-                for access in ("read", "write")
-            ],
-        },
-        timeout=10,
-    ).raise_for_status()
-    for role in roles:
+    # Each data API owns its HTTP users and role memberships independently.
+    memberships = []
+    for api in cluster.data_api_urls:
+        user_url = api.removesuffix("/db/v1") + f"/auth/v1/users/{user}"
         requests.post(
-            user_url + "/roles", auth=admin, json={"role": role}, timeout=5
+            user_url,
+            auth=admin,
+            json={
+                "password": password,
+                "initial_policies": [
+                    {
+                        "resource_type": "table",
+                        "table_target": table_target,
+                        "type": access,
+                    }
+                    for access in ("read", "write")
+                ],
+            },
+            timeout=10,
         ).raise_for_status()
+        memberships.append(user_url + "/roles")
+        for role in roles:
+            requests.post(
+                memberships[-1], auth=admin, json={"role": role}, timeout=5
+            ).raise_for_status()
     private_row = {"visits": 3, "notes": "protected-" + secrets.token_hex(24)}
 
     def insert(rows=None):
@@ -6014,6 +6022,59 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         for _ in readers.map(check_history, range(4)):
             pass
     assert cluster.checkpoint_data_leader(group) == recovered_leader
+
+    # Exercise both the migrated prefix and the post-rotation suffix through
+    # every ingress. A cold voter must not resurrect the former grant.
+    def check_access(allowed):
+        for api in cluster.data_api_urls:
+            for number in (0, count - 1, count + suffix_rows - 1):
+                url = api + table_path + f"/documents/row-{number}"
+
+                def fetch(params):
+                    result = requests.get(
+                        url, auth=(user, password), params=params, timeout=10
+                    )
+                    return None if result.status_code == 503 else result
+
+                public = wait_until(
+                    lambda: fetch({}),
+                    timeout_s=30,
+                    ready_when=lambda response: response is not None,
+                )
+                assert public is not None and public.status_code == 200
+                assert public.json() == {"visits": number}
+                private = wait_until(
+                    lambda: fetch({"decrypt": "true"}),
+                    ready_when=lambda response: response is not None,
+                    timeout_s=30,
+                )
+                assert private is not None
+                if allowed:
+                    assert private.status_code == 200 and private.json() == history(
+                        number
+                    )
+                else:
+                    assert private.status_code == 403, (
+                        api,
+                        number,
+                        private.status_code,
+                    )
+                    assert marker not in private.text
+
+    check_access(True)
+    for membership in memberships:
+        requests.delete(
+            membership, auth=admin, params={"role": roles[2]}, timeout=10
+        ).raise_for_status()
+    check_access(False)
+    cluster.cold_restart_data_voters()
+    cluster.checkpoint_data_leader(group)
+    check_access(False)
+    for membership in memberships:
+        requests.post(
+            membership, auth=admin, json={"role": roles[2]}, timeout=10
+        ).raise_for_status()
+    check_access(True)
 
 
 @pytest.mark.parametrize(
