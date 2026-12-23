@@ -2702,184 +2702,71 @@ reworked (ReleaseFast, warm, one-token requests, milliseconds):
 Mirrors are 3,080 MiB and bought 14, 27 and 57 ms at the three lengths.
 The 35-token request is 83 to 85 ms in every layout.
 
+**E2B and E4B long prompts.** llama.cpp v1.2.0 was profiled per graph
+node with a synchronization after each (a local patch to a copy of its
+CUDA backend). It evaluates a 3,488-token prompt as 512-row batches and
+runs every Q4_0 product as its integer MMQ kernel; per request on E4B
+that is about 322 ms of matmul, 43 of GLU, 40 of flash attention and 40
+of fused norms, 487 ms in all against 470 unsynchronized. Our vendor
+GEMM total on the same prompt is 235 ms, so the matmul was not the gap.
+Two things were:
+
+- Every long request freed and reallocated its activations. A
+  3,481-token E4B prefill cycles about 1.5 GiB of temporaries against a
+  1 GiB cache ceiling: 149 `cuMemAlloc` calls (110 ms) and 74
+  `cuMemFree` (17 ms) a request, 98 and 51 (48 and 8 ms) on E2B. The
+  Gemma 4 ceiling is now 3 GiB (`gemma4_temp_cache_bytes`;
+  `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` still overrides). E4B 493 to 456
+  ms in a pair; the server holds 14,600 MiB against 13,636, E2B 6,987
+  against 6,504.
+- The per-layer input gate ran as a fused Q8_1 integer kernel, 0.65 ms a
+  launch at 3,481 rows. From 128 rows it now runs as its tensor-core
+  projection, slice and gate product
+  (`ANTFLY_INFERENCE_CUDA_PLE_GATE_TENSOR_CORE_MIN_ROWS`, 0 keeps the
+  fused kernel): E4B 486 to 460 ms in a pair. The four baseline ids of
+  E2B, E4B, A4B and Qwen3 are unchanged. On the 13 long prompts E4B
+  matches llama.cpp exactly on 10 with either gate; one continuation
+  (3,473 tokens) that ran to the end with the fused gate now leaves
+  llama.cpp at token 32 on a 0.0006 margin. First-token top-1 agrees on
+  13 of 13 and the mean logit error is 0.083 against 0.088. E2B is
+  unchanged on both sets.
+
+A gate product written straight to BF16 was built and measured: no gain
+on E4B (460.6 against 459.1 ms) and different E4B ids, so it is not in
+the tree.
+
 Warm servers, ReleaseFast, one-token requests, GPU idle at the start of
-each model (E2B started at 9%), median of seven, first order then the
-reverse order:
+each model, median of seven, first order then the reverse order:
 
 | Model | Prompt tokens | Antfly | llama.cpp |
 |-------|---------------|--------|-----------|
-| A4B | 35 | 87.3, 83.7 | 95.0, 94.6 |
-| A4B | 202 | 108.3, 108.8 | 160.9, 158.7 |
-| A4B | 805 | 244.2, 233.7 | 395.6, 412.9 |
-| A4B | 3,485 | 1,005, 1,008 | 1,215, 1,241 |
-| E4B | 31 | 45.1, 44.6 | 42.8, 43.3 |
-| E4B | 198 | 59.4, 59.1 | 62.2, 62.0 |
-| E4B | 801 | 130.7, 130.3 | 141.6, 143.2 |
-| E4B | 3,481 | 507.3, 509.0 | 470.3, 470.4 |
-| E2B | 31 | 19.2, 18.3 | 20.9, 20.3 |
-| E2B | 198 | 26.8, 25.6 | 30.5, 28.8 |
-| E2B | 801 | 48.8, 48.3 | 61.5, 58.0 |
-| E2B | 3,481 | 201.6, 202.7 | 177.9, 179.5 |
+| A4B | 35 | 88.5, 85.7 | 95.4, 94.5 |
+| A4B | 202 | 142.3, 126.3 | 171.6, 157.8 |
+| A4B | 805 | 228.6, 217.9 | 385.4, 399.4 |
+| A4B | 3,485 | 1,460, 1,041 | 1,232, 1,241 |
+| E4B | 31 | 44.8, 45.0 | 44.9, 44.4 |
+| E4B | 198 | 59.7, 58.7 | 63.2, 62.4 |
+| E4B | 801 | 131.7, 131.6 | 142.1, 143.2 |
+| E4B | 3,481 | 458.6, 458.8 | 471.0, 469.3 |
+| E2B | 31 | 18.8, 18.6 | 21.0, 20.8 |
+| E2B | 198 | 26.2, 26.4 | 31.1, 31.8 |
+| E2B | 801 | 46.7, 46.4 | 61.0, 60.7 |
+| E2B | 3,481 | 175.6, 175.2 | 180.8, 180.4 |
 
-Still behind:
+The first A4B pass at 3,485 tokens was disturbed (both arms show
+outliers to 1.7 s; its minimum was 997 ms); earlier pairs of the same
+layout measured 949 and 1,011 against 1,218 and 1,288.
 
-- **E4B and E2B at 3,481 tokens** (8% and 13%). The register tiles took
-  the 256 -> 2,560 PLE projection (E4B 532 to 507, E2B 208 to 202). E4B
-  spends 475 ms of GPU: vendor GEMM 228, GELU-gate multiply 43, flash
-  attention 41, PLE gate kernel 35, F32 to BF16 conversion 32, norms 35.
-  The measured sizes of the remaining fusions are a gate multiply that
-  writes the BF16 operand (about 14 ms on E4B, 6 on E2B, ids kept) and
-  the PLE gate on tensor cores (about 25 and 11, ids change). Together
-  they bring E4B level with llama.cpp and leave E2B about 7 ms behind;
-  the rest is the vendor GEMM, which the integer family does not beat.
-- **E4B at 31 tokens** (45 against 43 ms). 44.7 ms of GPU, 24.9 of it in
-  169 vendor GEMM launches at 0.15 ms each; the register tiles cost 0.28
-  to 0.53 ms on those shapes, so they do not replace them.
+Still level:
+
+- **E4B at 31 tokens** (45 against 44 to 45 ms). 44 ms of GPU, 25 of it
+  in 169 vendor GEMM launches at 0.15 ms each; the register tiles cost
+  0.28 to 0.53 ms on those shapes. The remaining idea is fewer
+  launches (the gate/up and QKV pairs as one launch each), not a faster
+  kernel.
 - On A4B at 35 tokens the expert row kernels (37 ms) and the F32 router
-  projection (9.5 ms) are unchanged; the plane and block kernels are
-  slower than the row kernels below 128 routed rows.
-
-## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
-
-One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
-the runs), ReleaseFast. Ours is the warm server over HTTP with a
-different input per request; the reference runs in its own process and
-is timed around pre-processing, the model and read-back. Median of 10
-after 3 warm-ups, each pair measured twice in alternation; both passes
-are shown. Milliseconds. "Off" is this build with every switch below
-off.
-
-| Request | Ours | Off | PyTorch MPS | whisper.cpp |
-|---------|------|-----|-------------|-------------|
-| EmbeddingGemma 2, 16 tokens x 1 | 7.9, 7.6 | 9.7 | 9.6, 9.0 | |
-| 16 tokens x 8 | 10.4, 9.8 | 18.6 | 12.9, 12.4 | |
-| 16 tokens x 32 | 25.4, 24.7 | 71.3 | 29.4, 29.2 | |
-| 128 tokens x 1 | 11.3, 10.5 | 13.2 | 14.6, 16.9 | |
-| 128 tokens x 8 | 51.2, 50.5 | 66.7 | 57.7, 57.9 | |
-| 128 tokens x 32 | 205.6, 200.7 | 264.6 | 223.3, 223.4 | |
-| 512 tokens x 1 | 30.8, 29.9 | 33.3 | 42.8, 42.6 | |
-| 512 tokens x 8 | 222.9, 218.5 | 261.3 | 309.5, 308.6 | |
-| 512 tokens x 32 | 906.1, 874.4 | 1045.7 | 1313.3, 1303.9 | |
-| image, invoice | 170.4, 167.6 | 171.7 | 180.9, 180.1 | |
-| image, page | 178.1, 172.6 | 174.1 | 187.4, 185.4 | |
-| Whisper small, 5 s | 101.7, 101.7 | 117.4, 118.9 | 108.9, 108.0 | 108.2, 108.5 |
-| Whisper small, 30 s | 266.8, 269.4 | 294.2, 296.6 | 283.6, 284.7 | 298.8, 299.8 |
-| LightOnOCR-3-0.8B invoice, first token | 134.2, 122.0 | 159.2 | 155.1, 143.2 | |
-| 0.8B invoice, 21 tokens | 262.3, 255.4 | 293.3 | 334.7, 326.1 | |
-| 0.8B page, first token | 796.5, 792.8 | 945.8 | 758.7, 752.8 | |
-| 0.8B page, 533 tokens | 4417, 4104 | 4277 | 5386, 5184 | |
-| LightOnOCR-3-4B invoice, first token | 504.4, 501.5 | 578.1 | 533.5, 539.4 | |
-| 4B invoice, 21 tokens | 1088.2, 1056.2 | 1135.6 | 1179.5, 1178.8 | |
-| 4B page, first token | 3059.8, 3047.1 | 3371.7 | 2941.5, 2938.2 | |
-| 4B page, 535 tokens | 17508, 17121 | 17461 | 19095, 19074 | |
-
-EmbeddingGemma 2 is compared in float32 (cosine 1.000000 on every row),
-Whisper by its text (identical to both references) and LightOnOCR-3 by
-its text (identical; the reference counts the end token). LightOnOCR-3's
-reference is transformers on MPS in bfloat16, its fastest setting there
-(float32 takes 934 ms for the 0.8B page, float16 the same as bfloat16);
-flash-linear-attention's fast kernels are CUDA-only, so this bar is the
-portable PyTorch path and not a tuned one. No GGUF of either model was
-on the host, so llama.cpp is not in the table.
-
-Outputs with the switches on and off are bit-identical on every row
-except EmbeddingGemma 2 at 32 texts, where a text's embedding moves by
-at most 2.3e-7 (cosine 1.00000000): the pooled projection rounds
-differently at 1, 2 to 15 and 16 or more rows, whatever the other texts
-are. A test embeds one text alone and in a 32-text cohort.
-
-What changed, each with its switch:
-
-- **Frames reach the device while the host encodes.** An EmbeddingGemma 2
-  forward, a Whisper encoder, a LightOnOCR-3 tower block and a Qwen 3.5
-  prompt each commit their commands as they are encoded instead of in one
-  piece at the end (`ANTFLY_EMBEDDINGGEMMA2_METAL_STREAM_LAYERS`,
-  `ANTFLY_WHISPER_METAL_ENCODER_STREAM_LAYERS`,
-  `ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM=1`,
-  `ANTFLY_METAL_DISABLE_QWEN35_PREFILL_STREAM_LAYERS=1`). A block frame
-  that was committed whole also waited for the system to make every
-  buffer it names resident: 8 ms for the first block of a 0.8B page.
-- **A frame's wait can be left to the next frame**
-  (`ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT=1`). The Whisper
-  encoder returns while it runs; the decoder's setup and its
-  cross-attention projections go to the device behind it.
-- **Whisper decodes one step ahead by default**, each encoded step handed
-  to the device behind the one still running
-  (`ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1`,
-  `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1`). The request is then
-  device-bound: 97.7 ms of device time in a 101 ms span for the 5 s clip.
-  `ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION=1` remains opt-in and
-  measures the same (102.9 and 266.4 ms, the same output).
-- **Frame scratch is kept for a pass**
-  (`ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB`, 0 off). A frame committed
-  after an awaited frame left the device idle while the system
-  zero-filled its newly allocated buffers, about 12 ms a block at 8,320
-  patches.
-- **Small weights are host-visible.** Layer-norm scale and shift and the
-  bias of a borrowed BF16 linear no longer take a blit and a wait each
-  (`ANTFLY_WHISPER_METAL_DISABLE_ENCODER_HOST_NORM_SLOTS=1`,
-  `ANTFLY_QWEN35_VISION_DISABLE_HOST_NORM_SLOTS=1`,
-  `ANTFLY_METAL_DISABLE_SHARED_LINEAR_BIAS_SNAPSHOT=1`).
-- **EmbeddingGemma 2 compact text cohorts hold 32 texts**
-  (`ANTFLY_EMBEDDINGGEMMA2_TEXT_COHORT`), read back staged
-  (`ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_STAGED_READBACK=1`,
-  `ANTFLY_EMBEDDINGGEMMA2_DISABLE_STREAMED_GROUPS=1`).
-- **Whisper's log-mel transforms only the frames that hold samples**
-  (`ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES=1`), bit for bit.
-
-### The LightOnOCR-3 page's first token
-
-The two full-page first-token rows are behind PyTorch by 5% (0.8B) and
-4% (4B), and the device time alone accounts for it. A 0.8B page is 8,320
-patches and 2,100 prompt rows:
-
-| | Ours | PyTorch (bfloat16) |
-|---|---|---|
-| Before the first device command | 41 | 12.6 |
-| Vision tower, 12 awaited frames | 416 | 408 |
-| Merge, prompt assembly, decoder setup | 22 | |
-| Prompt forward and head | 313 | 324 |
-| After the last device command | 5 | |
-| Total | 797 | 755 |
-
-The tower's frames hold 407 ms of device time, so the device work is
-727 ms against a reference total of 755 ms, with
-activations in float32 against bfloat16. What is left is on the host:
-
-- Before the first command: HTTP, JSON and base64 (about 10 ms the
-  reference does not have), image decode 5.2, the exact Pillow bicubic
-  resize 6.1, patch extraction 3.1, and the patch embedding as two
-  Accelerate products with the reference's rounding, 14.2. The same
-  product on the device would take about 2 ms but rounds differently.
-- Between the tower and the prompt: the merge's own commands (5 ms of
-  device time), then 16 ms in which the device has nothing queued. 9 ms
-  of it is zero-filling host arrays allocated per request; the binaries
-  are stripped and the caller was not identified.
-- On the 4B model the 1.3 GB token table is used twice 1.7 s apart
-  (prompt lookup and first head) and the system makes it resident again
-  each time, 10 ms each.
-
-Removing all of that would put the 0.8B page near 760 ms, level with the
-reference and not ahead of it. Getting ahead needs device time:
-
-- A tower block is 34 ms: 2.8 for the first norm and the QKV projection,
-  23.2 for attention and its output projection, 3.7 and 4.3 for the two
-  halves of the MLP. The projections run at about 19 TFLOPS on the 32x64
-  tensor-op tile. Attention is 284 GFLOP of half-precision products a
-  block and runs at about 12 TFLOPS: 16 queries by 128 keys a step on
-  four SIMD groups. A standalone harness with the same kernel (27.4 ms
-  for one block's attention when compiled at run time) put the product
-  stages at 12 to 14 ms each and the softmax at under 4, and every other
-  tile tried was slower: 256 keys a step 29.8, 32 queries 30.4, two SIMD
-  groups 28.9, eight 28.7, 64 keys 28.7.
-- `ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS=1` and
-  `ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS=1` (BF16 inputs to the
-  projection tile) are slower: 853 and 860 ms against 826 on the previous
-  build, the same text.
-- The opt-in throughput profile (`ANTFLY_LIGHTONOCR3_THROUGHPUT=1` with the
-  device recurrent state and resident vision budget) fails a single-page
-  request with `ResidentImageOperationUnavailable`, on the build before
-  these changes as well, so it could not be measured.
+  projection (9.5 ms) are unchanged; the block kernels are slower than
+  the row kernels below 128 routed rows.
 
 ## Not done
 
