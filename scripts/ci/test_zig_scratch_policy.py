@@ -1193,6 +1193,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             reveal.index("grant.decrypted_fields.isSet(i)"), reveal.index("s.unseal(")
         )
 
+    def test_lite_sql_binds_grants_and_erases_decrypted_pages(self):
+        lite = ROOT / "antfly-embedded/src/storage/lite"
+        documents = (lite / "protected_documents.zig").read_text()
+        public = function_flow(documents, "queryPublic")
+        self.assertIn("token,false,sql,parameters", public)
+        adapter = (lite / "protected_column_sql.zig").read_text()
+        query = function_flow(adapter, "execute")
+        run = query.index("runtime.execute(")
+        self.assertIn("state.admit(token,.read,decrypt)", query[:run])
+        self.assertIn(".spill_bytes=0", query[run:])
+        self.assertIn("grant.check(state)", query[run : query.index("returnresult;")])
+        reveal = function_flow(documents, "revealSqlPage")
+        decrypt = reveal.index("self.unsealWithKey(")
+        self.assertIn("selected.subsetOf(grant.decrypted_fields)", reveal[:decrypt])
+        self.assertIn("secureZero(", reveal[:decrypt])
+        self.assertIn("grant.check(self)", reveal[decrypt:])
+        page = function_flow(adapter, "next")
+        self.assertIn(".sensitive_bytes=secrets", page[page.index("revealSqlPage(") :])
+
     def test_managed_column_selection_is_bound_before_point_and_range_reads(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         cut = function_flow(server, "signManagedSqlCut")
@@ -1640,23 +1659,29 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         decision = flow.index(
             "constattest_ranked=trynegotiateAudience(a,&reader,bindings);"
         )
-        graph = flow.index("tryresolveGraph(", decision)
+        graph = flow.index("tryresolveGraph(&work,reader,bound,&tuples)", decision)
+        self.assertIn(
+            ".audience=&audience,.capture_row_images=capture_row_images", flow[:graph]
+        )
         # Empty traversals still depend on intermediate nodes and edges.
         members = flow.index("for(members)", graph)
         self.assertIn(
-            "if(attest_ranked)tryaudience.includeCorpus(a,table_identity);",
+            "if(source.kind==.graphandattest_ranked)tryaudience.includeCorpus(a,table_identity);",
             flow[graph:members],
         )
         search = flow.index("tryresolveSearch(", decision)
-        self.assertIn("&audience,capture_row_images,attest_ranked)", flow[search:])
+        self.assertIn(
+            "tryresolveSearch(&work,reader,bound,attest_ranked)", flow[search:members]
+        )
         self.assertIn("store.incomplete_inherited_audience", flow[search:])
 
         ranked = function("resolveSearch")
+        self.assertIn("constaudience=work.audience;", ranked)
         self.assertIn(
             "if(attestandpage.ranked_primary_table_id!=nulland"
             "page.ranked_primary_table_id.?!=0and"
             "store.parseServerTableIdentity(identity)==page.ranked_primary_table_id)"
-            "{tryaudience.includeCorpus(a,identity);}else{audience.complete=false;}",
+            "{tryaudience.includeCorpus(work.keep,identity);}else{audience.complete=false;}",
             ranked[: ranked.index("for(page.rows")],
         )
         corpus = function("includeCorpus")

@@ -43,16 +43,19 @@ pub const Backend = enum {
         return std.fmt.bufPrint(buffer, "antfly/{s}/table-root/v1/{s}", .{ @tagName(self), &std.fmt.bytesToHex(bytes, .lower) });
     }
 
-    /// Sessions and table primaries must agree on the active backend. A
-    /// keyring for an inactive backend must never silently leave tables bare.
-    fn primaryKeyring(self: Backend, comptime lookup: anytype) !?[]const u8 {
-        return self.selectPrimary(
-            try lookup("ANTFLY_RAFT_PRIMARY_KEYRING"),
-            try lookup("ANTFLY_QUEPAXA_PRIMARY_KEYRING"),
-        );
-    }
+    /// Sessions, tables and apply projections all use the live data backend,
+    /// even when the host also serves groups from another consensus engine.
+    /// Never silently ignore a local keyring for the wrong backend. Transfer
+    /// keyrings remain independently addressable for retained history.
+    const LocalStore = enum { primary, apply };
 
-    fn selectPrimary(self: Backend, raft_ring: ?[]const u8, quepaxa_ring: ?[]const u8) !?[]const u8 {
+    fn localKeyring(self: Backend, comptime store: LocalStore, comptime lookup: anytype) !?[]const u8 {
+        const suffix = switch (store) {
+            .primary => "PRIMARY_KEYRING",
+            .apply => "DATA_KEYRING",
+        };
+        const raft_ring = try lookup("ANTFLY_RAFT_" ++ suffix);
+        const quepaxa_ring = try lookup("ANTFLY_QUEPAXA_" ++ suffix);
         if (self == .raft and quepaxa_ring != null) return error.InvalidConfiguration;
         if (self == .quepaxa and raft_ring != null) return error.InvalidConfiguration;
         return if (self == .raft) raft_ring else quepaxa_ring;
@@ -68,7 +71,7 @@ pub const Backend = enum {
     /// Validate the entire live configuration before session recovery or
     /// table enrollment can mutate the replica root.
     pub fn live(self: Backend, comptime lookup: anytype) !LivePlan {
-        const primary = try self.primaryKeyring(lookup);
+        const primary = try self.localKeyring(.primary, lookup);
         var plan: LivePlan = .{
             .backend = self,
             .primary = primary,
@@ -87,7 +90,7 @@ pub const Backend = enum {
         return DataPlan.init(
             self,
             raft_primary,
-            try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_KEYRING" else "ANTFLY_QUEPAXA_DATA_KEYRING"),
+            try self.localKeyring(.apply, lookup),
             try lookup("ANTFLY_RAFT_WAL_KEYRING"),
             try self.transfer(lookup),
         );
@@ -495,16 +498,24 @@ test "replica protection keeps live and retained transfer namespaces aligned" {
             if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE")) return "02020202020202020202020202020202";
             if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING")) return "raft";
             if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")) return "quepaxa";
-            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_KEYRING")) return "apply";
-            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_KEYRING") or std.mem.eql(u8, name, "ANTFLY_RAFT_WAL_KEYRING")) return null;
             return error.UnexpectedSetting;
         }
+
+        fn donorLookup(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_WAL_KEYRING") or std.mem.endsWith(u8, name, "_DATA_KEYRING")) return null;
+            return lookup(name);
+        }
+
+        fn voter(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_KEYRING")) return "apply";
+            return donorLookup(name);
+        }
     };
-    const raft = (try Backend.raft.dataPlan("primary", Env.lookup)).?;
-    const donor = (try Backend.quepaxa.dataPlan(null, Env.lookup)).?;
+    const raft = (try Backend.raft.dataPlan("primary", Env.voter)).?.transfer;
+    const donor = (try Backend.quepaxa.dataPlan(null, Env.donorLookup)).?;
     const retained = (try Backend.quepaxa.transfer(Env.lookup)).?;
-    try std.testing.expectEqualStrings("raft", raft.transfer.keyring_path);
-    try std.testing.expectEqual(@as([16]u8, @splat(1)), raft.transfer.scope);
+    try std.testing.expectEqualStrings("raft", raft.keyring_path);
+    try std.testing.expectEqual(@as([16]u8, @splat(1)), raft.scope);
     try std.testing.expectEqualStrings("quepaxa", retained.keyring_path);
     try std.testing.expectEqual(@as([16]u8, @splat(2)), retained.scope);
     try std.testing.expectEqual(retained.scope, donor.transfer.scope);
@@ -566,21 +577,36 @@ test "replica protection uses one canonical group for discovery and table enroll
     }
 }
 
-test "replica protection binds sessions and tables only to the active primary keyring" {
-    const Env = struct {
-        fn lookup(name: [:0]const u8) !?[]const u8 {
-            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_PRIMARY_KEYRING")) return "quepaxa";
-            if (std.mem.eql(u8, name, "ANTFLY_RAFT_PRIMARY_KEYRING")) return null;
-            return error.UnexpectedSetting;
-        }
-    };
-    try std.testing.expectEqualStrings("quepaxa", (try Backend.quepaxa.primaryKeyring(Env.lookup)).?);
-    try std.testing.expectError(error.InvalidConfiguration, Backend.raft.primaryKeyring(Env.lookup));
-    try std.testing.expectEqualStrings("raft", (try Backend.raft.selectPrimary("raft", null)).?);
-    try std.testing.expectError(error.InvalidConfiguration, Backend.quepaxa.selectPrimary("raft", null));
+test "replica protection binds sessions, tables and apply projections only to the active backend" {
     inline for (.{ Backend.raft, Backend.quepaxa }) |backend| {
-        try std.testing.expect(try backend.selectPrimary(null, null) == null);
-        try std.testing.expectError(error.InvalidConfiguration, backend.selectPrimary("raft", "quepaxa"));
+        inline for (.{ Backend.LocalStore.primary, Backend.LocalStore.apply }) |store| {
+            const Env = struct {
+                const suffix = if (store == .primary) "PRIMARY_KEYRING" else "DATA_KEYRING";
+                const active = if (backend == .raft) "ANTFLY_RAFT_" else "ANTFLY_QUEPAXA_";
+                const inactive = if (backend == .raft) "ANTFLY_QUEPAXA_" else "ANTFLY_RAFT_";
+
+                fn empty(_: [:0]const u8) !?[]const u8 {
+                    return null;
+                }
+
+                fn correct(name: [:0]const u8) !?[]const u8 {
+                    return if (std.mem.eql(u8, name, active ++ suffix)) "ring" else null;
+                }
+
+                fn wrong(name: [:0]const u8) !?[]const u8 {
+                    return if (std.mem.eql(u8, name, inactive ++ suffix)) "ring" else null;
+                }
+
+                fn both(name: [:0]const u8) !?[]const u8 {
+                    if (try correct(name)) |ring| return ring;
+                    return wrong(name);
+                }
+            };
+            try std.testing.expect(try backend.localKeyring(store, Env.empty) == null);
+            try std.testing.expectEqualStrings("ring", (try backend.localKeyring(store, Env.correct)).?);
+            try std.testing.expectError(error.InvalidConfiguration, backend.live(Env.wrong));
+            try std.testing.expectError(error.InvalidConfiguration, backend.localKeyring(store, Env.both));
+        }
     }
 }
 

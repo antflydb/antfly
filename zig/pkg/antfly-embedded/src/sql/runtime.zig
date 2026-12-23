@@ -1243,7 +1243,7 @@ pub const Context = struct {
             return expr.literal.integer;
         }
 
-        fn prefixCall(ctx: Context, expr: *const ast.Scalar, equals: ?ast.Value) !KeyInterval {
+        fn prefixCall(ctx: Context, expr: *const ast.Scalar, equals: ?ast.Value, op: ast.Comparison) !KeyInterval {
             const call = expr.call;
             if (call.operator or call.aggregate != null or call.window != null or call.star or
                 call.distinct or call.filter != null or call.subquery != null or call.within_group != null or
@@ -1255,7 +1255,7 @@ pub const Context = struct {
             };
             if (std.mem.eql(u8, call.name, "strpos")) {
                 // Other positions and the zero miss sentinel imply no bounds.
-                if (call.args.len != 2 or rhs != .integer or rhs.integer != 1) return .{};
+                if (op != .eq or call.args.len != 2 or rhs != .integer or rhs.integer != 1) return .{};
                 const interval = try prefixInterval(ctx, call.args[1].literal, false);
                 if (interval.bounds.lower) |lo| {
                     if (lo.key.len > 1024 or !std.unicode.utf8ValidateSlice(lo.key)) return .{};
@@ -1265,7 +1265,7 @@ pub const Context = struct {
             // The first component is a prefix, including when no delimiter
             // occurs. Keep the residual to check the component boundary.
             if (std.mem.eql(u8, call.name, "split_part")) {
-                if (call.args.len != 3 or call.args[1].literal != .string or integerLiteral(call.args[2]) != 1) return .{};
+                if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or integerLiteral(call.args[2]) != 1) return .{};
                 return prefixInterval(ctx, rhs, false);
             }
             const width = if (std.mem.eql(u8, call.name, "left") and call.args.len == 2)
@@ -1276,20 +1276,25 @@ pub const Context = struct {
             else
                 return .{};
             if (width <= 0 or width > std.math.maxInt(i32)) return .{};
-            const exact = try comparison(ctx, .eq, rhs);
-            const key = (exact.bounds.lower orelse return exact).key;
+            if (op == .neq) return .{};
+            const start = try comparison(ctx, .gte, rhs);
+            const key = (start.bounds.lower orelse return if (op == .eq) comparison(ctx, op, rhs) else start).key;
             if (key.len > 1024) return .{};
-            // SQL counts characters. A slice shorter than its requested
-            // width consumed the entire key and can use a point read.
             const characters = std.unicode.utf8CountCodepoints(key) catch return .{};
-            if (characters > width) return none;
-            if (characters < width) return exact;
-            return prefixInterval(ctx, .{ .string = key }, false);
+            if (characters > width) return if (op == .eq) none else .{};
+            // A shorter comparison string orders identically against the
+            // original key. At full width, > and <= must skip or include
+            // all extensions of the prefix, using its exclusive successor.
+            if (characters < width or op == .gte or op == .lt) return comparison(ctx, op, rhs);
+            const span = try prefixInterval(ctx, .{ .string = key }, false);
+            if (op == .eq) return span;
+            const end = span.bounds.upper orelse return .{};
+            return comparison(ctx, if (op == .gt) .gte else .lt, .{ .string = end.key });
         }
 
         fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
-                .call => return if (negative) .{} else prefixCall(ctx, expr, null),
+                .call => return if (negative) .{} else prefixCall(ctx, expr, null, .eq),
                 .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
                     if (list.negated != negative) return .{};
@@ -1303,7 +1308,7 @@ pub const Context = struct {
                         const candidate = if (direct)
                             try comparison(ctx, .eq, item.literal)
                         else
-                            try prefixCall(ctx, list.operand, item.literal);
+                            try prefixCall(ctx, list.operand, item.literal, .eq);
                         if (!candidate.empty and candidate.bounds.lower == null and candidate.bounds.upper == null) return .{};
                         keys = combine(keys, candidate, false);
                     }
@@ -1315,10 +1320,9 @@ pub const Context = struct {
                     const reversed = pair.left.* == .literal;
                     const column = if (reversed) pair.right else pair.left;
                     const literal = if (reversed) pair.left else pair.right;
-                    if (column.* == .call and literal.* == .literal and (if (negative) pair.op == .neq else pair.op == .eq))
-                        return prefixCall(ctx, column, literal.literal);
-                    if (column.* != .column or !std.mem.eql(u8, column.column, "_id") or literal.* != .literal) return .{};
-                    if (pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
+                    if (literal.* != .literal) return .{};
+                    const direct = column.* == .column and std.mem.eql(u8, column.column, "_id");
+                    if (direct and pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
                     const op: ast.Comparison = switch (pair.op) {
                         .eq => .eq,
                         .neq => .neq,
@@ -1328,6 +1332,8 @@ pub const Context = struct {
                         .gte => if (reversed) .lte else .gte,
                         else => return .{},
                     };
+                    if (column.* == .call) return prefixCall(ctx, column, literal.literal, polarity(op, negative));
+                    if (!direct) return .{};
                     return comparison(ctx, polarity(op, negative), literal.literal);
                 },
                 else => return .{},
@@ -7765,6 +7771,9 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
+        "SELECT _id FROM things WHERE left(_id, 1) >= $1 AND left(_id, 1) <= $1 LIMIT 1",
+        "SELECT _id FROM things WHERE '1' < substr(_id, 1, 1) AND $1 >= substr(_id, 1, 1) LIMIT 1",
+        "SELECT _id FROM things WHERE NOT (left(_id, 1) < $1 OR left(_id, 1) >= '3') LIMIT 1",
         "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1",
         "SELECT _id FROM things WHERE left(_id, 1) IN ($1, '23', NULL) LIMIT 1",
         "SELECT _id FROM things WHERE split_part(_id, ':', 1) IN ($1, $1) LIMIT 1",

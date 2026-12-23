@@ -1145,9 +1145,13 @@ def _recipient_keys(primary, width):
         return _large_recipient_keys(width)
     with tempfile.TemporaryDirectory(prefix="afpg-") as home:
         command = ["gpg", "--homedir", home, "--no-options", "--batch"]
-        if primary in ("DSA", "RSA"):
+        if primary in ("DSA", "RSA", "DSA2048", "RSA2048"):
+            # Only the signing primary uses the older width. The RSA
+            # encryption subkey always uses the requested recipient width.
+            primary_width = 2048 if primary.endswith("2048") else width
+            primary = primary.removesuffix("2048")
             command.append("--rfc4880")
-            primary_spec = f"Key-Type: {primary}\nKey-Length: {width}"
+            primary_spec = f"Key-Type: {primary}\nKey-Length: {primary_width}"
         else:
             algorithm = "EDDSA" if primary == "Ed25519" else "ECDSA"
             primary_spec = f"Key-Type: {algorithm}\nKey-Curve: {primary}"
@@ -1170,6 +1174,11 @@ Expire-Date: 0
                 timeout=90,
             )
             public = subprocess.check_output([*command, "--export"], timeout=15)
+            if primary in ("RSA", "DSA"):
+                # Old and new headers for these primary sizes both have
+                # three bytes. Verify GnuPG honored the fixture width.
+                assert public[0] in (0x99, 0xC6) and public[3] == 4
+                assert int.from_bytes(public[9:11], "big") == primary_width
             certificate = subprocess.check_output(
                 [*command, "--armor", "--export"], text=True, timeout=15
             )
@@ -1222,6 +1231,8 @@ def _fragment_rsa_subkey(public, width):
         ("RSA", 3072),
         ("RSA", 4096),
         ("DSA", 3072),
+        ("DSA2048", 3072),
+        ("RSA2048", 3072),
         ("Ed25519", 3072),
         ("RSA", 6144),
         ("RSA", 8192),

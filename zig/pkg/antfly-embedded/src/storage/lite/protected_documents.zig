@@ -672,6 +672,41 @@ const State = struct {
         return encoded;
     }
 
+    /// Replace only requested envelopes. Never publish the storage row's
+    /// ciphertext to SQL. The page owns the plaintext and erases it on release.
+    pub fn revealSqlPage(self: *State, a: A, grant: Grant, selected: FieldMask, rows: []@import("../../sql/catalog.zig").Row) ![]const []u8 {
+        if (selected.count() == 0 or rows.len == 0) return &.{};
+        if (grant.access != .read or !selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+        try grant.check(self);
+        const scalar = @import("../../sql/scalar.zig");
+        const paths = self.config.policy.paths();
+        var key: ?*const record.DataKey = null;
+        const secrets = try a.alloc([]u8, rows.len * selected.count());
+        var used: usize = 0;
+        errdefer for (secrets[0..used]) |secret_bytes| std.crypto.secureZero(u8, secret_bytes);
+        for (rows) |*row| {
+            const cells = row.typed_cells orelse return error.InvalidSqlBackendResponse;
+            if (cells.columnar != null) return error.InvalidSqlBackendResponse;
+            const values = try a.dupe(scalar.Datum, cells.values);
+            var it = selected.iterator(.{});
+            while (it.next()) |ordinal| {
+                const name = paths[ordinal];
+                const slot = cells.layout.ordinals.get(name) orelse return error.InvalidSqlBackendResponse;
+                const cell = try row.cell(name);
+                if (cell.sql_null or cell.value != .string) return error.CorruptInput;
+                const binary = try a.create(scalar.ByteaValue);
+                const plain = try self.unsealWithKey(a, row.id, self.fieldContext(name), cell.value.string, &key);
+                secrets[used] = plain.bytes;
+                used += 1;
+                binary.* = .{ .bytes = plain.bytes };
+                values[slot] = scalar.Datum.typedBytes(binary);
+            }
+            row.typed_cells.?.values = values;
+        }
+        try grant.check(self);
+        return secrets;
+    }
+
     fn fieldContext(self: *const State, path: []const u8) ?[]const u8 {
         return if (self.config.policy.fields.len != 0) path else null;
     }
@@ -3321,7 +3356,13 @@ pub const ColumnTable = opaque {
     /// Query the public relational projection with the ordinary Antfly SQL
     /// compiler and a single native statement snapshot.
     pub fn queryPublic(self: *ColumnTable, a: A, token: []const u8, sql: []const u8, parameters: []const std.json.Value) !@import("../../sql/runtime.zig").Result {
-        return @import("protected_column_sql.zig").execute(a, self.table().state(), token, sql, parameters);
+        return @import("protected_column_sql.zig").execute(a, self.table().state(), token, false, sql, parameters);
+    }
+
+    /// Explicitly opt in to bytea inputs authorized by the live SQL grant.
+    /// A signed projection restricts every expression, including predicates.
+    pub fn queryProtected(self: *ColumnTable, a: A, token: []const u8, sql: []const u8, parameters: []const std.json.Value) !@import("../../sql/runtime.zig").Result {
+        return @import("protected_column_sql.zig").execute(a, self.table().state(), token, true, sql, parameters);
     }
 
     const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
@@ -4420,6 +4461,11 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer limited.deinit(a);
             try std.testing.expectEqualSlices(u8, try column_values.encode(scratch, &.{"attachment"}, &.{""}), limited.private_value.?.bytes);
             try std.testing.expectError(error.Forbidden, enrolled.openRange(first, .{ .private_columns = &.{"notes"} }));
+            try std.testing.expectError(error.UnknownColumn, enrolled.queryProtected(a, first, "SELECT visits FROM vitals WHERE octet_length(notes) > 0", &.{}));
+            var first_result = try enrolled.queryProtected(a, first, "SELECT octet_length(attachment) FROM vitals WHERE visits = 3 AND attachment IS NOT NULL", &.{});
+            defer first_result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), first_result.output.rows.len);
+            try std.testing.expectEqualStrings("0", first_result.output.rows[0][0].string);
             const cursor = try enrolled.openRange(first, .{ .private_columns = &.{"attachment"} });
             defer cursor.close();
             claims.sql_projection = 2;
@@ -4448,6 +4494,13 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             try std.testing.expectEqualStrings("{\"visits\":3}", full.public_json);
             try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
 
+            try std.testing.expectError(error.Forbidden, owner.queryProtected(a, reader, "SELECT notes FROM vitals", &.{}));
+            try std.testing.expectError(error.UndefinedColumn, owner.queryProtected(a, doctor, "SELECT notes FROM vitals", &.{}));
+            var sql = try owner.queryProtected(a, both, "SELECT octet_length(notes) FROM vitals WHERE octet_length(attachment) = 0", &.{});
+            defer sql.deinit();
+            try std.testing.expectEqual(@as(usize, 1), sql.output.rows.len);
+            try std.testing.expectEqualStrings("16", sql.output.rows[0][0].string);
+
             const state = owner.table().state();
             const underlying = &state.connection.db;
             const raw = (try underlying.get(a, "first")).?;
@@ -4461,12 +4514,23 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer a.free(swapped);
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = swapped }}, .sync_level = .write });
             try std.testing.expectError(error.AuthenticationFailed, owner.get(a, both, "first", true));
+            try std.testing.expectError(error.AuthenticationFailed, owner.queryProtected(a, both, "SELECT notes FROM vitals", &.{}));
+
+            // The prefix interval excludes the corrupt row before decryption.
+            var pruned_result = try owner.queryProtected(a, both, "SELECT notes FROM vitals WHERE left(_id, 1) > 'f'", &.{});
+            defer pruned_result.deinit();
+            try std.testing.expectEqual(@as(usize, 0), pruned_result.output.rows.len);
 
             // A malformed, unrequested envelope is outside this projection.
             // Use a valid typed blob shorter than the field AEAD envelope.
             const truncated = try std.json.Stringify.valueAlloc(a, .{ .visits = 3, .attachment = notes.string, .notes = "" }, .{});
             defer a.free(truncated);
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = truncated }}, .sync_level = .write });
+            var partial = try owner.queryProtected(a, both, "SELECT octet_length(attachment) FROM vitals", &.{});
+            defer partial.deinit();
+            try std.testing.expectEqual(@as(usize, 1), partial.output.rows.len);
+            try std.testing.expectEqualStrings("0", partial.output.rows[0][0].string);
+            try std.testing.expectError(error.CorruptInput, owner.queryProtected(a, both, "SELECT notes FROM vitals", &.{}));
             var projected_version: u64 = 0;
             var projected = (try owner.getVersioned(a, doctor, "first", true, &projected_version)).?;
             defer projected.deinit(a);

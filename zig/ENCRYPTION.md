@@ -7288,6 +7288,16 @@ rejects this option until it can serve the index through the same policy.
 
 Embedded SQL can query public columns through `queryPublic(allocator, read_proof, sql, parameters)`. For example, `SELECT visits FROM vitals WHERE visits = $1` binds an integer parameter and reads one native statement snapshot. The SQL catalog exposes public columns and the virtual row identity. Private binary columns stay inaccessible to SQL projection and predicates. This entry point accepts read-only SELECT statements, disables disk spill and requires no private-column key provider. For this standalone file, use the native owner for SQL and a closed physical copy with the enrolled grants for recovery. Generic file opens and logical restore staging remain closed. [Native protected column schema](pkg/antfly-embedded/src/storage/lite/protected_column_schema.zig)
 
+The Zig owner also exposes `ColumnTable.queryProtected(allocator, proof,
+sql, parameters)`. Supply a live read and decrypt grant. Only authorized
+binary columns enter the SQL catalog, including for filters. A narrower
+signed projection limits the grant further. The owner decrypts requested
+cells in the pinned read session and erases page buffers on release.
+The session applies managed primary key bounds before decryption.
+The Lite grant test checks that a swapped envelope fails authentication
+when selected and stays unread outside a requested prefix interval.
+This opt-in API leaves `queryPublic` and the named SDK interfaces unchanged.
+
 For multiple protected relational columns, declare `fields` with up to
 16 distinct `bytea` column names. Include every protected column in the
 schema as a required `blob`. The columns use the table's field key. Give
@@ -8242,7 +8252,15 @@ over 1,024 bytes disable this optimization.
 Equality on `left(_id, n)`, `substr(_id, 1, n)` or `substring(_id, 1, n)`
 uses the UTF-8 character count of the comparison string for a positive
 literal width. A shorter string requires an exact key. A longer one cannot
-match. Equal lengths give a prefix scan. Equality on
+match. Equal lengths give a prefix scan. Ordered comparisons on these
+same slices use the original key when the comparison string is shorter
+than the width. At equal width, `left(_id, 2) > 'ab'` starts at `ac`,
+while `left(_id, 2) <= 'ab'` stops just before `ac`. This includes or
+excludes the entire prefix as required. Wider strings leave ordered
+comparisons unbounded. SQL still evaluates the predicate.
+Stripped Debug CLI `4ff2e70d2af7` passed the clustered prepared range
+test with protected projections across a shard split, including reversed
+comparisons, short and long bounds, and an empty interval. Equality on
 `split_part(_id, delimiter, 1)` can also restrict the prefix. The residual
 still checks the component boundary. Other field numbers retain the
 ordinary scan. For positive `IN` lists over these expressions, the planner
@@ -10200,12 +10218,18 @@ The encrypted message uses the same integrity protection, literal
 encoding and compression options as the symmetric functions.
 
 This compatibility profile requires one encryption-capable RSA subkey
-under a version 4 RSA, DSA, Ed25519 or ECDSA signing primary. RSA keys
+under a version 4 RSA, DSA, Ed25519 or ECDSA signing primary. RSA encryption subkeys
 must have a 3,072-, 4,096-, 6,144- or 8,192-bit modulus and public
 exponent 65,537. Above 4,096 bits, the work charged for wrapping the
 session key grows with the square of the modulus width.
-Antfly checks the packet structure of DSA-3072 primaries with a 256-bit
-subgroup. For legacy OpenPGP Ed25519 and ECDSA signing primaries,
+Antfly also accepts RSA-2048 signing primaries and sign-only subkeys as
+certificate metadata. They cannot receive the session key. Antfly checks
+the packet structure of DSA-2048 signing keys with a 224- or 256-bit
+subgroup and DSA-3072 signing keys with a 256-bit subgroup.
+Stripped Debug CLI `4ff2e70d2af7` passed PostgreSQL 18.7 Pgwire
+interoperability tests with RSA-2048 and DSA-2048 signing primaries
+and RSA-3072 encryption subkeys.
+For legacy OpenPGP Ed25519 and ECDSA signing primaries,
 Antfly checks the curve identifier and point framing only. Supported
 ECDSA curves are NIST P-256, P-384 and P-521, secp256k1, and Brainpool
 P256r1, P384r1 and P512r1.
@@ -10556,7 +10580,9 @@ as missing state after enrollment. Keep the enrollment marker, root
 identity, key envelopes, and retained wrapping keys together with the
 ciphertext. Existing plaintext stores require migration before enrollment.
 
-Configure only the active backend's primary keyring on each data node.
+Configure only the active backend's primary and apply projection keyrings
+(`*_PRIMARY_KEYRING` and `*_DATA_KEYRING`) on each data node.
+Retained snapshot transfer keyrings remain independent.
 Startup rejects a keyring for the inactive backend, even when both
 keyrings point to the same file. Both engines bind table protection
 before replay can open a table.

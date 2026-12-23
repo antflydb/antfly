@@ -8125,6 +8125,24 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     row for row in rows if part(row[0]) == prefix
                 ]
 
+            if not expression.startswith("split_part"):
+                window = (
+                    "SELECT _id, visits, notes FROM range_records "
+                    f"WHERE %s < {expression} AND {expression} <= %s ORDER BY _id"
+                )
+                for lower, upper in (
+                    ("0-", part(split_key)),
+                    (part(split_key), "z-"),
+                    ("0", "z"),
+                    ("0-lower", "z-upper"),
+                    ("z-", "z-"),
+                ):
+                    assert reads.execute(
+                        window, (lower, upper), prepare=True
+                    ).fetchall() == [
+                        row for row in rows if lower < part(row[0]) <= upper
+                    ]
+
             alternatives = (
                 "SELECT _id, visits, notes FROM range_records "
                 f"WHERE {expression} IN (%s, %s, NULL) ORDER BY _id"

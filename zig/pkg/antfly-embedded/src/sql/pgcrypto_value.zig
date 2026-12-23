@@ -808,12 +808,15 @@ const Recipient = struct {
     algorithm: u8,
 };
 
-fn rsaPublicParts(body: []const u8) ![]const u8 {
+fn rsaPublicParts(body: []const u8, role: enum { primary, subkey }) ![]const u8 {
     var rest = body;
     const prefix = try consume(&rest, 6);
     if (prefix[0] != 4 or (prefix[5] != 1 and prefix[5] != 2 and prefix[5] != 3)) return error.UnsupportedPgpProfile;
     const bits = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
     switch (bits) {
+        // An older signing primary or sign-only subkey can accompany
+        // a new recipient. Never wrap a session key with that modulus.
+        2048 => if (prefix[5] != 3 and !(role == .primary and prefix[5] == 1)) return error.UnsupportedPgpProfile,
         3072, 4096, 6144, 8192 => {},
         else => return error.UnsupportedPgpProfile,
     }
@@ -832,10 +835,15 @@ fn signingOnlyDsa(body: []const u8) !bool {
     const prefix = try consume(&rest, 6);
     if (prefix[5] != 17) return false;
     if (prefix[0] != 4) return error.UnsupportedPgpProfile;
+    var p_bits: usize = 0;
     for (0..4) |i| {
         const bits: usize = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
-        if ((i == 0 and bits != 3072) or (i == 1 and bits != 256)) return error.UnsupportedPgpProfile;
-        if (bits == 0 or bits > 3072) return error.InvalidPgpMessage;
+        if (i == 0) {
+            if (bits != 2048 and bits != 3072) return error.UnsupportedPgpProfile;
+            p_bits = bits;
+        }
+        if (i == 1 and bits != 256 and !(p_bits == 2048 and bits == 224)) return error.UnsupportedPgpProfile;
+        if (bits == 0 or bits > p_bits) return error.InvalidPgpMessage;
         const mpi = try consume(&rest, (bits + 7) / 8);
         if (mpi.len * 8 - @clz(mpi[0]) != bits) return error.InvalidPgpMessage;
     }
@@ -850,7 +858,7 @@ fn validatePrimary(body: []const u8) !void {
     if (try signingOnlyDsa(body)) return;
     const algo = body[5]; // signingOnlyDsa checked the six-byte prefix.
     if (algo != 19 and algo != 22) {
-        _ = try rsaPublicParts(body);
+        _ = try rsaPublicParts(body, .primary);
         return;
     }
     if (body[0] != 4) return error.UnsupportedPgpProfile;
@@ -905,7 +913,7 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
             14 => {
                 const body = try publicPacketBody(&input, length, &scratch, .complete, work);
                 if (try signingOnlyDsa(body)) continue;
-                const modulus = try rsaPublicParts(body);
+                const modulus = try rsaPublicParts(body, .subkey);
                 if (body[5] == 3) continue;
                 if (result != null) return error.InvalidPgpMessage;
                 result = .{ .width = modulus.len, .algorithm = body[5], .id = (try encryptionSubkey(body, work)) orelse return error.InvalidPgpMessage };
@@ -1907,6 +1915,31 @@ test "pgcrypto public sessions require one canonical encryption subkey and bound
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&damaged, &work));
     work.remaining = 100;
     try std.testing.expectError(error.SqlProgramLimitExceeded, encryptPublic(alloc, .{}, .text, "hello", &cert, &entropy, std.testing.io, 4096, &work));
+}
+
+test "pgcrypto accepts older signing keys without selecting a 2048-bit recipient" {
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    const recipient = [_]u8{ 0xb9, 1, 141, 4, 0, 0, 0, 1, 1, 12, 0 } ++ @as([384]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    const rsa = [_]u8{ 8, 0 } ++ @as([256]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    const primary = [_]u8{ 0x99, 1, 13, 4, 0, 0, 0, 1, 1 } ++ rsa;
+    const signing = [_]u8{ 0xb9, 1, 13, 4, 0, 0, 0, 1, 3 } ++ rsa;
+    const expected = try publicRecipient(&(primary ++ recipient), &work);
+    try std.testing.expectEqual(@as(usize, 384), expected.width);
+    try std.testing.expectEqual(expected.id, (try publicRecipient(&(primary ++ signing ++ recipient), &work)).id);
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ signing), &work));
+    inline for (.{ 1, 2 }) |algo| {
+        const too_small = [_]u8{ 0xb9, 1, 13, 4, 0, 0, 0, 1, algo } ++ rsa;
+        try std.testing.expectError(error.UnsupportedPgpProfile, publicRecipient(&(primary ++ too_small), &work));
+    }
+    inline for (.{ 224, 256 }) |bits| {
+        const body = [_]u8{ 4, 0, 0, 0, 1, 17, 8, 0 } ++ @as([256]u8, @splat(255)) ++
+            [_]u8{ bits >> 8, bits & 255 } ++ @as([bits / 8]u8, @splat(255)) ++ [_]u8{ 0, 2, 2, 0, 3, 4 };
+        const dsa = [_]u8{ 0x99, body.len >> 8, body.len & 255 } ++ body;
+        try std.testing.expectEqual(expected.id, (try publicRecipient(&(dsa ++ recipient), &work)).id);
+        var invalid = dsa;
+        invalid[3 + 8 + 256 + 1] = 160;
+        try std.testing.expectError(error.UnsupportedPgpProfile, publicRecipient(&(invalid ++ recipient), &work));
+    }
 }
 
 test "pgcrypto public encryption reads fragmented PostgreSQL certificates with bounded scratch" {
