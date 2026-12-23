@@ -51,6 +51,8 @@ test {
     _ = @import("raft/transport/managed_cohort.zig");
     _ = @import("raft/transport/managed_snapshot_peer.zig");
     _ = @import("raft/transport/managed_checkpoint_activation.zig");
+    _ = @import("raft/transport/managed_checkpoint_proof.zig");
+    _ = @import("metadata/detached_proof.zig");
     _ = @import("raft/transport/managed_checkpoint_signer.zig");
     _ = @import("raft/transport/managed_checkpoint_read_capability.zig");
     _ = @import("metadata/managed_checkpoint_policy.zig");

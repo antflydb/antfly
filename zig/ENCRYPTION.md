@@ -15788,14 +15788,20 @@ caller publishes a fresh generation. A caller requesting an out-of-bounds
 range leaves the generation usable.
 
 The distributed graph coordinator rechecks the live derived grant before
-each named traversal. If a grant changes during a multi-operation request,
+each named traversal. It rechecks previously used foreign tables, row filters
+and projection audiences even when a caller supplies only a table authorizer.
+If a grant changes during a multi-operation request,
 the coordinator discards earlier results and blocks the next worker dispatch.
 The final delivery check still applies after the last traversal.
 
 Raft checkpoint activation approvals and route extensions share an enrolled
 ML-DSA-87 verifier. Activation requires both signatures on the voter’s cut.
 Route extensions bind the classical route signature and both endpoint
-identities. Each retains its own signing context and wire encoding.
+identities. The [detached proof registry](pkg/antfly/src/metadata/detached_proof.zig)
+selects the signing context for all 14 route purposes and the activation
+approval. The Raft codec retains the wire encoding and distinguishes a
+changed enrollment from an invalid signature. A regression test checks
+every context against its original bytes.
 
 The decision coordinator rechecks a derived grant around each worker window,
 named embedding batch and generated batch. Generated requests recheck before

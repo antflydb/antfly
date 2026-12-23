@@ -267,7 +267,7 @@ pub const Access = struct {
     fn signCheckpoint(self: *const Access, a: A, transcript: pq.Transcript, output: *[pq.hybrid_size]u8) !void {
         const credentials = &self.checkpoint;
         const owner: checkpoint_signer.Owner = .{ .incarnation = self.root.root_incarnation, .classical_public_key = self.root.public_key };
-        const signature = try owner.sign(a, self.io, credentials.root_path, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context());
+        const signature = try owner.sign(a, self.io, credentials.root_path, transcript.sender_key_id, &transcript.digest(), transcript.purpose.family());
         pq.encodeHybrid(&signature, output);
     }
 

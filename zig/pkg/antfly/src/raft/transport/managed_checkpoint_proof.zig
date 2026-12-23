@@ -28,6 +28,8 @@ pub const KeyId = [32]u8;
 pub const RouteDigest = [48]u8;
 pub const ClassicalSignature = [64]u8;
 
+pub const Family = @import("../../metadata/detached_proof.zig").Family;
+
 pub const Purpose = enum {
     checkpoint_offer,
     checkpoint_activation_request,
@@ -44,23 +46,27 @@ pub const Purpose = enum {
     snapshot_publication,
     snapshot_upload,
 
-    pub fn context(self: Purpose) []const u8 {
+    pub fn family(self: Purpose) Family {
         return switch (self) {
-            .cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
-            .cohort_accept => "antfly/raft/cohort/accept/v2/ml-dsa-87",
-            .cohort_batch => "antfly/raft/cohort/batch/v2/ml-dsa-87",
-            .checkpoint_offer => "antfly/raft/checkpoint-offer/v2/ml-dsa-87",
-            .checkpoint_activation_request => "antfly/raft/checkpoint-activation-request/v1/ml-dsa-87",
-            .rotation_readiness_request => "antfly/raft/rotation-readiness-request/v1/ml-dsa-87",
-            .rotation_readiness_response => "antfly/raft/rotation-readiness-response/v1/ml-dsa-87",
-            .snapshot_request => "antfly/raft/snapshot-request/v2/ml-dsa-87",
-            .snapshot_grant => "antfly/raft/snapshot-grant/v2/ml-dsa-87",
-            .snapshot_upload => "antfly/raft/snapshot-upload/v1/ml-dsa-87",
-            .snapshot_publication => "antfly/raft/snapshot-publication/v2/ml-dsa-87",
-            .snapshot_receipt => "antfly/raft/snapshot-receipt/v2/ml-dsa-87",
-            .capability_request => "antfly/raft/checkpoint-capability-request/v2/ml-dsa-87",
-            .capability_response => "antfly/raft/checkpoint-capability-response/v2/ml-dsa-87",
+            .cohort_open => .raft_cohort_open,
+            .cohort_accept => .raft_cohort_accept,
+            .cohort_batch => .raft_cohort_batch,
+            .checkpoint_offer => .raft_checkpoint_offer,
+            .checkpoint_activation_request => .raft_checkpoint_activation_request,
+            .rotation_readiness_request => .raft_rotation_readiness_request,
+            .rotation_readiness_response => .raft_rotation_readiness_response,
+            .snapshot_request => .raft_snapshot_request,
+            .snapshot_grant => .raft_snapshot_grant,
+            .snapshot_upload => .raft_snapshot_upload,
+            .snapshot_publication => .raft_snapshot_publication,
+            .snapshot_receipt => .raft_snapshot_receipt,
+            .capability_request => .raft_capability_request,
+            .capability_response => .raft_capability_response,
         };
+    }
+
+    pub fn context(self: Purpose) []const u8 {
+        return self.family().context();
     }
 };
 
@@ -134,17 +140,17 @@ pub fn verifyExtension(input: []const u8, authority: Authority) !void {
 /// caller must check the current metadata floor before accepting any suite.
 fn verify(transcript: Transcript, public: *const PublicKey, signature: *const Signature) !void {
     if (std.mem.allEqual(u8, &transcript.recipient_key_id, 0)) return error.InvalidCheckpointVerifier;
-    try verifyEnrolled(transcript.sender_key_id, public, &transcript.digest(), transcript.purpose.context(), signature);
+    try verifyEnrolled(transcript.sender_key_id, public, &transcript.digest(), transcript.purpose.family(), signature);
 }
 
-fn verifyEnrolled(expected: KeyId, public: *const PublicKey, message: *const RouteDigest, domain: []const u8, signature: *const Signature) !void {
-    root_signing.verifyPinnedPq(expected, public, message, domain, signature) catch |err| switch (err) {
+fn verifyEnrolled(expected: KeyId, public: *const PublicKey, message: *const RouteDigest, family: Family, signature: *const Signature) !void {
+    family.verifyEnrolled(expected, public, message, signature) catch |err| switch (err) {
         error.RootVerifierMismatch => return error.InvalidCheckpointVerifier,
         else => return err,
     };
 }
 
-pub const activation_context = "antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87";
+pub const activation_context = Family.raft_checkpoint_policy_activation.context();
 
 /// Activation voters sign the same cut with both keys. Keep this domain
 /// separate from the route extension that commits to a classical signature.
@@ -152,7 +158,7 @@ pub fn verifyActivation(expected: KeyId, public: *const PublicKey, classical_key
     const Ed25519 = std.crypto.sign.Ed25519;
     const classical = try Ed25519.PublicKey.fromBytes(classical_key);
     try Ed25519.Signature.fromBytes(classical_signature).verify(message, classical);
-    try verifyEnrolled(expected, public, message, activation_context, pq);
+    try verifyEnrolled(expected, public, message, .raft_checkpoint_policy_activation, pq);
 }
 
 pub const keyId = root_signing.pqKeyId;
@@ -208,4 +214,22 @@ test "managed checkpoint route digest preserves field boundaries" {
     try t.expect(!std.mem.eql(u8, &first, &routeDigest(.snapshot_request, &.{ "ab", "c" })));
     try t.expect(!std.mem.eql(u8, &first, &routeDigest(.snapshot_request, &.{ "a", "bc", "" })));
     try t.expect(!std.mem.eql(u8, &first, &routeDigest(.capability_request, &.{ "a", "bc" })));
+}
+
+test "managed checkpoint proof registry preserves the deployed route and activation domains" {
+    try std.testing.expectEqualStrings("antfly/raft/cohort/open/v2/ml-dsa-87", Purpose.cohort_open.context());
+    try std.testing.expectEqualStrings("antfly/raft/cohort/accept/v2/ml-dsa-87", Purpose.cohort_accept.context());
+    try std.testing.expectEqualStrings("antfly/raft/cohort/batch/v2/ml-dsa-87", Purpose.cohort_batch.context());
+    try std.testing.expectEqualStrings("antfly/raft/checkpoint-offer/v2/ml-dsa-87", Purpose.checkpoint_offer.context());
+    try std.testing.expectEqualStrings("antfly/raft/checkpoint-activation-request/v1/ml-dsa-87", Purpose.checkpoint_activation_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/rotation-readiness-request/v1/ml-dsa-87", Purpose.rotation_readiness_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/rotation-readiness-response/v1/ml-dsa-87", Purpose.rotation_readiness_response.context());
+    try std.testing.expectEqualStrings("antfly/raft/snapshot-request/v2/ml-dsa-87", Purpose.snapshot_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/snapshot-grant/v2/ml-dsa-87", Purpose.snapshot_grant.context());
+    try std.testing.expectEqualStrings("antfly/raft/snapshot-upload/v1/ml-dsa-87", Purpose.snapshot_upload.context());
+    try std.testing.expectEqualStrings("antfly/raft/snapshot-publication/v2/ml-dsa-87", Purpose.snapshot_publication.context());
+    try std.testing.expectEqualStrings("antfly/raft/snapshot-receipt/v2/ml-dsa-87", Purpose.snapshot_receipt.context());
+    try std.testing.expectEqualStrings("antfly/raft/checkpoint-capability-request/v2/ml-dsa-87", Purpose.capability_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/checkpoint-capability-response/v2/ml-dsa-87", Purpose.capability_response.context());
+    try std.testing.expectEqualStrings("antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87", activation_context);
 }

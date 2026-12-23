@@ -549,7 +549,7 @@ pub const Link = struct {
         const signer = &self.activation_signer;
         if (!std.mem.eql(u8, &pin, &signer.root.key_id) or signer.root.root_incarnation != self.signer.root_incarnation) return error.Forbidden;
         const proof = try self.peerTranscript(own, peer, purpose, header, payload, classical);
-        const signature = try signer.root.sign(&proof.digest(), purpose.context());
+        const signature = try purpose.family().signRaw(&signer.root, &proof.digest());
         const offset = if (purpose == .cohort_batch) @as(usize, 0) else signer.public.len;
         @memcpy(output[0..offset], signer.public[0..offset]);
         checkpoint_proof.encodeHybrid(&signature, output[offset..][0..checkpoint_proof.hybrid_size]);

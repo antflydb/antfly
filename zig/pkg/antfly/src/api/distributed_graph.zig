@@ -2335,6 +2335,9 @@ fn executeCrossRangeOnce(
         // A later operation can consume a prior traversal's results.
         // Check the live root and accumulated foreign grants on the
         // coordinator before dispatching any work under that authority.
+        // Non-HTTP callers can supply a table authorizer independently
+        // of the root release callback. Recheck earlier reads in either case.
+        if (i != 0) try grants.revalidate(alloc);
         if (req.derived_release) |release| try release.revalidate();
         const graph_query = req.graph_queries[query_index];
         var query_worker = worker;

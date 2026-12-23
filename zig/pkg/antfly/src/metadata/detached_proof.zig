@@ -79,9 +79,39 @@ pub const Family = enum {
     quepaxa_successor_readiness,
     raft_return_readiness,
     store_root_enrollment,
+    raft_cohort_open,
+    raft_cohort_accept,
+    raft_cohort_batch,
+    raft_checkpoint_offer,
+    raft_checkpoint_activation_request,
+    raft_rotation_readiness_request,
+    raft_rotation_readiness_response,
+    raft_snapshot_request,
+    raft_snapshot_grant,
+    raft_snapshot_upload,
+    raft_snapshot_publication,
+    raft_snapshot_receipt,
+    raft_capability_request,
+    raft_capability_response,
+    raft_checkpoint_policy_activation,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
+            .raft_cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
+            .raft_cohort_accept => "antfly/raft/cohort/accept/v2/ml-dsa-87",
+            .raft_cohort_batch => "antfly/raft/cohort/batch/v2/ml-dsa-87",
+            .raft_checkpoint_offer => "antfly/raft/checkpoint-offer/v2/ml-dsa-87",
+            .raft_checkpoint_activation_request => "antfly/raft/checkpoint-activation-request/v1/ml-dsa-87",
+            .raft_rotation_readiness_request => "antfly/raft/rotation-readiness-request/v1/ml-dsa-87",
+            .raft_rotation_readiness_response => "antfly/raft/rotation-readiness-response/v1/ml-dsa-87",
+            .raft_snapshot_request => "antfly/raft/snapshot-request/v2/ml-dsa-87",
+            .raft_snapshot_grant => "antfly/raft/snapshot-grant/v2/ml-dsa-87",
+            .raft_snapshot_upload => "antfly/raft/snapshot-upload/v1/ml-dsa-87",
+            .raft_snapshot_publication => "antfly/raft/snapshot-publication/v2/ml-dsa-87",
+            .raft_snapshot_receipt => "antfly/raft/snapshot-receipt/v2/ml-dsa-87",
+            .raft_capability_request => "antfly/raft/checkpoint-capability-request/v2/ml-dsa-87",
+            .raft_capability_response => "antfly/raft/checkpoint-capability-response/v2/ml-dsa-87",
+            .raft_checkpoint_policy_activation => "antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87",
             .store_root_enrollment => "antfly/store-root-enrollment/v2/ml-dsa-87",
             .native_proof => "antfly/native-primary-readiness/receipt/v1",
             .native_mount => "antfly/native-primary-readiness/mount/v1",
@@ -131,6 +161,7 @@ pub const Family = enum {
 
     pub fn context(self: Family) []const u8 {
         return switch (self) {
+            .raft_cohort_open, .raft_cohort_accept, .raft_cohort_batch, .raft_checkpoint_offer, .raft_checkpoint_activation_request, .raft_rotation_readiness_request, .raft_rotation_readiness_response, .raft_snapshot_request, .raft_snapshot_grant, .raft_snapshot_upload, .raft_snapshot_publication, .raft_snapshot_receipt, .raft_capability_request, .raft_capability_response, .raft_checkpoint_policy_activation => self.domain(),
             .store_root_enrollment, .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
             inline else => |family| comptime family.domain() ++ "/mldsa87/v1",
         };
@@ -143,7 +174,12 @@ pub const Family = enum {
     }
 
     pub fn verifyPinned(self: Family, pin: [32]u8, public: *const signing.PqPublicKey, message: []const u8, raw: *const signing.PqSignature) !void {
-        signing.verifyPinnedPq(pin, public, message, self.context(), raw) catch return error.Forbidden;
+        self.verifyEnrolled(pin, public, message, raw) catch return error.Forbidden;
+    }
+
+    /// Transport distinguishes an enrollment change from an invalid signature.
+    pub fn verifyEnrolled(self: Family, pin: [32]u8, public: *const signing.PqPublicKey, message: []const u8, raw: *const signing.PqSignature) !void {
+        try signing.verifyPinnedPq(pin, public, message, self.context(), raw);
     }
 
     pub fn signRaw(self: Family, root: *const signing.PqIdentity, message: []const u8) !signing.PqSignature {

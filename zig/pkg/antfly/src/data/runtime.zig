@@ -5413,7 +5413,7 @@ pub const ManagedCohortMount = struct {
         const signer: CheckpointSigner.Owner = .{ .incarnation = source.root_incarnation, .classical_public_key = source.public_key };
         return switch (transcript.purpose) {
             .checkpoint_offer => signer.signOffer(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript),
-            .checkpoint_activation_request, .rotation_readiness_request, .rotation_readiness_response => signer.sign(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context()),
+            .checkpoint_activation_request, .rotation_readiness_request, .rotation_readiness_response => signer.sign(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript.sender_key_id, &transcript.digest(), transcript.purpose.family()),
             else => error.InvalidCheckpointProof,
         };
     }
@@ -5519,7 +5519,7 @@ pub const ManagedCohortMount = struct {
         const signer: CheckpointSigner.Owner = .{ .incarnation = identity.root_incarnation, .classical_public_key = identity.public_key };
         const approval: CheckpointActivation.Approval = .{
             .classical = try ed.sign(&message),
-            .pq = try signer.sign(self.alloc, io, server.write_source.replica_root_dir, pin.key_id, &message, CheckpointActivation.context),
+            .pq = try signer.sign(self.alloc, io, server.write_source.replica_root_dir, pin.key_id, &message, .raft_checkpoint_policy_activation),
         };
         if (try self.checkpointActivationEpoch(cut) != epoch) return error.CheckpointActivationChanged;
         return approval;

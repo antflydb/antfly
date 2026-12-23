@@ -46,16 +46,16 @@ pub const Owner = struct {
 
     pub fn signOffer(self: Owner, a: std.mem.Allocator, io: std.Io, root_path: []const u8, transcript: proof.Transcript) !proof.Signature {
         if (transcript.purpose != .checkpoint_offer) return error.InvalidCheckpointProof;
-        return self.sign(a, io, root_path, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context());
+        return self.sign(a, io, root_path, transcript.sender_key_id, &transcript.digest(), transcript.purpose.family());
     }
 
-    pub fn sign(self: Owner, a: std.mem.Allocator, io: std.Io, root_path: []const u8, key_id: proof.KeyId, digest: *const proof.RouteDigest, context: []const u8) !proof.Signature {
+    pub fn sign(self: Owner, a: std.mem.Allocator, io: std.Io, root_path: []const u8, key_id: proof.KeyId, digest: *const proof.RouteDigest, family: proof.Family) !proof.Signature {
         try self.requirePhysicalRoot(a, io, root_path);
         var pq = (try root_signing.loadPqIdentity(a, io, root_path, self.incarnation)) orelse return error.MissingCheckpointSigningIdentity;
         defer std.crypto.secureZero(u8, &pq.seed);
         if (!std.crypto.timing_safe.eql(proof.KeyId, key_id, pq.key_id))
             return error.InvalidCheckpointVerifier;
-        const signature = try pq.sign(digest, context);
+        const signature = try family.signRaw(&pq, digest);
         // Reject an owner replacement during the separate checkpoint reads.
         try self.requirePhysicalRoot(a, io, root_path);
         return signature;

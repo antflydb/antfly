@@ -618,13 +618,7 @@ class HybridProofPolicy(unittest.TestCase):
                 if framework and op in {"domain", "verifyPq", "verifyPinnedPq"}:
                     continue
                 direct.append((name, op))
-        # Raft wire proofs use their own negotiated transport contexts.
-        self.assertEqual(
-            sorted(direct),
-            [
-                ("raft/transport/managed_checkpoint_proof.zig", "verifyPinnedPq"),
-            ],
-        )
+        self.assertEqual(sorted(direct), [])
 
     def test_raft_checkpoint_routes_and_approvals_share_enrollment(self):
         root = ROOT / "antfly/src/raft/transport"
@@ -637,7 +631,8 @@ class HybridProofPolicy(unittest.TestCase):
         approval = function_flow(codec, "verifyActivation")
         self.assertIn(".verify(message,classical)", approval)
         self.assertIn(
-            "tryverifyEnrolled(expected,public,message,activation_context,pq)", approval
+            "tryverifyEnrolled(expected,public,message,.raft_checkpoint_policy_activation,pq)",
+            approval,
         )
         self.assertIn(
             "tryverifyEnrolled(transcript.sender_key_id,",
@@ -645,14 +640,21 @@ class HybridProofPolicy(unittest.TestCase):
         )
         enrolled = function_flow(codec, "verifyEnrolled")
         self.assertIn(
-            "root_signing.verifyPinnedPq(expected,public,message,domain,signature)catch",
+            "family.verifyEnrolled(expected,public,message,signature)catch",
             enrolled,
         )
         detached = (ROOT / "antfly/src/metadata/detached_proof.zig").read_text()
         self.assertIn(
-            "signing.verifyPinnedPq(pin,public,message,self.context(),raw)catchreturnerror.Forbidden;",
+            "self.verifyEnrolled(pin,public,message,raw)catchreturnerror.Forbidden;",
             function_flow(detached, "verifyPinned"),
         )
+        self.assertIn(
+            "trysigning.verifyPinnedPq(pin,public,message,self.context(),raw);",
+            function_flow(detached, "verifyEnrolled"),
+        )
+        signer = (root / "managed_checkpoint_signer.zig").read_text()
+        self.assertIn("tryfamily.signRaw(&pq,digest);", function_flow(signer, "sign"))
+        self.assertIn("returnself.family().context();", function_flow(codec, "context"))
         identity = (
             ROOT / "antfly-embedded/src/storage/db/root_signing_identity.zig"
         ).read_text()
@@ -2517,6 +2519,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         guard = attempt.index(
             "if(req.derived_release)|release|tryrelease.revalidate()", loop
         )
+        foreign = attempt.index("if(i!=0)trygrants.revalidate(alloc);", loop)
+        self.assertLess(foreign, guard)
         self.assertLess(guard, attempt.index("executeSingleCrossRange("))
         self.assertEqual(attempt.count("returnresults"), 1)
         check = "if(req.derived_release)|release|tryrelease.revalidate();"
