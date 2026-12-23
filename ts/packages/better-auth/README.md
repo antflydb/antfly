@@ -27,6 +27,74 @@ Requires Better Auth 1.7.14+ within the 1.7 minor. Embedded requires Node 24+ an
 
 Before the first npm release, configure the package trusted publisher for `.github/workflows/ts-npm-publish.yml`. Zig E2E runs the supported-version native, remote, installed-package, and container checks using its shared base/full server and library artifacts. The `ts/antfly/better-auth/v*` tag requires a successful main Zig E2E qualification for that exact commit before publishing; it does not rebuild native artifacts. Publish SDK 0.2.2 and embedded/server 0.3.0-rc.6 before this integration. Auth prerelease tags publish to npm `next`; stable versions publish to `latest`.
 
+## Enterprise federation
+
+Use the server-only `@antfly/better-auth/enterprise` export with Better Auth 1.7.14 and matching [SSO](https://better-auth.com/docs/plugins/sso), [SCIM](https://better-auth.com/docs/plugins/scim), [JWT](https://better-auth.com/docs/plugins/jwt) and [OAuth provider](https://better-auth.com/docs/plugins/oauth-provider) packages. This path runs independently of the Go federation service. Better Auth stores application users, sessions, signing keys and pending projections in its own database. Use an adapter with real transactions and apply the plugin schema migration before serving requests.
+
+One bridge binds one organization, SCIM connection, verified SSO provider and native directory. Give each application instance its own bridge. The example assumes the application supplies the secrets, transaction-aware immutable account lookup and live membership check.
+
+```ts
+import { antflyEnterprise } from "@antfly/better-auth/enterprise";
+import { scim } from "@better-auth/scim";
+import { sso } from "@better-auth/sso";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { jwt } from "better-auth/plugins/jwt";
+
+const issuer = "https://login.example/api/auth";
+const audience = "https://database.example";
+const engineering = "30000000000000000000000000000001";
+const bridge = antflyEnterprise({
+  origin: "https://metadata-leader.example.com",
+  directory: "10000000000000000000000000000001",
+  issuer, audience, scope: "database", organizationId: "org",
+  sessionToken: secrets.nativeSession,
+  isMember: checkCurrentMembership,
+  scim: {
+    token: secrets.nativeScim, connectionId: "workforce",
+    groups: { "group-42": [engineering] },
+  },
+  sso: {
+    token: secrets.nativeSso, providerId: "corp",
+    issuer: "https://idp.example", groupClaim: "groups",
+    groups: { "group-42": [engineering] }, lifetimeSeconds: 300,
+    lookup: ({ issuer, subject }, tx) =>
+      findExplicitAccountBinding(tx.database, issuer, subject),
+  },
+});
+
+const plugins = [
+  bridge.plugin,
+  scim({
+    ...bridge.scim,
+    connections: [{
+      id: "workforce", provisioningDomainId: "org",
+      credentials: [{ type: "bearer", id: "sync", token: secrets.inboundScim }],
+    }],
+  }),
+  sso(bridge.sso),
+  jwt({ jwks: { keyPairConfig: { alg: "RS256" } }, jwt: { issuer, audience } }),
+  oauthProvider({
+    loginPage: "/login", consentPage: "/consent",
+    resources: [audience], scopes: ["database"], accessTokenExpiresIn: 300,
+    customAccessTokenClaims: bridge.customAccessTokenClaims,
+  }),
+];
+```
+
+Pass `plugins` to `betterAuth`. Restrict provider registration and administrative access to trusted operators. Use the provider ID and upstream issuer together. The SSO resolver takes the verified account key, checks the explicit binding and organization membership, and maps only signed assertion attributes or verified ID token claims. A missing binding denies login. Never use email, display name, or group display name as an account key. The SCIM callback creates new Better Auth users. Link an existing account only with an explicit verified mapping.
+
+Follow the [native configuration guide](../../../docs/design/enterprise-identity.md). The native directory issuer and JWT issuer are both `issuer` in this example. Use `managed_subject` set to `external`, `managed_directory` set to the directory ID, `jwks_uri` set to `https://login.example/api/auth/jwks` and the configured audience. Map `role-id:30000000000000000000000000000001` to an authorized local role. Supply a different bearer and authority ID for each row below. Keep secrets on the server.
+
+| Credential | Native source | Required actions | Allowed role IDs |
+|---|---|---|---|
+| nativeSession | manual | identity.read, identity.resolve, identity.revoke | None |
+| nativeScim | scim | identity.provision, identity.assign | Approved SCIM roles |
+| nativeSso | sso | identity.assign | Approved SSO roles |
+
+When SCIM is omitted, the SSO writer also needs `identity.provision`. The SSO resolver still requires an explicit account binding. Use the public Better Auth user ID as the OAuth subject. Request one resource and the database scope on an authorization-code grant with PKCE. Only the resulting RS256 access token is suitable for database login. Session cookies and ID tokens stay with the application.
+
+SCIM and SSO stage changes in `antflyIdentityProjection` inside the Better Auth transaction. The plugin flushes after commit and before token issuance. Schedule `await bridge.flush()` on a worker to retry outages and deliver batches of up to 100 pending changes. Monitor pending rows and errors. A failed delivery leaves the previous native revision in force. A deactivation followed by reactivation during an outage still invalidates earlier credentials when delivery resumes. Ordinary session deletion advances the native user generation. Use `bridge.revoke(userId)` for account-wide logout and `bridge.deactivate(userId)` on organization offboarding. Both clear database-backed application sessions and OAuth credentials for that user. Invalidate any external application session cache as part of the same offboarding workflow.
+
 ## Cloudflare Workers
 
 The `@antfly/better-auth/workers` entry supplies `workersAdapter`,
