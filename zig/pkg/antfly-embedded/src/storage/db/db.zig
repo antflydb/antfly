@@ -115312,6 +115312,50 @@ test "db artifact seed preparation travels with a transaction's prepared intents
     try std.testing.expectEqual(@as(usize, 0), counting.calls);
 }
 
+test "db artifact seed preparation retains a mapped vote after catalog change and restart" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("seed-resolution-mapping");
+    defer dir.cleanup();
+    const opts: OpenOptions = .{ .start_optional_runtime_workers = false, .start_index_workers = false };
+    const writes: []const types.TransactionWrite = &.{.{ .key = "doc:a", .value = "{\"body\":\"report\",\"legacy\":\"supplied\"}" }};
+    const txn = vote: {
+        var db = try DB.open(a, dir.path(), opts);
+        defer db.close();
+        var cfg: types.EnrichmentConfig = .{
+            .name = "notes",
+            .kind = .asset,
+            .content_type = "text/plain",
+            .seed_json = "{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":\"generate\"}",
+        };
+        try db.addEnrichment(cfg);
+        const id = try db.beginTransaction(100);
+        const packet = try db.prepareSeedEnrichments(a, .{
+            .writes = @ptrCast(writes),
+            .sync_level = .write,
+            .transaction = .{ .prepare = .{ .txn_id = id, .topology_epoch = 0 } },
+        });
+        defer a.free(packet);
+        try std.testing.expect(std.mem.indexOf(u8, packet, "\"via\":\"mapping\"") != null);
+        try db.writeTransaction(id, .{ .writes = writes, .prepared_enrichments_json = packet });
+
+        // Future writes no longer map legacy. The vote already accepted the
+        // external asset, which has no producer that could recover it.
+        cfg.seed_json = "";
+        _ = try db.upsertEnrichment(cfg);
+        break :vote id;
+    };
+
+    var db = try DB.open(a, dir.path(), opts);
+    defer db.close();
+    try std.testing.expect(!db.core.index_manager.hasSeedMappings());
+    try std.testing.expect(try db.get(a, "doc:a") == null);
+    try db.commitTransaction(txn, 200);
+    const raw = (try db.get(a, "doc:a")) orelse return error.MissingAppliedDocument;
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(writes[0].value, raw);
+    try expectStoredAssetForTest(a, &db, "doc:a", "notes", "supplied");
+}
+
 test "db artifact seed preparation serves enrichment sync levels without inference" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -183359,6 +183403,19 @@ test "source semantic media input PDF cardinality changes require removing dense
     try db.addIndex(index);
     config.embedding_input = .pdf_page_images;
     try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(config));
+    // A later invalid definition takes precedence over the live consumer.
+    // Neither failure may publish any part of the batch.
+    var batch = [_]types.EnrichmentConfig{
+        .{ .name = "extra", .kind = .chunk, .field = "body", .chunk_size = 32 },
+        config,
+        .{ .name = "tail", .kind = .chunk, .field = "body" },
+    };
+    try std.testing.expectError(error.InvalidEnrichmentConfig, db.upsertEnrichments(&batch));
+    batch[2].chunk_size = 32;
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichments(&batch));
+    try std.testing.expect(try db.getEnrichment(a, .chunk, "extra") == null);
+    try std.testing.expect(try db.getEnrichment(a, .chunk, "tail") == null);
+    try std.testing.expectEqual(.unchanged, try db.upsertEnrichment(.{ .name = "visual", .kind = .embedding, .field = "url", .expected_dims = 3 }));
     try std.testing.expect(try db.deleteIndex("images"));
     while (try db.advanceGeneratedArtifactCleanupPage("images") != .idle) {}
     _ = try db.upsertEnrichment(config);

@@ -2798,7 +2798,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Artifact seeds are accepted in producer preparation, which needs no
             // inference for the seeded outputs; their effects then commit with
             // the source like any prepared producer result.
-            const carries_artifact_seeds = S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row| {
+            // A durable vote can carry mapped effects even after the last
+            // mapping is removed. Its source rows have no explicit seeds.
+            const carries_artifact_seeds = (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds) or
+                S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
+            {
                 if (row.artifact_seeds_json != null) break true;
             } else false;
             // Capture must return before staging even if the leader observed
@@ -3122,7 +3126,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds)) {
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
                     if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);

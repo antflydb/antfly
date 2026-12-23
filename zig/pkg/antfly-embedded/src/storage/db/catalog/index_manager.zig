@@ -14362,11 +14362,23 @@ pub const IndexManager = struct {
     fn appendEnrichmentLocked(self: *IndexManager, store: anytype, internal: enrichment_catalog.EnrichmentConfig) !void {
         try self.enrichments.append(self.alloc, internal);
         errdefer _ = self.enrichments.pop();
-        try self.publishEnrichmentsLocked(store);
+        try self.publishEnrichmentsLocked(store, &.{});
     }
 
-    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype) !void {
+    const EnrichmentReplacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
+
+    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, replaced: []const EnrichmentReplacement) !void {
+        // Validate the complete candidate before checking live consumers.
+        // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
+        for (replaced) |change| {
+            const current = self.enrichments.items[change.index];
+            // A cardinality change requires rebuilding persisted member
+            // mappings, replay state and publication coverage.
+            if (change.previous.kind == .embedding and current.kind == .embedding and
+                (change.previous.embedding_input == .pdf_page_images) != (current.embedding_input == .pdf_page_images) and
+                try self.embeddingHasIndexConsumer(current.name)) return error.EnrichmentInUse;
+        }
         const targets = try self.computeGeneratedEnrichmentTargetCache();
         try self.persistEnrichmentCatalog(store);
         self.storeGeneratedEnrichmentTargetCache(targets);
@@ -14404,8 +14416,7 @@ pub const IndexManager = struct {
         defer self.catalog_mutex.unlockExclusive();
 
         const checkpoint = self.enrichments.items.len;
-        const Replacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
-        var replaced: std.ArrayList(Replacement) = .empty;
+        var replaced: std.ArrayList(EnrichmentReplacement) = .empty;
         defer replaced.deinit(self.alloc);
         errdefer {
             // Appends may move entries. Undo replacements by slot, in reverse
@@ -14427,12 +14438,6 @@ pub const IndexManager = struct {
                     break;
                 }
 
-                // Changing the cardinality of a live consumer requires rebuilding its
-                // persisted member mappings, replay state and publication coverage.
-                if (entry.kind == .embedding and internal.kind == .embedding and
-                    (entry.embedding_input == .pdf_page_images) != (internal.embedding_input == .pdf_page_images) and
-                    try self.embeddingHasIndexConsumer(internal.name)) return error.EnrichmentInUse;
-
                 try replaced.append(self.alloc, .{ .index = i, .previous = entry.* });
                 entry.* = internal;
                 break;
@@ -14443,7 +14448,7 @@ pub const IndexManager = struct {
 
         const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
         if (!summary.changed()) return summary;
-        try self.publishEnrichmentsLocked(store);
+        try self.publishEnrichmentsLocked(store, replaced.items);
         for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
         return summary;
     }
