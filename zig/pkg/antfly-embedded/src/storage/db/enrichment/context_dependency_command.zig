@@ -237,9 +237,9 @@ pub const Recorder = struct {
     inner: store.Reader,
     reads: std.ArrayListUnmanaged(Command.Read) = .empty,
     scans: std.ArrayListUnmanaged(Command.Scan) = .empty,
-    /// Keys already in the read set: one snapshot, so a repeated read adds
-    /// nothing to validate.
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    /// A current-tip probe may observe a newer value than an earlier
+    /// point or page. Coalesce only identical observations of a key.
+    seen: std.StringHashMapUnmanaged(usize) = .empty,
 
     pub fn init(alloc: Allocator, inner: store.Reader) Recorder {
         return .{ .arena = std.heap.ArenaAllocator.init(alloc), .inner = inner };
@@ -251,7 +251,7 @@ pub const Recorder = struct {
     }
 
     pub fn reader(self: *Recorder) store.Reader {
-        return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl, .reads_fn = readCountImpl };
+        return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl, .reads_fn = readCountImpl };
     }
 
     /// Entries in the read set so far (reads plus scans); a command carries
@@ -265,10 +265,9 @@ pub const Recorder = struct {
         return self.readCount();
     }
 
-    fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+    fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
         const self: *Recorder = @ptrCast(@alignCast(p));
-        const value = try self.inner.get(alloc, key);
-        errdefer if (value) |v| alloc.free(v);
+        const value = try self.inner.view(key);
         try self.recordRead(key, value);
         return value;
     }
@@ -278,8 +277,16 @@ pub const Recorder = struct {
     pub fn recordRead(self: *Recorder, key: []const u8, value: ?[]const u8) !void {
         const a = self.arena.allocator();
         const seen = try self.seen.getOrPut(a, key);
-        if (seen.found_existing) return;
+        if (seen.found_existing) {
+            const digest = self.reads.items[seen.value_ptr.*].digest;
+            if (value) |v| {
+                if (!std.mem.eql(u8, digest, &std.fmt.bytesToHex(valueDigest(v), .lower))) return error.ContextDependencyConflict;
+            } else if (digest.len != 0) return error.ContextDependencyConflict;
+            return;
+        }
+        errdefer _ = self.seen.remove(key);
         seen.key_ptr.* = try a.dupe(u8, key);
+        seen.value_ptr.* = self.reads.items.len;
         try self.reads.append(a, .{
             .key = try hexAlloc(a, key),
             .digest = if (value) |v| try hexAlloc(a, &valueDigest(v)) else "",
@@ -289,18 +296,15 @@ pub const Recorder = struct {
     const ScanState = struct {
         visitor: store.Reader.Visitor,
         hash: Sha256,
-        last: ?[]u8 = null,
-        stopped: bool = false,
+        stop: ?[]const u8 = null,
         alloc: Allocator,
 
         fn visit(p: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
             const state: *ScanState = @ptrCast(@alignCast(p));
             field(&state.hash, key);
             field(&state.hash, value);
-            if (state.last) |old| state.alloc.free(old);
-            state.last = try state.alloc.dupe(u8, key);
             const more = try state.visitor.visit_fn(state.visitor.ptr, key, value);
-            if (!more) state.stopped = true;
+            if (!more) state.stop = try std.mem.concat(state.alloc, u8, &.{ key, &.{0} });
             return more;
         }
     };
@@ -312,7 +316,7 @@ pub const Recorder = struct {
         try self.inner.scan(lower, upper, .{ .ptr = &state, .visit_fn = ScanState.visit });
         // A visitor that stopped early depends only on the entries it saw:
         // the validated range ends just after the last of them.
-        const effective_upper = if (state.stopped) try std.mem.concat(a, u8, &.{ state.last.?, &.{0} }) else upper;
+        const effective_upper = state.stop orelse upper;
         var d: Digest = undefined;
         state.hash.final(&d);
         try self.scans.append(a, .{ .lower = try hexAlloc(a, lower), .upper = try hexAlloc(a, effective_upper), .digest = try hexAlloc(a, &d) });
@@ -644,6 +648,30 @@ const MemTxn = struct {
 fn memGet(s: *store.MemoryStore, key: []const u8) ?[]const u8 {
     for (s.map.items) |e| if (std.mem.eql(u8, e.key, key)) return e.value;
     return null;
+}
+
+test "replicated read sets reject conflicting observations from a live probe" {
+    const alloc = testing.allocator;
+    var memory = store.MemoryStore{ .alloc = alloc };
+    defer memory.deinit();
+    var txn = MemTxn{ .s = &memory };
+    var recorder = Recorder.init(alloc, memory.reader());
+    defer recorder.deinit();
+    const reader = recorder.reader();
+
+    // A page captured the first value before the live probe ran. Accepting
+    // the second value could validate a mixed plan if the first returns.
+    try recorder.recordRead("row", "first");
+    try txn.put("row", "first");
+    try testing.expectEqualStrings("first", (try reader.view("row")).?);
+    try testing.expectEqual(@as(usize, 1), reader.readCount());
+    try txn.put("row", "second");
+    try testing.expectError(error.ContextDependencyConflict, reader.view("row"));
+    try txn.delete("row");
+    try testing.expectError(error.ContextDependencyConflict, reader.view("row"));
+    try testing.expect(try reader.view("absent") == null);
+    try txn.put("absent", "");
+    try testing.expectError(error.ContextDependencyConflict, reader.view("absent"));
 }
 
 test "replicas apply leader plans identically and reject stale read sets" {

@@ -28,6 +28,10 @@ pub const Table = struct {
     namespace: []u8,
     directory_key_owner: [64]u8 = undefined,
     db: h.db_mod.DB,
+    context_host: @import("context_dependencies.zig").Host = .{},
+    // The open mutex protects the transition from an internal recovery
+    // handle to a namespace other tables' workers may read.
+    context_admission: enum { pending, blocked, published } = .pending,
     owned_query_embedder: @FieldType(h.db_mod.DB, "resolution_embedder") = null,
 };
 
@@ -68,19 +72,14 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     if (handle.lite_scheduling_owner) |owner|
         table.db.borrowed_group_source_state = try owner.groupSourceState(&table.db);
     @import("entity_sink.zig").attach(handle, &table.db);
-    {
-        // Context dependencies: identity, cross-table reads, and inbound
-        // dependents before any write or enrichment worker reaches this table.
-        const identity = try @import("context_dependencies.zig").identityAlloc(alloc, id);
-        defer alloc.free(identity);
-        try @import("context_dependencies.zig").attach(handle, &table.db, identity);
-    }
+    try @import("context_dependencies.zig").attach(handle, table);
     try api.refreshLiteManagedEmbeddingRuntimeForDatabase(handle, &table.db, table.name, &table.owned_query_embedder);
     if (handle.embedded_open_options.start_optional_runtime_workers) table.db.startResidentBackgroundWorkersIfNeeded();
     return table;
 }
 
 fn destroy(handle: *h.Handle, table: *Table) void {
+    handle.context_directory.retire(table, handle.embedded_table_records.get(table.name) != table.id);
     if (handle.lease_snapshot) table.db.closeImmutableSnapshot() else table.db.close();
     if (table.owned_query_embedder) |embedder| embedder.deinit(handle.alloc);
     handle.alloc.free(table.name);
@@ -149,6 +148,7 @@ pub fn loadCatalog(handle: *h.Handle) !void {
         errdefer handle.alloc.free(name);
         try handle.embedded_table_records.putNoClobber(handle.alloc, name, record.id);
     }
+    try handle.context_directory.load(handle.alloc, handle.embedded_table_records);
     handle.embedded_next_table_id = parsed.value.next_id;
     handle.embedded_catalog_loaded = true;
 }
@@ -156,6 +156,7 @@ pub fn loadCatalog(handle: *h.Handle) !void {
 /// Explicit database-wide maintenance opens its namespaces; normal open/status
 /// and point access do not require unrelated tables to be healthy.
 pub fn load(handle: *h.Handle) !void {
+    handle.embedded_tables_discovered = false;
     try loadCatalog(handle);
     if (handle.protected_records.count() != 0 or handle.pending_enrollments.count() != 0) return error.Forbidden;
     try loadOrdinary(handle);
@@ -169,7 +170,7 @@ pub fn loadOrdinary(handle: *h.Handle) !void {
     while (entries.next()) |entry| {
         if (!handle.protected_records.contains(entry.value_ptr.*)) _ = try get(handle, entry.key_ptr.*);
     }
-    handle.embedded_tables_discovered = true;
+    handle.embedded_tables_discovered = !admissionDeferred(handle);
 }
 
 /// Integrity and unqualified DDL need every namespace, including inbound FK
@@ -183,23 +184,26 @@ pub fn ensureDiscovered(handle: *h.Handle) !void {
 /// Background discovery isolates a broken namespace and exposes its error in
 /// pending-work diagnostics instead of stranding healthy tables' maintenance.
 pub fn loadAvailable(handle: *h.Handle) !void {
-    // An interrupted rescan must not leave a prior successful discovery cached
-    // after its failure diagnostics have been cleared.
+    // Retain diagnostics until each namespace passes admission. A partial
+    // rescan must not hide a failed cached DB or mark discovery complete.
     handle.embedded_tables_discovered = false;
     try loadCatalog(handle);
-    handle.embedded_table_errors.clearRetainingCapacity();
     var entries = handle.embedded_table_records.iterator();
     while (entries.next()) |entry| {
         if (handle.protected_records.contains(entry.value_ptr.*)) continue;
         const name = entry.key_ptr.*;
         _ = get(handle, name) catch |err| {
+            handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+            defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+            // A concurrent retry may already have readmitted this table.
+            if (handle.embedded_tables.get(name)) |table| if (admitted(handle, table)) continue;
             try handle.embedded_table_errors.put(handle.alloc, name, @errorName(err));
             continue;
         };
     }
     // Keep unavailable namespaces retryable on hosted handles too: they may
     // have no maintenance worker to retry a transient open failure for us.
-    handle.embedded_tables_discovered = handle.embedded_table_errors.count() == 0;
+    handle.embedded_tables_discovered = handle.embedded_table_errors.count() == 0 and !admissionDeferred(handle);
 }
 
 fn persist(handle: *h.Handle) !void {
@@ -281,33 +285,88 @@ pub fn liteSchemaJson(handle: *h.Handle, alloc: std.mem.Allocator, id: u64) !?[]
 }
 
 pub fn get(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
-    const database = try getUnrecovered(handle, name);
-    try @import("sql_ddl.zig").requireRecovered(handle, database, name);
-    return database;
+    const opened = try openNamespace(handle, name);
+    if (opened.pending) |table| try @import("context_dependencies.zig").restoreInputs(handle.alloc, handle, table);
+    return opened.db;
 }
 
-fn getUnrecovered(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
+const Opened = struct { db: *h.db_mod.DB, pending: ?*Table = null };
+
+/// Native recovery opens participants internally, bypassing per-namespace
+/// admission. Directory and legacy stores recover the catalog as a whole.
+fn admissionDeferred(handle: *h.Handle) bool {
+    if (!handle.sql_ddl_recovering) return false;
+    const backend = if (handle.owned_lite_backend) |*value| value else return false;
+    const storage = backend.native_docstore orelse return false;
+    return storage.file.header.indexed_reclamation;
+}
+
+/// Open just this namespace. Context input discovery drives its own worklist.
+pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
+    const opened = try getUnrecovered(handle, name);
+    @import("sql_ddl.zig").requireRecovered(handle, opened.db, name) catch |err| {
+        if (opened.db == &handle.db) return err;
+        handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+        defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+        const table = handle.embedded_tables.get(name) orelse return err;
+        if (&table.db != opened.db) return err;
+        // A cached namespace can become unavailable again. Preserve its
+        // identity and existing pins, but stop new lookups and deliveries
+        // before allocating the diagnostic.
+        handle.context_directory.withdraw(table);
+        handle.embedded_tables_discovered = false;
+        const owned_name = handle.embedded_table_records.getKey(name) orelse return err;
+        try handle.embedded_table_errors.put(handle.alloc, owned_name, @errorName(err));
+        return err;
+    };
+    const table = opened.pending orelse return opened;
+    if (admissionDeferred(handle)) return .{ .db = opened.db };
+    // Recovery runs outside the open mutex and can itself resolve tables.
+    // Keep producers private until the entire discovery worklist succeeds.
+    // A failed attempt then naturally retries from its cached namespace.
+    const producer = h.liteOpenModeCanWrite(handle.open_mode) and table.db.core.index_manager.hasAssetContextSources();
+    handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+    defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
+    if (admitted(handle, table)) return .{ .db = opened.db };
+    if (table.context_admission == .blocked) table.context_admission = .pending;
+    if (producer) return opened;
+    if (table.context_admission != .published) try handle.context_directory.publish(handle.alloc, table);
+    _ = handle.embedded_table_errors.remove(name);
+    return .{ .db = opened.db };
+}
+
+/// Under embedded_table_open_mutex, a cached namespace can still have a
+/// failed recovery or input restoration from the last discovery pass.
+pub fn admitted(handle: *h.Handle, table: *const Table) bool {
+    return table.context_admission == .published and
+        (handle.embedded_table_errors.count() == 0 or !handle.embedded_table_errors.contains(table.name));
+}
+
+fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
     try loadCatalog(handle);
-    if (std.mem.eql(u8, name, "default")) return &handle.db;
+    if (std.mem.eql(u8, name, "default")) return .{ .db = &handle.db };
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
     if (handle.protected_records.contains(id)) return error.Forbidden;
-    if (handle.embedded_tables.get(name)) |table| return &table.db;
+    if (handle.embedded_tables.get(name)) |table| return .{
+        .db = &table.db,
+        .pending = if (admitted(handle, table)) null else table,
+    };
+    // Reserve before publishing a borrowable table. An allocation failure
+    // after open would have to join readers under their own open mutex.
+    try handle.embedded_tables.ensureUnusedCapacity(handle.alloc, 1);
     const table = openTable(handle, name, id) catch |err| {
         const owned_name = handle.embedded_table_records.getKey(name).?;
         try handle.embedded_table_errors.put(handle.alloc, owned_name, @errorName(err));
         return err;
     };
-    errdefer destroy(handle, table);
-    try handle.embedded_tables.putNoClobber(handle.alloc, table.name, table);
-    _ = handle.embedded_table_errors.remove(name);
-    return &table.db;
+    handle.embedded_tables.putAssumeCapacityNoClobber(table.name, table);
+    return .{ .db = &table.db, .pending = table };
 }
 
 pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_exists: bool) !void {
     try api.requireEmbeddedCatalogOwnership(handle);
-    @import("sql_ddl.zig").invalidate(handle);
     try requireDatabase(handle);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
     if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidSqlParameters;
@@ -328,6 +387,9 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
         }
         return error.TableAlreadyExists;
     }
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
+    @import("sql_ddl.zig").invalidate(handle);
     if (declaration) |description| {
         try createProtected(handle, description);
         return;
@@ -341,6 +403,7 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     try persist(handle);
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
+    try handle.context_directory.publish(handle.alloc, table);
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -802,9 +865,12 @@ pub fn recoverCreate(handle: *h.Handle, name: []const u8, id: u64) !void {
         if (existing.id != id) return error.IdentityNamespaceMismatch;
         return;
     }
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
     if (std.mem.eql(u8, name, "default") or id >= handle.embedded_next_table_id) return error.InvalidGenerationPublication;
     const table = try openTable(handle, name, id);
     errdefer destroy(handle, table);
+    try handle.context_directory.publish(handle.alloc, table);
     try handle.embedded_tables.putNoClobber(handle.alloc, table.name, table);
     errdefer _ = handle.embedded_tables.remove(table.name);
     const owned_name = try handle.alloc.dupe(u8, name);
@@ -878,17 +944,25 @@ fn ensureTableUnused(handle: *h.Handle, name: []const u8, table_id: u64) !void {
 
 /// Recovery calls this only after the exact outgoing generation retirement.
 pub fn finishDrop(handle: *h.Handle, name: []const u8) !void {
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
     const table = handle.embedded_tables.get(name) orelse return;
     // Durable FK jobs can finish a drop during recovery on another connection.
     // Recheck borrowed resources before retiring the shared table runtime.
     try ensureTableUnused(handle, name, table.id);
-    _ = handle.embedded_tables.remove(name);
-    errdefer handle.embedded_tables.putAssumeCapacity(table.name, table);
-    const record = handle.embedded_table_records.fetchRemove(name) orelse return error.UndefinedTable;
-    errdefer handle.embedded_table_records.putAssumeCapacity(record.key, record.value);
-    try persist(handle);
-    handle.alloc.free(record.key);
+    const dropped_id = table.id;
+    {
+        _ = handle.embedded_tables.remove(name);
+        errdefer handle.embedded_tables.putAssumeCapacity(table.name, table);
+        const record = handle.embedded_table_records.fetchRemove(name) orelse return error.UndefinedTable;
+        errdefer handle.embedded_table_records.putAssumeCapacity(record.key, record.value);
+        try persist(handle);
+        // Diagnostics borrow the durable catalog's name.
+        _ = handle.embedded_table_errors.remove(record.key);
+        handle.alloc.free(record.key);
+    }
     destroy(handle, table);
+    @import("context_dependencies.zig").retireDependent(handle, dropped_id);
 }
 
 fn checkDependency(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8) !void {

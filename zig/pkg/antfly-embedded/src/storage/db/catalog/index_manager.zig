@@ -1750,14 +1750,19 @@ pub const IndexManager = struct {
     /// the primary store (the enrichment runtime), installed by the DB.
     context_committer: ?@import("../context_dependency_db.zig").Committer = null,
     context_table_id: []const u8 = "",
-    context_inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
+    context_inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    // Catalog and host updates publish independently. Post-commit workers
+    // must not walk either collection after dropping apply.
+    cached_own_context: std.atomic.Value(ContextInputs) = .init(.none),
+    cached_inbound_context: std.atomic.Value(ContextInputs) = .init(.none),
     status_only_index_configs: []types.IndexConfig,
+    index_catalog_layout: IndexCatalogLayout = .{},
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
     // catalog, status reporting, and drop/recreate keep working while the
@@ -1802,6 +1807,9 @@ pub const IndexManager = struct {
         /// check O(1), independent of config JSON size.
         config_hash: u64,
         action: IndexLoadRecoveryAction,
+        /// Per-kind definition order, including unavailable siblings. Only
+        /// dropping an earlier definition changes this ordinal.
+        catalog_position: usize,
         retry_queue_position: usize,
         action_queue_position: usize,
         revision: u64 = 1,
@@ -7466,7 +7474,7 @@ pub const IndexManager = struct {
             }
             chunk_dependents_initialized += 1;
         }
-        const catalog_indexes = try serializeCatalog(alloc, self);
+        const catalog_indexes = try self.publicationIndexes(alloc);
         errdefer alloc.free(catalog_indexes);
         const catalog_enrichments = try self.publicationEnrichments(alloc);
         errdefer alloc.free(catalog_enrichments);
@@ -8350,6 +8358,7 @@ pub const IndexManager = struct {
     }
 
     fn clearStatusOnlyIndexConfigs(self: *IndexManager) void {
+        self.installIndexCatalogLayout(.{});
         for (self.status_only_index_configs) |*cfg| cfg.deinit(self.alloc);
         if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
         self.status_only_index_configs = &.{};
@@ -9219,6 +9228,7 @@ pub const IndexManager = struct {
         status_config: ?types.IndexConfig,
         failure_config: ?types.IndexConfig,
         status_replacement: ?[]types.IndexConfig,
+        catalog_position: usize,
         incarnation_id: u64,
         action: IndexLoadRecoveryAction,
         err_name: []const u8,
@@ -9257,10 +9267,22 @@ pub const IndexManager = struct {
             self.status_only_index_configs.len + 1,
         );
         errdefer self.alloc.free(status_replacement);
-        @memcpy(
-            status_replacement[0..self.status_only_index_configs.len],
-            self.status_only_index_configs,
-        );
+        // On open the failed definition follows all previously visited
+        // siblings. A rollback can instead quarantine a live slot in the
+        // middle. Keep the status slice ordered within each kind.
+        const live_position = self.liveIndexPosition(cfg);
+        var position = live_position orelse switch (cfg.kind) {
+            inline else => |kind| self.indexList(kind).items.len,
+        };
+        const before = for (self.status_only_index_configs, 0..) |other, i| {
+            if (other.kind != cfg.kind) continue;
+            const failure = self.failed_index_loads.getPtr(other.name) orelse continue;
+            if (failure.catalog_position > position) break i;
+            position += 1;
+        } else self.status_only_index_configs.len;
+        @memcpy(status_replacement[0..before], self.status_only_index_configs[0..before]);
+        status_replacement[before] = status_config;
+        @memcpy(status_replacement[before + 1 ..], self.status_only_index_configs[before..]);
         try self.failed_index_loads.ensureUnusedCapacity(self.alloc, 1);
         try self.failed_index_load_order.ensureUnusedCapacity(self.alloc, 1);
         const next_failure_count = self.failed_index_loads.count() + 1;
@@ -9279,6 +9301,7 @@ pub const IndexManager = struct {
             .status_config = status_config,
             .failure_config = failure_config,
             .status_replacement = status_replacement,
+            .catalog_position = position,
             .incarnation_id = incarnation_id,
             .action = action,
             .err_name = err_name,
@@ -9294,10 +9317,8 @@ pub const IndexManager = struct {
         prepared: *PreparedFailedIndexLoad,
     ) FailedIndexLoadSnapshot {
         const name_key = prepared.name_key.?;
-        const status_config = prepared.status_config.?;
         const failure_config = prepared.failure_config.?;
         const status_replacement = prepared.status_replacement.?;
-        status_replacement[self.status_only_index_configs.len] = status_config;
         if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
         self.status_only_index_configs = status_replacement;
         prepared.status_config = null;
@@ -9312,6 +9333,7 @@ pub const IndexManager = struct {
             .config = failure_config,
             .config_hash = types.indexConfigHash(failure_config),
             .action = prepared.action,
+            .catalog_position = prepared.catalog_position,
             .retry_queue_position = retry_position,
             .action_queue_position = action_position,
             .repair_claim_owner_id = prepared.repair_claim_owner_id,
@@ -9668,55 +9690,27 @@ pub const IndexManager = struct {
                     opened.deinit(self);
                     continue;
                 }
-                var remove_idx: ?usize = null;
-                for (self.status_only_index_configs, 0..) |old_cfg, i| {
-                    if (std.mem.eql(u8, old_cfg.name, task.name)) {
-                        remove_idx = i;
-                        break;
-                    }
-                }
-                if (remove_idx == null) {
+                const removal = (self.prepareStatusRemoval(task.name) catch |err| {
+                    self.completeIndexLoadNoLock(task.name);
+                    self.catalog_mutex.unlockExclusive();
+                    opened.deinit(self);
+                    return err;
+                }) orelse {
                     self.completeIndexLoadNoLock(task.name);
                     self.dropFailedIndexLoad(task.name);
                     self.catalog_mutex.unlockExclusive();
                     opened.deinit(self);
                     continue;
-                }
-                // Pre-allocate the shrunken status-only list so registration
-                // and de-quarantine commit together once the open succeeded.
-                const old = self.status_only_index_configs;
-                const replacement: []types.IndexConfig = if (old.len <= 1)
-                    &.{}
-                else
-                    self.alloc.alloc(types.IndexConfig, old.len - 1) catch |err| {
-                        self.completeIndexLoadNoLock(task.name);
-                        self.catalog_mutex.unlockExclusive();
-                        opened.deinit(self);
-                        return err;
-                    };
-                self.appendOpenedIndex(opened) catch |err| {
-                    if (replacement.len > 0) self.alloc.free(replacement);
+                };
+                self.insertRecoveredIndex(&opened) catch |err| {
+                    removal.cancel(self);
                     self.completeIndexLoadNoLock(task.name);
                     self.catalog_mutex.unlockExclusive();
                     opened.deinit(self);
                     return err;
                 };
-                self.completeIndexLoadNoLock(task.name);
-                var wi: usize = 0;
-                for (old, 0..) |old_cfg, i| {
-                    if (i == remove_idx.?) {
-                        var removed = old_cfg;
-                        removed.deinit(self.alloc);
-                        continue;
-                    }
-                    replacement[wi] = old_cfg;
-                    wi += 1;
-                }
-                if (old.len > 0) self.alloc.free(old);
-                self.status_only_index_configs = replacement;
-                // Log before dropFailedIndexLoad frees the `name` key buffer.
+                removal.commit(self);
                 std.log.info("quarantined index recovered name={s} kind={s}", .{ task.name, @tagName(task.cfg.kind) });
-                self.dropFailedIndexLoad(task.name);
                 // Recovery changes the live extraction plan without a
                 // durable catalog rewrite. Publish both under the fence.
                 self.invalidateWritePlanSnapshot();
@@ -13366,12 +13360,10 @@ pub const IndexManager = struct {
         };
 
         const configs = try deserializeCatalog(self.alloc, data);
+        defer types.freeIndexConfigs(self.alloc, configs);
+        self.installIndexCatalogLayout(try self.prepareIndexCatalogLayout(data, configs));
         txn.abort();
         probe_active = false;
-        defer {
-            for (configs) |*cfg| cfg.deinit(self.alloc);
-            self.alloc.free(configs);
-        }
 
         var parallelism: usize = 1;
         if (comptime builtin.single_threaded or builtin.os.tag == .freestanding) {
@@ -13541,15 +13533,16 @@ pub const IndexManager = struct {
         // reported via loadFailure()/status so clients can drop+recreate.
         // Transient read races on read-only opens propagate instead (the
         // deferred results cleanup releases any other opened indexes).
-        for (results, 0..) |*result, i| {
-            if (result.err) |err| {
-                if (indexOpenErrorIsTransientRead(err)) return err;
-                try self.recordFailedIndexLoad(configs[i], err);
-            }
+        for (results) |*result| {
+            if (result.err) |err| if (indexOpenErrorIsTransientRead(err)) return err;
         }
 
-        for (results) |*result| {
-            if (result.opened) |*opened| {
+        // Publish successes and failures in the same definition order as a
+        // serial open, independent of worker completion order.
+        for (results, 0..) |*result, i| {
+            if (result.err) |err| {
+                try self.recordFailedIndexLoad(configs[i], err);
+            } else if (result.opened) |*opened| {
                 try self.appendOpenedIndex(opened.*);
                 result.opened = null;
             }
@@ -14243,7 +14236,9 @@ pub const IndexManager = struct {
             }
         }
         for (self.enrichments.items) |entry| try self.validateNeighborDependencyGraph(entry);
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
+        // Replacement computes this against retained producers in the
+        // catalog transaction. Only a fresh admission needs to do so here.
+        const has_generated_enrichment_targets = if (replaces == null) try self.computeGeneratedEnrichmentTargetCache() else false;
         if (enrichments_changed) {
             try self.persistEnrichmentCatalog(store);
             enrichment_catalog_committed = true;
@@ -14252,6 +14247,8 @@ pub const IndexManager = struct {
         // A failed construction leaves the old catalog and runtime intact.
         if (replaces) |old| {
             const previous = self.get(old).?;
+            const status = try self.prepareStatusRemoval(old);
+            errdefer if (status) |removal| removal.cancel(self);
             const old_path = try self.indexPath(old);
             defer self.alloc.free(old_path);
             var cleanup = try self.prepareGeneratedArtifactCleanupPlan(old, .graph, coverageGenerationForConfig(previous.*), null, null, &.{});
@@ -14277,12 +14274,13 @@ pub const IndexManager = struct {
             try self.persistCatalogExcludingWithAtomicMutation(store, old, .{ .batch = .{ .puts = writes[0..write_count], .deletes = &.{ old_admission, build_key } } });
             if (builtin.is_test) if (test_replacement_swap_boundary) |hook| hook(.after_commit);
             self.clearManagedAdmissionSnapshotForIndex(old);
-            self.removeInMemory(old);
+            if (status == null) self.removeInMemory(old);
             self.clearAppliedSequenceAfterCatalogRemoval(store, old);
             self.invalidateIndexRootForName(old, old_path);
+            if (status) |removal| removal.commit(self);
         } else try self.persistCatalogWithAtomicMutation(store, admission);
         admission_committed = true;
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
+        if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
         fresh_native_generation_committed = true;
         // The logical catalog is the final visibility boundary. Keep the
         // construction marker through that commit so crash cleanup cannot
@@ -14415,19 +14413,39 @@ pub const IndexManager = struct {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
         var internal = try enrichmentFromPublic(self.alloc, cfg);
-        defer internal.deinit(self.alloc);
+        errdefer internal.deinit(self.alloc);
 
         try validateEnrichmentConfig(self, internal);
         if (self.getEnrichmentByName(internal.name) != null) return error.EnrichmentAlreadyExists;
 
-        const enrichment_checkpoint = self.enrichments.items.len;
-        errdefer self.truncateEnrichments(enrichment_checkpoint);
+        try self.appendEnrichmentLocked(store, internal);
+    }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal));
+    /// Ownership transfers only after the new catalog is durable. On any
+    /// failure the caller still owns the converted configuration.
+    fn appendEnrichmentLocked(self: *IndexManager, store: anytype, internal: enrichment_catalog.EnrichmentConfig) !void {
+        try self.enrichments.append(self.alloc, internal);
+        errdefer _ = self.enrichments.pop();
+        try self.publishEnrichmentsLocked(store, &.{});
+    }
+
+    const EnrichmentReplacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
+
+    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, replaced: []const EnrichmentReplacement) !void {
+        // Validate the complete candidate before checking live consumers.
+        // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
+        for (replaced) |change| {
+            const current = self.enrichments.items[change.index];
+            // A cardinality change requires rebuilding persisted member
+            // mappings, replay state and publication coverage.
+            if (change.previous.kind == .embedding and current.kind == .embedding and
+                (change.previous.embedding_input == .pdf_page_images) != (current.embedding_input == .pdf_page_images) and
+                try self.embeddingHasIndexConsumer(current.name)) return error.EnrichmentInUse;
+        }
+        const targets = try self.computeGeneratedEnrichmentTargetCache();
         try self.persistEnrichmentCatalog(store);
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
+        self.storeGeneratedEnrichmentTargetCache(targets);
     }
 
     pub const EnrichmentUpsertResult = enum {
@@ -14436,56 +14454,67 @@ pub const IndexManager = struct {
         unchanged,
     };
 
-    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
-        self.catalog_mutex.lockExclusive();
-        defer self.catalog_mutex.unlockExclusive();
-        var internal = try enrichmentFromPublic(self.alloc, cfg);
-        defer internal.deinit(self.alloc);
+    pub const EnrichmentEnsureSummary = struct {
+        added: usize = 0,
+        updated: usize = 0,
 
-        try validateEnrichmentConfig(self, internal);
-
-        for (self.enrichments.items) |*entry| {
-            if (!std.mem.eql(u8, entry.name, internal.name)) continue;
-            if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) return .unchanged;
-
-            // Changing the cardinality of a live consumer requires rebuilding its
-            // persisted member mappings, replay state and publication coverage.
-            if (entry.kind == .embedding and internal.kind == .embedding and
-                (entry.embedding_input == .pdf_page_images) != (internal.embedding_input == .pdf_page_images) and
-                try self.embeddingHasIndexConsumer(internal.name)) return error.EnrichmentInUse;
-
-            var replacement = try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal);
-            var previous = entry.*;
-            entry.* = replacement;
-            self.validateEnrichmentCatalogGraph() catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            const has_generated_enrichment_targets = self.computeGeneratedEnrichmentTargetCache() catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            self.persistEnrichmentCatalog(store) catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            previous.deinit(self.alloc);
-            self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-            return .updated;
+        pub fn changed(self: @This()) bool {
+            return self.added != 0 or self.updated != 0;
         }
 
-        const enrichment_checkpoint = self.enrichments.items.len;
-        errdefer self.truncateEnrichments(enrichment_checkpoint);
+        pub fn singleResult(self: @This()) EnrichmentUpsertResult {
+            if (self.added != 0) return .added;
+            return if (self.updated != 0) .updated else .unchanged;
+        }
+    };
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal));
-        try self.validateEnrichmentCatalogGraph();
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
-        try self.persistEnrichmentCatalog(store);
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-        return .added;
+    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
+        return (try self.upsertEnrichments(store, &.{cfg})).singleResult();
+    }
+
+    /// A hidden restore owner can already have physical consumers of several
+    /// missing producers. Validate and publish the complete graph once, never
+    /// an invalid prefix of the desired definitions.
+    pub fn upsertEnrichments(self: *IndexManager, store: anytype, configs: []const types.EnrichmentConfig) !EnrichmentEnsureSummary {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+
+        const checkpoint = self.enrichments.items.len;
+        var replaced: std.ArrayList(EnrichmentReplacement) = .empty;
+        defer replaced.deinit(self.alloc);
+        errdefer {
+            // Appends may move entries. Undo replacements by slot, in reverse
+            // order, before freeing any newly appended definitions.
+            while (replaced.pop()) |undo| {
+                self.enrichments.items[undo.index].deinit(self.alloc);
+                self.enrichments.items[undo.index] = undo.previous;
+            }
+            self.truncateEnrichments(checkpoint);
+        }
+
+        for (configs) |cfg| {
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            errdefer internal.deinit(self.alloc);
+            for (self.enrichments.items, 0..) |*entry, i| {
+                if (!std.mem.eql(u8, entry.name, internal.name)) continue;
+                if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) {
+                    internal.deinit(self.alloc);
+                    break;
+                }
+
+                try replaced.append(self.alloc, .{ .index = i, .previous = entry.* });
+                entry.* = internal;
+                break;
+            } else {
+                try self.enrichments.append(self.alloc, internal);
+            }
+        }
+
+        const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
+        if (!summary.changed()) return summary;
+        try self.publishEnrichmentsLocked(store, replaced.items);
+        for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
+        return summary;
     }
 
     pub fn removeEnrichment(self: *IndexManager, store: anytype, kind: types.EnrichmentKind, name: []const u8) !bool {
@@ -14501,9 +14530,10 @@ pub const IndexManager = struct {
                 null,
                 .{ .kind = internal_kind, .name = name },
             );
-            entry.deinit(self.alloc);
-            _ = self.enrichments.orderedRemove(i);
+            var removed = self.enrichments.orderedRemove(i);
+            errdefer self.enrichments.insertAssumeCapacity(i, removed);
             try self.persistEnrichmentCatalog(store);
+            removed.deinit(self.alloc);
             self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
             return true;
         }
@@ -16202,19 +16232,11 @@ pub const IndexManager = struct {
         defer self.catalog_mutex.unlockExclusive();
         if (self.get(name) == null) return false;
 
-        if (try self.removeStatusOnlyConfig(store, name, atomic_mutation)) {
-            // Quarantined (failed-to-load) indexes live in the status-only
-            // list; removing one must also clear its recorded load error so a
-            // subsequent recreate starts clean.
-            self.dropFailedIndexLoad(name);
-            self.dropIndexLoadStateNoLock(name);
-            return true;
-        }
+        if (try self.removeStatusOnlyConfig(store, name, atomic_mutation)) return true;
         for (self.text_indexes.items, 0..) |*entry, i| {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16227,7 +16249,6 @@ pub const IndexManager = struct {
                 self.retireTextIndexEntry(entry);
                 _ = self.text_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16252,7 +16273,6 @@ pub const IndexManager = struct {
                 for (entry.embedding_names) |embedding_name| {
                     if (self.ownsGeneratedEmbeddingArtifacts(name, embedding_name)) try owned_embedding_names.append(self.alloc, embedding_name);
                 }
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
                     name,
                     entry.config.kind,
@@ -16274,7 +16294,6 @@ pub const IndexManager = struct {
                 self.retireDenseIndexEntry(entry);
                 _ = self.dense_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 if (replicated_leann) if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
                     // Records are skipped by incarnation anyway; this only
@@ -16306,7 +16325,6 @@ pub const IndexManager = struct {
                 for (entry.embedding_names) |embedding_name| {
                     if (self.ownsGeneratedEmbeddingArtifacts(name, embedding_name)) try owned_embedding_names.append(self.alloc, embedding_name);
                 }
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
                     name,
                     entry.config.kind,
@@ -16321,7 +16339,6 @@ pub const IndexManager = struct {
                 self.freeSparseIndexEntry(entry);
                 _ = self.sparse_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16331,7 +16348,6 @@ pub const IndexManager = struct {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16343,7 +16359,6 @@ pub const IndexManager = struct {
                 self.freeGraphIndexEntry(entry);
                 _ = self.graph_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16353,7 +16368,6 @@ pub const IndexManager = struct {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16364,7 +16378,6 @@ pub const IndexManager = struct {
                 self.freeAlgebraicIndexEntry(entry);
                 _ = self.algebraic_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16377,46 +16390,20 @@ pub const IndexManager = struct {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
 
-        for (self.status_only_index_configs, 0..) |cfg, i| {
-            if (!std.mem.eql(u8, cfg.name, name)) continue;
+        const removal = try self.prepareStatusRemoval(name) orelse return error.IndexNotFound;
+        errdefer removal.cancel(self);
+        const cfg = self.status_only_index_configs[removal.index];
+        const index_path = try self.indexPath(name);
+        defer self.alloc.free(index_path);
 
-            var rebuild_cfg = try types.IndexConfig.clone(self.alloc, cfg);
-            errdefer rebuild_cfg.deinit(self.alloc);
-            const index_path = try self.indexPath(name);
-            defer self.alloc.free(index_path);
-
-            self.deleteIndexRootForName(name, index_path);
-            try self.openConfiguredIndex(store, rebuild_cfg, false, false);
-            errdefer self.removeInMemory(name);
-
-            const replacement: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            errdefer if (replacement.len > 0) self.alloc.free(replacement);
-
-            var out: usize = 0;
-            var removed = cfg;
-            for (self.status_only_index_configs, 0..) |existing, existing_i| {
-                if (existing_i == i) continue;
-                replacement[out] = existing;
-                out += 1;
-            }
-            self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = replacement;
-
-            self.dropFailedIndexLoad(name);
-            self.dropIndexLoadStateNoLock(name);
-            try self.refreshGeneratedEnrichmentTargetCache();
-
-            self.invalidateWritePlanSnapshot();
-            const kind = rebuild_cfg.kind;
-            removed.deinit(self.alloc);
-            rebuild_cfg.deinit(self.alloc);
-            return kind;
-        }
-
-        return error.IndexNotFound;
+        self.deleteIndexRootForName(name, index_path);
+        try self.openConfiguredIndex(store, cfg, false, false);
+        errdefer self.removeInMemory(name);
+        const generated_targets = try self.computeGeneratedEnrichmentTargetCache();
+        removal.commit(self);
+        self.storeGeneratedEnrichmentTargetCache(generated_targets);
+        self.invalidateWritePlanSnapshot();
+        return cfg.kind;
     }
 
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
@@ -16482,47 +16469,16 @@ pub const IndexManager = struct {
             else => {},
         }
 
-        var status_only_index: ?usize = null;
-        for (self.status_only_index_configs, 0..) |status_cfg, i| {
-            if (std.mem.eql(u8, status_cfg.name, cfg.name)) {
-                status_only_index = i;
-                break;
-            }
-        }
-        const status_replacement: ?[]types.IndexConfig = if (status_only_index) |remove_i| blk: {
-            const next: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            var out: usize = 0;
-            for (self.status_only_index_configs, 0..) |status_cfg, i| {
-                if (i == remove_i) continue;
-                next[out] = status_cfg;
-                out += 1;
-            }
-            break :blk next;
-        } else null;
-        var status_replacement_committed = false;
-        defer if (!status_replacement_committed) if (status_replacement) |next| {
-            if (next.len > 0) self.alloc.free(next);
-        };
-
-        try self.ensureDetachedIndexCapacity(replacement.*);
-        const replacement_generates = try self.configRequiresEnrichmentReplay(detachedIndexConfig(replacement).*);
+        const status = try self.prepareStatusRemoval(cfg.name);
+        errdefer if (status) |removal| removal.cancel(self);
+        const slot = try self.prepareReplacementSlot(cfg, status != null);
+        const replacement_generates = try self.openedIndexGenerates(replacement);
         const generated_targets = replacement_generates or
             try self.computeGeneratedEnrichmentTargetCacheExcluding(cfg.name, null);
 
         try self.writeActiveIndexRootPointer(target_path, replacement_relative_path);
-        const retired = self.detachInMemoryNoLock(cfg.name);
-        self.appendDetachedIndexAssumeCapacity(replacement);
-        if (status_only_index) |remove_i| {
-            var removed = self.status_only_index_configs[remove_i];
-            if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = status_replacement.?;
-            status_replacement_committed = true;
-            removed.deinit(self.alloc);
-        }
-        self.dropFailedIndexLoad(cfg.name);
+        const retired = self.installReplacementAssumeCapacity(slot, replacement);
+        if (status) |removal| removal.commit(self);
         self.storeGeneratedEnrichmentTargetCache(generated_targets);
         self.invalidateWritePlanSnapshot();
         return retired;
@@ -16717,12 +16673,14 @@ pub const IndexManager = struct {
 
         var prepared = try self.prepareFailedIndexLoad(cfg.*, failure_reason, repair_id);
         defer prepared.deinit(self);
+        const generated_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
         if (previous_pointer) |value| {
             try self.writeActiveIndexRootPointer(target_path, value);
         } else {
             try self.clearActiveIndexRootPointer(target_path);
         }
         self.removeInMemory(name);
+        self.cached_has_generated_enrichment_targets.store(generated_targets, .release);
         self.invalidateWritePlanSnapshot();
         const snapshot = self.commitPreparedFailedIndexLoad(&prepared);
         return .{
@@ -16906,84 +16864,92 @@ pub const IndexManager = struct {
         }
     }
 
+    // Prepare under catalog ownership, before any durable cutover. The
+    // surviving configs transfer ownership only on commit. The removed
+    // definition and its retry identity must disappear together.
+    const StatusRemoval = struct {
+        index: usize,
+        next: []types.IndexConfig,
+
+        fn cancel(removal: @This(), manager: *IndexManager) void {
+            if (removal.next.len != 0) manager.alloc.free(removal.next);
+        }
+
+        fn commit(removal: @This(), manager: *IndexManager) void {
+            var removed = manager.status_only_index_configs[removal.index];
+            manager.alloc.free(manager.status_only_index_configs);
+            manager.status_only_index_configs = removal.next;
+            manager.dropFailedIndexLoad(removed.name);
+            manager.dropIndexLoadStateNoLock(removed.name);
+            removed.deinit(manager.alloc);
+        }
+    };
+
+    fn prepareStatusRemoval(self: *IndexManager, name: []const u8) !?StatusRemoval {
+        const old = self.status_only_index_configs;
+        for (old, 0..) |cfg, i| {
+            if (!std.mem.eql(u8, cfg.name, name)) continue;
+            const next: []types.IndexConfig = if (old.len > 1)
+                try self.alloc.alloc(types.IndexConfig, old.len - 1)
+            else
+                &.{};
+            @memcpy(next[0..i], old[0..i]);
+            @memcpy(next[i..], old[i + 1 ..]);
+            return .{ .index = i, .next = next };
+        }
+        return null;
+    }
+
     fn removeStatusOnlyConfig(
         self: *IndexManager,
         store: anytype,
         name: []const u8,
         atomic_mutation: ?AtomicCatalogMutation,
     ) !bool {
-        for (self.status_only_index_configs, 0..) |cfg, i| {
-            if (!std.mem.eql(u8, cfg.name, name)) continue;
-
-            const index_path = try self.indexPath(name);
-            defer self.alloc.free(index_path);
-            var artifact_refs = self.bestEffortArtifactRefsFromConfig(cfg);
-            defer artifact_refs.deinit(self.alloc);
-            const cleanup_artifacts = cfg.kind == .dense_vector or cfg.kind == .sparse_vector;
-            const owned_chunk_name = if (cleanup_artifacts) blk: {
-                const chunk_name = artifact_refs.chunk_name orelse break :blk null;
-                if (try self.chunkArtifactsReferencedElsewhereIncludingStatusOnly(name, chunk_name)) break :blk null;
-                break :blk try self.alloc.dupe(u8, chunk_name);
-            } else null;
-            defer if (owned_chunk_name) |chunk_name| self.alloc.free(chunk_name);
-            const owned_embedding_name = if (cleanup_artifacts) blk: {
-                const embedding_name = artifact_refs.embedding_name orelse break :blk null;
-                if (try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) break :blk null;
-                break :blk try self.alloc.dupe(u8, embedding_name);
-            } else null;
-            defer if (owned_embedding_name) |embedding_name| self.alloc.free(embedding_name);
-            var owned_embedding_names = std.ArrayListUnmanaged([]const u8).empty;
-            defer owned_embedding_names.deinit(self.alloc);
-            if (cleanup_artifacts) for (artifact_refs.embedding_names) |embedding_name| {
-                if (!try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) {
-                    try owned_embedding_names.append(self.alloc, embedding_name);
-                }
-            };
-            const replacement: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            var replacement_owned = replacement.len > 0;
-            errdefer if (replacement_owned) self.alloc.free(replacement);
-            var out: usize = 0;
-            var removed = cfg;
-            var removed_owned = false;
-            defer if (removed_owned) removed.deinit(self.alloc);
-            for (self.status_only_index_configs, 0..) |existing, existing_i| {
-                if (existing_i == i) continue;
-                replacement[out] = existing;
-                out += 1;
+        const removal = try self.prepareStatusRemoval(name) orelse return false;
+        errdefer removal.cancel(self);
+        const cfg = self.status_only_index_configs[removal.index];
+        const index_path = try self.indexPath(name);
+        defer self.alloc.free(index_path);
+        var artifact_refs = self.bestEffortArtifactRefsFromConfig(cfg);
+        defer artifact_refs.deinit(self.alloc);
+        const cleanup_artifacts = cfg.kind == .dense_vector or cfg.kind == .sparse_vector;
+        const owned_chunk_name = if (cleanup_artifacts) blk: {
+            const chunk_name = artifact_refs.chunk_name orelse break :blk null;
+            if (try self.chunkArtifactsReferencedElsewhereIncludingStatusOnly(name, chunk_name)) break :blk null;
+            break :blk try self.alloc.dupe(u8, chunk_name);
+        } else null;
+        defer if (owned_chunk_name) |chunk_name| self.alloc.free(chunk_name);
+        const owned_embedding_name = if (cleanup_artifacts) blk: {
+            const embedding_name = artifact_refs.embedding_name orelse break :blk null;
+            if (try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) break :blk null;
+            break :blk try self.alloc.dupe(u8, embedding_name);
+        } else null;
+        defer if (owned_embedding_name) |embedding_name| self.alloc.free(embedding_name);
+        var owned_embedding_names = std.ArrayListUnmanaged([]const u8).empty;
+        defer owned_embedding_names.deinit(self.alloc);
+        if (cleanup_artifacts) for (artifact_refs.embedding_names) |embedding_name| {
+            if (!try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) {
+                try owned_embedding_names.append(self.alloc, embedding_name);
             }
-            // Status-only configs are deliberately excluded from the runtime
-            // generated-target cache, so this value is unchanged by removal.
-            // Compute it before the catalog commit to keep the commit boundary
-            // free of fallible planning.
-            const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
-            var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
-                name,
-                cfg.kind,
-                coverageGenerationForConfig(cfg),
-                owned_chunk_name,
-                owned_embedding_name,
-                owned_embedding_names.items,
-            );
-            defer artifact_cleanup.deinit();
-            const commit_mutation = try combineRemovalCatalogMutation(atomic_mutation, &artifact_cleanup);
-            // All fallible cleanup planning is complete. Catalog absence and
-            // marker deletion now commit immediately before runtime removal.
-            try self.persistCatalogExcludingWithAtomicMutation(store, name, commit_mutation);
-            self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = replacement;
-            replacement_owned = false;
-            removed_owned = true;
-            defer self.dropIndexLoadStateNoLock(name);
-
-            self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-            self.clearAppliedSequenceAfterCatalogRemoval(store, name);
-            self.invalidateIndexRootForName(name, index_path);
-            return true;
-        }
-        return false;
+        };
+        var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
+            name,
+            cfg.kind,
+            coverageGenerationForConfig(cfg),
+            owned_chunk_name,
+            owned_embedding_name,
+            owned_embedding_names.items,
+        );
+        defer artifact_cleanup.deinit();
+        const commit_mutation = try combineRemovalCatalogMutation(atomic_mutation, &artifact_cleanup);
+        // All fallible cleanup planning is complete. Catalog absence and
+        // marker deletion now commit immediately before runtime removal.
+        try self.persistCatalogExcludingWithAtomicMutation(store, name, commit_mutation);
+        self.clearAppliedSequenceAfterCatalogRemoval(store, name);
+        self.invalidateIndexRootForName(name, index_path);
+        removal.commit(self);
+        return true;
     }
 
     pub fn requiresEnrichmentReplay(self: *const IndexManager, name: []const u8) !bool {
@@ -17020,56 +16986,10 @@ pub const IndexManager = struct {
         excluded_index_name: ?[]const u8,
         excluded_enrichment: ?ExcludedEnrichment,
     ) !bool {
-        for (self.dense_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (try parseDenseGeneratorConfig(self.alloc, entry.config.config_json)) |generator| {
-                generator.deinit(self.alloc);
-                return true;
-            }
-            if (entry.embedding_name) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-            for (entry.embedding_names) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.sparse_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (try parseSparseGeneratorConfig(self.alloc, entry.config.config_json)) |generator| {
-                generator.deinit(self.alloc);
-                return true;
-            }
-            if (entry.embedding_name) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-            for (entry.embedding_names) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.text_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (entry.chunk_name) |chunk_name| {
-                const chunk_cfg = self.getEnrichmentExcluding(.chunk, chunk_name, excluded_enrichment) orelse continue;
-                if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) return true;
-            }
-            for (entry.source_artifact_names) |artifact_name| {
-                if (self.getEnrichmentExcluding(.chunk, artifact_name, excluded_enrichment) != null or
-                    self.getEnrichmentExcluding(.asset, artifact_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.graph_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            for (entry.artifact_sources) |source| {
-                if (self.getEnrichmentExcluding(.chunk, source.artifact_name, excluded_enrichment) != null or
-                    self.getEnrichmentExcluding(.asset, source.artifact_name, excluded_enrichment) != null) return true;
+        inline for (.{ self.dense_indexes.items, self.sparse_indexes.items, self.text_indexes.items, self.graph_indexes.items }) |entries| {
+            for (entries) |*entry| {
+                if (excluded_index_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+                if (try self.isGeneratedEnrichmentTarget(entry, excluded_enrichment)) return true;
             }
         }
         for (self.enrichments.items) |entry| {
@@ -17079,6 +16999,49 @@ pub const IndexManager = struct {
             if (entry.kind == .asset) return true;
         }
         return false;
+    }
+
+    // Inspect the opened entry so retry and repair use exactly the same
+    // criteria as catalog load without reparsing text or graph definitions.
+    fn isGeneratedEnrichmentTarget(self: *const IndexManager, entry: anytype, excluded: ?ExcludedEnrichment) !bool {
+        switch (@TypeOf(entry.*)) {
+            DenseIndex, SparseIndex => {
+                const parseGenerator = if (@TypeOf(entry.*) == DenseIndex) parseDenseGeneratorConfig else parseSparseGeneratorConfig;
+                if (try parseGenerator(self.alloc, entry.config.config_json)) |generator| {
+                    generator.deinit(self.alloc);
+                    return true;
+                }
+                if (entry.embedding_name) |name| {
+                    if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
+                }
+                for (entry.embedding_names) |name| {
+                    if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
+                }
+            },
+            TextIndex => {
+                if (entry.chunk_name) |name| {
+                    const chunk = self.getEnrichmentExcluding(.chunk, name, excluded) orelse return false;
+                    if (chunk.source_artifact_name.len == 0 or self.assetGroupRoot(chunk.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk.source_artifact_name)) return true;
+                }
+                for (entry.source_artifact_names) |name| {
+                    if (self.getEnrichmentExcluding(.chunk, name, excluded) != null or
+                        self.getEnrichmentExcluding(.asset, name, excluded) != null) return true;
+                }
+            },
+            GraphIndex => for (entry.artifact_sources) |source| {
+                if (self.getEnrichmentExcluding(.chunk, source.artifact_name, excluded) != null or
+                    self.getEnrichmentExcluding(.asset, source.artifact_name, excluded) != null) return true;
+            },
+            AlgebraicIndex => {},
+            else => unreachable,
+        }
+        return false;
+    }
+
+    fn openedIndexGenerates(self: *const IndexManager, opened: *const OpenedIndex) !bool {
+        return switch (opened.*) {
+            inline else => |*entry| self.isGeneratedEnrichmentTarget(entry, null),
+        };
     }
 
     fn refreshGeneratedEnrichmentTargetCache(self: *IndexManager) !void {
@@ -17094,6 +17057,13 @@ pub const IndexManager = struct {
             if (entry.seed_json.len > 0) break true;
         } else false;
         self.cached_has_seed_mappings.store(mapped, .release);
+        var context: ContextInputs = .none;
+        for (self.enrichments.items) |entry| {
+            if (entry.kind != .asset or entry.context_sources_json.len == 0) continue;
+            context = ContextInputs.fromDeclaration(entry.context_sources_json);
+            if (context == .generated) break;
+        }
+        self.cached_own_context.store(context, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
     }
 
@@ -17123,9 +17093,21 @@ pub const IndexManager = struct {
         }
     };
 
-    /// Replace the host context-dependency topology. Callers hold the apply
-    /// lock so commits observe one consistent topology.
-    pub fn setContextDependencyHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !void {
+    pub const ContextHost = struct {
+        arena: *std.heap.ArenaAllocator,
+        table_id: []const u8,
+        inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig,
+
+        pub fn deinit(self: ContextHost) void {
+            const alloc = self.arena.child_allocator;
+            self.arena.deinit();
+            alloc.destroy(self.arena);
+        }
+    };
+
+    /// Allocate everything before committing the replacement. Inputs may
+    /// borrow from the currently installed topology.
+    pub fn prepareContextHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !ContextHost {
         const arena = try self.alloc.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(self.alloc);
         errdefer {
@@ -17139,14 +17121,44 @@ pub const IndexManager = struct {
             .artifact = try a.dupe(u8, d.artifact),
             .stored_json = try a.dupe(u8, d.stored_json),
         };
-        const owned_table_id = try a.dupe(u8, table_id);
+        return .{ .arena = arena, .table_id = try a.dupe(u8, table_id), .inbound = copy };
+    }
+
+    /// Ownership transfers under exclusive DB apply. There are no fallible
+    /// steps between publishing the durable and in-memory topologies.
+    pub fn installContextHost(self: *IndexManager, host: ContextHost) void {
         if (self.context_host_arena) |old| {
             old.deinit();
             self.alloc.destroy(old);
         }
-        self.context_host_arena = arena;
-        self.context_table_id = owned_table_id;
-        self.context_inbound = copy;
+        self.context_host_arena = host.arena;
+        self.context_table_id = host.table_id;
+        self.context_inbound = host.inbound;
+        self.refreshInboundContext();
+    }
+
+    /// The installed host owns these records in one arena. Compact under
+    /// exclusive apply so retiring a dependent never needs a new host.
+    pub fn pruneContextInbound(self: *IndexManager, live: anytype) bool {
+        var kept: usize = 0;
+        for (self.context_inbound, 0..) |entry, i| {
+            if (!live.containsDependent(entry.dependent_table_id)) continue;
+            if (kept != i) self.context_inbound[kept] = entry;
+            kept += 1;
+        }
+        if (kept == self.context_inbound.len) return false;
+        self.context_inbound = self.context_inbound[0..kept];
+        self.refreshInboundContext();
+        return true;
+    }
+
+    fn refreshInboundContext(self: *IndexManager) void {
+        var context: ContextInputs = .none;
+        for (self.context_inbound) |entry| {
+            context = ContextInputs.fromDeclaration(entry.stored_json);
+            if (context == .generated) break;
+        }
+        self.cached_inbound_context.store(context, .release);
     }
 
     pub fn lockContextDependencies(self: *IndexManager) void {
@@ -17175,7 +17187,11 @@ pub const IndexManager = struct {
     /// Whether writes to this table can affect any context dependency (own
     /// enrichments or registered foreign dependents). Cheap: no allocation.
     pub fn hasContextDependents(self: *const IndexManager) bool {
-        return self.context_inbound.len != 0 or self.hasAssetContextSources();
+        return self.hasInboundContext() or self.hasAssetContextSources();
+    }
+
+    pub fn hasInboundContext(self: *const IndexManager) bool {
+        return self.cached_inbound_context.load(.acquire) != .none;
     }
 
     /// Own and inbound declarations, for building source-side specs.
@@ -17274,28 +17290,24 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// Cheap gate for generated-record staging: does any declaration (own or
-    /// inbound) read generated artifacts or generated graph edges?
+    const ContextInputs = enum(u8) {
+        none,
+        primary,
+        generated,
+
+        fn fromDeclaration(stored_json: []const u8) ContextInputs {
+            if (std.mem.indexOf(u8, stored_json, "_artifacts.") != null or
+                std.mem.indexOf(u8, stored_json, "\"include_generated\":true") != null) return .generated;
+            return .primary;
+        }
+    };
+
     pub fn contextReadsGenerated(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (std.mem.indexOf(u8, entry.context_sources_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, entry.context_sources_json, "\"include_generated\":true") != null) return true;
-        }
-        for (self.context_inbound) |d| {
-            if (std.mem.indexOf(u8, d.stored_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, d.stored_json, "\"include_generated\":true") != null) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) == .generated or self.cached_inbound_context.load(.acquire) == .generated;
     }
 
-    /// Whether any admitted asset enrichment declares context sources. The
-    /// commit path consults this before computing dependency notices so tables
-    /// without dependents pay nothing.
     pub fn hasAssetContextSources(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (entry.kind == .asset and entry.context_sources_json.len != 0) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) != .none;
     }
 
     pub fn hasAssetNeighborContext(self: *const IndexManager) bool {
@@ -25938,7 +25950,10 @@ pub const IndexManager = struct {
             );
         };
         errdefer opened.deinit(self);
-        try self.appendOpenedIndex(opened);
+        if (self.failed_index_loads.contains(cfg.name))
+            try self.insertRecoveredIndex(&opened)
+        else
+            try self.appendOpenedIndex(opened);
         if (cfg.kind == .algebraic) {
             if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
                 if (self.algebraicIndex(cfg.name)) |entry| {
@@ -26968,7 +26983,7 @@ pub const IndexManager = struct {
         if (self.failed_index_loads.count() != 0 or self.status_only_index_configs.len != 0) return false;
         var repairs = self.repair_unavailable_indexes.valueIterator();
         while (repairs.next()) |slot| if (slot.blocked()) return false;
-        const indexes = try serializeCatalog(self.alloc, self);
+        const indexes = try self.publicationIndexes(self.alloc);
         defer self.alloc.free(indexes);
         const enrichments = try self.publicationEnrichments(self.alloc);
         defer self.alloc.free(enrichments);
@@ -27026,6 +27041,7 @@ pub const IndexManager = struct {
         };
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
         if (reader_version) |version| self.publishCatalogReaderStamp(version);
         _ = self.write_plan_generation.fetchAdd(1, .release);
     }
@@ -27328,6 +27344,8 @@ pub const IndexManager = struct {
         }
         const retained_producers = try self.enrichmentsAfterIndexRemovalAlloc(excluded_name, definitions, jobs.value);
         defer self.alloc.free(retained_producers);
+        // Publish this once after commit. Callers still see the old producer
+        // set before this transaction and must not overwrite this decision.
         const has_generated_targets = targets: {
             const previous = self.enrichments.items;
             self.enrichments.items = retained_producers;
@@ -27391,6 +27409,8 @@ pub const IndexManager = struct {
         const reader_version = try self.stampCatalogReaderVersion(&txn, resolver_data);
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
+        self.accountForCatalogRemoval(excluded_name);
         self.publishCatalogReaderStamp(reader_version);
         self.truncateResolvers(0);
         self.invalidateResolverNamespaceLookup();
@@ -27428,14 +27448,100 @@ pub const IndexManager = struct {
         };
 
         const configs = try enrichment_catalog.deserializeCatalog(self.alloc, data);
-        defer {
+        errdefer {
             for (configs) |*cfg| cfg.deinit(self.alloc);
             self.alloc.free(configs);
         }
-        for (configs) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        // The decoder already owns every field. Validate the overlay before
+        // publishing anything and adopt its backing array on an ordinary open.
+        try @import("enrichment_execution.zig").apply(self.alloc, &txn, configs);
+        if (self.enrichments.capacity == 0) {
+            self.enrichments = .fromOwnedSlice(configs);
+        } else {
+            try self.enrichments.appendSlice(self.alloc, configs);
+            self.alloc.free(configs);
         }
-        try @import("enrichment_execution.zig").apply(self.alloc, &txn, self.enrichments.items);
+    }
+
+    // Physical publication binds exact bytes. Older writers could append
+    // quarantined indexes after all live kinds, and v1 omitted generations.
+    // Remember only the interleaving, never a second copy of the definitions.
+    const IndexCatalogLayout = struct {
+        version: u32 = 2,
+        kinds: []types.IndexKind = &.{},
+
+        pub fn deinit(self: @This(), manager: *IndexManager) void {
+            manager.alloc.free(self.kinds);
+        }
+    };
+
+    /// Called on validated catalog bytes before releasing the load snapshot
+    /// or committing a row catalog alignment. Normal catalogs allocate nothing.
+    pub fn prepareIndexCatalogLayout(self: *IndexManager, data: []const u8, configs: []const types.IndexConfig) !IndexCatalogLayout {
+        if (data.len == 0 and configs.len == 0) return .{};
+        if (data.len < 12 or std.mem.readInt(u32, data[8..12], .little) != configs.len) return error.InvalidIndexCatalog;
+        const version = std.mem.readInt(u32, data[4..8], .little);
+        if (version == 2) {
+            var previous: types.IndexKind = .full_text;
+            for (configs) |cfg| {
+                if (@backingInt(cfg.kind) < @backingInt(previous)) break;
+                previous = cfg.kind;
+            } else return .{};
+        } else if (version != 1) return error.UnsupportedIndexCatalogVersion;
+        const kinds = try self.alloc.alloc(types.IndexKind, configs.len);
+        for (configs, kinds) |cfg, *kind| kind.* = cfg.kind;
+        return .{ .version = version, .kinds = kinds };
+    }
+
+    pub fn installIndexCatalogLayout(self: *IndexManager, layout: IndexCatalogLayout) void {
+        self.index_catalog_layout.deinit(self);
+        self.index_catalog_layout = layout;
+    }
+
+    fn publicationIndexes(self: *IndexManager, alloc: Allocator) ![]u8 {
+        const layout = self.index_catalog_layout;
+        if (layout.version == 2 and layout.kinds.len == 0) return serializeCatalog(alloc, self);
+        if (layout.kinds.len != self.count()) return error.InvalidIndexCatalog;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, "AIDX");
+        try appendU32(&out, alloc, layout.version);
+        try appendU32(&out, alloc, self.count());
+
+        // Rebuild from the current runtime, so changed generations still
+        // invalidate publication. Each kind advances monotonically through
+        // its live entries and any placeholders for unavailable indexes.
+        const Cursor = struct { live: usize = 0, missing: usize = 0, status: usize = 0 };
+        var cursors: [@typeInfo(types.IndexKind).@"enum".field_names.len]Cursor = @splat(.{});
+        for (layout.kinds) |kind| {
+            const cursor = &cursors[@backingInt(kind)];
+            const cfg = entry: {
+                while (cursor.status < self.status_only_index_configs.len) : (cursor.status += 1) {
+                    const candidate = &self.status_only_index_configs[cursor.status];
+                    if (candidate.kind != kind) continue;
+                    const failure = self.failed_index_loads.getPtr(candidate.name) orelse return error.InvalidIndexCatalog;
+                    const position = cursor.live + cursor.missing;
+                    if (failure.catalog_position > position) break;
+                    if (failure.catalog_position < position) return error.InvalidIndexCatalog;
+                    cursor.missing += 1;
+                    cursor.status += 1;
+                    break :entry candidate;
+                }
+                switch (kind) {
+                    inline else => |k| {
+                        const entries = self.indexList(k).items;
+                        if (cursor.live >= entries.len) return error.InvalidIndexCatalog;
+                        cursor.live += 1;
+                        break :entry &entries[cursor.live - 1].config;
+                    },
+                }
+            };
+            if (layout.version == 1) {
+                if (coverageGenerationForConfig(cfg.*) != internal_keys.derivedCoverageGeneration(cfg.config_json)) return error.InvalidIndexCatalog;
+                try appendCatalogDefinition(&out, alloc, cfg.*);
+            } else try appendCatalogConfig(&out, alloc, cfg.*);
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     fn publicationEnrichments(self: *IndexManager, alloc: Allocator) ![]u8 {
@@ -27520,11 +27626,13 @@ pub const IndexManager = struct {
             self.truncateEnrichments(enrichment_checkpoint);
             self.truncateResolvers(resolver_checkpoint);
         }
+        try self.enrichments.ensureUnusedCapacity(self.alloc, source.enrichments.items.len);
         for (source.enrichments.items) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+            self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
         }
+        try self.resolvers.ensureUnusedCapacity(self.alloc, source.resolvers.items.len);
         for (source.resolvers.items) |cfg| {
-            try self.resolvers.append(self.alloc, try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
+            self.resolvers.appendAssumeCapacity(try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
         }
         try self.retired_resolvers.ensureUnusedCapacity(self.alloc, source.retired_resolvers.items.len);
         errdefer {
@@ -28055,6 +28163,11 @@ pub const IndexManager = struct {
         return changed;
     }
 
+    fn appendEnrichmentClone(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !void {
+        try self.enrichments.ensureUnusedCapacity(self.alloc, 1);
+        self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+    }
+
     fn ensureChunkEnrichment(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !bool {
         if (self.getEnrichment(.chunk, cfg.name)) |existing| {
             if (!std.mem.eql(u8, existing.source_field, cfg.source_field) or
@@ -28071,7 +28184,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -28092,7 +28205,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -28114,7 +28227,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -30062,38 +30175,104 @@ pub const IndexManager = struct {
         };
     }
 
-    fn ensureDetachedIndexCapacity(self: *IndexManager, entry: DetachedIndex) !void {
-        switch (entry) {
-            .full_text => try self.text_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .dense_vector => try self.dense_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .sparse_vector => try self.sparse_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .graph => {
-                self.waitForGraphMetricSchedulePins();
-                try self.graph_indexes.ensureUnusedCapacity(self.alloc, 1);
+    fn indexList(self: *IndexManager, comptime kind: types.IndexKind) *std.ArrayListUnmanaged(@FieldType(OpenedIndex, @tagName(kind))) {
+        return switch (kind) {
+            .full_text => &self.text_indexes,
+            .dense_vector => &self.dense_indexes,
+            .sparse_vector => &self.sparse_indexes,
+            .graph => &self.graph_indexes,
+            .algebraic => &self.algebraic_indexes,
+        };
+    }
+
+    fn liveIndexPosition(self: *IndexManager, cfg: types.IndexConfig) ?usize {
+        switch (cfg.kind) {
+            inline else => |kind| for (self.indexList(kind).items, 0..) |*entry, i| {
+                if (std.mem.eql(u8, entry.config.name, cfg.name)) return i;
             },
-            .algebraic => try self.algebraic_indexes.ensureUnusedCapacity(self.alloc, 1),
+        }
+        return null;
+    }
+
+    /// Called only after the catalog transaction commits, with the old
+    /// runtime and status list still installed. A failed DDL changes nothing.
+    fn accountForCatalogRemoval(self: *IndexManager, name: []const u8) void {
+        if (self.failed_index_loads.count() == 0) return;
+        const cfg = self.get(name) orelse return;
+        const live = self.liveIndexPosition(cfg.*);
+        var position = live orelse if (self.failed_index_loads.getPtr(name)) |record| record.catalog_position else return;
+        for (self.status_only_index_configs) |other| {
+            if (other.kind != cfg.kind) continue;
+            const failure = self.failed_index_loads.getPtr(other.name) orelse continue;
+            if (failure.catalog_position > position) {
+                failure.catalog_position -= 1;
+            } else if (live != null) {
+                position += 1;
+            }
         }
     }
 
-    fn appendDetachedIndexAssumeCapacity(self: *IndexManager, entry: *DetachedIndex) void {
-        switch (entry.*) {
-            .full_text => |index| {
-                self.text_indexes.appendAssumeCapacity(index);
-                if (index.compaction_pending.load(.acquire)) TextMergeScheduler.schedule(&self.text_indexes.items[self.text_indexes.items.len - 1]);
-            },
-            .dense_vector => |index_value| {
-                const index = index_value;
-                if (index.vector_loader_context) |ctx| ctx.manager = self;
-                self.dense_indexes.appendAssumeCapacity(index);
-            },
-            .sparse_vector => |index| self.sparse_indexes.appendAssumeCapacity(index),
-            .graph => |index| {
-                self.graph_indexes.appendAssumeCapacity(index);
-                self.notifyGraphMetricConfiguration(index.metric_configs.len != 0);
-            },
-            .algebraic => |index| self.algebraic_indexes.appendAssumeCapacity(index),
+    const ReplacementSlot = struct { position: usize, occupied: bool };
+
+    /// Physical replacement leaves definition order unchanged. A live entry
+    /// keeps its slot even at full capacity. For recovery subtract the still
+    /// unavailable predecessors before committing the active pointer.
+    fn prepareReplacementSlot(self: *IndexManager, cfg: types.IndexConfig, quarantined: bool) !ReplacementSlot {
+        if (cfg.kind == .graph) self.waitForGraphMetricSchedulePins();
+        if (!quarantined) return .{
+            .position = self.liveIndexPosition(cfg) orelse return error.IndexReplacementConfigurationMismatch,
+            .occupied = true,
+        };
+        const failure = self.failed_index_loads.getPtr(cfg.name) orelse return error.IndexReplacementConfigurationMismatch;
+        var position = failure.catalog_position;
+        for (self.status_only_index_configs) |prior| {
+            if (prior.kind != cfg.kind) continue;
+            if (std.mem.eql(u8, prior.name, cfg.name)) break;
+            position = std.math.sub(usize, position, 1) catch return error.IndexReplacementConfigurationMismatch;
         }
-        entry.* = undefined;
+        switch (cfg.kind) {
+            inline else => |kind| {
+                const list = self.indexList(kind);
+                if (position > list.items.len) return error.IndexReplacementConfigurationMismatch;
+                try list.ensureUnusedCapacity(self.alloc, 1);
+            },
+        }
+        return .{ .position = position, .occupied = false };
+    }
+
+    fn insertRecoveredIndex(self: *IndexManager, opened: *OpenedIndex) !void {
+        // Only consumers change during a retry. A previously absent target
+        // must become visible before the next write sees the recovered plan.
+        const becomes_target = !self.hasGeneratedEnrichmentTargets() and try self.openedIndexGenerates(opened);
+        const slot = try self.prepareReplacementSlot(detachedIndexConfig(opened).*, true);
+        const retired = self.installReplacementAssumeCapacity(slot, opened);
+        std.debug.assert(retired == null);
+        if (becomes_target) self.cached_has_generated_enrichment_targets.store(true, .release);
+    }
+
+    fn installReplacementAssumeCapacity(self: *IndexManager, slot: ReplacementSlot, replacement: *DetachedIndex) ?DetachedIndex {
+        defer replacement.* = undefined;
+        switch (replacement.*) {
+            inline else => |*index, kind| {
+                const list = self.indexList(kind);
+                if (slot.occupied) {
+                    self.dropIndexLoadStateNoLock(index.config.name);
+                    std.mem.swap(@TypeOf(index.*), &list.items[slot.position], index);
+                } else {
+                    list.insertAssumeCapacity(slot.position, index.*);
+                }
+                const installed = &list.items[slot.position];
+                switch (kind) {
+                    .full_text => if (installed.compaction_pending.load(.acquire)) TextMergeScheduler.schedule(installed),
+                    .dense_vector => if (installed.vector_loader_context) |ctx| {
+                        ctx.manager = self;
+                    },
+                    .graph => self.notifyGraphMetricConfiguration(installed.metric_configs.len != 0),
+                    else => {},
+                }
+            },
+        }
+        return if (slot.occupied) replacement.* else null;
     }
 
     fn detachInMemoryNoLock(self: *IndexManager, name: []const u8) ?DetachedIndex {
@@ -39313,10 +39492,14 @@ fn coverageIdentityForConfig(cfg: types.IndexConfig) IndexManager.CoverageIdenti
 }
 
 fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
+    try appendCatalogDefinition(out, alloc, cfg);
+    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
+}
+
+fn appendCatalogDefinition(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
     try appendStr(out, alloc, cfg.name);
     try out.append(alloc, @backingInt(cfg.kind));
     try appendStr(out, alloc, cfg.config_json);
-    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
 /// Build the proposed index catalog from one snapshot without opening the
@@ -39355,68 +39538,54 @@ pub fn catalogWithGraphDeclaration(alloc: Allocator, existing: []const u8, candi
 }
 
 fn serializeCatalog(alloc: Allocator, manager: *const IndexManager) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-
-    try out.appendSlice(alloc, "AIDX");
-    try appendU32(&out, alloc, 2);
-    const count = manager.text_indexes.items.len + manager.dense_indexes.items.len + manager.sparse_indexes.items.len + manager.algebraic_indexes.items.len + manager.status_only_index_configs.len;
-    const graph_count = manager.graph_indexes.items.len;
-    try appendU32(&out, alloc, @intCast(count + graph_count));
-
-    for (manager.text_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.dense_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.sparse_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.graph_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.algebraic_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.status_only_index_configs) |cfg| {
-        try appendCatalogConfig(&out, alloc, cfg);
-    }
-
-    const owned = try alloc.dupe(u8, out.items);
-    out.deinit(alloc);
-    return owned;
+    return serializeCatalogExcluding(alloc, manager, null);
 }
 
-fn serializeCatalogExcluding(alloc: Allocator, manager: *const IndexManager, excluded_name: []const u8) ![]u8 {
+fn serializeCatalogExcluding(alloc: Allocator, manager: *const IndexManager, excluded_name: ?[]const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-
     try out.appendSlice(alloc, "AIDX");
     try appendU32(&out, alloc, 2);
-    std.debug.assert(manager.get(excluded_name) != null);
-    try appendU32(&out, alloc, manager.count() - 1);
+    if (excluded_name) |name| std.debug.assert(manager.get(name) != null);
+    try appendU32(&out, alloc, manager.count() - @as(u32, @intFromBool(excluded_name != null)));
 
-    for (manager.text_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
+    // Quarantine is local runtime state. Merge missing entries back into
+    // the definition stream so DDL on two replicas emits identical bytes.
+    inline for (.{
+        &manager.text_indexes,
+        &manager.dense_indexes,
+        &manager.sparse_indexes,
+        &manager.graph_indexes,
+        &manager.algebraic_indexes,
+    }, [_]types.IndexKind{ .full_text, .dense_vector, .sparse_vector, .graph, .algebraic }) |list, kind| {
+        var next: usize = 0;
+        var missing: usize = 0;
+        if (manager.failed_index_loads.count() != 0) for (manager.status_only_index_configs) |cfg| {
+            if (cfg.kind != kind) continue;
+            const failure = manager.failed_index_loads.getPtr(cfg.name) orelse continue;
+            const end = std.math.sub(usize, failure.catalog_position, missing) catch return error.InvalidIndexCatalog;
+            if (end < next or end > list.items.len) return error.InvalidIndexCatalog;
+            for (list.items[next..end]) |*entry| {
+                if (excluded_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+                try appendCatalogConfig(&out, alloc, entry.config);
+            }
+            next = end;
+            missing += 1;
+            if (excluded_name) |name| if (std.mem.eql(u8, cfg.name, name)) continue;
+            try appendCatalogConfig(&out, alloc, cfg);
+        };
+        for (list.items[next..]) |*entry| {
+            if (excluded_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+            try appendCatalogConfig(&out, alloc, entry.config);
+        }
     }
-    for (manager.dense_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.sparse_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.graph_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.algebraic_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
+    // Catalog-only readers can also have definitions without a failed load.
     for (manager.status_only_index_configs) |cfg| {
-        if (!std.mem.eql(u8, cfg.name, excluded_name)) try appendCatalogConfig(&out, alloc, cfg);
+        if (manager.failed_index_loads.contains(cfg.name)) continue;
+        if (excluded_name) |name| if (std.mem.eql(u8, cfg.name, name)) continue;
+        try appendCatalogConfig(&out, alloc, cfg);
     }
-
-    return try out.toOwnedSlice(alloc);
+    return out.toOwnedSlice(alloc);
 }
 
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]types.IndexConfig {
@@ -39722,16 +39891,47 @@ fn defaultFlatCentroidProbeCount() usize {
     return std.fmt.parseUnsigned(usize, std.mem.span(raw_z), 10) catch 0;
 }
 
+/// Interpret a catalog entry once, using the same validation as a live
+/// index. Stream names borrow the parsed config or the caller's index name.
+pub const DenseArtifactConfig = struct {
+    dense: DenseConfig,
+    generator: ?GeneratorConfig,
+    single_name: [1][]const u8,
+
+    pub fn init(alloc: Allocator, cfg: types.IndexConfig) !@This() {
+        if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, cfg.config_json, .{});
+        defer parsed.deinit();
+        const dense = try parseDenseConfigValue(alloc, parsed.value);
+        errdefer dense.deinit(alloc);
+        const generator = try parseDenseGeneratorConfigValue(alloc, parsed.value);
+        const name = if (generator) |g| g.embedding_name else dense.embedding_name;
+        return .{ .dense = dense, .generator = generator, .single_name = .{name orelse cfg.name} };
+    }
+
+    pub fn deinit(self: *const @This(), alloc: Allocator) void {
+        if (self.generator) |g| g.deinit(alloc);
+        self.dense.deinit(alloc);
+    }
+
+    pub fn requiresCoverage(self: *const @This()) bool {
+        return self.dense.external or self.dense.embedding_name != null or self.dense.embedding_names.len != 0 or self.generator != null;
+    }
+
+    pub fn names(self: *const @This()) []const []const u8 {
+        if (self.dense.embedding_names.len != 0) return self.dense.embedding_names;
+        return &self.single_name;
+    }
+};
+
 /// Returns whether rebuilding this dense projection depends on durable
 /// embedding artifacts and their authoritative coverage counter. Kept here so
 /// repair preflight and normal index open interpret the same config grammar.
 pub fn denseConfigRequiresArtifactCoverage(alloc: Allocator, cfg: types.IndexConfig) !bool {
     if (cfg.kind != .dense_vector) return false;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    return dense_cfg.external or dense_cfg.embedding_name != null or dense_cfg.embedding_names.len > 0 or generator != null;
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return config.requiresCoverage();
 }
 
 /// The first online vector family has no asynchronous/external producer.
@@ -39904,13 +40104,9 @@ pub fn denseConfigDimensions(alloc: Allocator, cfg: types.IndexConfig) !u32 {
 }
 
 pub fn denseConfigArtifactNameAlloc(alloc: Allocator, cfg: types.IndexConfig) ![]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    if (generator) |value| return try alloc.dupe(u8, value.embedding_name orelse cfg.name);
-    return try alloc.dupe(u8, dense_cfg.embedding_name orelse cfg.name);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return alloc.dupe(u8, config.single_name[0]);
 }
 
 pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
@@ -39933,18 +40129,9 @@ pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![
 /// singular helper above remains for compatibility-only call sites and must
 /// not be used for multi-source accounting or replay.
 pub fn denseConfigArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    const source_names: []const []const u8 = if (dense_cfg.embedding_names.len > 0)
-        dense_cfg.embedding_names
-    else if (generator) |value|
-        &.{value.embedding_name orelse cfg.name}
-    else
-        &.{dense_cfg.embedding_name orelse cfg.name};
-    return try cloneOwnedStrings(alloc, source_names);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return cloneOwnedStrings(alloc, config.names());
 }
 
 const TextConfig = struct {
@@ -40188,55 +40375,43 @@ fn validateContextSourcesConfig(alloc: Allocator, cfg: enrichment_catalog.Enrich
 }
 
 fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichment_catalog.EnrichmentConfig {
-    const execution_json = if (cfg.execution) |execution| blk: {
-        const json = try std.json.Stringify.valueAlloc(alloc, execution, .{});
-        errdefer alloc.free(json);
-        _ = try enrichment_types.parseExecutionPolicyJson(alloc, json);
-        break :blk json;
-    } else "";
-    errdefer if (execution_json.len > 0) alloc.free(execution_json);
-    const neighbor_context_json = if (cfg.neighbor_context) |context| blk: {
-        const json = try std.json.Stringify.valueAlloc(alloc, context, .{});
-        errdefer alloc.free(json);
-        var parsed = try enrichment_neighbor_context.parseConfigJson(alloc, json);
+    var out = try enrichment_catalog.EnrichmentConfig.clone(alloc, .{
+        .name = cfg.name,
+        .kind = publicEnrichmentKindToInternal(cfg.kind),
+        .source_field = if (cfg.kind == .group) "_group_unit" else if (cfg.template.len == 0) cfg.field else "",
+        .source_template = cfg.template,
+        .source_artifact_name = cfg.source_artifact_name,
+        .embedding_input = cfg.embedding_input,
+        .expected_dims = cfg.expected_dims,
+        .vector_space = cfg.vector_space,
+        .chunk_size = cfg.chunk_size,
+        .chunk_overlap = cfg.chunk_overlap,
+        .chunker_json = cfg.chunker_json,
+        .full_text_index = cfg.full_text_index,
+        .content_type = if (cfg.kind == .group) "application/json" else cfg.content_type,
+        .producer_json = if (cfg.kind == .group) "{\"type\":\"copy\"}" else cfg.producer_json,
+        .seed_json = cfg.seed_json,
+    });
+    errdefer out.deinit(alloc);
+    if (cfg.execution) |execution| {
+        out.execution_json = try std.json.Stringify.valueAlloc(alloc, execution, .{});
+        _ = try enrichment_types.parseExecutionPolicyJson(alloc, out.execution_json);
+    }
+    if (cfg.neighbor_context) |context| {
+        out.neighbor_context_json = try std.json.Stringify.valueAlloc(alloc, context, .{});
+        var parsed = try enrichment_neighbor_context.parseConfigJson(alloc, out.neighbor_context_json);
         parsed.deinit(alloc);
-        break :blk json;
-    } else "";
-    errdefer if (neighbor_context_json.len > 0) alloc.free(neighbor_context_json);
-    const context_sources_json = if (cfg.context_sources_json.len > 0) blk: {
+    }
+    if (cfg.context_sources_json.len > 0) {
         // Re-canonicalize: the stored form is the only accepted shape here,
         // public objects are converted (and table names resolved) at the edge.
         var parsed = try enrichment_context_sources.parseStoredJson(alloc, cfg.context_sources_json);
         defer parsed.deinit();
-        break :blk try parsed.canonicalJsonAlloc(alloc);
-    } else "";
-    errdefer if (context_sources_json.len > 0) alloc.free(context_sources_json);
-    const group_source_json = if (cfg.source) |source| try canonicalEnrichmentPart(alloc, source) else "";
-    errdefer if (group_source_json.len > 0) alloc.free(group_source_json);
-    const prior_context_json = if (cfg.prior_context) |context| try canonicalEnrichmentPart(alloc, context) else "";
-    errdefer if (prior_context_json.len > 0) alloc.free(prior_context_json);
-    return .{
-        .group_source_json = group_source_json,
-        .prior_context_json = prior_context_json,
-        .name = try alloc.dupe(u8, cfg.name),
-        .kind = publicEnrichmentKindToInternal(cfg.kind),
-        .source_field = if (cfg.kind == .group) try alloc.dupe(u8, "_group_unit") else if (cfg.template.len == 0 and cfg.field.len > 0) try alloc.dupe(u8, cfg.field) else "",
-        .source_template = if (cfg.template.len > 0) try alloc.dupe(u8, cfg.template) else "",
-        .source_artifact_name = if (cfg.source_artifact_name.len > 0) try alloc.dupe(u8, cfg.source_artifact_name) else "",
-        .embedding_input = cfg.embedding_input,
-        .expected_dims = cfg.expected_dims,
-        .vector_space = if (cfg.vector_space.len > 0) try alloc.dupe(u8, cfg.vector_space) else "",
-        .chunk_size = cfg.chunk_size,
-        .chunk_overlap = cfg.chunk_overlap,
-        .chunker_json = if (cfg.chunker_json.len > 0) try alloc.dupe(u8, cfg.chunker_json) else "",
-        .full_text_index = cfg.full_text_index,
-        .content_type = if (cfg.kind == .group) try alloc.dupe(u8, "application/json") else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
-        .producer_json = if (cfg.kind == .group) try alloc.dupe(u8, "{\"type\":\"copy\"}") else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
-        .neighbor_context_json = neighbor_context_json,
-        .context_sources_json = context_sources_json,
-        .execution_json = execution_json,
-        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
-    };
+        out.context_sources_json = try parsed.canonicalJsonAlloc(alloc);
+    }
+    if (cfg.source) |source| out.group_source_json = try canonicalEnrichmentPart(alloc, source);
+    if (cfg.prior_context) |context| out.prior_context_json = try canonicalEnrichmentPart(alloc, context);
+    return out;
 }
 
 fn internalEnrichmentConfigsEqual(alloc: Allocator, a: enrichment_catalog.EnrichmentConfig, b: enrichment_catalog.EnrichmentConfig) !bool {
@@ -40275,36 +40450,35 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         try parsePublicExecutionConfig(alloc, cfg.execution_json)
     else
         null;
-    const neighbor_context: ?types.EnrichmentNeighborContextConfig = if (cfg.neighbor_context_json.len > 0) blk: {
+    var out = try types.EnrichmentConfig.clone(alloc, .{
+        .name = cfg.name,
+        .kind = if (cfg.group_source_json.len > 0) .group else internalEnrichmentKindToPublic(cfg.kind),
+        .field = if (cfg.group_source_json.len > 0) "" else cfg.source_field,
+        .template = cfg.source_template,
+        .source_artifact_name = cfg.source_artifact_name,
+        .embedding_input = cfg.embedding_input,
+        .expected_dims = cfg.expected_dims,
+        .vector_space = cfg.vector_space,
+        .chunk_size = cfg.chunk_size,
+        .chunk_overlap = cfg.chunk_overlap,
+        .chunker_json = cfg.chunker_json,
+        .full_text_index = cfg.full_text_index,
+        .content_type = if (cfg.group_source_json.len > 0) "" else cfg.content_type,
+        .producer_json = if (cfg.group_source_json.len > 0) "" else cfg.producer_json,
+        .context_sources_json = cfg.context_sources_json,
+        .seed_json = cfg.seed_json,
+        .execution = execution,
+    });
+    errdefer out.deinit(alloc);
+    if (cfg.neighbor_context_json.len > 0) {
         const parsed = try enrichment_neighbor_context.parseConfigJson(alloc, cfg.neighbor_context_json);
-        break :blk .{
+        out.neighbor_context = .{
             .graph_index = parsed.graph_index,
             .edge_types = parsed.edge_types,
             .direction = parsed.direction,
             .limit = parsed.limit,
         };
-    } else null;
-    var out = types.EnrichmentConfig{
-        .name = try alloc.dupe(u8, cfg.name),
-        .kind = if (cfg.group_source_json.len > 0) .group else internalEnrichmentKindToPublic(cfg.kind),
-        .field = if (cfg.group_source_json.len > 0) "" else if (cfg.source_field.len > 0) try alloc.dupe(u8, cfg.source_field) else "",
-        .template = if (cfg.source_template.len > 0) try alloc.dupe(u8, cfg.source_template) else "",
-        .source_artifact_name = if (cfg.source_artifact_name.len > 0) try alloc.dupe(u8, cfg.source_artifact_name) else "",
-        .embedding_input = cfg.embedding_input,
-        .expected_dims = cfg.expected_dims,
-        .vector_space = if (cfg.vector_space.len > 0) try alloc.dupe(u8, cfg.vector_space) else "",
-        .chunk_size = cfg.chunk_size,
-        .chunk_overlap = cfg.chunk_overlap,
-        .chunker_json = if (cfg.chunker_json.len > 0) try alloc.dupe(u8, cfg.chunker_json) else "",
-        .full_text_index = cfg.full_text_index,
-        .content_type = if (cfg.group_source_json.len > 0) "" else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
-        .producer_json = if (cfg.group_source_json.len > 0) "" else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
-        .neighbor_context = neighbor_context,
-        .context_sources_json = if (cfg.context_sources_json.len > 0) try alloc.dupe(u8, cfg.context_sources_json) else "",
-        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
-        .execution = execution,
-    };
-    errdefer out.deinit(alloc);
+    }
     if (cfg.group_source_json.len > 0) {
         const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
         defer parsed.deinit();
@@ -40646,10 +40820,28 @@ pub fn denseArtifactFlagsRequired(alloc: Allocator, cfg: types.IndexConfig) !boo
     return if (dense.leann) |leann| leann.vector_storage.elides() else false;
 }
 
+fn configString(value: std.json.Value) ![]const u8 {
+    if (value != .string) return error.InvalidIndexConfig;
+    return value.string;
+}
+
+fn configUnsigned(comptime T: type, value: std.json.Value) !T {
+    if (value != .integer) return error.InvalidIndexConfig;
+    return std.math.cast(T, value.integer) orelse error.InvalidIndexConfig;
+}
+
+fn configBool(value: std.json.Value) !bool {
+    if (value != .bool) return error.InvalidIndexConfig;
+    return value.bool;
+}
+
 fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseConfigValue(alloc: Allocator, root: std.json.Value) !DenseConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
@@ -40670,27 +40862,23 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     }
     if (embedding_names.len > 0 and root.object.get("embedding_name") != null) return error.InvalidIndexConfig;
 
+    const field_name = try alloc.dupe(u8, try configString(field));
+    errdefer alloc.free(field_name);
+    const embedding_name = if (root.object.get("embedding_name")) |value| try alloc.dupe(u8, try configString(value)) else null;
+    errdefer if (embedding_name) |name| alloc.free(name);
+
     return .{
         .retain_primary_field = retain_primary,
-        .field_name = try alloc.dupe(u8, field.string),
-        .dims = std.math.cast(u32, dims.integer) orelse return error.InvalidIndexConfig,
-        .metric = if (metric) |value| try parseMetric(value.string) else .l2_squared,
-        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(value.string) else .kmeans,
-        .embedding_name = if (root.object.get("embedding_name")) |value|
-            try alloc.dupe(u8, value.string)
-        else
-            null,
+        .field_name = field_name,
+        .dims = try configUnsigned(u32, dims),
+        .metric = if (metric) |value| try parseMetric(try configString(value)) else .l2_squared,
+        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(try configString(value)) else .kmeans,
+        .embedding_name = embedding_name,
         .embedding_names = embedding_names,
         .leann = leann,
-        .external = if (root.object.get("external")) |value|
-            switch (value) {
-                .bool => value.bool,
-                else => return error.InvalidIndexConfig,
-            }
-        else
-            false,
+        .external = if (root.object.get("external")) |value| try configBool(value) else false,
         .search_width = if (root.object.get("search_width")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             2 * 3 * 7 * 24,
         .epsilon = if (root.object.get("epsilon")) |value|
@@ -40702,41 +40890,41 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             7,
         .branching_factor = if (root.object.get("branching_factor")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .leaf_size = if (root.object.get("leaf_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .bulk_build_algo = if (root.object.get("bulk_build_algo")) |value|
-            try parseBulkBuildAlgo(value.string)
+            try parseBulkBuildAlgo(try configString(value))
         else
             .hilbert_seeded,
         .kmeans_backend = if (root.object.get("kmeans_backend")) |value|
-            try parseKmeansBackend(value.string)
+            try parseKmeansBackend(try configString(value))
         else
             .auto,
         .kmeans_update_strategy = if (root.object.get("kmeans_update_strategy")) |value|
-            try parseKmeansUpdateStrategy(value.string)
+            try parseKmeansUpdateStrategy(try configString(value))
         else
             .auto,
         .use_quantization = if (root.object.get("use_quantization")) |value|
-            value.bool
+            try configBool(value)
         else
             true,
         .rerank_policy = if (root.object.get("rerank_policy")) |value|
-            try parseDenseRerankPolicy(value.string)
+            try parseDenseRerankPolicy(try configString(value))
         else if (root.object.get("disable_reranking")) |value|
-            if (value.bool) .never else .boundary
+            if (try configBool(value)) .never else .boundary
         else
             .boundary,
         .quantizer_seed = if (root.object.get("quantizer_seed")) |value|
-            std.math.cast(u64, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u64, value)
         else
             42,
         .use_random_ortho_trans = if (root.object.get("use_random_ortho_trans")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
@@ -40748,27 +40936,27 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;
         } else .near_cutoff,
         .lazy_posting_maintenance = if (root.object.get("lazy_posting_maintenance")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .auto_posting_maintenance_max_postings = if (root.object.get("auto_posting_maintenance_max_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             0,
         .centroid_directory_mode = if (root.object.get("centroid_directory_mode")) |value|
-            try parseCentroidDirectoryMode(value.string)
+            try parseCentroidDirectoryMode(try configString(value))
         else
             defaultDenseCentroidDirectoryMode(),
         .flat_exact_min_postings = if (root.object.get("flat_exact_min_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             1024,
         .flat_centroid_block_size = if (root.object.get("flat_centroid_block_size")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             8192,
         .flat_centroid_probe_count = if (root.object.get("flat_centroid_probe_count")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             defaultFlatCentroidProbeCount(),
     };
@@ -41238,7 +41426,10 @@ fn parseSparseConfig(alloc: Allocator, raw: []const u8) !SparseConfig {
 fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseGeneratorConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseGeneratorConfigValue(alloc: Allocator, root: std.json.Value) !?GeneratorConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const generator = root.object.get("generator") orelse return null;
@@ -41274,14 +41465,14 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         &.{};
     errdefer alloc.free(owned_source_template);
     const owned_artifact_name = if (chunk_name_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else if (artifact_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         try alloc.dupe(u8, source_field.string);
     errdefer alloc.free(owned_artifact_name);
     const owned_embedding_name = if (generator.object.get("embedding_name")) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         null;
     errdefer if (owned_embedding_name) |value| alloc.free(value);
@@ -41292,11 +41483,11 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         .artifact_name = owned_artifact_name,
         .embedding_name = owned_embedding_name,
         .chunk_size = if (generator.object.get("chunk_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunk_overlap = if (generator.object.get("chunk_overlap")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunker_json = chunker_json,
@@ -46810,6 +47001,110 @@ test "parseTextConfig canonicalizes artifact name and accepts internal chunk nam
     var internal = try parseTextConfig(alloc, "{\"chunk_name\":\"internal_chunks_v1\"}");
     defer internal.deinit(alloc);
     try std.testing.expectEqualStrings("internal_chunks_v1", internal.source_artifact_name.?);
+}
+
+test "enrichment catalog reload owns each field once and rolls back on failed overlay" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, path);
+    defer manager.deinit();
+    const data = try enrichment_catalog.serializeCatalog(a, &.{.{
+        .name = "summary",
+        .kind = .asset,
+        .source_field = "body",
+        .context_sources_json =
+        \\{"sources":{"org":{"document":{"table":"orgs","table_id":"lite:2","key_from":"/org"},"fields":["voice"]}}}
+        ,
+    }});
+    defer a.free(data);
+    try store.put(enrichment_catalog_key, data);
+    var runtime_store = try initRuntimeStore(a, &store);
+    defer runtime_store.deinit();
+    const Check = struct {
+        fn run(alloc: Allocator, m: *IndexManager, source: *backend_erased.Store) !void {
+            const original = m.alloc;
+            m.alloc = alloc;
+            defer {
+                m.truncateEnrichments(0);
+                m.enrichments.deinit(alloc);
+                m.enrichments = .empty;
+                m.alloc = original;
+            }
+            try m.loadEnrichmentCatalog(source);
+            try std.testing.expectEqual(1, m.enrichments.items.len);
+            try std.testing.expect(m.enrichments.items[0].context_sources_json.len != 0);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ &manager, &runtime_store.store });
+
+    const key = @import("enrichment_execution.zig").key;
+    try store.put(key, "{\"version\":2,\"rows\":[]}");
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, manager.loadEnrichmentCatalog(&store));
+    try std.testing.expectEqual(0, manager.enrichments.items.len);
+    try store.delete(key);
+    try manager.loadEnrichmentCatalog(&store);
+    try std.testing.expectEqual(1, manager.enrichments.items.len);
+    try std.testing.expectEqualStrings("summary", manager.enrichments.items[0].name);
+}
+
+test "enrichment catalog failed removal preserves order and remains retryable" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    try manager.addEnrichment(&store, .{ .name = "summary", .kind = .asset, .field = "text" });
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.added, try manager.upsertEnrichment(&store, .{ .name = "second", .kind = .asset, .field = "body" }));
+
+    // The first allocation serializes the new catalog after orderedRemove.
+    const generation = manager.write_plan_generation.load(.acquire);
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        manager.alloc = failing.allocator();
+        defer manager.alloc = alloc;
+        try std.testing.expectError(error.OutOfMemory, manager.removeEnrichment(&store, .asset, "summary"));
+    }
+    try std.testing.expectEqual(generation, manager.write_plan_generation.load(.acquire));
+    try std.testing.expectEqual(2, manager.enrichments.items.len);
+    try std.testing.expectEqualStrings("summary", manager.enrichments.items[0].name);
+    try std.testing.expectEqualStrings("second", manager.enrichments.items[1].name);
+    try std.testing.expect(try manager.removeEnrichment(&store, .asset, "summary"));
+    try std.testing.expect(manager.getEnrichment(.asset, "summary") == null);
+    const replacement = types.EnrichmentConfig{ .name = "second", .kind = .asset, .field = "description" };
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.updated, try manager.upsertEnrichment(&store, replacement));
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.unchanged, try manager.upsertEnrichment(&store, replacement));
+    try std.testing.expectEqualStrings("description", manager.getEnrichment(.asset, "second").?.source_field);
+}
+
+test "enrichment catalog conversion frees partially owned fields" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var internal = try enrichmentFromPublic(a, .{
+                .name = "summary",
+                .kind = .asset,
+                .field = "body",
+                .content_type = "text/plain",
+                .producer_json = "{\"type\":\"copy\"}",
+                .context_sources_json =
+                \\{"sources":{"org":{"document":{"table":"orgs","table_id":"lite:2","key_from":"/org"},"fields":["voice"]}}}
+                ,
+            });
+            defer internal.deinit(a);
+            var public = try enrichmentToPublic(a, internal);
+            defer public.deinit(a);
+            try std.testing.expectEqualStrings(internal.context_sources_json, public.context_sources_json);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "full text single artifact name accepts textual asset source" {

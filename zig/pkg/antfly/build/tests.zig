@@ -455,7 +455,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const metadata_snapshot_compat = b.addTest(.{
         .name = "raft-metadata-snapshot-compat",
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
-        .filters = &.{ "metadata raft apply store catalog revision ignores", "metadata raft apply store snapshot installation receipts", "metadata raft apply store checkpoints validate format" },
+        .filters = &.{ "metadata raft apply store catalog revision ignores", "metadata replay catalog revision is independent", "metadata replay checks revision fences", "metadata raft apply store snapshot installation receipts", "metadata raft apply store checkpoints validate format" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const metadata_snapshot_compat_run = addFilteredTestRunArtifact(b, metadata_snapshot_compat);

@@ -89,7 +89,10 @@ pub const batch_ocr_recovery_protocol_version: u16 = 83;
 pub const batch_visual_description_protocol_version: u16 = 84;
 pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
 pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
-// Keep 87 through 97 reserved for the earlier draft's advertisements.
+/// Ordered seed effects can include a bound origin, a mapped vote that
+/// outlives its mapping, a unit chunk seed or direct seed metadata.
+pub const batch_seed_effects_protocol_version: u16 = batch_content_aware_ocr_protocol_version + 1;
+// Keep 88 through 97 reserved for the earlier draft's advertisements.
 /// Version 98 binds an ordered context artifact's exact bytes to its
 /// lineage in the same write transaction.
 pub const batch_context_artifact_output_binding_protocol_version: u16 = 98;

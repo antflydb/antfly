@@ -1173,8 +1173,11 @@ fn portableEmbeddingSourceFieldsFromIndexesJson(
             !std.mem.eql(u8, type_value.string, "sparse_vector")) continue;
         const field_value = cfg.get("field") orelse continue;
         if (field_value != .string or field_value.string.len == 0) continue;
-        try fields.append(alloc, .{
-            .index_name = try alloc.dupe(u8, entry.key_ptr.*),
+        try fields.ensureUnusedCapacity(alloc, 1);
+        const index_name = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(index_name);
+        fields.appendAssumeCapacity(.{
+            .index_name = index_name,
             .field_name = try alloc.dupe(u8, field_value.string),
         });
     }
@@ -1190,6 +1193,21 @@ fn freePortableEmbeddingSourceFields(
         alloc.free(field.field_name);
     }
     if (fields.len > 0) alloc.free(fields);
+}
+
+test "portable restore releases partial embedding field mappings on allocation failure" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const fields = try portableEmbeddingSourceFieldsFromIndexesJson(alloc,
+                \\{"dense":{"type":"dense_vector","field":"title"},"terms":{"type":"sparse_vector","field":"body"},"ignored":{"type":"full_text","field":"text"}}
+            );
+            defer freePortableEmbeddingSourceFields(alloc, fields);
+            try std.testing.expectEqual(2, fields.len);
+            try std.testing.expectEqualStrings("dense", fields[0].index_name);
+            try std.testing.expectEqualStrings("body", fields[1].field_name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn stageRestoreSnapshot(

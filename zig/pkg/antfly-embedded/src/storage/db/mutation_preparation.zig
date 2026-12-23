@@ -45,7 +45,10 @@ const std = @import("std");
 const transactions_mod = @import("../transactions.zig");
 const transform_mod = @import("transform.zig");
 const artifact_seeds = @import("artifact_seeds.zig");
+const seed_records = @import("artifact_seed_chunks.zig");
 const types = @import("types.zig");
+
+pub threadlocal var test_fail_staged_chunk_schedule: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
     return struct {
@@ -974,6 +977,38 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return capturePreparedEnrichmentsMode(self, output, req, plan, generated, .seeds, seed_only_documents);
         }
 
+        // Keep the original wire format for unaffected prepared writes.
+        // Select the reader floor from the actual effects of the pinned plan,
+        // including mappings invisible in the caller's source JSON.
+        fn preparationVersion(mode: execution_resources.PreparedEnrichments.Mode, transaction_vote: bool, has_unit_children: bool, generated: *const PrecomputedGeneratedBatch) u16 {
+            if (generated.seed_outcomes.len == 0) return 1;
+            if (mode == .direct) {
+                // Direct packets containing only vector rows already apply
+                // on v1 readers. Other seeded effects need metadata scope.
+                for (generated.artifact_writes) |write| {
+                    if (!internal_keys.isEmbeddingArtifactKey(write.key) and !internal_keys.isDerivedEmbeddingArtifactKey(write.key))
+                        return artifact_seeds.seed_effects_packet_version;
+                }
+                for (generated.artifact_delete_keys) |key| {
+                    if (!internal_keys.isEmbeddingArtifactKey(key) and !internal_keys.isDerivedEmbeddingArtifactKey(key))
+                        return artifact_seeds.seed_effects_packet_version;
+                }
+                return 1;
+            }
+            if (transaction_vote) for (generated.seed_outcomes) |outcome| {
+                if (outcome.via == .mapping) return artifact_seeds.seed_effects_packet_version;
+            };
+            for (generated.artifact_writes) |write| {
+                if (seed_records.isBoundAssetMarker(write.key, write.value) or
+                    (has_unit_children and seed_records.unitSeedName(write.key) != null))
+                    return artifact_seeds.seed_effects_packet_version;
+            }
+            if (has_unit_children) for (generated.artifact_delete_keys) |key| {
+                if (seed_records.unitSeedName(key) != null) return artifact_seeds.seed_effects_packet_version;
+            };
+            return 1;
+        }
+
         fn capturePreparedEnrichmentsMode(self: anytype, output: *execution_resources.PreparationCapture, req: types.BatchRequest, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, generated: *const PrecomputedGeneratedBatch, mode: execution_resources.PreparedEnrichments.Mode, seed_only_documents: []const []const u8) !void {
             const publication = @import("artifact_publication.zig");
             var arena = std.heap.ArenaAllocator.init(output.alloc);
@@ -1006,6 +1041,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
             }
             const packet = execution_resources.PreparedEnrichments{
+                .version = preparationVersion(mode, output.transaction_vote, plan.unit_chunks.len != 0, generated),
                 .request_digest = output.request_digest,
                 .catalog_digest = (plan.artifact_catalogs orelse return error.ArtifactCatalogDrift).digest(),
                 .authority = authority,
@@ -1059,7 +1095,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         pub fn restorePreparedEnrichmentsForRows(self: anytype, a: Allocator, req: types.BatchRequest, extracted: []const mapper.ExtractedWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
             if (packet.mode == .seeds) return restoreSeedPreparation(a, req, plan, packet);
             try requirePreparedEnrichmentCatalog(self, a, packet, plan);
-            if (!@import("commit_requirements.zig").catalogSupported(plan.*)) return error.InvalidBatchRequest;
+            if (!@import("commit_requirements.zig").catalogSupportedFor(plan.*, if (packet.version == 1) .replay_v1 else .admission)) return error.InvalidBatchRequest;
             var budget = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             var supplied: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
             defer supplied.deinit(a);
@@ -1081,13 +1117,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 start = end;
             }
             if (supplied.count() != 0) return error.InvalidBatchRequest;
-            try validatePreparedKeys(a, plan, packet);
             try @import("commit_requirements.zig").validateOutputBounds(packet.artifact_writes, packet.artifact_deletes);
+            try validatePreparedKeys(a, plan, packet);
             return restorePreparedEnrichments(a, packet);
         }
 
         fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
-            if (packet.version != 1) return error.VersionConflict;
+            if (!packet.supportedVersion()) return error.VersionConflict;
             if (plan.artifact_catalogs) |catalogs| {
                 if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
             }
@@ -1117,7 +1153,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// work it left for the leader's worker. Every key must belong to an
         /// output of a document this write touches.
         pub fn restoreSeedPreparation(a: Allocator, req: types.BatchRequest, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
-            if (packet.version != 1 or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.VersionConflict).digest())) return error.VersionConflict;
+            if (!packet.supportedVersion() or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.VersionConflict).digest())) return error.VersionConflict;
             if (packet.producers.len != 0 or req.transaction != null) return error.InvalidBatchRequest;
             var documents = std.ArrayListUnmanaged([]const u8).empty;
             defer documents.deinit(a);
@@ -1184,7 +1220,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             var allowed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
-            var retired: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+            var unit_scopes: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
             var metadata: std.StringHashMapUnmanaged(void) = .empty;
             var blocks: std.StringHashMapUnmanaged(void) = .empty;
             var children: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty;
@@ -1202,15 +1238,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (seed_documents) |documents| for (documents) |document| for (plan.generated_templates) |request| {
                 try owners.append(a, .{ .definition = @import("artifact_producer_input.zig").definitionDigest(request), .doc_key = document });
             };
-            // Externally maintained assets have no producer definition; their
-            // seeds write only the output itself.
-            if (seed_documents) |documents| if (plan.artifact_catalogs) |catalogs| if (catalogs.enrichments.len != 0) {
-                const enrichment_catalog = @import("catalog/enrichment_catalog.zig");
-                for (try enrichment_catalog.deserializeCatalog(a, catalogs.enrichments)) |entry| {
-                    if (!enrichment_catalog.externallyMaintained(entry)) continue;
-                    for (documents) |document| try allowed.put(a, preparedScope(document, entry.name), {});
+            // Direct packets own only their verified producer set. A seeded
+            // direct packet also carries acceptance records for that set.
+            const seed_records_allowed = seed_documents != null or packet.version == artifact_seeds.seed_effects_packet_version;
+            // Check external assets against the pinned catalog on demand.
+            // One set of document keys avoids the documents × assets product.
+            var external_documents: std.StringHashMapUnmanaged(void) = .empty;
+            if (seed_records_allowed and plan.seed_catalog.external_assets.items.len != 0) {
+                if (seed_documents) |documents| {
+                    for (documents) |document| try external_documents.put(a, document, {});
+                } else {
+                    for (packet.writes) |write| try external_documents.put(a, write.key, {});
                 }
-            };
+            }
             for (owners.items) |produced| {
                 var producer = definitions.get(produced.definition) orelse return error.InvalidBatchRequest;
                 producer.doc_key = produced.doc_key;
@@ -1220,50 +1260,73 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try metadata.put(a, try @import("artifact_chunk_manifest.zig").keyAlloc(a, producer.doc_key, name), {});
                 if (producer.kind == .chunk_text and @import("artifact_seed_chunks.zig").needsRenderReceipt(producer))
                     try metadata.put(a, try @import("artifact_seed_chunks.zig").renderReceiptKey(a, producer.doc_key, name), {});
-                if (seed_documents != null) {
-                    // Acceptance records of seeded chunks, unit chunks and
-                    // extraction bindings (`artifact_seed_chunks.zig`).
-                    const seed_records = @import("artifact_seed_chunks.zig");
-                    try metadata.put(a, try seed_records.keyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.unitKeyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.extractionKeyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.repairKeyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.partialExtractionKeyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.assetKeyAlloc(a, producer.doc_key, name), {});
-                    try metadata.put(a, try seed_records.vectorsKeyAlloc(a, producer.doc_key, name), {});
+                if (seed_records_allowed) {
+                    // Only authorize records this producer can emit. This
+                    // also avoids allocating every key family per producer.
+                    switch (producer.kind) {
+                        .chunk_text => {
+                            try metadata.put(a, try seed_records.keyAlloc(a, producer.doc_key, name), {});
+                            // Preserve the v1 validator for ordered replay.
+                            if (packet.version == 1) try metadata.put(a, try seed_records.unitKeyAlloc(a, producer.doc_key, name), {});
+                        },
+                        .asset => {
+                            try metadata.put(a, try seed_records.extractionKeyAlloc(a, producer.doc_key, name), {});
+                            try metadata.put(a, try seed_records.repairKeyAlloc(a, producer.doc_key, name), {});
+                            try metadata.put(a, try seed_records.partialExtractionKeyAlloc(a, producer.doc_key, name), {});
+                            try metadata.put(a, try seed_records.assetKeyAlloc(a, producer.doc_key, name), {});
+                        },
+                        .dense_embedding => try metadata.put(a, try seed_records.vectorsKeyAlloc(a, producer.doc_key, name), {}),
+                        .sparse_embedding => {},
+                    }
                 }
                 if (producer.kind != .asset) continue;
-                if (seed_documents != null) {
+                if (seed_records_allowed) {
                     const intent = @import("artifact_reprocess_intent.zig");
                     try metadata.put(a, try intent.keyAlloc(a, producer.doc_key, name), {});
                     try metadata.put(a, try intent.receiptKeyAlloc(a, producer.doc_key, name), {});
                 }
                 if (children.get(name)) |list| for (list.items) |child| {
-                    try retired.put(a, preparedScope(producer.doc_key, child), {});
+                    const scope = preparedScope(producer.doc_key, child);
+                    try unit_scopes.put(a, scope, {});
                     // An extraction seed publishes its unit-scoped chunks.
-                    if (seed_documents != null) try allowed.put(a, preparedScope(producer.doc_key, child), {});
+                    if (seed_documents != null) try allowed.put(a, scope, {});
                 };
                 try metadata.put(a, try S.assetStateKeyAlloc(a, producer.doc_key, name), {});
                 // A seeded upstream output's local publication receipt binds
                 // its downstream chunks and vectors.
-                if (seed_documents != null) try metadata.put(a, try @import("artifact_local_publication.zig").key(a, try internal_keys.artifactNamedPrefixAlloc(a, producer.doc_key, "asset", name)), {});
+                if (seed_records_allowed) try metadata.put(a, try @import("artifact_local_publication.zig").key(a, try internal_keys.artifactNamedPrefixAlloc(a, producer.doc_key, "asset", name)), {});
                 try metadata.put(a, try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, producer.doc_key, name), {});
                 const block = try internal_keys.documentUnitNavigationBlockKeyAlloc(a, producer.doc_key, name, 0);
                 try blocks.put(a, block[0 .. block.len - 4], {});
             }
             const Validator = struct {
-                fn check(a2: Allocator, key: []const u8, deleting: bool, names: anytype, old: anytype, meta: anytype, nav: anytype) !void {
+                fn check(a2: Allocator, key: []const u8, deleting: bool, names: anytype, units: anytype, allow_unit_seeds: bool, meta: anytype, nav: anytype, external: *const std.StringHashMapUnmanaged(void), catalog: *const SeedCatalog) !void {
                     if (meta.contains(key) or (key.len >= 4 and nav.contains(key[0 .. key.len - 4]))) return;
                     const document = @import("artifact_publication_owner.zig").documentAlloc(a2, key) catch |err| if (err == error.OutOfMemory) return err else return error.InvalidBatchRequest;
                     defer a2.free(document);
-                    const stream = (try internal_keys.artifactNameAlloc(a2, key)) orelse return error.InvalidBatchRequest;
+                    const stream = (try internal_keys.artifactNameAlloc(a2, key)) orelse {
+                        // An extraction owns its child records even when the
+                        // child has no standalone producer template. Check
+                        // only actual records against the existing scope set.
+                        if (!allow_unit_seeds) return error.InvalidBatchRequest;
+                        const body = seed_records.unitSeedName(key) orelse return error.InvalidBatchRequest;
+                        const child = try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyAlloc(a2, body);
+                        if (!units.contains(preparedScope(document, child))) return error.InvalidBatchRequest;
+                        return;
+                    };
                     defer a2.free(stream);
                     const scope = preparedScope(document, stream);
-                    if (!names.contains(scope) and !(deleting and old.contains(scope))) return error.InvalidBatchRequest;
+                    if (names.contains(scope) or (deleting and units.contains(scope))) return;
+                    if (external.contains(document) and internal_keys.isAssetArtifactKey(key)) {
+                        const entry = catalog.getEnrichment(.asset, stream) orelse return error.InvalidBatchRequest;
+                        if (@import("catalog/enrichment_catalog.zig").externallyMaintained(entry.*)) return;
+                    }
+                    return error.InvalidBatchRequest;
                 }
             };
-            for (packet.artifact_writes) |write| try Validator.check(a, write.key, false, allowed, retired, metadata, blocks);
-            for (packet.artifact_deletes) |key| try Validator.check(a, key, true, allowed, retired, metadata, blocks);
+            const allow_unit_seeds = seed_documents != null and packet.version == artifact_seeds.seed_effects_packet_version;
+            for (packet.artifact_writes) |write| try Validator.check(a, write.key, false, allowed, unit_scopes, allow_unit_seeds, metadata, blocks, &external_documents, &plan.seed_catalog);
+            for (packet.artifact_deletes) |key| try Validator.check(a, key, true, allowed, unit_scopes, allow_unit_seeds, metadata, blocks, &external_documents, &plan.seed_catalog);
         }
 
         pub fn restorePreparedEnrichments(a: Allocator, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
@@ -1316,11 +1379,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
             precompute_mode: GeneratedPrecomputeMode,
-            force_generated_artifact_names: []const []const u8,
-            selection: execution_resources.ExtractionSelection,
+            opts: *const execution_resources.BatchExecutionOptions,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
         ) !PrecomputedGeneratedBatch {
+            const force_generated_artifact_names = opts.force_generated_artifact_names;
+            const selection = opts.extraction_selection;
+            const capture_packet = opts.seed_preparation != null or opts.preparation_capture != null;
             if (generated_memo) |memo| if (memo.context) |context| try context.check();
             if (precompute_mode == .direct) _ = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {
@@ -1610,10 +1675,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // Seeded requests never dispatch a producer, so they are never
                 // part of the concurrent precommit execution set.
                 const filter_execution = precompute_mode == .direct or seeded_row;
+                var required_producers = prepared_producers.items.len;
                 if (filter_execution) for (generated, request_seeds, request_pending) |request, request_seed, pending| {
-                    if (request_seed != null or pending) continue;
-                    if (precompute_mode != .direct or @import("commit_requirements.zig").directEligibility(request) == .eligible)
-                        try direct_execution_requests.append(alloc, request);
+                    if (precompute_mode == .direct) {
+                        if (!try shouldPrecomputeGeneratedRequest(self, .direct, request)) {
+                            if (request_seed != null) return error.ArtifactSeedNotAccepted;
+                            continue;
+                        }
+                        if (pending) return error.CommitRequirementFailed;
+                        required_producers += 1;
+                    }
+                    if (request_seed == null and !pending) try direct_execution_requests.append(alloc, request);
                 };
                 const execution_requests = if (filter_execution) direct_execution_requests.items else generated;
                 var unseeded_index: usize = 0;
@@ -1752,7 +1824,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 break :extraction producer.type == .document_extraction;
                             } else false;
                             if (seed != null and !extraction) {
-                                try seed_outcomes.add(request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source));
+                                try seed_outcomes.add(request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source, capture_packet));
                             } else {
                                 // Document extraction seeds run the native text
                                 // route in place of fetching and OCR.
@@ -1761,6 +1833,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 // canonical value is their identity.
                                 const extraction_units: []artifact_seeds.ExtractionUnit = if (seed) |entry| try artifact_seeds.decodeExtractionUnitsAlloc(alloc, entry.artifact.value) else &.{};
                                 defer artifact_seeds.freeExtractionUnits(alloc, extraction_units);
+                                const partial = if (seed) |entry| artifact_seeds.extractionSeedPartial(entry.artifact.value) else false;
+                                const repair = if (seed) |entry| try artifact_seeds.extractionRepair(entry.artifact.value) else null;
+                                // Both records leave the required extraction to replay.
+                                // Do not count a deferred request as a prepared producer.
+                                if (precompute_mode == .direct and (partial or repair != null)) return error.CommitRequirementFailed;
                                 const extraction_identity: ?[]u8 = if (extraction_units.len > 0) try std.json.Stringify.valueAlloc(alloc, seed.?.artifact.value, .{}) else null;
                                 defer if (extraction_identity) |bytes| alloc.free(bytes);
                                 var unit_vector_results = std.StringArrayHashMapUnmanaged(artifact_seeds.Result).empty;
@@ -1768,9 +1845,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     for (unit_vector_results.keys()) |name| alloc.free(name);
                                     unit_vector_results.deinit(alloc);
                                 }
-                                const repair = if (seed) |entry| try artifact_seeds.extractionRepair(entry.artifact.value) else null;
                                 if (repair != null) {
-                                    if (precompute_mode == .direct) return error.CommitRequirementFailed;
                                     if (versioned_documents.count() == 0) {
                                         for (req.predicates) |predicate| try versioned_documents.put(alloc, predicate.key, {});
                                     }
@@ -1778,7 +1853,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 }
                                 var extraction_deferred = false;
                                 const extraction_seed: ?S.ExtractionSeed = if (seed) |entry| .{
-                                    .partial = artifact_seeds.extractionSeedPartial(entry.artifact.value),
+                                    .partial = partial,
                                     .repair = repair,
                                     .deferred = &extraction_deferred,
                                     .text = extraction_identity orelse try artifact_seeds.assetText(entry.artifact.value),
@@ -1836,23 +1911,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             }
                             // Chunks of an upstream output bind to the output
                             // prepared earlier in this write.
-                            const upstream_document: ?[]u8 = if (seed != null and request.upstream_artifact_name.len != 0) upstream: {
+                            var upstream_document: ?[]u8 = null;
+                            defer if (upstream_document) |document| alloc.free(document);
+                            if (seed != null and request.upstream_artifact_name.len != 0) {
                                 const items = switch (seed.?) {
                                     .chunks => |items| items,
                                     .delete, .artifact => return error.ArtifactSeedNotAccepted,
                                 };
                                 const document = try upstreamChunkDocumentAlloc(alloc, seed_catalog, request, &artifact_writes);
-                                errdefer alloc.free(document);
+                                upstream_document = document;
                                 if (try installSeededChunks(alloc, self, document, request, items, &chunk_cache, &artifact_writes) == .staged) {
-                                    alloc.free(document);
+                                    if (builtin.is_test and test_fail_staged_chunk_schedule) return error.OutOfMemory;
                                     try staged_chunk_names.append(alloc, requestArtifactName(request));
-                                    try seed_outcomes.add(request, .{ .outcome = .accepted });
                                     try appendGeneratedEnrichmentRef(alloc, &planned, request);
                                     continue;
                                 }
-                                break :upstream document;
-                            } else null;
-                            defer if (upstream_document) |document| alloc.free(document);
+                            }
                             const writes_before = artifact_writes.items.len;
                             const docs_before = documents.items.len;
                             const deletes_before = artifact_delete_keys.items.len;
@@ -1966,6 +2040,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         try output_budget.checkpoint(artifact_writes.items, artifact_delete_keys.items);
                     }
                 }
+                // A staged collection or a dropped seed may leave production
+                // to replay. Never acknowledge a direct requirement with an
+                // incomplete producer set that a replica would reject.
+                if (precompute_mode == .direct and prepared_producers.items.len != required_producers)
+                    return error.CommitRequirementFailed;
                 try inline_embedding_cleanup.flush(alloc, self, req.writes[i].key, &artifact_delete_keys);
                 if (precompute_mode == .direct and i + 1 == window_end) {
                     flushPrecomputeAssetProducerBatch(alloc, self, &deferred_asset_producer_items, &artifact_writes, &documents, &coverage_outcomes) catch |err| {
@@ -2613,8 +2692,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const result: artifact_seeds.Result = switch (seed) {
                     .delete => result: {
                         if (stored == null) continue;
-                        key_owned = false;
                         try artifact_delete_keys.append(alloc, key);
+                        key_owned = false;
                         break :result .{ .outcome = .deleted, .existing_origin = .external };
                     },
                     .artifact => |envelope| result: {
@@ -2771,6 +2850,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             request: enrichment_types.GeneratedEnrichmentRequest,
         ) !bool {
             _ = self;
+            if (mode == .direct) return @import("commit_requirements.zig").directEligibility(request) == .eligible;
             // Managed privacy work publishes through the ordered producer lane.
             // Synchronous source commits cannot substitute a local skip-state
             // digest for the receiver-owned producer witness used by serving.
@@ -2791,11 +2871,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // and capability lease. The ordinary text precompute path must not
             // embed the source URL as if it were document text.
             if (request.embedding_input == .pdf_page_images) return false;
-            return switch (mode) {
-                .none => false,
-                .all => true,
-                .direct => @import("commit_requirements.zig").directEligibility(request) == .eligible,
-            };
+            return mode == .all;
         }
 
         pub fn shouldWriteTimestamp(key: []const u8) bool {

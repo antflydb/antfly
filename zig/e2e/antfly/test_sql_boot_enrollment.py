@@ -835,7 +835,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
             status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 341
+            assert status["store_registration_protocol_version"] >= 342
             assert (
                 status["table_topology_protocol_version"]
                 == baseline["table_topology_protocol_version"]

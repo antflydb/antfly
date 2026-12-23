@@ -2380,6 +2380,8 @@ test "lite portable publication reports durability unknown after adopting runtim
         );
         defer index.deinit();
         try source.db.addIndex(index.value);
+        // Persist an incarnation well beyond the empty target's primed cut.
+        try source.db.core.store.ensureReplayNextSequenceAtLeast(7);
         try source.db.batch(.{ .writes = &.{.{
             .key = "doc:published-unknown",
             .value = "{\"title\":\"published unknown\"}",
@@ -2389,6 +2391,8 @@ test "lite portable publication reports durability unknown after adopting runtim
 
     var target = try LiteDb.create(allocator, target_path, true);
     defer target.close();
+    try std.testing.expectEqual(@as(u64, 1), target.db.core.nextDerivedAppendSequence());
+    try std.testing.expectEqual(@as(u64, 0), target.db.core.nextDerivedSequence());
     target.backend.native_docstore.?.file.failNextGenerationDirectorySyncForTest();
     try std.testing.expectError(
         error.DurabilityOutcomeUnknown,
@@ -2397,6 +2401,9 @@ test "lite portable publication reports durability unknown after adopting runtim
 
     // The error is explicitly non-retryable: the live storage and runtime
     // both adopted the committed generation before it was returned.
+    const restored_cut = target.db.core.nextDerivedSequence();
+    try std.testing.expect(restored_cut >= 7);
+    try std.testing.expect(target.db.core.nextDerivedAppendSequence() > restored_cut);
     try std.testing.expectError(
         error.LiteImportTargetNotEmpty,
         importPortableIntoLiteDb(allocator, &target.db, &target.backend, portable.items),
@@ -3649,12 +3656,10 @@ test "lite portable backup roundtrips through normal table backup APIs" {
         .artifact_backup_id = lite_manifest.backup_id,
         .source_location = location,
     });
-    _ = try normal_db.rebuildDenseIndexesForTargetCoverage(allocator);
-    _ = try normal_db.rebuildSparseIndexesForTargetCoverage(allocator);
-    try normal_db.rebuildGraphIndexesForTargetCoverage(allocator);
-    _ = try normal_db.replayGeneratedEnrichmentsFromStoredDocs(allocator);
-    try normal_db.runUntilIdle();
-
+    try std.testing.expectEqual(@as(?u64, 2), try db_mod.DB.loadDenseArtifactTargetCounter(allocator, normal_db.core.store, "roundtrip_dense"));
+    const active = normal_db.core.index_manager.denseIndex("roundtrip_dense") orelse return error.MissingRestoredIndex;
+    try std.testing.expectEqual(2, active.index.stats().active_count);
+    // A successful restore must be queryable before any manual repair.
     {
         const dense = try searchJson(
             allocator,
@@ -3665,6 +3670,8 @@ test "lite portable backup roundtrips through normal table backup APIs" {
         try std.testing.expect(std.mem.indexOf(u8, dense, "\"doc:roundtrip:a\"") != null);
     }
 
+    _ = try normal_db.replayGeneratedEnrichmentsFromStoredDocs(allocator);
+    try normal_db.runUntilIdle();
     const normal_shards = (try normal_source.source().backupTable(allocator, "docs", .{
         .backup_root = backup_root,
         .backup_id = "lite-normal-lite-out",
@@ -3699,6 +3706,7 @@ test "lite portable backup roundtrips through normal table backup APIs" {
         defer restored.close();
 
         try populateUnpublishedLiteDb(allocator, &restored.db, normal_portable);
+        try std.testing.expectEqual(@as(?u64, 2), try db_mod.DB.loadDenseArtifactTargetCounter(allocator, restored.db.core.store, "roundtrip_dense"));
 
         const schema = (try restored.db.getSchemaJson(allocator)) orelse return error.MissingLiteSchemaJson;
         defer allocator.free(schema);

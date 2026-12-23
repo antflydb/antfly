@@ -633,6 +633,12 @@ pub const BoundTableWriteSource = struct {
             .portable => {
                 var staged_open_options = open_options.forSnapshotRepair();
                 staged_open_options.staged_generation = &staged;
+                // Only this restore job may write until the imported catalog
+                // and its rebuilt indexes are ready for publication.
+                staged_open_options.open_mode = .writer_no_replay;
+                staged_open_options.start_index_workers = false;
+                staged_open_options.start_optional_runtimes = false;
+                staged_open_options.start_optional_runtime_workers = false;
                 var restored = try db_mod.DB.open(alloc, staged.path(), staged_open_options);
                 defer restored.close();
                 try importPortableBackupFileWithOptions(alloc, restored.core.store, snapshot_root, restore_io, .{
@@ -641,7 +647,7 @@ pub const BoundTableWriteSource = struct {
                     .progress_context = plan.progress_context,
                     .progress_fn = plan.progress_fn,
                 });
-                try restored.reloadSchemaForInternalRestore();
+                try restored.loadPortableStagingCatalog();
                 try plan.cancellation.check();
                 _ = try restored.rebuildDenseIndexesForTargetCoverage(alloc);
                 try plan.cancellation.check();
@@ -1578,10 +1584,7 @@ pub fn importPortableBackupFileWithOptions(alloc: std.mem.Allocator, store: *db_
     const stat = try file.stat(io);
     try portable_backup.importPortableFileWithOptions(alloc, store, io, file, stat.size, options);
     try options.cancellation.check();
-    portable_backup.validateCompleteDatabaseImageAlloc(alloc, store) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.InvalidBackupRequest,
-    };
+    try portable_backup.finishDatabaseImport(alloc, store, .{ .portable = null });
     try options.cancellation.check();
 }
 

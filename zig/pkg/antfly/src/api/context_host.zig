@@ -89,27 +89,23 @@ pub fn sourceTablesAlloc(a: Allocator, tables: []const TableInfo, collect: Colle
     return out.items;
 }
 
-/// Tables whose enrichments read `source_table` through context sources
-/// (including the table itself for own-table sources): where its reverse
-/// lineage lives.
-pub fn dependentTablesAlloc(a: Allocator, tables: []const TableInfo, collect: CollectEnrichments, source_table: []const u8) ![]const TableInfo {
-    const source = findByName(tables, source_table) orelse return error.NotFound;
-    const source_identity = try identityAlloc(a, source.table_id);
-    var out = std.ArrayListUnmanaged(TableInfo).empty;
-    for (tables) |t| {
-        const configs = try collect.collect_fn(a, t.indexes_json);
-        const reads = for (configs) |cfg| {
-            if (cfg.context_sources_json.len == 0) continue;
-            var config = ctx.parseStoredJson(a, cfg.context_sources_json) catch continue;
-            defer config.deinit();
-            const hit = for (config.sources) |src| {
-                if (if (src.table_id.len == 0) t.table_id == source.table_id else std.mem.eql(u8, src.table_id, source_identity)) break true;
-            } else false;
-            if (hit) break true;
-        } else false;
-        if (reads) try out.append(a, t);
+/// Index one catalog cut for the whole impact walk. All rows for one
+/// dependent are contiguous. Release its decoded index recipes before
+/// opening the next, including when the request has a long-lived arena.
+pub fn impactIndexAlloc(a: Allocator, scratch: Allocator, tables: []const TableInfo, collect: CollectEnrichments, transitive: bool) !local.storage_db_context_api.ImpactIndex {
+    var index = local.storage_db_context_api.ImpactIndex{};
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    for (tables, 0..) |t, i| {
+        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        const tmp = arena.allocator();
+        const configs = try collect.collect_fn(tmp, t.indexes_json);
+        const identity = try identityAlloc(tmp, t.table_id);
+        for (configs) |cfg| {
+            try index.add(a, scratch, i, identity, cfg.name, cfg.context_sources_json, transitive);
+        }
     }
-    return out.items;
+    return index;
 }
 
 /// Every enrichment declaration of every table, with server identities.
@@ -152,6 +148,10 @@ pub fn topologyFromDeclaredAlloc(alloc: Allocator, tables: []const TableInfo, de
     const own = findByName(tables, table_name) orelse return error.ContextSourceTableUnavailable;
     const own_identity = try identityAlloc(a, own.table_id);
     const inbound = try ctx.inboundDeclarationsAlloc(a, declared, own_identity);
+    return encodeTopology(alloc, a, own_identity, inbound);
+}
+
+fn encodeTopology(alloc: Allocator, a: Allocator, own_identity: []const u8, inbound: []const ctx.DeclaredEnrichment) ![]u8 {
     const wire = try a.alloc(notices.DeclaredConfig, inbound.len);
     for (inbound, wire) |d, *w| w.* = .{ .dependent_table_id = d.table_id, .artifact = d.name, .stored_json = d.context_sources_json };
     // Deterministic order: the replicated topology compares byte-for-byte.
@@ -239,13 +239,7 @@ pub fn admitResolvingAlloc(
     try rejectEmbeddingSearches(a, config.sources);
     const owner_identity = try identityAlloc(a, owner.table_id);
     const declared = try declarationsAlloc(a, tables, collect);
-    // The candidate replaces any previous declaration of the same name.
-    var others = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
-    for (declared) |d| {
-        if (std.mem.eql(u8, d.table_id, owner_identity) and std.mem.eql(u8, d.name, enrichment_name)) continue;
-        try others.append(a, d);
-    }
-    try ctx.rejectCrossTableCycle(a, others.items, owner_identity, enrichment_name, stored, source_artifact);
+    try ctx.rejectCrossTableCycle(a, declared, owner_identity, enrichment_name, stored, source_artifact);
     return alloc.dupe(u8, stored);
 }
 
@@ -260,15 +254,9 @@ pub fn rejectDerivedCycle(alloc: Allocator, tables: []const TableInfo, collect: 
     const owner = findByName(tables, owner_table) orelse return error.ContextSourceTableUnavailable;
     const owner_identity = try identityAlloc(a, owner.table_id);
     const declared = try declarationsAlloc(a, tables, collect);
-    var others = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
-    var any_context = false;
-    for (declared) |d| {
-        if (d.context_sources_json.len != 0) any_context = true;
-        if (std.mem.eql(u8, d.table_id, owner_identity) and std.mem.eql(u8, d.name, enrichment_name)) continue;
-        try others.append(a, d);
-    }
-    if (!any_context) return;
-    try ctx.rejectCrossTableCycle(a, others.items, owner_identity, enrichment_name, "", source_artifact);
+    for (declared) |d| if (d.context_sources_json.len != 0) {
+        return ctx.rejectCrossTableCycle(a, declared, owner_identity, enrichment_name, "", source_artifact);
+    };
 }
 
 /// Distributed snapshot sources run their search request on the data
@@ -295,13 +283,19 @@ fn rejectEmbeddingSearches(a: Allocator, sources: []const ctx.Source) !void {
     }
 }
 
+pub const ProposalOptions = struct {
+    remote: bool = false,
+    /// Borrowed until the synchronous call returns. Retiring owners must be
+    /// able to join their workers even when Raft needs a replacement owner.
+    owner_cancellation: db_types.CancellationToken = .none,
+};
+
 /// Server primitives the host is built on.
 pub const Primitives = struct {
     ptr: *anyopaque,
     /// Propose `command` to `group_id` of `table_name`; returns once applied
-    /// on this replica (the leader). `remote` allows forwarding to a leader
-    /// on another node (cross-group delivery).
-    propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
+    /// on this replica (the leader). Cross-group deliveries can forward.
+    propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, options: ProposalOptions) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
@@ -340,7 +334,7 @@ pub const Host = struct {
         digest: [32]u8 = @splat(0),
         valid: bool = false,
         arena: ?std.heap.ArenaAllocator = null,
-        declared: []const ctx.DeclaredEnrichment = &.{},
+        inbound: ctx.InboundIndex = .{},
         any_context_sources: bool = false,
         checked_at_ns: u64 = 0,
         generation: u64 = 0,
@@ -366,26 +360,22 @@ pub const Host = struct {
             if (self.valid and std.mem.eql(u8, &digest, &self.digest)) return;
             var arena = std.heap.ArenaAllocator.init(alloc);
             errdefer arena.deinit();
-            const owned = arena.allocator();
-            // Parsed declarations may alias the caller's catalog buffers:
-            // copy every string into the cache's own arena.
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            const parsed = try ctx.acyclicDeclarationsAlloc(scratch.allocator(), try declarationsAlloc(scratch.allocator(), tables, collect));
-            const declared = try owned.alloc(ctx.DeclaredEnrichment, parsed.len);
-            for (parsed, declared) |d, *o| o.* = .{
-                .table_id = try owned.dupe(u8, d.table_id),
-                .name = try owned.dupe(u8, d.name),
-                .source_artifact = try owned.dupe(u8, d.source_artifact),
-                .context_sources_json = try owned.dupe(u8, d.context_sources_json),
-            };
-            var any = false;
-            for (declared) |d| if (d.context_sources_json.len != 0) {
-                any = true;
-            };
+            const a = scratch.allocator();
+            const declared = try declarationsAlloc(a, tables, collect);
+            // A catalog with no context sources needs neither a graph walk
+            // nor storage in the long-lived cache.
+            const live: []const ctx.DeclaredEnrichment = for (declared) |d| {
+                if (d.context_sources_json.len != 0) break try ctx.acyclicDeclarationsAlloc(a, declared);
+            } else &.{};
+            const any = for (live) |d| {
+                if (d.context_sources_json.len != 0) break true;
+            } else false;
+            const inbound = try ctx.InboundIndex.build(arena.allocator(), alloc, live, .copy);
             if (self.arena) |*old| old.deinit();
             self.arena = arena;
-            self.declared = declared;
+            self.inbound = inbound;
             self.any_context_sources = any;
             self.digest = digest;
             self.generation +%= 1;
@@ -397,7 +387,7 @@ pub const Host = struct {
         self.cache.lock();
         if (self.cache.arena) |*arena| arena.deinit();
         self.cache.arena = null;
-        self.cache.declared = &.{};
+        self.cache.inbound = .{};
         self.cache.valid = false;
         self.cache.mutex.unlock();
     }
@@ -436,6 +426,10 @@ pub const Host = struct {
 
     /// One context operation for the owner of `group_id`/`table_name`.
     pub fn call(self: *Host, alloc: Allocator, op_raw: u32, group_id: u64, table_name: []const u8, request: []const u8) ![]u8 {
+        return self.callWithCancellation(alloc, op_raw, group_id, table_name, request, .none);
+    }
+
+    pub fn callWithCancellation(self: *Host, alloc: Allocator, op_raw: u32, group_id: u64, table_name: []const u8, request: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
         const op = std.enums.fromInt(host_json.Op, op_raw) orelse return error.InvalidArgument;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -444,7 +438,7 @@ pub const Host = struct {
         switch (op) {
             .propose => {
                 const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, request, .{ .allocate = .alloc_always });
-                try p.propose_fn(p.ptr, alloc, group_id, table_name, command, false);
+                try p.propose_fn(p.ptr, alloc, group_id, table_name, command, .{ .owner_cancellation = cancellation });
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
@@ -473,7 +467,7 @@ pub const Host = struct {
                 // inbox appends are idempotent (keyed by notice digest), so one
                 // proposal per group carries the whole batch.
                 const groups = try p.groups_fn(p.ptr, a, dependent);
-                for (groups) |g| try p.propose_fn(p.ptr, alloc, g, dependent, .{ .inbox = batch }, true);
+                for (groups) |g| try p.propose_fn(p.ptr, alloc, g, dependent, .{ .inbox = batch }, .{ .remote = true, .owner_cancellation = cancellation });
                 return alloc.dupe(u8, "");
             },
             .lookup => {
@@ -566,7 +560,9 @@ pub const Host = struct {
                 self.cache.lock();
                 defer self.cache.mutex.unlock();
                 try self.cache.refreshLocked(cache_allocator, tables, p.collect);
-                return topologyFromDeclaredAlloc(alloc, tables, self.cache.declared, table_name);
+                const own = findByName(tables, table_name) orelse return error.ContextSourceTableUnavailable;
+                const identity = try identityAlloc(a, own.table_id);
+                return encodeTopology(alloc, a, identity, self.cache.inbound.get(identity));
             },
         }
     }
@@ -589,11 +585,7 @@ pub const Host = struct {
 };
 
 fn scanFilter(a: Allocator, envelope_json: []const u8) ![]const u8 {
-    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, envelope_json, .{});
-    if (envelope != .object) return "";
-    const v = envelope.object.get("scan") orelse return "";
-    if (v == .null) return "";
-    return std.json.Stringify.valueAlloc(a, v, .{});
+    return (try local.storage_db_enrichment_context_resolution.queryFilters(a, envelope_json)).scan;
 }
 
 /// Keys of the rows matching the storage filter (evaluated by every group),
@@ -926,9 +918,12 @@ test "context host delivers notices to every group of the dependent table" {
     const alloc = std.testing.allocator;
     const Fake = struct {
         proposals: std.ArrayListUnmanaged(struct { group: u64, inbox: usize, remote: bool }) = .empty,
-        fn propose(ptr: *anyopaque, _: Allocator, group_id: u64, _: []const u8, command: command_mod.Command, remote: bool) anyerror!void {
+        closing: ?*std.atomic.Value(bool) = null,
+        fn propose(ptr: *anyopaque, _: Allocator, group_id: u64, _: []const u8, command: command_mod.Command, options: ProposalOptions) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.proposals.append(std.testing.allocator, .{ .group = group_id, .inbox = command.inbox.len, .remote = remote });
+            if (self.closing) |flag| flag.store(true, .release);
+            try options.owner_cancellation.check();
+            try self.proposals.append(std.testing.allocator, .{ .group = group_id, .inbox = command.inbox.len, .remote = options.remote });
         }
         fn isLeader(_: *anyopaque, group_id: u64) bool {
             return group_id == 1;
@@ -969,6 +964,15 @@ test "context host delivers notices to every group of the dependent table" {
     defer alloc.free(leader);
     try std.testing.expectEqualStrings("1", leader);
     try std.testing.expectError(error.ContextDependentUnavailable, host.call(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:404\",\"notice\":\"n\"}"));
+
+    // Close can start after dispatch, either during a local plan or between
+    // groups in a delivery. Both paths borrow the live signal.
+    var closing = std.atomic.Value(bool).init(false);
+    fake.closing = &closing;
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.propose), 10, "docs", "{\"deletes\":[\"01\"]}", .fromAtomic(&closing)));
+    closing.store(false, .release);
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:9\",\"notice\":\"n\"}", .fromAtomic(&closing)));
+    try std.testing.expectEqual(4, fake.proposals.items.len);
 }
 
 var test_collect_calls: usize = 0;
@@ -976,6 +980,71 @@ var test_collect_calls: usize = 0;
 fn countingTestCollect(a: Allocator, indexes_json: []const u8) anyerror![]const db_types.EnrichmentConfig {
     test_collect_calls += 1;
     return testCollect(a, indexes_json);
+}
+
+test "context host does not retain declarations without cross-table readers" {
+    const alloc = std.testing.allocator;
+    var cache = Host.DeclarationCache{};
+    defer if (cache.arena) |*arena| arena.deinit();
+    const own =
+        \\{"sources":{"org":{"document":{"key_from":"/org"},"fields":["name"]}}}
+    ;
+    const indexes = try std.fmt.allocPrint(alloc, "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(own, .{})});
+    defer alloc.free(indexes);
+    var tables: [256]TableInfo = undefined;
+    for (&tables, 0..) |*table, i| table.* = .{ .table_id = i + 1, .name = "docs", .indexes_json = indexes };
+    try cache.refreshLocked(alloc, &tables, .{ .collect_fn = testCollect });
+    try std.testing.expect(cache.any_context_sources);
+    try std.testing.expectEqual(@as(usize, 0), cache.inbound.by_table.count());
+    try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
+}
+
+test "context host retains inbound routes on a failed filter refresh and retries the same catalog" {
+    const alloc = std.testing.allocator;
+    const old =
+        \\{"sources":{"q":{"document":{"table_id":"srv:7","key_from":"/org"},"fields":["name"]}}}
+    ;
+    // A large disjunction exercises allocations inside the filter tree,
+    // after decoding the enclosing declaration has already succeeded.
+    var public = std.ArrayList(u8).empty;
+    defer public.deinit(alloc);
+    try public.appendSlice(alloc, "{\"q\":{\"query\":{\"filter_query\":{\"disjuncts\":[");
+    for (0..36) |i| {
+        if (i != 0) try public.append(alloc, ',');
+        try public.print(alloc, "{{\"field\":\"code\",\"term\":{d}}}", .{i});
+    }
+    try public.appendSlice(alloc, "]}},\"fields\":[\"name\"]}}");
+    var config = try ctx.parsePublicJson(alloc, public.items, "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:8";
+    const stored = try config.canonicalJsonAlloc(alloc);
+    defer alloc.free(stored);
+    const format = "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}";
+    const before = try std.fmt.allocPrint(alloc, format, .{std.json.fmt(old, .{})});
+    defer alloc.free(before);
+    const after = try std.fmt.allocPrint(alloc, format, .{std.json.fmt(stored, .{})});
+    defer alloc.free(after);
+    const Case = struct {
+        fn run(a: Allocator, first: []const u8, next: []const u8) !void {
+            const collect = CollectEnrichments{ .collect_fn = testCollect };
+            var cache = Host.DeclarationCache{};
+            defer if (cache.arena) |*arena| arena.deinit();
+            var tables = [_]TableInfo{.{ .table_id = 9, .name = "docs", .indexes_json = first }};
+            try cache.refreshLocked(std.testing.allocator, &tables, collect);
+            const previous = cache.digest;
+            tables[0].indexes_json = next;
+            cache.refreshLocked(a, &tables, collect) catch |err| {
+                try std.testing.expectEqual(previous, cache.digest);
+                try std.testing.expectEqual(1, cache.inbound.get("srv:7").len);
+                try cache.refreshLocked(std.testing.allocator, &tables, collect);
+                try std.testing.expectEqual(1, cache.inbound.get("srv:8").len);
+                return err;
+            };
+            try std.testing.expectEqual(0, cache.inbound.get("srv:7").len);
+            try std.testing.expectEqual(1, cache.inbound.get("srv:8").len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Case.run, .{ before, after });
 }
 
 test "context host caches catalog declarations until the catalog changes" {
@@ -989,7 +1058,7 @@ test "context host caches catalog declarations until the catalog changes" {
             out[1] = .{ .table_id = 9, .name = "docs", .indexes_json = try a.dupe(u8, self.docs_indexes) };
             return out;
         }
-        fn propose(_: *anyopaque, _: Allocator, _: u64, _: []const u8, _: command_mod.Command, _: bool) anyerror!void {}
+        fn propose(_: *anyopaque, _: Allocator, _: u64, _: []const u8, _: command_mod.Command, _: ProposalOptions) anyerror!void {}
         fn isLeader(_: *anyopaque, _: u64) bool {
             return true;
         }
@@ -1067,6 +1136,12 @@ test "context host caches catalog declarations until the catalog changes" {
     try std.testing.expect(test_collect_calls > parsed_once);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"dependent_table_id\":\"srv:9\"") != null);
     try std.testing.expect(try host.anyContextSources(alloc, 1 + 2 * std.time.ns_per_s, std.time.ns_per_s));
+    const parsed_twice = test_collect_calls;
+    try std.testing.expectEqualStrings("brief", host.cache.inbound.get("srv:7")[0].name);
+    const again = try host.call(alloc, @backingInt(host_json.Op.topology), 1, "orgs", "");
+    defer alloc.free(again);
+    try std.testing.expectEqualStrings(out, again);
+    try std.testing.expectEqual(parsed_twice, test_collect_calls);
 }
 
 test "distributed admission refuses snapshot searches that need a query embedding" {

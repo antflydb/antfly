@@ -377,6 +377,23 @@ pub fn decodeDenseEmbeddingAlloc(alloc: Allocator, data: []const u8) ![]f32 {
     return vector;
 }
 
+/// Compare directly in the leased artifact, which may be unaligned. Preserve
+/// floating-point equality (in particular, +0 and -0 compare equal).
+fn encodedWordsEqual(comptime T: type, bytes: []const u8, expected: []const T) bool {
+    if (bytes.len != std.mem.sliceAsBytes(expected).len) return false;
+    if (T == u32 and native_endian == .little) return std.mem.eql(u8, bytes, std.mem.sliceAsBytes(expected));
+    for (std.mem.bytesAsSlice(u32, bytes), expected) |word, value| {
+        const stored: T = @bitCast(std.mem.littleToNative(u32, word));
+        if (stored != value) return false;
+    }
+    return true;
+}
+
+pub fn denseEmbeddingEquals(data: []const u8, vector: []const f32) bool {
+    const payload = denseEmbeddingPayload(data) catch return false;
+    return encodedWordsEqual(f32, payload[@sizeOf(u32)..], vector);
+}
+
 pub fn denseEmbeddingVectorView(data: []const u8) !?[]const f32 {
     if (native_endian != .little) return null;
     const payload = try denseEmbeddingPayload(data);
@@ -525,6 +542,13 @@ pub fn decodeSparseEmbeddingAlloc(alloc: Allocator, data: []const u8) !SparseEmb
         pos += @sizeOf(u32);
     }
     return .{ .indices = indices, .values = values };
+}
+
+pub fn sparseEmbeddingEquals(data: []const u8, indices: []const u32, values: []const f32) bool {
+    const payload = sparseEmbeddingPayload(data) catch return false;
+    const words = payload[@sizeOf(u32)..];
+    const split = words.len / 2;
+    return encodedWordsEqual(u32, words[0..split], indices) and encodedWordsEqual(f32, words[split..], values);
 }
 
 pub fn sparseEmbeddingVectorView(data: []const u8) !?SparseEmbeddingView {

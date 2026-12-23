@@ -61,6 +61,7 @@ pub const PrivateRestoreFile = struct {
 const PreparedGenerationAdoption = struct {
     live: *@import("backend.zig").Handle,
     prepared: *@import("backend.zig").Handle,
+    workspace: *@import("docstore.zig").Store.GenerationWorkspace,
     target_path: []const u8,
     profile: *RestoreWorkProfile,
 
@@ -69,6 +70,11 @@ const PreparedGenerationAdoption = struct {
         // Observe the file handoff separately from live index activation.
         // Defer diagnostic output until the publication fence has been released.
         if (context.profile.phases) context.profile.captureAdoption();
+        // The prepared owner now holds the retired descriptor. Close it
+        // before releasing its bytes, including on uncertain durability.
+        // The importer's unconditional deferred deinit is idempotent.
+        context.prepared.deinit();
+        context.workspace.finishStaging();
         return switch (outcome) {
             .complete => .complete,
             .durability_unknown => .durability_unknown,
@@ -310,6 +316,7 @@ pub fn importStagedIntoLiteDb(
         PreparedGenerationAdoption{
             .live = lite_backend,
             .prepared = &prepared_backend,
+            .workspace = &workspace,
             .target_path = target_path,
             .profile = &profile,
         },

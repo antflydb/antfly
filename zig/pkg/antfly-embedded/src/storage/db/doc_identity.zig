@@ -1338,6 +1338,7 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
 }
 
 const IdentityValidation = struct {
+    generation: u64 = 0,
     canonical_complete: bool = false,
     state_rows: u64 = 0,
     live_ordinals: u64 = 0,
@@ -1406,6 +1407,7 @@ fn validateStoreIdentityAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !
             const id = (try lookupDocIdTxn(self.alloc, self.txn, ordinal)) orelse return error.InvalidDocIdentity;
             defer self.alloc.free(id);
             if (try lookupOrdinalTxn(self.alloc, self.txn, id) != ordinal) return error.InvalidDocIdentity;
+            self.result.generation = @max(self.result.generation, state.created_generation, state.deleted_generation orelse 0);
             self.result.state_rows += 1;
             if (state.isLive()) self.result.live_ordinals += 1;
             return .@"continue";
@@ -1443,6 +1445,25 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
 /// A valid image can have legacy gaps in its reverse canonical mappings.
 /// Return whether those mappings are complete as part of the same scan.
 pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !bool {
+    return (try validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store, null)).canonical_complete;
+}
+
+pub const CoverageAndGeneration = struct { generation: u64, canonical_complete: bool };
+
+/// Borrow non-primary entries for the duration of the existing coverage
+/// scan. An import can rebuild derived metadata without a second table pass.
+pub const ArtifactObserver = struct {
+    context: *anyopaque,
+    visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
+/// Return the latest creation or deletion observed in the validated ordinal
+/// states. The optional summary can be absent on older portable images.
+pub fn validatePrimaryDocumentCoverageAndGenerationAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    observer: ?ArtifactObserver,
+) !CoverageAndGeneration {
     const validation = try validateStoreIdentityAlloc(alloc, store);
 
     var txn = try store.beginProbeTxn();
@@ -1456,7 +1477,9 @@ pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *d
     defer cursor.close();
     // Identity depends only on keys, but admission must still detect an
     // unreadable payload. Logical resolvers retain their full read path.
-    cursor.setVerifiedKeys();
+    if (observer == null) cursor.setVerifiedKeys();
+    var scratch = std.ArrayListUnmanaged(u8).empty;
+    defer scratch.deinit(alloc);
     const lower = [_]u8{internal_keys.user_namespace};
     const upper = [_]u8{internal_keys.user_namespace + 1};
     cursor.setUpperBound(&upper);
@@ -1464,15 +1487,17 @@ pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *d
     var current = try cursor.seekAtOrAfter(&lower);
     while (current) |row| : (current = try cursor.next()) {
         if (std.mem.order(u8, row.key, &upper) != .lt) break;
-        const doc_id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, row.key)) orelse continue;
-        defer alloc.free(doc_id);
+        const doc_id = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse {
+            if (observer) |sink| try sink.visit(sink.context, row.key, row.value);
+            continue;
+        };
         const ordinal = (try lookupOrdinalTxn(alloc, &txn, doc_id)) orelse return error.InvalidDocIdentity;
         const state = (try lookupStateTxn(&txn, ordinal)) orelse return error.InvalidDocIdentity;
         if (!state.isLive()) return error.InvalidDocIdentity;
         live_documents = std.math.add(u64, live_documents, 1) catch return error.InvalidDocIdentity;
     }
     if (live_documents != validation.live_ordinals) return error.InvalidDocIdentity;
-    return validation.canonical_complete;
+    return .{ .generation = validation.generation, .canonical_complete = validation.canonical_complete };
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {

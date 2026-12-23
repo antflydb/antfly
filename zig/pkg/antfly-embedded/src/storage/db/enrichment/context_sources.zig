@@ -185,6 +185,15 @@ pub const SearchSpec = struct {
     /// merge, rerankers, filters, order) with `$source` bindings anywhere,
     /// executed by the host's query engine. `limit` is `k`.
     request: []const u8 = "",
+    /// Offsets in the canonical request. Parsed declarations always have
+    /// this plan, including an empty slice for a constant query.
+    bindings: ?[]const RequestBinding = null,
+};
+
+const RequestBinding = struct {
+    start: usize,
+    end: usize,
+    pointer: []const u8,
 };
 
 pub const Source = struct {
@@ -834,6 +843,40 @@ fn traversalTargetAlloc(a: Allocator, query: std.json.ObjectMap) Error!std.json.
 /// nodes its graph operations return, not the request's hits.
 const hit_clauses = [_][]const u8{ "full_text_search", "semantic_search", "embeddings", "retrievers", "text", "vector" };
 
+/// Classify a bound request for host dispatch without materializing its
+/// parameters, vectors or graph body. Match the public value predicates,
+/// including member presence when a value is null.
+pub const RequestShape = struct {
+    cypher: bool,
+    sql: bool,
+    graph_only: bool,
+};
+
+/// Only for requests emitted by bindRequest, which canonicalizes every
+/// literal and substitution. Public raw predicates still validate input.
+pub fn boundRequestShape(alloc: Allocator, raw: []const u8) Error!RequestShape {
+    return requestShape(alloc, raw, true);
+}
+
+fn requestShape(alloc: Allocator, raw: []const u8, comptime validated: bool) Error!RequestShape {
+    const keys = [_][]const u8{ "cypher", "sql", "graph_queries", "graph" } ++ hit_clauses;
+    var values: [keys.len]?[]const u8 = undefined;
+    const json = @import("antfly-json");
+    const project = if (validated) json.objectFieldsFromValidated else json.objectFields;
+    project(alloc, raw, &keys, &values) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidContextSourcesConfig,
+    };
+    const ranked = for (values[4..]) |v| {
+        if (v != null) break true;
+    } else false;
+    return .{
+        .cypher = values[0] != null,
+        .sql = values[1] != null,
+        .graph_only = (values[2] != null or values[3] != null) and !ranked,
+    };
+}
+
 /// A request whose members are its graph results (`graph_queries`, or the
 /// stage-shaped `graph`) and that ranks no hits.
 pub fn graphOnlyRequestValue(request: std.json.ObjectMap) bool {
@@ -865,9 +908,7 @@ pub fn sqlRequestValue(request: std.json.ObjectMap) bool {
 }
 
 pub fn sqlRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and sqlRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).sql;
 }
 
 fn validateSqlRequest(request: std.json.ObjectMap) Error!void {
@@ -927,9 +968,7 @@ pub fn sqlResultKeysAlloc(a: Allocator, result_json: []const u8, limit: u32) ![]
 }
 
 pub fn cypherRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and cypherRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).cypher;
 }
 
 fn validateCypherRequest(request: std.json.ObjectMap) Error!void {
@@ -1009,9 +1048,7 @@ fn collectCypherNodes(a: Allocator, value: std.json.Value, table: []const u8, li
 
 /// Same, over a stored request's JSON (as executed by hosts).
 pub fn graphOnlyRequest(alloc: Allocator, request_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, request_json, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object and graphOnlyRequestValue(parsed.value.object);
+    return (requestShape(alloc, request_json, false) catch return false).graph_only;
 }
 
 /// Public `query` with ranking clauses, as the internal ranked-retrieval
@@ -1083,6 +1120,7 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     if (value != .object) return error.InvalidContextSourcesConfig;
     var source = Source{ .name = try a.dupe(u8, name), .kind = .document };
     var seen_target = false;
+    var tree_fields: []const []const u8 = &.{};
     var seen_required = false;
     var seen_max_documents = false;
     var seen_max_candidates = false;
@@ -1105,16 +1143,16 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
                 .search, .graph => return error.InvalidContextSourcesConfig,
                 .query => if (rankingClause(field.object) != null) {
                     source.kind = .search;
-                    try parseTarget(a, &source, try rankedTargetAlloc(a, field.object), opts);
+                    tree_fields = try parseTarget(a, &source, try rankedTargetAlloc(a, field.object), opts);
                     continue;
                 } else if (isLiveTraversal(field.object)) {
                     source.kind = .graph;
-                    try parseTarget(a, &source, try traversalTargetAlloc(a, field.object), opts);
+                    tree_fields = try parseTarget(a, &source, try traversalTargetAlloc(a, field.object), opts);
                     continue;
                 },
                 else => {},
             };
-            try parseTarget(a, &source, field.object, opts);
+            tree_fields = try parseTarget(a, &source, field.object, opts);
         } else if (std.mem.eql(u8, key, "fields")) {
             if (field != .array or field.array.items.len == 0 or field.array.items.len > max_fields)
                 return error.InvalidContextSourcesConfig;
@@ -1171,7 +1209,6 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
         if (std.mem.eql(u8, field, fields.items[idx - 1])) return error.InvalidContextSourcesConfig;
     }
     source.fields = fields.items;
-    const tree_fields = try treeFieldsAlloc(a, source.tree);
     var relevant = std.ArrayListUnmanaged([]const u8).empty;
     try relevant.appendSlice(a, fields.items);
     try relevant.appendSlice(a, tree_fields);
@@ -1199,7 +1236,10 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     return source;
 }
 
-fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: ParseOptions) Error!void {
+/// Collect paths while the decoded filter is live. Retain only owned
+/// field names and the canonical bytes in the declaration.
+fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: ParseOptions) Error![]const []const u8 {
+    var tree: std.json.Value = .null;
     const allow_identity = opts.allow_identity;
     var it = object.iterator();
     var seen_filter = false;
@@ -1217,44 +1257,30 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
                 if (field != .string or !validPointer(field.string)) return error.InvalidContextSourcesConfig;
                 source.key_from = try a.dupe(u8, field.string);
             } else return error.InvalidContextSourcesConfig,
-            // `query` is the structured spelling of the membership filter;
-            // `filter_query` is its v0.4 alias.
-            .query => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
+            // Queries and filtered traversals share the same predicate.
+            .query, .graph => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
                 if (seen_filter) return error.InvalidContextSourcesConfig;
                 seen_filter = true;
                 const parsed = try parseFilter(a, field, opts);
                 source.conjuncts = parsed.conjuncts;
-                if (parsed.tree.len != 0) {
-                    source.tree = parsed.tree;
+                if (parsed.tree != .null) {
+                    tree = parsed.tree;
                     source.public_filter = try stringifyAlloc(a, field);
                 }
             } else if (allow_identity and std.mem.eql(u8, key, "filter_tree")) {
                 if (field != .array) return error.InvalidContextSourcesConfig;
-                source.tree = if (field.array.items.len == 0) "" else try stringifyAlloc(a, field);
+                tree = if (field.array.items.len == 0) .null else field;
             } else if (allow_identity and std.mem.eql(u8, key, "public_filter")) {
                 source.public_filter = try stringifyAlloc(a, field);
+            } else if (source.kind == .graph) {
+                try parseGraphField(a, &source.graph, key, field);
             } else if (std.mem.eql(u8, key, "order_by")) {
                 source.order_by = try parseOrderBy(a, field);
             } else return error.InvalidContextSourcesConfig,
-            .graph => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
-                if (seen_filter) return error.InvalidContextSourcesConfig;
-                seen_filter = true;
-                // Narrows the reached rows; evaluated per reached row.
-                const parsed = try parseFilter(a, field, opts);
-                source.conjuncts = parsed.conjuncts;
-                if (parsed.tree.len != 0) {
-                    source.tree = parsed.tree;
-                    source.public_filter = try stringifyAlloc(a, field);
-                }
-            } else if (allow_identity and std.mem.eql(u8, key, "filter_tree")) {
-                if (field != .array) return error.InvalidContextSourcesConfig;
-                source.tree = if (field.array.items.len == 0) "" else try stringifyAlloc(a, field);
-            } else if (allow_identity and std.mem.eql(u8, key, "public_filter")) {
-                source.public_filter = try stringifyAlloc(a, field);
-            } else try parseGraphField(a, &source.graph, key, field),
             .search => try parseSearchField(a, &source.search, key, field),
         }
     }
+    if (tree != .null) source.tree = try stringifyAlloc(a, tree);
     switch (source.kind) {
         .document => if (source.key_from.len == 0) return error.InvalidContextSourcesConfig,
         .query => {
@@ -1282,7 +1308,7 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             const has_vector = s.vector_from.len != 0;
             if (s.request.len != 0) {
                 if (has_text or has_vector) return error.InvalidContextSourcesConfig;
-                return;
+                return &.{};
             }
             if (has_text == has_vector) return error.InvalidContextSourcesConfig;
             // A bare `text` searches every text field, as `/query`'s shorthand does.
@@ -1290,6 +1316,11 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             if (has_vector and s.vector_index.len == 0) return error.InvalidContextSourcesConfig;
         },
     }
+    if (tree == .null) return &.{};
+    var fields = std.ArrayListUnmanaged([]const u8).empty;
+    try collectTreeFields(a, tree, false, &fields);
+    sortUniqueStrings(&fields);
+    return fields.items;
 }
 
 fn parseOrderBy(a: Allocator, value: std.json.Value) Error!OrderBy {
@@ -1371,7 +1402,11 @@ fn parseSearchField(a: Allocator, s: *SearchSpec, key: []const u8, field: std.js
         if (cypherRequestValue(field.object)) try validateCypherRequest(field.object);
         if (sqlRequestValue(field.object)) try validateSqlRequest(field.object);
         if (field.object.get("limit")) |limit| s.k = @intCast(try uintField(limit, 1, max_search_k));
-        s.request = try stringifyAlloc(a, field);
+        var request = std.ArrayListUnmanaged(u8).empty;
+        var bindings = std.ArrayListUnmanaged(RequestBinding).empty;
+        try appendCanonical(a, &request, field, &bindings);
+        s.request = request.items;
+        s.bindings = bindings.items;
     } else return error.InvalidContextSourcesConfig;
 }
 
@@ -1384,7 +1419,7 @@ fn parseOperand(a: Allocator, value: std.json.Value, allow_literal: bool) Error!
 
 const ParsedFilter = struct {
     conjuncts: []const Conjunct,
-    tree: []const u8,
+    tree: std.json.Value,
 };
 
 pub const max_tree_nodes: usize = 128;
@@ -1428,12 +1463,10 @@ fn parseFilter(a: Allocator, value: std.json.Value, opts: ParseOptions) Error!Pa
         try rest.append(a, if (rest.items.len == 0) '[' else ',');
         try appendTreeNode(a, &rest, item, opts, 0, &nodes);
     }
-    var tree: []const u8 = "";
+    var tree: std.json.Value = .null;
     if (rest.items.len != 0) {
         try rest.append(a, ']');
-        // One canonical encoding, identical to the stored form's re-parse.
-        const value_tree = std.json.parseFromSliceLeaky(std.json.Value, a, rest.items, .{}) catch return error.InvalidContextSourcesConfig;
-        tree = try stringifyAlloc(a, value_tree);
+        tree = try parseContextValue(a, rest.items);
     }
     // Canonical member order: conjunction is commutative, so sort by field
     // then operator so equivalent declarations share one identity.
@@ -1636,7 +1669,10 @@ fn appendRowNode(a: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.UnsupportedContextPredicate,
     };
-    const row = std.json.parseFromSliceLeaky(std.json.Value, a, lowered, .{}) catch return error.UnsupportedContextPredicate;
+    const row = parseContextValue(a, lowered) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedContextPredicate,
+    };
     if (row != .object) return error.UnsupportedContextPredicate;
     var found = std.ArrayListUnmanaged([]const u8).empty;
     try collectRowBindings(a, row, &found);
@@ -1696,16 +1732,17 @@ fn stringifyAlloc(a: Allocator, value: std.json.Value) ![]const u8 {
     return out.items;
 }
 
-/// Field paths a canonical tree reads (native leaves and row filters).
-fn treeFieldsAlloc(a: Allocator, tree: []const u8) ![]const []const u8 {
-    if (tree.len == 0) return &.{};
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, tree, .{}) catch return error.InvalidContextSourcesConfig;
-    var out = std.ArrayListUnmanaged([]const u8).empty;
-    try collectTreeFields(a, value, false, &out);
-    sortUniqueStrings(&out);
-    return out.items;
+/// Malformed declarations can be ignored by topology discovery. A
+/// transient allocation failure must abort the refresh so a missing
+/// dependency cannot become part of a cached or committed catalog.
+fn parseContextValue(a: Allocator, raw: []const u8) Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidContextSourcesConfig,
+    };
 }
 
+/// Field paths a canonical tree reads (native leaves and row filters).
 fn collectTreeFields(a: Allocator, value: std.json.Value, in_row: bool, out: *std.ArrayListUnmanaged([]const u8)) !void {
     switch (value) {
         .object => |o| {
@@ -2251,7 +2288,22 @@ fn putFieldPath(a: Allocator, root: *std.json.ObjectMap, field: []const u8, valu
     try node.put(a, segment, value);
 }
 
-pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value) !void {
+pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value) Allocator.Error!void {
+    return appendCanonical(alloc, out, value, null);
+}
+
+/// While encoding a template, record just its substitutions. The ordinary
+/// canonical writer has no binding checks. Offsets survive buffer growth
+/// and the decoded pointers must outlive the temporary declaration DOM.
+fn appendCanonical(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value, bindings: anytype) Allocator.Error!void {
+    if (comptime @TypeOf(bindings) != @TypeOf(null)) {
+        if (bindingPointer(value)) |pointer| {
+            const start = out.items.len;
+            try appendCanonicalValue(alloc, out, value);
+            try bindings.append(alloc, .{ .start = start, .end = out.items.len, .pointer = try alloc.dupe(u8, pointer) });
+            return;
+        }
+    }
     switch (value) {
         .null => try out.appendSlice(alloc, "null"),
         .object => |object| {
@@ -2270,7 +2322,7 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
                 if (j != 0) try out.append(alloc, ',');
                 try appendJsonString(alloc, out, key);
                 try out.append(alloc, ':');
-                try appendCanonicalValue(alloc, out, object.get(key).?);
+                try appendCanonical(alloc, out, object.get(key).?, bindings);
             }
             try out.append(alloc, '}');
         },
@@ -2278,7 +2330,7 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
             try out.append(alloc, '[');
             for (array.items, 0..) |item, j| {
                 if (j != 0) try out.append(alloc, ',');
-                try appendCanonicalValue(alloc, out, item);
+                try appendCanonical(alloc, out, item, bindings);
             }
             try out.append(alloc, ']');
         },
@@ -2952,7 +3004,7 @@ pub const BindingPlan = struct {
     sources: []const Source,
     specs: []const Digest,
     config_digest: Digest,
-    /// Null requests the full row for opaque predicates or request templates.
+    /// Null requests the full row for opaque predicates or root bindings.
     input_roots: ?[]const []const u8 = null,
 
     pub fn compile(arena: *std.heap.ArenaAllocator, scratch: Allocator, declaration: []const u8) Error!*const BindingPlan {
@@ -2978,7 +3030,12 @@ pub const BindingPlan = struct {
     fn bindingRoots(a: Allocator, sources: []const Source) !?[]const []const u8 {
         var roots = std.ArrayListUnmanaged([]const u8).empty;
         for (sources) |source| {
-            if (source.tree.len != 0 or source.search.request.len != 0) return null;
+            if (source.tree.len != 0) return null;
+            if (source.search.request.len != 0) {
+                for (source.search.bindings orelse return null) |binding| {
+                    if (binding.pointer.len == 0 or !try addRoot(a, &roots, binding.pointer)) return null;
+                }
+            }
             for ([_][]const u8{ source.key_from, source.graph.start_from, source.search.text.pointer, source.search.vector_from }) |pointer| {
                 if (!try addRoot(a, &roots, pointer)) return null;
             }
@@ -3064,11 +3121,7 @@ fn bindSourcesAlloc(alloc: Allocator, sources: []const Source, specs: []const Di
             .search => {
                 const s = source.search;
                 if (s.request.len != 0) {
-                    const template = std.json.parseFromSliceLeaky(std.json.Value, a, s.request, .{}) catch return error.InvalidContextSourcesConfig;
-                    var missing = false;
-                    const bound_request = try substituteBindings(a, template, source_doc, &missing);
-                    if (missing) bound.unsatisfiable = true;
-                    bound.search_request = try stringifyAlloc(a, bound_request);
+                    bound.search_request = try bindRequest(a, s, source_doc, &bound.unsatisfiable);
                 } else if (s.text.present()) {
                     const text = if (s.text.pointer.len != 0) resolvePointer(source_doc, s.text.pointer) else null;
                     bound.search_text = if (text) |t| (if (t == .string) try a.dupe(u8, t.string) else "") else if (s.text.literal.len != 0)
@@ -3112,7 +3165,10 @@ fn bindKey(a: Allocator, doc: std.json.Value, pointer: []const u8) !?[]const u8 
 }
 
 fn literalString(a: Allocator, canonical: []const u8) ![]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, canonical, .{}) catch return "";
+    const parsed = parseContextValue(a, canonical) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return "",
+    };
     return if (parsed == .string) parsed.string else "";
 }
 
@@ -3389,7 +3445,7 @@ pub const RowFilter = struct {
 /// Substitute a dependent's `$source` values into a canonical tree. A clause
 /// whose binding is missing can never match and becomes `{"none":true}`.
 fn bindTreeAlloc(a: Allocator, tree: []const u8, source_doc: std.json.Value) ![]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, tree, .{}) catch return error.InvalidContextSourcesConfig;
+    const value = try parseContextValue(a, tree);
     const bound = try bindTreeNode(a, value, source_doc);
     return stringifyAlloc(a, bound);
 }
@@ -3421,17 +3477,48 @@ fn bindTreeNode(a: Allocator, node: std.json.Value, source_doc: std.json.Value) 
     }
 }
 
+fn bindingPointer(value: std.json.Value) ?[]const u8 {
+    switch (value) {
+        .object => |o| if (o.count() == 1) {
+            const pointer = o.get("$source") orelse return null;
+            if (pointer == .string) return pointer.string;
+        },
+        .string => |text| if (std.mem.startsWith(u8, text, row_binding_prefix)) return text[row_binding_prefix.len..],
+        else => {},
+    }
+    return null;
+}
+
+fn bindingValue(source_doc: std.json.Value, pointer: []const u8, missing: *bool) std.json.Value {
+    const resolved: std.json.Value = resolvePointer(source_doc, pointer) orelse .null;
+    if (resolved == .null) missing.* = true;
+    return resolved;
+}
+
+fn bindRequest(a: Allocator, search: SearchSpec, doc: std.json.Value, missing: *bool) Error![]const u8 {
+    const bindings = search.bindings orelse {
+        // Also support callers that construct a SearchSpec directly.
+        const template = try parseContextValue(a, search.request);
+        return stringifyAlloc(a, try substituteBindings(a, template, doc, missing));
+    };
+    // The bound source already pins the declaration. Constant requests
+    // borrow it directly. For templates only the replacements need encoding.
+    if (bindings.len == 0) return search.request;
+    var out = std.ArrayListUnmanaged(u8).empty;
+    var offset: usize = 0;
+    for (bindings) |binding| {
+        try out.appendSlice(a, search.request[offset..binding.start]);
+        try appendCanonicalValue(a, &out, bindingValue(doc, binding.pointer, missing));
+        offset = binding.end;
+    }
+    try out.appendSlice(a, search.request[offset..]);
+    return out.items;
+}
+
 fn substituteBindings(a: Allocator, value: std.json.Value, source_doc: std.json.Value, missing: *bool) !std.json.Value {
+    if (bindingPointer(value)) |pointer| return bindingValue(source_doc, pointer, missing);
     switch (value) {
         .object => |o| {
-            if (o.count() == 1) if (o.get("$source")) |p| if (p == .string) {
-                const resolved = resolvePointer(source_doc, p.string) orelse {
-                    missing.* = true;
-                    return .null;
-                };
-                if (resolved == .null) missing.* = true;
-                return resolved;
-            };
             var copy: std.json.ObjectMap = .empty;
             var it = o.iterator();
             while (it.next()) |entry| try copy.put(a, entry.key_ptr.*, try substituteBindings(a, entry.value_ptr.*, source_doc, missing));
@@ -3441,15 +3528,6 @@ fn substituteBindings(a: Allocator, value: std.json.Value, source_doc: std.json.
             var copy = std.json.Array.init(a);
             for (array.items) |item| try copy.append(try substituteBindings(a, item, source_doc, missing));
             return .{ .array = copy };
-        },
-        .string => |text| {
-            if (!std.mem.startsWith(u8, text, row_binding_prefix)) return value;
-            const resolved = resolvePointer(source_doc, text[row_binding_prefix.len..]) orelse {
-                missing.* = true;
-                return .null;
-            };
-            if (resolved == .null) missing.* = true;
-            return resolved;
         },
         else => return value,
     }
@@ -4203,6 +4281,38 @@ fn parseValue(arena: Allocator, raw: []const u8) !std.json.Value {
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
 }
 
+test "context request projection matches dispatch from decoded members" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "{}",
+        "{\"\\u0063ypher\":{\"sql\":{}}}",
+        "{\"s\\u0071l\":{\"parameters\":[{\"graph_queries\":true}]}}",
+        "{\"graph_queries\":null}",
+        "{\"graph\":{},\"retrievers\":null}",
+        "{\"graph_queries\":[{}],\"embeddings\":{\"x\":[1,0]}}",
+    }) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const projected = try boundRequestShape(a, raw);
+        try testing.expectEqual(try requestShape(a, raw, false), projected);
+        try testing.expectEqual(cypherRequestValue(parsed.value.object), projected.cypher);
+        try testing.expectEqual(sqlRequestValue(parsed.value.object), projected.sql);
+        try testing.expectEqual(graphOnlyRequestValue(parsed.value.object), projected.graph_only);
+    }
+    try testing.expectError(error.InvalidContextSourcesConfig, boundRequestShape(a, "{\"sql\":{},\"s\\u0071l\":{}}"));
+    try testing.expect(!cypherRequest(a, "{\"cypher\":{},\"q\":[1,]}"));
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    const vector = try boundRequestShape(empty.allocator(), "{\"embeddings\":{\"x\":[1,0]},\"graph\":{}}");
+    try testing.expect(!vector.graph_only);
+    const Case = struct {
+        fn run(alloc: Allocator) !void {
+            const shape = try boundRequestShape(alloc, "{\"gr\\u0061ph\":[{\"nodes\":[]}]}");
+            try testing.expect(shape.graph_only);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Case.run, .{});
+}
+
 test "context sources parse, canonicalize, and round trip through stored form" {
     const alloc = testing.allocator;
     var config = try parseTestConfig(alloc);
@@ -4365,6 +4475,69 @@ test "context receipt bindings match producer values across live and snapshot so
         const other = try plan.bindingDigestAlloc(a, "another", parsed.value);
         try testing.expect(!std.mem.eql(u8, &other, &digest));
     }
+}
+
+test "context request binding preserves canonical bytes, missing inputs and receipt digests" {
+    const a = testing.allocator;
+    var config = try parsePublicJson(a,
+        \\{"s":{"query":{"sql":{"statement":"SELECT _id FROM orgs WHERE k = $1",
+        \\ "parameters":[{"$source":"/a~1b.c/0/~0id"},"$source:/param",{"$source":"/param"},true,1.5,
+        \\ {"$source":"/literal","also":"$source:/param"}]},"limit":4},"fields":["body"]}}
+    , "");
+    defer config.deinit();
+    const stored = try config.canonicalJsonAlloc(a);
+    defer a.free(stored);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, stored);
+    try testing.expectEqual(2, plan.input_roots.?.len);
+    var reference = plan.sources[0];
+    reference.search.bindings = null;
+    for ([_][]const u8{
+        "{\"\\u0061/b.c\":[{\"~id\":\"o:\\\"1\"}],\"param\":{\"z\":2,\"a\":[2.0,\"$source:/leave\"]}}",
+        "{\"a/b.c\":[{\"~id\":\"o:1\"}],\"param\":null}",
+        "{\"param\":42}",
+    }, 0..) |raw, i| {
+        const full = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer full.deinit();
+        var expected = try bindSourcesAlloc(a, &.{reference}, &.{}, "key", full.value, true);
+        defer expected.deinit();
+        const row = try std.mem.concat(a, u8, &.{ &@as([256]u8, @splat(' ')), raw });
+        defer a.free(row);
+        inline for (.{ true, false }) |subscriptions| {
+            var got = try plan.bindRaw(a, "key", row, subscriptions);
+            defer got.deinit();
+            try testing.expectEqual(i != 0, got.items[0].unsatisfiable);
+            try testing.expectEqualStrings(expected.items[0].search_request, got.items[0].search_request);
+            try testing.expectEqual(expected.digest(), got.digest());
+        }
+    }
+    var root = try parsePublicJson(a,
+        \\{"s":{"query":{"sql":{"statement":"SELECT _id FROM orgs","parameters":[{"$source":""}]}},"fields":["body"]}}
+    , "");
+    defer root.deinit();
+    const all = try BindingPlan.compile(&arena, a, try root.canonicalJsonAlloc(arena.allocator()));
+    try testing.expect(all.input_roots == null);
+    var got = try all.bindRaw(a, "key", "{\"x\":1}", true);
+    defer got.deinit();
+    try testing.expect(std.mem.indexOf(u8, got.items[0].search_request, "\"parameters\":[{\"x\":1}]") != null);
+}
+
+test "context constant requests reuse the declaration and skip unrelated document fields" {
+    const a = testing.allocator;
+    const declaration = "{\"s\":{\"query\":{\"full_text_search\":{\"match\":\"" ++ &@as([16384]u8, @splat('a')) ++ "\"},\"limit\":4},\"fields\":[\"body\"]}}";
+    var config = try parsePublicJson(a, declaration, "");
+    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, try config.canonicalJsonAlloc(arena.allocator()));
+    const raw = "{\"unrelated\":\"" ++ &@as([32768]u8, @splat('x')) ++ "\"}";
+    var bytes: [8192]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    var bound = try plan.bindRaw(scratch.allocator(), "key", raw, false);
+    defer bound.deinit();
+    try testing.expect(bound.items[0].search_request.ptr == plan.sources[0].search.request.ptr);
+    try testing.expectEqualStrings(config.sources[0].search.request, bound.items[0].search_request);
 }
 
 test "context projections validate skipped values and preserve exact field semantics" {
@@ -5356,70 +5529,189 @@ pub const DeclaredEnrichment = struct {
     context_sources_json: []const u8 = "",
 };
 
-/// Reject a candidate whose generated inputs, followed across tables
-/// through context reads of `_artifacts.X` and upstream artifact streams,
-/// reach the candidate itself (a producer feedback loop).
-/// `candidate_source_artifact` is the candidate's own derived input (empty
-/// when none): a derived enrichment closes a loop through what it reads.
-pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichment, owner_table_id: []const u8, candidate_name: []const u8, candidate_json: []const u8, candidate_source_artifact: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Node = struct { table: []const u8, name: []const u8 };
-    var stack = std.ArrayListUnmanaged(Node).empty;
-    var seen = std.StringHashMapUnmanaged(void).empty;
-    const Push = struct {
-        fn reads(pa: Allocator, list: *std.ArrayListUnmanaged(Node), table: []const u8, stored: []const u8) !void {
-            if (stored.len == 0) return;
-            var config = parseStoredJson(pa, stored) catch return;
-            defer config.deinit();
-            for (config.sources) |source| {
-                const target = if (source.table_id.len == 0) table else source.table_id;
-                for (source.artifact_names) |name| try list.append(pa, .{ .table = try pa.dupe(u8, target), .name = try pa.dupe(u8, name) });
-            }
+/// Traverse the generated-input graph once per declaration. A
+/// producer can be read by many fields and many other producers. Counting
+/// those visits as a cycle would silently drop valid inbound dependencies.
+const DeclarationGraph = struct {
+    const Key = struct { table: []const u8, name: []const u8 };
+    const KeyContext = struct {
+        pub fn hash(_: @This(), key: Key) u64 {
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, key.table), key.name);
+        }
+
+        pub fn eql(_: @This(), l: Key, r: Key) bool {
+            return std.mem.eql(u8, l.table, r.table) and std.mem.eql(u8, l.name, r.name);
         }
     };
-    try Push.reads(a, &stack, owner_table_id, candidate_json);
-    if (candidate_source_artifact.len != 0) try stack.append(a, .{ .table = owner_table_id, .name = candidate_source_artifact });
-    var steps: usize = 0;
-    while (stack.pop()) |node| {
-        steps += 1;
-        if (steps > 10_000) return error.ContextSourceFeedbackCycle;
-        if (std.mem.eql(u8, node.table, owner_table_id) and std.mem.eql(u8, node.name, candidate_name)) return error.ContextSourceFeedbackCycle;
-        const id = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ node.table, node.name });
-        if ((try seen.getOrPut(a, id)).found_existing) continue;
-        for (declared) |d| {
-            if (!std.mem.eql(u8, d.table_id, node.table) or !std.mem.eql(u8, d.name, node.name)) continue;
-            if (d.source_artifact.len != 0) try stack.append(a, .{ .table = node.table, .name = d.source_artifact });
-            try Push.reads(a, &stack, node.table, d.context_sources_json);
+    const Node = struct {
+        declaration: *const DeclaredEnrichment,
+        same_name: ?usize = null,
+        queued_by: ?usize = null,
+        order: usize = 0,
+        low: usize = 0,
+        active: bool = false,
+        cyclic: bool = false,
+    };
+    const Frame = struct { id: usize, edge_start: usize };
+
+    nodes: []Node,
+    names: std.HashMapUnmanaged(Key, usize, KeyContext, 80) = .empty,
+    pending: std.ArrayListUnmanaged(usize) = .empty,
+    active: std.ArrayListUnmanaged(usize) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
+    serial: usize = 0,
+    unavailable: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Overlay all replacements at once. Even a new leaf can remove an
+    /// existing dependency. Keep same-name entries elsewhere in the catalog.
+    fn init(a: Allocator, declared: []const DeclaredEnrichment, candidates: []const DeclaredEnrichment) !DeclarationGraph {
+        var graph = DeclarationGraph{ .nodes = try a.alloc(Node, declared.len + candidates.len) };
+        for (graph.nodes, 0..) |*node, i| {
+            const existing = i < declared.len;
+            const d = if (existing) &declared[i] else &candidates[i - declared.len];
+            node.* = .{ .declaration = d };
+            if (existing and d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
+            const slot = try graph.names.getOrPut(a, .{ .table = d.table_id, .name = d.name });
+            if (slot.found_existing and existing) node.same_name = slot.value_ptr.*;
+            slot.value_ptr.* = i;
         }
+        return graph;
+    }
+
+    fn read(self: *DeclarationGraph, a: Allocator, from: usize, table: []const u8, name: []const u8) !void {
+        var next = self.names.get(.{ .table = table, .name = name });
+        while (next) |to| {
+            const node = &self.nodes[to];
+            if (node.queued_by == from) return;
+            node.queued_by = from;
+            if (to == from) node.cyclic = true else try self.pending.append(a, to);
+            next = node.same_name;
+        }
+    }
+
+    fn enter(self: *DeclarationGraph, a: Allocator, scratch: *std.heap.ArenaAllocator, id: usize) !void {
+        const node = &self.nodes[id];
+        self.serial += 1;
+        node.order = self.serial;
+        node.low = self.serial;
+        node.active = true;
+        try self.active.append(a, id);
+        try self.frames.append(a, .{ .id = id, .edge_start = self.pending.items.len });
+        const d = node.declaration;
+        if (d.source_artifact.len != 0) try self.read(a, id, d.table_id, d.source_artifact);
+        if (d.context_sources_json.len == 0) return;
+
+        // Only node indices survive expansion. Reuse the parse storage
+        // across declarations even when the caller uses a request arena.
+        _ = scratch.reset(.retain_capacity);
+        var config = parseStoredJson(scratch.allocator(), d.context_sources_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer config.deinit();
+        for (config.sources) |source| {
+            const target = if (source.table_id.len == 0) d.table_id else source.table_id;
+            // A failed namespace open hides both its generated inputs and
+            // the source on which a new inbound route must be installed.
+            // Only block admissions whose reachable graph uses that table.
+            if (self.unavailable.count() != 0 and self.unavailable.contains(target)) return error.ContextSourceTableUnavailable;
+            for (source.artifact_names) |name| try self.read(a, id, target, name);
+        }
+    }
+
+    /// Iterative Tarjan traversal. Only a self-edge or membership in a
+    /// nontrivial strongly connected component marks a producer cyclic.
+    /// Deep catalogs cannot exhaust the call stack.
+    fn visit(self: *DeclarationGraph, a: Allocator, scratch: *std.heap.ArenaAllocator, root: usize) !void {
+        if (self.nodes[root].order != 0) return;
+        try self.enter(a, scratch, root);
+        while (self.frames.last()) |frame| {
+            const node = &self.nodes[frame.id];
+            if (self.pending.items.len > frame.edge_start) {
+                const child = self.pending.pop().?;
+                const other = &self.nodes[child];
+                if (other.order == 0) {
+                    try self.enter(a, scratch, child);
+                } else if (other.active) {
+                    node.low = @min(node.low, other.order);
+                }
+                continue;
+            }
+            _ = self.frames.pop();
+            if (self.frames.last()) |parent| {
+                const p = &self.nodes[parent.id];
+                p.low = @min(p.low, node.low);
+            }
+            if (node.low == node.order) {
+                const cyclic = self.active.getLast() != frame.id;
+                while (self.active.pop()) |id| {
+                    self.nodes[id].active = false;
+                    if (cyclic) self.nodes[id].cyclic = true;
+                    if (id == frame.id) break;
+                }
+            }
+        }
+    }
+};
+
+/// Check only the candidate and its reachable generated inputs.
+pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichment, owner_table_id: []const u8, candidate_name: []const u8, candidate_json: []const u8, candidate_source_artifact: []const u8) !void {
+    if (candidate_json.len == 0 and candidate_source_artifact.len == 0) return;
+    return rejectCrossTableCycles(alloc, declared, &.{.{
+        .table_id = owner_table_id,
+        .name = candidate_name,
+        .context_sources_json = candidate_json,
+        .source_artifact = candidate_source_artifact,
+    }}, .empty);
+}
+
+/// Validate one catalog change in dependency order, before publishing any
+/// producer. Each reachable declaration is expanded at most once.
+pub fn rejectCrossTableCycles(
+    alloc: Allocator,
+    declared: []const DeclaredEnrichment,
+    candidates: []const DeclaredEnrichment,
+    unavailable: std.StringHashMapUnmanaged(void),
+) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var graph = try DeclarationGraph.init(arena.allocator(), declared, candidates);
+    graph.unavailable = unavailable;
+    for (candidates, declared.len..) |d, i| {
+        if (d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
+        if (candidates.len > 1 and graph.names.get(.{ .table = d.table_id, .name = d.name }).? != i) continue;
+        try graph.visit(arena.allocator(), &scratch, i);
+        if (graph.nodes[i].cyclic) return error.ContextSourceFeedbackCycle;
     }
 }
 
-/// `declared` without every declaration that lies on a generated-input cycle.
-/// Admission rejects cycles, but two concurrent declarations on different
-/// tables can each pass against a catalog without the other; maintenance
-/// never wires a cyclic declaration into a source's topology, so a loop that
-/// slipped through cannot drive a rebuild storm.
+/// Two simultaneous admissions can each pass against a catalog missing
+/// the other. Filter cycle members in one pass over the resulting snapshot.
 pub fn acyclicDeclarationsAlloc(alloc: Allocator, declared: []const DeclaredEnrichment) ![]DeclaredEnrichment {
-    var out = std.ArrayListUnmanaged(DeclaredEnrichment).empty;
-    errdefer out.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = arena.allocator();
+    var graph = try DeclarationGraph.init(a, declared, &.{});
+    var count: usize = 0;
     for (declared, 0..) |d, i| {
-        if (d.context_sources_json.len != 0 or d.source_artifact.len != 0) {
-            var others = std.ArrayListUnmanaged(DeclaredEnrichment).empty;
-            defer others.deinit(alloc);
-            for (declared, 0..) |o, j| if (j != i) try others.append(alloc, o);
-            rejectCrossTableCycle(alloc, others.items, d.table_id, d.name, d.context_sources_json, d.source_artifact) catch |err| switch (err) {
-                error.ContextSourceFeedbackCycle => {
-                    std.log.warn("context declaration on a generated-input cycle ignored table={s} enrichment={s}", .{ d.table_id, d.name });
-                    continue;
-                },
-                else => return err,
-            };
-        }
-        try out.append(alloc, d);
+        if (d.context_sources_json.len != 0 or d.source_artifact.len != 0) try graph.visit(a, &scratch, i);
+        if (!graph.nodes[i].cyclic) count += 1;
     }
-    return out.toOwnedSlice(alloc);
+    const out = try alloc.alloc(DeclaredEnrichment, count);
+    var pos: usize = 0;
+    for (declared, graph.nodes) |d, node| {
+        if (node.cyclic) {
+            std.log.warn("context declaration on a generated-input cycle ignored table={s} enrichment={s}", .{ d.table_id, d.name });
+            continue;
+        }
+        out[pos] = d;
+        pos += 1;
+    }
+    return out;
 }
 
 /// Whether a stored declaration (of an enrichment on `consumer_identity`)
@@ -5453,26 +5745,192 @@ test "impact follows declarations that read another table's artifact" {
     try testing.expect(!declarationReadsArtifact(alloc, stored, "srv:9", "srv:3", "brief"));
 }
 
+/// Index one catalog snapshot for a sweep over many tables. A persistent
+/// cache owns only inbound declarations. A single sweep can borrow the
+/// snapshot. Each config is released before parsing the next.
+pub const InboundIndex = struct {
+    by_table: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(DeclaredEnrichment)) = .empty,
+
+    pub fn build(arena: Allocator, scratch: Allocator, declared: []const DeclaredEnrichment, comptime storage: enum { borrow, copy }) !InboundIndex {
+        var index = InboundIndex{};
+        for (declared) |d| {
+            if (d.context_sources_json.len == 0) continue;
+            var config = parseStoredJson(scratch, d.context_sources_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer config.deinit();
+            var retained: ?DeclaredEnrichment = null;
+            for (config.sources, 0..) |source, i| {
+                const target = source.table_id;
+                if (target.len == 0 or std.mem.eql(u8, target, d.table_id)) continue;
+                // At most max_sources per declaration. Repeat references
+                // to one table still produce just one inbound binding.
+                for (config.sources[0..i]) |prev| {
+                    if (std.mem.eql(u8, prev.table_id, target)) break;
+                } else {
+                    const slot = try index.by_table.getOrPut(arena, target);
+                    if (!slot.found_existing) {
+                        slot.key_ptr.* = try arena.dupe(u8, target);
+                        slot.value_ptr.* = .empty;
+                    }
+                    // A multi-table producer shares a single owned copy.
+                    if (retained == null) retained = switch (storage) {
+                        .borrow => d,
+                        .copy => .{
+                            .table_id = try arena.dupe(u8, d.table_id),
+                            .name = try arena.dupe(u8, d.name),
+                            .source_artifact = try arena.dupe(u8, d.source_artifact),
+                            .context_sources_json = try arena.dupe(u8, d.context_sources_json),
+                        },
+                    };
+                    try slot.value_ptr.append(arena, retained.?);
+                }
+            }
+        }
+        return index;
+    }
+
+    pub fn get(self: *const InboundIndex, table_id: []const u8) []const DeclaredEnrichment {
+        return (self.by_table.get(table_id) orelse return &.{}).items;
+    }
+};
+
 /// Inbound declarations of `table_id`: other tables' enrichments whose live
 /// context sources read it (the source-side notice specs).
 pub fn inboundDeclarationsAlloc(alloc: Allocator, declared: []const DeclaredEnrichment, table_id: []const u8) ![]DeclaredEnrichment {
     var out = std.ArrayListUnmanaged(DeclaredEnrichment).empty;
     errdefer out.deinit(alloc);
     for (declared) |d| {
-        if (d.context_sources_json.len == 0) continue;
-        var config = parseStoredJson(alloc, d.context_sources_json) catch continue;
+        if (d.context_sources_json.len == 0 or std.mem.eql(u8, d.table_id, table_id)) continue;
+        var config = parseStoredJson(alloc, d.context_sources_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
         defer config.deinit();
         for (config.sources) |source| {
-            // Own-table sources (empty identity) of another table are not
-            // inbound here; a source naming this table explicitly is, even
-            // from the table itself (it is delivered like any other).
-            if (std.mem.eql(u8, source.table_id, table_id) and !std.mem.eql(u8, d.table_id, table_id)) {
+            if (std.mem.eql(u8, source.table_id, table_id)) {
                 try out.append(alloc, d);
                 break;
             }
         }
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "context topology cannot drop an inbound dependency on allocation failure" {
+    const alloc = testing.allocator;
+    var config = try parsePublicJson(alloc,
+        \\{"first":{"document":{"key_from":"/org"},"fields":["voice"]},"second":{"document":{"key_from":"/peer"},"fields":["_artifacts.brief"]}}
+    , "");
+    defer config.deinit();
+    for (config.sources) |*source| @constCast(source).table_id = "srv:1";
+    const stored = try config.canonicalJsonAlloc(alloc);
+    defer alloc.free(stored);
+    const declared = [_]DeclaredEnrichment{.{ .table_id = "srv:2", .name = "summary", .context_sources_json = stored }};
+    const Case = struct {
+        fn run(a: Allocator, declarations: []const DeclaredEnrichment) !void {
+            const inbound = try inboundDeclarationsAlloc(a, declarations, "srv:1");
+            defer a.free(inbound);
+            try testing.expectEqual(@as(usize, 1), inbound.len);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const index = try InboundIndex.build(arena.allocator(), a, declarations, .copy);
+            const matches = index.get("srv:1");
+            try testing.expectEqual(@as(usize, 1), matches.len);
+            try testing.expectEqualStrings(inbound[0].name, matches[0].name);
+            try testing.expect(matches[0].context_sources_json.ptr != declarations[0].context_sources_json.ptr);
+            try testing.expectEqual(@as(usize, 0), index.get("srv:2").len);
+            try rejectCrossTableCycle(a, declarations, "srv:2", "other", "", declarations[0].name);
+            const live = try acyclicDeclarationsAlloc(a, declarations);
+            defer a.free(live);
+            try testing.expectEqual(declarations.len, live.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Case.run, .{@as([]const DeclaredEnrichment, &declared)});
+}
+
+test "context topology bounds scratch for many independent declarations" {
+    const alloc = testing.allocator;
+    var data = std.heap.ArenaAllocator.init(alloc);
+    defer data.deinit();
+    const declarations = try data.allocator().alloc(DeclaredEnrichment, 512);
+    for (declarations, 0..) |*d, i| d.* = .{
+        .table_id = "t",
+        .name = try std.fmt.allocPrint(data.allocator(), "d{d}", .{i}),
+        .source_artifact = "leaf",
+    };
+    // The host computes topology in a short-lived arena. Retaining a copy
+    // of every other declaration for each root would need over 16 MiB.
+    const buf = try alloc.alloc(u8, 512 * 1024);
+    defer alloc.free(buf);
+    var bounded = std.heap.FixedBufferAllocator.init(buf);
+    var scratch = std.heap.ArenaAllocator.init(bounded.allocator());
+    defer scratch.deinit();
+    const live = try acyclicDeclarationsAlloc(scratch.allocator(), declarations);
+    try testing.expectEqual(declarations.len, live.len);
+}
+
+test "shared generated inputs do not turn a wide acyclic catalog into a cycle" {
+    const alloc = testing.allocator;
+    var data = std.heap.ArenaAllocator.init(alloc);
+    defer data.deinit();
+    const a = data.allocator();
+    const Reads = struct {
+        fn of(arena: Allocator, target: []const u8, count: usize, prefix: []const u8, fields: usize) ![]const u8 {
+            var raw = std.ArrayListUnmanaged(u8).empty;
+            try raw.appendSlice(arena, "{\"sources\":{");
+            for (0..count) |i| {
+                if (i != 0) try raw.append(arena, ',');
+                try raw.print(arena, "\"src{d}\":{{\"document\":{{\"table_id\":\"{s}\",\"key_from\":\"/doc{d}\"}},\"fields\":[", .{ i, target, i });
+                for (0..fields) |j| {
+                    if (j != 0) try raw.append(arena, ',');
+                    try raw.print(arena, "\"_artifacts.{s}{d}\"", .{ prefix, j });
+                }
+                try raw.appendSlice(arena, "]}");
+            }
+            try raw.appendSlice(arena, "}}");
+            return raw.items;
+        }
+    };
+    // A reads sixteen producers on B. Each reads the same forty artifacts
+    // from sixteen documents on C. No producer reads anything back from A.
+    const middle = try Reads.of(a, "srv:3", 16, "leaf", 40);
+    var declared: [17]DeclaredEnrichment = undefined;
+    for (declared[0..16], 0..) |*d, i| d.* = .{
+        .table_id = "srv:2",
+        .name = try std.fmt.allocPrint(a, "m{d}", .{i}),
+        .context_sources_json = middle,
+    };
+    const root = try Reads.of(a, "srv:2", 1, "m", 16);
+    declared[16] = .{ .table_id = "srv:1", .name = "root", .context_sources_json = root };
+    const live = try acyclicDeclarationsAlloc(alloc, &declared);
+    defer alloc.free(live);
+    try testing.expectEqual(declared.len, live.len);
+    try rejectCrossTableCycle(alloc, declared[0..16], "srv:1", "root", root, "");
+}
+
+test "context topology keeps chains feeding a cycle and filters only its members" {
+    const alloc = testing.allocator;
+    var data = std.heap.ArenaAllocator.init(alloc);
+    defer data.deinit();
+    const a = data.allocator();
+    const n = 10_002;
+    const declared = try a.alloc(DeclaredEnrichment, n);
+    for (declared, 0..) |*d, i| d.* = .{
+        .table_id = "t",
+        .name = try std.fmt.allocPrint(a, "d{d}", .{i}),
+        .source_artifact = try std.fmt.allocPrint(a, "d{d}", .{i + 1}),
+    };
+    try rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d1");
+    declared[n - 1].source_artifact = declared[n - 2].name;
+    const live = try acyclicDeclarationsAlloc(alloc, declared);
+    defer alloc.free(live);
+    try testing.expectEqual(n - 2, live.len);
+    try testing.expectEqualStrings(declared[n - 3].name, live[live.len - 1].name);
+    try rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d1");
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, declared, "t", declared[n - 1].name, "", "d0"));
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d0"));
 }
 
 test "cross-table generated-input cycles are rejected" {
@@ -5502,6 +5960,25 @@ test "cross-table generated-input cycles are rejected" {
     // through its source artifact.
     const with_input = [_]DeclaredEnrichment{ declared[0], .{ .table_id = "srv:1", .name = "alpha_input", .context_sources_json = a_reads_b } };
     try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, &with_input, "srv:1", "alpha", "", "alpha_input"));
+    // Both changes arrive in one nested index. Neither candidate on its
+    // own closes a loop through the existing declaration.
+    const batch = [_]DeclaredEnrichment{
+        with_input[1],
+        .{ .table_id = "srv:1", .name = "alpha", .source_artifact = "alpha_input" },
+    };
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycles(alloc, &declared, &batch, .empty));
+    // Follow alpha_input to the missing beta, but leave unrelated catalogs
+    // and a batch replacing alpha_input with a leaf usable.
+    var unavailable = std.StringHashMapUnmanaged(void).empty;
+    defer unavailable.deinit(alloc);
+    try unavailable.put(alloc, "srv:2", {});
+    try testing.expectError(error.ContextSourceTableUnavailable, rejectCrossTableCycles(alloc, with_input[1..], batch[1..], unavailable));
+    try rejectCrossTableCycles(alloc, with_input[1..], &.{.{ .table_id = "srv:3", .name = "other", .source_artifact = "leaf" }}, unavailable);
+    // Replacing the intermediate with a leaf breaks the old feedback path.
+    try rejectCrossTableCycles(alloc, &with_input, &.{
+        batch[1],
+        .{ .table_id = "srv:1", .name = "alpha_input" },
+    }, unavailable);
     // A loop two concurrent declarations formed is dropped from topology.
     const looped = [_]DeclaredEnrichment{ declared[0], .{ .table_id = "srv:1", .name = "alpha", .context_sources_json = a_reads_b }, .{ .table_id = "srv:1", .name = "plain" } };
     const acyclic = try acyclicDeclarationsAlloc(alloc, &looped);

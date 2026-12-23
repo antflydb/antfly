@@ -1718,7 +1718,7 @@ pub const Entry = struct { key: []const u8, value: []const u8 };
 /// duration of the callback.
 pub const Reader = struct {
     ptr: *anyopaque,
-    get_fn: *const fn (ptr: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8,
+    view_fn: *const fn (ptr: *anyopaque, key: []const u8) anyerror!?[]const u8,
     scan_fn: *const fn (ptr: *anyopaque, lower: []const u8, upper: []const u8, visitor: Visitor) anyerror!void,
     /// Size of the recorded read set when this reader records one (replicated
     /// planning); null for plain readers.
@@ -1729,8 +1729,15 @@ pub const Reader = struct {
         visit_fn: *const fn (ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool,
     };
 
+    /// Borrow until the next operation on this reader or its underlying
+    /// transaction. Use get for values that must outlive that point.
+    pub fn view(self: Reader, key: []const u8) !?[]const u8 {
+        return self.view_fn(self.ptr, key);
+    }
+
     pub fn get(self: Reader, alloc: Allocator, key: []const u8) !?[]u8 {
-        return self.get_fn(self.ptr, alloc, key);
+        const value = try self.view(key) orelse return null;
+        return try alloc.dupe(u8, value);
     }
 
     pub fn readCount(self: Reader) usize {
@@ -1758,16 +1765,15 @@ pub fn TxnReader(comptime Txn: type) type {
         txn: *Txn,
 
         pub fn reader(self: *@This()) Reader {
-            return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+            return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
         }
 
-        fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+        fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(p));
-            const value = self.txn.get(key) catch |err| switch (err) {
+            return self.txn.get(key) catch |err| switch (err) {
                 error.NotFound => return null,
                 else => return err,
             };
-            return try alloc.dupe(u8, value);
         }
 
         fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: Reader.Visitor) anyerror!void {
@@ -3299,13 +3305,13 @@ fn visitPublicationAudience(
 }
 
 /// Copy subscription and impact hints for documents in `[lower, upper)` from
-/// `source` into `plan` (for a split destination or restore target). Hints
+/// `source` into a plan or bounded transfer writer via `put`. Hints
 /// are a pure function of document-scoped state, so copying the subset of
 /// hints is equivalent to rebuilding them and never scans document rows.
-pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: []const u8, upper: []const u8) !usize {
+pub fn copyHintsForRange(alloc: Allocator, source: Reader, destination: anytype, lower: []const u8, upper: []const u8) !usize {
     const Copy = struct {
         alloc: Allocator,
-        plan: *Plan,
+        plan: @TypeOf(destination),
         lower: []const u8,
         upper: []const u8,
         copied: usize = 0,
@@ -3350,7 +3356,7 @@ pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: [
             return true;
         }
     };
-    var copy = Copy{ .alloc = alloc, .plan = plan, .lower = lower, .upper = upper };
+    var copy = Copy{ .alloc = alloc, .plan = destination, .lower = lower, .upper = upper };
     try source.scanPrefix(alloc, &globalRootPrefix(), .{ .ptr = &copy, .visit_fn = Copy.visit });
     return copy.copied;
 }
@@ -3530,14 +3536,14 @@ pub const MemoryStore = struct {
     }
 
     pub fn reader(self: *MemoryStore) Reader {
-        return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+        return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
     }
 
-    fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+    fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
         const self: *MemoryStore = @ptrCast(@alignCast(p));
         const at = self.find(key);
         if (!at.found) return null;
-        return try alloc.dupe(u8, self.map.items[at.index].value);
+        return self.map.items[at.index].value;
     }
 
     fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: Reader.Visitor) anyerror!void {
@@ -4082,8 +4088,20 @@ test "publish intents promote only for the recorded output and generation" {
     const capture = try planRegister(alloc, s.reader(), &plan, "doc", "summary", &.{t1}, @splat(1));
     try commit(&s, &plan);
     const inputs = [_]ManifestInput{.{ .source = "peers", .table_id = "t", .key = "p:1", .revision = @splat(3) }};
-    try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 5 });
+    try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .frontier = &@as([4096]u8, @splat('\n')), .published_at_ms = 5 });
+    const wire_len = plan.puts.values()[0].len;
     try commit(&s, &plan);
+    // A small deletion may fit after a larger parse allocation failed.
+    // Never confuse a valid intent with malformed input on that path.
+    {
+        const memory = try alloc.alloc(u8, wire_len + 2048);
+        defer alloc.free(memory);
+        var fixed = std.heap.FixedBufferAllocator.init(memory);
+        var pending = Plan.init(fixed.allocator());
+        defer pending.deinit();
+        try testing.expectError(error.OutOfMemory, planPromoteIntent(fixed.allocator(), s.reader(), &pending, "doc", "summary", @splat(0xaa), false, false, null));
+        try testing.expect(pending.isEmpty());
+    }
     // Another output (or none) leaves the intent pending.
     try testing.expectEqual(Promotion.none, try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false, false, null));
     try testing.expectEqual(@as(usize, 1), s.countPrefix(&familyPrefix(intent_family)));

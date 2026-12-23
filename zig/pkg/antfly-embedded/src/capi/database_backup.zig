@@ -35,6 +35,8 @@ const max_tables = 4096;
 const max_policy_bytes = 512 * 1024;
 const max_policies_bytes = 16 * 1024 * 1024;
 const catalog_key = catalog_mod.key;
+const dependencies = @import("context_dependencies.zig");
+const ctx = @import("../storage/db/enrichment/context_sources.zig");
 
 fn imageKey(key: []const u8) bool {
     // Keep the engine's portable primary boundary. Source index checkpoints,
@@ -294,6 +296,7 @@ pub const Archive = struct {
     arena: std.heap.ArenaAllocator,
     next_id: u64,
     images: []const Image,
+    declarations: []const ctx.DeclaredEnrichment,
     pub fn deinit(self: *Archive) void {
         self.arena.deinit();
     }
@@ -325,6 +328,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     const next_id = try reader.int(u64);
     if (next_id < 2) return error.InvalidBackupRequest;
     const images = try owned.alloc(Image, count);
+    var declarations: std.ArrayListUnmanaged(ctx.DeclaredEnrichment) = .empty;
     for (images, 0..) |*image, ordinal| {
         const length = try reader.int(u32);
         if (length == 0 or length > 1024) return error.InvalidBackupRequest;
@@ -343,13 +347,15 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
             const key = try reader.take(key_len);
             const value = try reader.take(value_len);
             try revisions.check(key, value);
+            if (std.mem.eql(u8, key, @import("../storage/db/artifact_inventory.zig").enrichment_key))
+                try appendDeclarations(arena.allocator(), alloc, &declarations, if (ordinal == 0) null else id, value);
             if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
             previous = key;
         }
         image.* = .{ .name = name, .id = id, .shard_id = shard_id, .range_id = range_id, .entries = payload[start..reader.offset] };
     }
     if (reader.offset != reader.bytes.len) return error.InvalidBackupRequest;
-    return .{ .arena = arena, .next_id = next_id, .images = images };
+    return .{ .arena = arena, .next_id = next_id, .images = images, .declarations = declarations.items };
 }
 
 /// Owns a locked AFE input and its streaming reader chain. Initialize at its
@@ -411,6 +417,7 @@ pub const StreamArchive = struct {
     input: *std.Io.Reader.Limited,
     arena: std.heap.ArenaAllocator,
     images: []Image = &.{},
+    declarations: std.ArrayListUnmanaged(ctx.DeclaredEnrichment) = .empty,
     next_id: u64 = 0,
     chunk: []const u8 = "",
     remaining: u64,
@@ -565,6 +572,7 @@ pub const StreamArchive = struct {
 
 const StreamEntries = struct {
     source: *StreamArchive,
+    table_id: ?u64 = null,
     alloc: std.mem.Allocator,
     batch: std.ArrayList(store_mod.KVPair) = .empty,
     previous_key: []u8 = &.{},
@@ -643,6 +651,8 @@ const StreamEntries = struct {
         if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
         const value = try self.readValue(v);
         errdefer self.discard(value);
+        if (std.mem.eql(u8, key, @import("../storage/db/artifact_inventory.zig").enrichment_key))
+            try appendDeclarations(self.source.arena.allocator(), self.alloc, &self.source.declarations, self.table_id, value);
         const entry: store_mod.KVPair = .{ .key = key, .value = value };
         try self.batch.append(self.alloc, entry);
         return entry;
@@ -668,7 +678,7 @@ fn configureDormant(opts: *h.db_mod.OpenOptions) void {
 
 const ImageAction = enum { stage, activate, stage_and_activate };
 
-fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype, require_indexes: bool) !void {
+fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype, require_indexes: bool, index_context: ?*const ctx.InboundIndex, id: ?u64) !void {
     const identity: h.db_mod.DocIdentityNamespace = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
     var profile = lite_restore.RestoreWorkProfile.init();
     switch (action) {
@@ -676,6 +686,9 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
         .activate => try db.activateStagedEmbeddedImage(identity),
         .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
     }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try stageContext(arena.allocator(), db, index_context.?, id);
     profile.mark(db, "activate_image");
     try lite_restore.finalizeRestoredLiteDb(alloc, db);
     if (require_indexes and db.core.index_manager.hasLoadFailures()) return error.RestoreProjectionCorrupt;
@@ -692,8 +705,8 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
     }
 }
 
-fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys) !void {
-    if (ordinal == 0) return applyImage(root, alloc, image, action, reader, directory_keys != null);
+fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys, index_context: ?*const ctx.InboundIndex) !void {
+    if (ordinal == 0) return applyImage(root, alloc, image, action, reader, directory_keys != null, index_context, null);
     const namespace = try @import("../storage/lite/embedded_catalog.zig").namespaceAlloc(alloc, image.id);
     defer alloc.free(namespace);
     const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
@@ -706,7 +719,7 @@ fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite
     if (action != .stage and backend != null) lite_restore.configureUnpublishedIndexes(&opts, action == .activate);
     var db = try h.db_mod.DB.open(alloc, child_path, opts);
     defer db.close();
-    try applyImage(&db, alloc, image, action, reader, directory_keys != null);
+    try applyImage(&db, alloc, image, action, reader, directory_keys != null, index_context, image.id);
     if (action == .stage) try db.closeFallible();
 }
 
@@ -823,6 +836,7 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
         // long-lived database. Preserve custom allocator limits and faults.
         var reader: StreamEntries = .{
             .source = archive,
+            .table_id = if (ordinal == 0) null else archive.images[ordinal].id,
             .alloc = lite_restore.unpublishedRuntimeAllocator(alloc),
             .reuse_large_values = @import("builtin").link_libc and alloc.vtable == std.heap.c_allocator.vtable,
         };
@@ -831,7 +845,7 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
         if (backend) |lite| {
             try stageFreshLiteImage(alloc, lite, ordinal, image, &reader);
         } else {
-            try populateImage(alloc, &directory_root.?, null, path, ordinal, image, .stage, &reader, directory_keys);
+            try populateImage(alloc, &directory_root.?, null, path, ordinal, image, .stage, &reader, directory_keys, null);
         }
     }
     const managed_io = if (archive.has_managed) blk: {
@@ -844,16 +858,50 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
     if (directory_root) |*root| try root.closeFallible();
 }
 
+/// Portable images exclude host routing metadata. Rebuild it from the
+/// imported producer catalogs while each namespace is still unpublished.
+/// Only context declarations outlive decoding a single catalog.
+fn appendDeclarations(a: std.mem.Allocator, scratch: std.mem.Allocator, declared: *std.ArrayListUnmanaged(ctx.DeclaredEnrichment), id: ?u64, raw: []const u8) !void {
+    const Entry = struct { name: []const u8, context_sources_json: []const u8 = "" };
+    const parsed = std.json.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidBackupRequest,
+    };
+    defer parsed.deinit();
+    var identity: ?[]const u8 = null;
+    for (parsed.value) |entry| {
+        if (entry.context_sources_json.len == 0) continue;
+        if (identity == null) identity = if (id) |table| try dependencies.identityAlloc(a, table) else dependencies.root_identity;
+        try declared.append(a, .{
+            .table_id = identity.?,
+            .name = try a.dupe(u8, entry.name),
+            .context_sources_json = try a.dupe(u8, entry.context_sources_json),
+        });
+    }
+}
+
+fn stageContext(a: std.mem.Allocator, db: *h.db_mod.DB, index: *const ctx.InboundIndex, id: ?u64) !void {
+    if (index.by_table.count() == 0 and !db.core.index_manager.hasAssetContextSources()) return;
+    const identity = if (id) |value| try dependencies.identityAlloc(a, value) else dependencies.root_identity;
+    const inbound = try dependencies.inboundConfigs(a, index, identity);
+    if (inbound.items.len != 0 or db.core.index_manager.hasAssetContextSources())
+        try db.setContextDependencyHost(identity, inbound.items, null, null);
+}
+
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
 pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: anytype, directory_keys: ?*DirectoryKeys) !void {
     if (@TypeOf(archive) == *StreamArchive and !archive.verified) return error.InvalidBackupRequest;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const declarations = if (@TypeOf(archive) == *StreamArchive) archive.declarations.items else archive.declarations;
+    const index = try ctx.InboundIndex.build(arena.allocator(), alloc, declarations, .borrow);
     for (archive.images, 0..) |image, ordinal| {
         if (@TypeOf(archive) == *StreamArchive) {
-            try populateImage(alloc, root, backend, path, ordinal, image, .activate, {}, directory_keys);
+            try populateImage(alloc, root, backend, path, ordinal, image, .activate, {}, directory_keys, &index);
         } else {
             var reader: Reader = .{ .bytes = image.entries };
-            try populateImage(alloc, root, backend, path, ordinal, image, .stage_and_activate, &reader, directory_keys);
+            try populateImage(alloc, root, backend, path, ordinal, image, .stage_and_activate, &reader, directory_keys, &index);
         }
     }
     // Reconstruct only live catalog entries; dropped physical namespaces and

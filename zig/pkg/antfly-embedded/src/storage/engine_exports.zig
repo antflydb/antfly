@@ -1511,8 +1511,8 @@ fn addEnrichment(self: *DB, cfg: types.EnrichmentConfig) engine.Outcome(void) {
     return .{ .value = self.addEnrichment(cfg) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn upsertEnrichment(self: *DB, cfg: types.EnrichmentConfig) engine.Outcome(@import("db/catalog/index_manager.zig").IndexManager.EnrichmentUpsertResult) {
-    return .{ .value = self.upsertEnrichment(cfg) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn upsertEnrichments(self: *DB, configs: []const types.EnrichmentConfig) engine.Outcome(@import("db/catalog/index_manager.zig").IndexManager.EnrichmentEnsureSummary) {
+    return .{ .value = self.upsertEnrichments(configs) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn listDerivedReplayDebt(self: *DB, alloc: std.mem.Allocator) engine.Outcome([]db.DerivedReplayDebtStatus) {

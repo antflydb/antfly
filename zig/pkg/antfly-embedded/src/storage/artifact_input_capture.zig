@@ -688,6 +688,14 @@ test "ordered artifact inventory input capture requires same transaction authori
         try chunk_capture.touch(alloc, &txn, extraction_head, null);
         // Head and member changes deduplicate the same stream witness.
         try std.testing.expectEqual(@as(usize, 8), chunk_capture.artifacts.count());
+        // A vector attached to a media window advances its own producer's
+        // scope and replay frontier, including for binary stream names.
+        const window = try keys.mediaWindowKeyAlloc(alloc, unit_zero, 9);
+        defer alloc.free(window);
+        const vector = try keys.derivedEmbeddingArtifactKeyAlloc(alloc, window, "v\x00s");
+        defer alloc.free(vector);
+        try chunk_capture.touch(alloc, &txn, vector, null);
+        try std.testing.expect(chunk_capture.artifacts.contains(vector));
         try std.testing.expectEqual(@as(usize, 1), chunk_capture.artifact_owners.count());
         if (kind == .raft) {
             var marker: [16]u8 = undefined;
@@ -700,6 +708,13 @@ test "ordered artifact inventory input capture requires same transaction authori
         const chunks_frontier = try keys.artifactSourceRevisionKeyAlloc(alloc, "chunks");
         defer alloc.free(chunks_frontier);
         try std.testing.expectEqual(@as(u64, 41), std.mem.readInt(u64, (try txn.get(chunks_frontier))[0..8], .big));
+        const vector_frontier = try keys.artifactSourceRevisionKeyAlloc(alloc, "v\x00s");
+        defer alloc.free(vector_frontier);
+        try std.testing.expectEqual(@as(u64, 41), std.mem.readInt(u64, (try txn.get(vector_frontier))[0..8], .big));
+        try std.testing.expectEqualDeep(
+            try publication.artifactRevision(&txn, namespace, vector),
+            try publication.producerScopeRevision(&txn, namespace, "doc", "v\x00s"),
+        );
         // Artifact publication cannot impersonate a primary write.
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
         const reopened_work = (try obligations.lookupWork(alloc, &txn, active, "doc")).?;

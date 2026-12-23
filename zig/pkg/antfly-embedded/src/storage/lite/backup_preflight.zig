@@ -21,6 +21,7 @@ const Value = std.json.Value;
 const codec = @import("../backup_codec.zig");
 const portable = @import("../portable_backup.zig");
 const artifact_ids = @import("../db/artifact_ids.zig");
+const internal_keys = @import("../internal_keys.zig");
 const canonical = @import("../db/document_content_hash.zig");
 const portable_metadata = @import("portable_metadata.zig");
 const resolver_catalog = @import("../db/catalog/resolver_catalog.zig");
@@ -468,6 +469,23 @@ pub const Inspector = struct {
                         if (ref.kind == .asset or ref.kind == .chunk) try self.document(ref.document_id, e.value, ref.name);
                         if (ref.kind == .embedding) try self.storedModel(ref.name, ref.document_id);
                     }
+                }
+            },
+            .producer_input_batch => {
+                var name_buf: std.ArrayList(u8) = .empty;
+                defer name_buf.deinit(self.allocator);
+                var doc_buf: std.ArrayList(u8) = .empty;
+                defer doc_buf.deinit(self.allocator);
+                var reader = try codec.KeyValueBatchReader.init(payload);
+                while (try reader.next()) |e| {
+                    try self.options.cancellation.check();
+                    if (e.key.len > self.options.max_document_bytes or e.value.len > self.options.max_document_bytes) return error.PreflightLimitExceeded;
+                    self.report.artifact_records += 1;
+                    const name = try internal_keys.decodeEmbeddingArtifactNameScratch(&name_buf, self.allocator, e.key) orelse continue;
+                    const end = internal_keys.findComponentTerminator(e.key, 1) orelse return error.InvalidBackupRequest;
+                    const body = e.key[1..end];
+                    const doc = try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyIntoList(&doc_buf, self.allocator, body);
+                    try self.storedModel(name, doc);
                 }
             },
             .embedding_batch, .sparse_batch => {
@@ -2021,6 +2039,18 @@ test "backup preflight stored vectors alone cannot establish a model contract" {
     try std.testing.expectEqual(before, count(report, .model));
     try inspector.visit(.sparse_batch, sparse);
     try std.testing.expectEqual(2, report.artifact_records);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const b = arena.allocator();
+    const seeds = @import("../db/artifact_seed_chunks.zig");
+    const parent = try internal_keys.documentUnitChunkArtifactKeyAlloc(b, "d\x00s", "pages", "page:1", 2);
+    const payload = try codec.encodeKeyValueBatch(b, &.{
+        .{ .key = try seeds.keyAlloc(b, "d\x00s", "pages"), .value = try seeds.encodeAlloc(b, @splat(0), &.{}) },
+        .{ .key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(b, parent, "missing\x00v"), .value = try @import("../db/enrichment/artifact_codec.zig").encodeSeededDenseEmbeddingAlloc(b, 3, &.{ 1, 2, 3 }) },
+    });
+    try inspector.visit(.producer_input_batch, payload);
+    try std.testing.expectEqual(4, report.artifact_records);
+    try std.testing.expectEqual(before + 1, count(report, .model));
     const requirement = &report.requirements.items[report.requirements.items.len - 1];
     const caps = [_]Capability{.{ .requirement_sha256 = &requirement.sha256, .supported = true, .query_embedding = true, .future_ingestion = true, .model_revision_verified = true, .preprocessing_verified = true, .vector_space_verified = true, .dimensions = 3 }};
     const result = evaluate(requirement, .{ .version = 1, .configuration_id = "current", .requirements = &caps });
@@ -2652,6 +2682,7 @@ test "backup preflight retained artifact admission precedes cloning" {
     var inspector: Inspector = .{ .allocator = bounded, .report = &report, .options = .{ .max_document_bytes = 4096 } };
     defer inspector.deinit();
     try std.testing.expectError(error.PreflightLimitExceeded, inspector.visit(.artifact_batch, payload));
+    try std.testing.expectError(error.PreflightLimitExceeded, inspector.visit(.producer_input_batch, payload));
 }
 
 test "backup preflight rejects deeply nested unknown replication metadata without recursion" {

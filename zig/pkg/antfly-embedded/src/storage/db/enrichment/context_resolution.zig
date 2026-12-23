@@ -52,6 +52,9 @@ pub const Page = struct {
     rows: []Row,
     /// True when the host has no rows after this page.
     exhausted: bool,
+    /// An indexed query continues by the number of hits consumed, even
+    /// when a hit disappears during hydration. Scans resume by key.
+    indexed_rows: ?u32 = null,
 
     pub fn deinit(self: *Page, alloc: Allocator) void {
         for (self.rows) |row| {
@@ -311,7 +314,7 @@ pub fn scanFilterJsonAlloc(alloc: Allocator, bound: *const ctx.Bound) ![]u8 {
 }
 
 /// Envelope handed to `Reader.query_fn`: `{"search":<text-index filter>,
-/// "scan":<storage filter or "">}`. Hosts choose the path they can serve.
+/// "scan":<storage filter or null>}`. Hosts choose the path they can serve.
 pub fn queryEnvelopeAlloc(alloc: Allocator, bound: *const ctx.Bound) ![]u8 {
     const search = try prefilterJsonAlloc(alloc, bound);
     defer alloc.free(search);
@@ -363,6 +366,32 @@ fn negotiateAudience(a: Allocator, reader: *Reader, bindings: *const ctx.Binding
         }
     }
     return attest;
+}
+
+/// Both the local and distributed readers borrow the filters from the
+/// validated envelope. No parsed tree has to live across a storage call.
+pub fn queryFilters(alloc: Allocator, envelope: []const u8) !struct { search: ?[]const u8, scan: []const u8 } {
+    var fields: [2]?[]const u8 = undefined;
+    @import("antfly-json").objectFields(alloc, envelope, &.{ "search", "scan" }, &fields) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidContextBinding,
+    };
+    const scan = fields[1] orelse "null";
+    return .{ .search = fields[0], .scan = if (std.mem.eql(u8, scan, "null")) "" else scan };
+}
+
+test "context resolution borrows both validated query filters" {
+    const alloc = testing.allocator;
+    const raw =
+        \\{"search":{"match":"x"},"sc\u0061n":{"field":"size", "range":{"gte":2}}}
+    ;
+    const filters = try queryFilters(alloc, raw);
+    try testing.expectEqualStrings("{\"match\":\"x\"}", filters.search.?);
+    try testing.expectEqualStrings("{\"field\":\"size\", \"range\":{\"gte\":2}}", filters.scan);
+    try testing.expectEqual(@intFromPtr(raw.ptr) + std.mem.indexOf(u8, raw, filters.scan).?, @intFromPtr(filters.scan.ptr));
+    try testing.expectEqualStrings("", (try queryFilters(alloc, "{\"scan\":null}")).scan);
+    try testing.expectError(error.InvalidContextBinding, queryFilters(alloc, "{\"scan\":{},\"scan\":null}"));
+    try testing.expectError(error.InvalidContextBinding, queryFilters(alloc, "{\"search\":{\"x\":0,\"x\":1}}"));
 }
 
 /// Separate the provider's lineage from render-only projections and the
@@ -698,19 +727,27 @@ fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx
 /// bytes immediately, even on an ascending scan with a descending order.
 const TopN = struct {
     const Candidate = struct {
-        key: []const u8, // borrowed from the deduplication set
+        key_len: usize,
         order: ctx.OrderValue,
         row_digest: ?store.Digest,
-        // One owned allocation with the canonical rank followed by the
-        // projection. An empty projection marks a byte-budget cutoff.
+        // One owned allocation for the canonical rank, key and projection.
+        // An empty projection marks a byte-budget cutoff.
         bytes: []u8,
 
+        fn key(self: Candidate) []const u8 {
+            return self.bytes[self.order.json.len..][0..self.key_len];
+        }
+
         fn projection(self: Candidate) []const u8 {
-            return self.bytes[self.order.json.len..];
+            return self.bytes[self.order.json.len + self.key_len ..];
+        }
+
+        fn memberBytes(self: Candidate) usize {
+            return if (self.projection().len == 0) 0 else self.bytes.len - self.order.json.len;
         }
 
         fn worstFirst(descending: bool, l: Candidate, r: Candidate) std.math.Order {
-            return r.order.compare(r.key, l.order, l.key, descending);
+            return r.order.compare(r.key(), l.order, l.key(), descending);
         }
 
         fn free(self: Candidate, alloc: Allocator) void {
@@ -728,7 +765,7 @@ const TopN = struct {
 
     fn removeWorst(self: *TopN) Candidate {
         const item = self.queue.pop().?;
-        self.bytes -= item.projection().len;
+        self.bytes -= item.memberBytes();
         return item;
     }
 
@@ -751,17 +788,17 @@ const TopN = struct {
         };
         const full = self.queue.count() == source.max_documents;
         if (self.queue.peek()) |last| {
-            if ((full or last.projection().len == 0) and rank.compare(key, last.order, last.key, order.descending) != .lt) return;
+            if ((full or last.projection().len == 0) and rank.compare(key, last.order, last.key(), order.descending) != .lt) return;
         }
         if (encoded.items.len == 0) try ctx.appendCanonicalValue(tmp, &encoded, value);
         const rank_len = encoded.items.len;
         try ctx.appendProjection(tmp, &encoded, row, source.fields);
         rank.json = encoded.items[0..rank_len];
-        if (encoded.items.len - rank_len > source.max_bytes) {
+        if (key.len +| (encoded.items.len - rank_len) > source.max_bytes) {
             // This member cannot fit even by itself. Discard lower ranks
             // before storing just the cutoff, without copying its payload.
             while (self.queue.peek()) |last| {
-                if (rank.compare(key, last.order, last.key, order.descending) != .lt) break;
+                if (rank.compare(key, last.order, last.key(), order.descending) != .lt) break;
                 self.removeWorst().free(alloc);
             }
             encoded.shrinkRetainingCapacity(rank_len);
@@ -769,11 +806,14 @@ const TopN = struct {
         {
             var owned: []u8 = if (self.queue.count() == source.max_documents) self.removeWorst().bytes else &.{};
             errdefer alloc.free(owned);
-            owned = try alloc.realloc(owned, encoded.items.len);
-            @memcpy(owned, encoded.items);
+            owned = try alloc.realloc(owned, encoded.items.len + key.len);
+            @memcpy(owned[0..rank_len], encoded.items[0..rank_len]);
+            @memcpy(owned[rank_len..][0..key.len], key);
+            @memcpy(owned[rank_len + key.len ..], encoded.items[rank_len..]);
             rank.json = owned[0..rank_len];
-            try self.queue.push(alloc, .{ .key = key, .order = rank, .bytes = owned, .row_digest = row_digest });
-            self.bytes += owned.len - rank.json.len;
+            const item = Candidate{ .key_len = key.len, .order = rank, .bytes = owned, .row_digest = row_digest };
+            try self.queue.push(alloc, item);
+            self.bytes += item.memberBytes();
         }
         // A provisional winner can overflow the byte budget and later be
         // displaced. Keep only the rank of the first non-fitting member.
@@ -785,8 +825,9 @@ const TopN = struct {
                 cutoff = self.removeWorst();
             }
             errdefer cutoff.free(alloc);
-            cutoff.bytes = try alloc.realloc(cutoff.bytes, cutoff.order.json.len);
-            cutoff.order.json = cutoff.bytes;
+            const end = cutoff.order.json.len;
+            cutoff.bytes = try alloc.realloc(cutoff.bytes, end + cutoff.key_len);
+            cutoff.order.json = cutoff.bytes[0..end];
             try self.queue.push(alloc, cutoff);
         }
     }
@@ -798,7 +839,7 @@ const TopN = struct {
             const full = self.queue.count() == bound.source.max_documents;
             const boundary = if (last) |item| try std.json.parseFromSliceLeaky(std.json.Value, work.scratch, item.order.json, .{}) else null;
             const residual = if (last) |item|
-                try ctx.withBoundaryAlloc(work.keep, bound.residual, boundary, item.key, full)
+                try ctx.withBoundaryAlloc(work.keep, bound.residual, boundary, item.key(), full)
             else
                 try work.keep.dupe(u8, bound.residual);
             const ordered_tuples = try ctx.orderedTuplesAlloc(work.scratch, bound, boundary, full);
@@ -807,7 +848,8 @@ const TopN = struct {
         const members = try work.scratch.alloc(ctx.ConsumedInput, self.queue.count());
         while (self.queue.pop()) |item| {
             defer item.free(work.alloc);
-            members[self.queue.count()] = .{ .key = item.key, .row_digest = item.row_digest, .projection = try work.scratch.dupe(u8, item.projection()) };
+            const member = try work.scratch.dupe(u8, item.bytes[item.order.json.len..]);
+            members[self.queue.count()] = .{ .row_digest = item.row_digest, .key = member[0..item.key_len], .projection = member[item.key_len..] };
         }
         return members;
     }
@@ -824,6 +866,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
     defer top.deinit(alloc);
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     var bytes: u64 = 0;
+    var key_ordered = false;
     if (!bound.unsatisfiable) {
         const filter = try queryEnvelopeAlloc(a, bound);
         const budget: u32 = if (source.hasResidual()) source.max_candidates else @max(limits.scan_floor, source.max_documents *| limits.scan_factor);
@@ -835,20 +878,37 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
             if (limits.page_rows == 0) return error.ContextBudgetExceeded;
             const remaining = budget - offset;
             const limit = @min(limits.page_rows, remaining +| 1);
-            var page = if (reader.scan_fn) |scan|
-                try scan(reader.ptr, alloc, source.table_id, filter, after, limit)
+            const by_key = reader.scan_fn != null and (offset == 0 or after.len != 0);
+            var page = if (by_key)
+                try reader.scan_fn.?(reader.ptr, alloc, source.table_id, filter, after, limit)
             else
                 try reader.query_fn(reader.ptr, alloc, source.table_id, filter, offset, limit);
             defer page.deinit(alloc);
+            // Never switch ordering midway, e.g. if the index disappears.
+            if (reader.scan_fn != null and offset != 0 and by_key != (page.indexed_rows == null))
+                return error.ContextSourceUnstable;
             // The extra row only proves overflow, even on an exhausted page.
-            if (page.rows.len > remaining) return error.ContextBudgetExceeded;
+            const consumed = page.indexed_rows orelse page.rows.len;
+            if (consumed < page.rows.len) return error.ContextSourceUnstable;
+            if (consumed > remaining) return error.ContextBudgetExceeded;
+            // A scan's previous key suffices for exact deduplication. Keep
+            // a set only for offset readers, which can repeat arbitrary hits.
+            key_ordered = by_key and page.indexed_rows == null;
+            var previous: ?[]const u8 = if (after.len == 0) null else after;
             for (page.rows) |row| {
-                if (seen.contains(row.key)) continue;
+                if (key_ordered) {
+                    if (previous) |prev| switch (std.mem.order(u8, prev, row.key)) {
+                        .lt => {},
+                        .eq => continue,
+                        .gt => return error.ContextSourceUnstable,
+                    };
+                    previous = row.key;
+                } else if (seen.contains(row.key)) continue;
                 const tmp = work.nextRow();
                 const parsed = try logicalRow(work, tmp, reader, source, row.key, row.value);
                 if (!try ctx.rowMatchesKeyed(tmp, bound, row.key, parsed, reader.row_filter)) continue;
-                const key = try a.dupe(u8, row.key);
-                try seen.put(a, key, {});
+                const key = if (key_ordered and source.order_by != null) row.key else try a.dupe(u8, row.key);
+                if (!key_ordered) try seen.put(a, key, {});
                 if (source.order_by != null) {
                     try top.consider(alloc, tmp, source, key, parsed, row.lineageDigest(work.capture_row_images));
                 } else {
@@ -858,12 +918,10 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                     try members.append(a, member);
                 }
             }
-            offset += @intCast(page.rows.len);
+            offset += @intCast(consumed);
             if (page.exhausted) break;
-            // A page can disappear between the key scan and hydration.
-            // Retrying is safe. Publishing a truncated membership is not.
-            if (page.rows.len == 0) return error.ContextSourceUnstable;
-            if (reader.scan_fn != null) {
+            if (consumed == 0) return error.ContextSourceUnstable;
+            if (key_ordered) {
                 const last = &page.rows[page.rows.len - 1];
                 if (!std.mem.lessThan(u8, after, last.key)) return error.ContextSourceUnstable;
                 alloc.free(after);
@@ -876,6 +934,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
         if (source.order_by != null) exhaustive.* = seen.count() == top.queue.count();
     }
     if (source.order_by != null) return top.finish(work, bound, tuples);
+    if (key_ordered) return members.items;
     std.mem.sort(ctx.ConsumedInput, members.items, {}, struct {
         fn lt(_: void, l: ctx.ConsumedInput, r: ctx.ConsumedInput) bool {
             return std.mem.lessThan(u8, l.key, r.key);
@@ -1515,6 +1574,86 @@ test "context resolution enforces the candidate budget on the last page" {
     try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, tables.reader(""), &bindings, .{}));
 }
 
+test "context resolution advances by index hits before hydration and refuses mid-query ordering changes" {
+    const alloc = testing.allocator;
+    const Probe = struct {
+        fallback: bool = false,
+        fn lookup(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) !?[]u8 {
+            return error.UnexpectedLookup;
+        }
+        fn first(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, after: []const u8, limit: u32) !Page {
+            try testing.expectEqualStrings("", after);
+            try testing.expectEqual(@as(u32, 2), limit);
+            // Both hits were deleted before their values could be fetched.
+            return .{ .rows = &.{}, .exhausted = false, .indexed_rows = 2 };
+        }
+        fn indexed(ptr: *anyopaque, a: Allocator, _: []const u8, _: []const u8, offset: u32, _: u32) !Page {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expectEqual(@as(u32, 2), offset);
+            if (self.fallback) return .{ .rows = &.{}, .exhausted = true };
+            const rows = try a.alloc(Row, 1);
+            errdefer a.free(rows);
+            const key = try a.dupe(u8, "b");
+            errdefer a.free(key);
+            rows[0] = .{ .key = key, .value = try a.dupe(u8, "{\"org\":\"o\"}") };
+            return .{ .rows = rows, .exhausted = true, .indexed_rows = 1 };
+        }
+    };
+    var probe = Probe{};
+    const reader = Reader{ .ptr = &probe, .lookup_fn = Probe.lookup, .scan_fn = Probe.first, .query_fn = Probe.indexed };
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"}},"fields":["org"]}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var result = try resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2 });
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("b", result.inputs[0].key);
+    try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2, .scan_factor = 0, .scan_floor = 2 }));
+    probe.fallback = true;
+    try testing.expectError(error.ContextSourceUnstable, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2 }));
+}
+
+test "ordered context scans retain only winning keys and reject a regressing cursor" {
+    const alloc = testing.allocator;
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"at","range":{"gte":0}},"order_by":{"field":"at","order":"desc"}},"fields":["at"],"max_documents":8,"max_candidates":1024}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    const padding = &@as([256]u8, @splat('x'));
+    for (0..512) |i| {
+        var key: [260]u8 = undefined;
+        var value: [32]u8 = undefined;
+        try tables.put("own", try std.fmt.bufPrint(&key, "{d:0>4}{s}", .{ i, padding }), try std.fmt.bufPrint(&value, "{{\"at\":{d}}}", .{i}));
+    }
+    var reader = tables.reader("");
+    reader.scan_fn = struct {
+        fn scan(ptr: *anyopaque, a: Allocator, table: []const u8, filter: []const u8, after: []const u8, limit: u32) !Page {
+            const offset = if (after.len == 0) 0 else 1 + try std.fmt.parseInt(u32, after[0..4], 10);
+            return MemoryTables.query(ptr, a, table, filter, offset, limit);
+        }
+    }.scan;
+    // The row keys alone exceed twice the entire query scratch budget.
+    var scratch: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var keep = std.heap.ArenaAllocator.init(alloc);
+    defer keep.deinit();
+    var work = Workspace{ .alloc = alloc, .keep = keep.allocator(), .scratch = fixed.allocator(), .row_arena = .init(alloc) };
+    defer work.row_arena.deinit();
+    var tuples = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
+    const members = try resolveQuery(&work, reader, &bindings.items[0], .{ .page_rows = 16 }, &tuples);
+    try testing.expectEqual(@as(usize, 8), members.len);
+    for (members, 0..) |member, i| try testing.expectEqualStrings(tables.rowsFor("own").?.items[511 - i].key, member.key);
+    const rows = tables.rowsFor("own").?.items;
+    std.mem.swap(Row, &rows[15], &rows[16]);
+    try testing.expectError(error.ContextSourceUnstable, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 32 }));
+}
+
 test "ordered context evicts oversized provisional winners and preserves tie order" {
     const alloc = testing.allocator;
     var config = try ctx.parsePublicJson(alloc,
@@ -1567,7 +1706,7 @@ test "ordered context retains only the rank for an oversized provisional cutoff"
         try top.consider(owned, a, source, key, try ctx.readRow(a, source, row), null);
     }
     try testing.expectEqual(@as(usize, 2), top.queue.count());
-    try testing.expectEqualStrings("b", top.queue.peek().?.key);
+    try testing.expectEqualStrings("b", top.queue.peek().?.key());
     try testing.expectEqual(@as(usize, 0), top.queue.peek().?.projection().len);
 }
 

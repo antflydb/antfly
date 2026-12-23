@@ -1684,32 +1684,36 @@ class HybridProofPolicy(unittest.TestCase):
             token.value
             for token in tokens((root / "metadata/topology_protocol.zig").read_text())
         )
-        # The main branch tenant writer barrier and the first managed-file
+        # The main branch writer and revision gates and the first managed-file
         # operation must never share an activation number after a merge.
         extensions = re.findall(r"pubconst(\w+_version):u16=(\d+);", protocol)
         assigned = [
             (name, int(number)) for name, number in extensions if int(number) >= 282
         ]
         self.assertEqual(
-            assigned[:2],
-            [("tenant_writer_version", 282), ("managed_table_file_version", 283)],
+            assigned[:3],
+            [
+                ("tenant_writer_version", 282),
+                ("entry_catalog_revision_version", 283),
+                ("managed_table_file_version", 284),
+            ],
         )
         self.assertEqual(len(assigned), len({number for _, number in assigned}))
         for key, bindings in (
             (
                 "Policy",
                 {
-                    "native_restore": ("native_restore_mldsa87_version", 305),
-                    "managed_file": ("managed_file_installation_pq_version", 339),
-                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 340),
-                    "sql_binding": ("sql_binding_pq_version", 341),
-                    "index_publication": ("index_ack_pq_version", 342),
-                    "fk_generation": ("fk_generation_pq_version", 344),
-                    "native_initial_child": ("native_initial_child_version", 347),
-                    "logical_collection": ("logical_collection_pq_version", 349),
-                    "logical_capture": ("logical_capture_pq_version", 350),
-                    "schema_validation": ("schema_validation_pq_version", 351),
-                    "native_reporter": ("native_reporter_pq_version", 355),
+                    "native_restore": ("native_restore_mldsa87_version", 306),
+                    "managed_file": ("managed_file_installation_pq_version", 340),
+                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 341),
+                    "sql_binding": ("sql_binding_pq_version", 342),
+                    "index_publication": ("index_ack_pq_version", 343),
+                    "fk_generation": ("fk_generation_pq_version", 345),
+                    "native_initial_child": ("native_initial_child_version", 348),
+                    "logical_collection": ("logical_collection_pq_version", 350),
+                    "logical_capture": ("logical_capture_pq_version", 351),
+                    "schema_validation": ("schema_validation_pq_version", 352),
+                    "native_reporter": ("native_reporter_pq_version", 356),
                 },
             ),
             (
@@ -1717,16 +1721,16 @@ class HybridProofPolicy(unittest.TestCase):
                 {
                     "replication_bootstrap": (
                         "replication_bootstrap_mldsa87_version",
-                        306,
+                        307,
                     ),
-                    "initial_child": ("initial_child_mldsa87_version", 321),
+                    "initial_child": ("initial_child_mldsa87_version", 322),
                     "signed_manifest": (
                         "native_restore_manifest_required_version",
-                        322,
+                        323,
                     ),
                     "replication_receipts": (
                         "replication_receipts_mldsa87_version",
-                        343,
+                        344,
                     ),
                 },
             ),
