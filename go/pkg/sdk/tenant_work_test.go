@@ -39,9 +39,14 @@ func TestTenantWork(t *testing.T) {
 		{"CANCEL TENANT JOB", "replica", "job", `{"id":"follow","task":"replicate","status":"canceled","rows_affected":8192}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":1,"rows_affected":1}`},
 		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"replaying","sequence":1,"head":2,"rows_affected":1}`},
-		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":1}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":1}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":0}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":0}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":2,"rows_affected":0}`},
+		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"retiring","sequence":3,"head":3,"rows_affected":4}`},
+		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"retired","sequence":4,"head":4,"rows_affected":0}`},
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req SQLRequest
@@ -111,11 +116,17 @@ func TestTenantWork(t *testing.T) {
 	if p, err := c.CutoverTenantReplica(ctx, "docs", "replica"); err != nil || p.Status != "cutover" {
 		t.Fatal(p, err)
 	}
+	if _, err := c.CutoverTenantReplica(ctx, "docs", "replica"); err == nil {
+		t.Fatal("accepted repeated catch-up without a handoff")
+	}
 	if err := c.RunTenantReplica(ctx, "docs", "replica", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.SyncTenantReplica(ctx, "docs", "replica"); err == nil {
 		t.Fatal("accepted inconsistent source position")
+	}
+	if err := c.RunTenantReplica(ctx, "docs", "replica", time.Second); err != nil {
+		t.Fatal(err)
 	}
 	server.Close()
 	if len(replies) != 0 {
@@ -211,6 +222,49 @@ func TestTenantDelivery(t *testing.T) {
 	server.Close()
 	if len(responses) != 0 {
 		t.Fatal("incomplete sequence")
+	}
+}
+
+// TestTenantNativeGroupHandoff starts one event behind. Race the quiet
+// confirmation with another committed write on the initiating member.
+func TestTenantNativeGroupHandoff(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 2 || args[0] != "tenant-group-handoff" {
+		t.Skip("requires the grouped tenant placement fixture")
+	}
+	var password string
+	if err := json.NewDecoder(os.Stdin).Decode(&password); err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", password)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	writer := tenantFixtureClient(t, args[1], "tenant-worker", password)
+	calls := 0
+	c.client.RequestEditors = append(c.client.RequestEditors, func(ctx context.Context, _ *http.Request) error {
+		calls++
+		if calls != 2 {
+			return nil
+		}
+		result, err := writer.ExecuteSQL(ctx, SQLRequest{
+			Statement:  "UPDATE tenant_docs SET label='concurrent' WHERE _id=$1",
+			Parameters: []json.RawMessage{json.RawMessage(`"t/dDA/YQ"`)},
+		})
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("missing concurrent group write")
+		}
+		return nil
+	})
+	progress, err := c.CutoverTenantReplica(ctx, "tenant_docs", "tenant_copy")
+	if err != nil || progress.Status != "cutover" || progress.RowsAffected != 0 || calls != 3 {
+		t.Fatal(progress, err, calls)
+	}
+	rows, err := writer.ExecuteSQL(ctx, SQLRequest{Statement: "SELECT label FROM tenant_copy"})
+	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || string(rows.Rows[0][0]) != `"concurrent"` {
+		t.Fatal("lost concurrent group write", rows, err)
 	}
 }
 

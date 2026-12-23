@@ -3282,7 +3282,12 @@ pub fn metadataApplyStoreProjection(
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .quepaxa_replacement_candidate => |group| {
-                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, group) catch |err|
+                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, group, .{}) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionBytes(alloc, out_json, bytes);
+                },
+                .quepaxa_pool_candidate => |candidate| {
+                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, candidate.group, candidate.query) catch |err|
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
                 },
@@ -3300,6 +3305,11 @@ pub fn metadataApplyStoreProjection(
                     const bytes = handle.store.pendingQuePaxaSuccessorJson(a, group_id, after) catch |err|
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
+                },
+                .quepaxa_has_pending_successor => |group| {
+                    const value = handle.store.hasPendingQuePaxaSuccessor(group_id, group) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .quepaxa_successor_plan => |input| {
                     var found = (handle.store.getQuePaxaSuccessorPlan(a, group_id, input.group, input.predecessor_epoch) catch |err|
@@ -8610,10 +8620,6 @@ pub fn storageOwnerApplyHotStandbyReplicationRecord(
 
 pub var backup_pin_diagnostic_gate: antfly.capi_dependencies.api_bounded_diagnostic_gate.Gate = .{};
 
-// storageOwnerBufferDestroy releases detached OwnedBytes through
-// freeRawBuffer. The host can supply a different working allocator.
-const owner_response_allocator = std.heap.c_allocator;
-
 pub fn storageOwnerOnlineMergeIoJson(owner: ?*anyopaque, request: *const kernel_owner_abi.ControlledJsonOperationRequest, out: *kernel_owner_abi.OwnedBytes) callconv(.c) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.query_abi_version) return .invalid_abi;
@@ -8627,9 +8633,11 @@ pub fn storageOwnerOnlineMergeIoJson(owner: ?*anyopaque, request: *const kernel_
     if (parsed.value.ownerGroup() != handle.storage_owner_group_id) return .invalid_argument;
     const control: backups_api.BackupOperationControl = .{ .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else std.math.maxInt(u64), .cancellation = ownerQueryCancellation(request) };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const response = antfly.capi_dependencies.storage_db_online_merge_io.executeJson(&handle.db, owner_response_allocator, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
+    // OwnedBytes is destroyed with the C allocator even when the owner
+    // borrows its working allocator from the host.
+    const response = antfly.capi_dependencies.storage_db_online_merge_io.executeJson(&handle.db, owner_buffer_allocator, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
     if (response.len > wire.max_response_bytes) {
-        owner_response_allocator.free(response);
+        owner_buffer_allocator.free(response);
         return .invalid_argument;
     }
     out.* = .{ .ptr = response.ptr, .len = response.len };
@@ -8650,7 +8658,7 @@ pub fn storageOwnerSourceArtifactJson(owner: ?*anyopaque, request: *const kernel
     if (scope.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
     const control: backups_api.BackupOperationControl = .{ .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else std.math.maxInt(u64), .cancellation = ownerQueryCancellation(request) };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const response = transfer.executeJson(&handle.db, owner_response_allocator, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
+    const response = transfer.executeJson(&handle.db, owner_buffer_allocator, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
     out.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
 }
@@ -8669,7 +8677,7 @@ pub fn storageOwnerSourcePinPublicationJson(owner: ?*anyopaque, request: *const 
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
     const certificate = handle.db.prepareOnlineSourcePublication(parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, certificate, .{}) catch |err| return storageOwnerStatusFromError(err);
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, certificate, .{}) catch |err| return storageOwnerStatusFromError(err);
     out.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
 }
@@ -8684,7 +8692,7 @@ pub fn storageOwnerBackupPinControlJson(owner: ?*anyopaque, request: *const kern
     var parsed = std.json.parseFromSlice(seal.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     const control: backups_api.BackupOperationControl = .{ .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else std.math.maxInt(u64), .cancellation = ownerQueryCancellation(request) };
-    const response = antfly.capi_dependencies.storage_db_backup_pin_control.execute(owner_response_allocator, &handle.db, handle.storage_owner_group_id, parsed.value, control) catch |err| {
+    const response = antfly.capi_dependencies.storage_db_backup_pin_control.execute(owner_buffer_allocator, &handle.db, handle.storage_owner_group_id, parsed.value, control) catch |err| {
         if (backup_pin_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
             std.log.warn("backup pin failed phase=native_capture action={s} group_id={d} class={s}", .{ @tagName(parsed.value), handle.storage_owner_group_id, @errorName(err) });
         return storageOwnerStatusFromError(err);
@@ -8716,7 +8724,7 @@ pub fn storageBackupPinReclaimJson(context_ptr: ?*anyopaque, request: *const ker
     const path = backup_restore.groupDbPathFromReplicaRoot(alloc, request.replica_root.slice(), request.group_id) catch |err| return storageOwnerStatusFromError(err);
     defer alloc.free(path);
     seal.reclaim(alloc, io, path, parsed.value, control.token()) catch |err| return storageOwnerStatusFromError(err);
-    const response = owner_response_allocator.dupe(u8, "{}") catch return .out_of_memory;
+    const response = owner_buffer_allocator.dupe(u8, "{}") catch return .out_of_memory;
     out.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
 }
@@ -8766,7 +8774,7 @@ pub fn storageOwnerBackupJson(
         control,
     ) catch |err| return storageOwnerStatusFromError(err);
     defer local_write.freeStorageKernelBackupShards(handle.alloc, shards);
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, shards, .{
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, shards, .{
         .emit_null_optional_fields = false,
     }) catch |err| return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = @intCast(response.len) };
@@ -9999,7 +10007,7 @@ pub fn storageOwnerScanNdjson(
     handle.prepareScanRequest(parsed.value.from_key, parsed.value.to_key, opts) catch |err| return storageOwnerQueryFailure(err, .scan_stream, out_failure);
     var result = handle.db.scan(handle.alloc, parsed.value.from_key, parsed.value.to_key, opts) catch |err| return storageOwnerQueryFailure(err, .scan_stream, out_failure);
     defer result.deinit(handle.alloc);
-    const ndjson = table_reads_api.encodeStorageKernelScanNdjson(owner_response_allocator, result, opts.include_documents) catch |err| return storageOwnerQueryFailure(err, .encode_internal_response, out_failure);
+    const ndjson = table_reads_api.encodeStorageKernelScanNdjson(owner_buffer_allocator, result, opts.include_documents) catch |err| return storageOwnerQueryFailure(err, .encode_internal_response, out_failure);
     out_response.* = .{
         .ptr = ndjson.ptr,
         .len = @intCast(ndjson.len),
@@ -10383,7 +10391,7 @@ pub fn storageOwnerDocumentArtifactManifestJson(
     ) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
     defer manifest.deinit(handle.alloc);
     const response = table_reads_api.encodeStorageKernelDocumentArtifactManifestResponse(
-        owner_response_allocator,
+        owner_buffer_allocator,
         manifest,
     ) catch |err| return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = @intCast(response.len) };
@@ -10412,7 +10420,7 @@ pub fn storageOwnerDocumentArtifactManifestsJson(
     ) catch |err| return storageOwnerStatusFromError(err);
     defer manifests.deinit(handle.alloc);
     const response = table_reads_api.encodeStorageKernelDocumentArtifactManifestsResponse(
-        owner_response_allocator,
+        owner_buffer_allocator,
         manifests,
     ) catch |err| return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = @intCast(response.len) };
@@ -10433,7 +10441,7 @@ pub fn storageOwnerArtifactJsonResponse(
     out_response: *kernel_owner_abi.OwnedBytes,
     value: anytype,
 ) kernel_owner_abi.Status {
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, value, .{
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, value, .{
         .emit_null_optional_fields = false,
     }) catch |err| return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = @intCast(response.len) };
@@ -10634,7 +10642,7 @@ pub fn storageOwnerRuntimeStatusJson(
         .target_observation_complete = true,
         .source_authority = observation.source_authority,
     });
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, status, .{
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, status, .{
         .emit_null_optional_fields = false,
     }) catch |err| return storageOwnerStatusFromError(err);
     out_response.* = .{
@@ -10688,7 +10696,7 @@ pub fn storageOwnerObservedDynamicFieldCapabilitySetsJson(
     const sets = handle.db.observedDynamicFieldCapabilitySetsAlloc(handle.alloc, observation) catch |err|
         return storageOwnerStatusFromError(err);
     defer table_reads_api.freeObservedDynamicFieldCapabilitySets(handle.alloc, sets);
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, sets, .{}) catch |err|
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, sets, .{}) catch |err|
         return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = @intCast(response.len) };
     return .ok;
@@ -10720,7 +10728,7 @@ pub fn storageOwnerRestoreStateJson(
         .runtime_repair_complete = state.runtime_repair_complete,
         .last_error = state.last_error,
     };
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, wire, .{}) catch |err|
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, wire, .{}) catch |err|
         return storageOwnerStatusFromError(err);
     out_response.* = .{ .ptr = response.ptr, .len = response.len };
     return .ok;
@@ -10736,7 +10744,7 @@ pub fn storageOwnerTextMemoryJson(
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const stats = handle.db.trySnapshotTextMemoryAttributionStats() orelse return .busy;
-    const response = std.json.Stringify.valueAlloc(owner_response_allocator, stats, .{}) catch |err|
+    const response = std.json.Stringify.valueAlloc(owner_buffer_allocator, stats, .{}) catch |err|
         return storageOwnerStatusFromError(err);
     out_response.* = .{
         .ptr = response.ptr,
@@ -10836,6 +10844,10 @@ pub fn storageOwnerMaintenance(
     }
     return .ok;
 }
+
+// OwnedBytes leaves the owner's lifetime. The host allocator may be a
+// borrowed bridge and cannot be paired with freeRawBuffer's C free.
+const owner_buffer_allocator = std.heap.c_allocator;
 
 pub fn storageOwnerBufferDestroy(buffer: *kernel_owner_abi.OwnedBytes) callconv(.c) void {
     freeRawBuffer(buffer.ptr, @intCast(buffer.len));
@@ -11083,7 +11095,7 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     // failures; parser implementation names are not a storage failure identity.
     const command = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_transition_contract.Request, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .invalid_argument;
     if (handle.storage_owner_lifetime_recovery and command.value != .sql_relation_binding) return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
-    var output: std.Io.Writer.Allocating = .init(owner_response_allocator);
+    var output: std.Io.Writer.Allocating = .init(owner_buffer_allocator);
     defer output.deinit();
     var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
     switch (command.value) {
@@ -11194,7 +11206,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
         // available. Public/provisioning callers pass a nonzero table ID and
         // retain the scoped comparison.
         if (request.table_id != 0 and record.namespace.table_id != request.table_id) return error.InitialChildPublicationChanged;
-        const encoded = try std.json.Stringify.valueAlloc(owner_response_allocator, record, .{});
+        const encoded = try std.json.Stringify.valueAlloc(owner_buffer_allocator, record, .{});
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         return;
     }
@@ -11207,7 +11219,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
     defer bootstrap.deinit();
     switch (request.operation) {
         .read_bootstrap => {
-            const encoded = try std.json.Stringify.valueAlloc(owner_response_allocator, bootstrap.value, .{});
+            const encoded = try std.json.Stringify.valueAlloc(owner_buffer_allocator, bootstrap.value, .{});
             out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         },
         .capture_snapshot => {
@@ -11283,7 +11295,7 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
             .start_optional_runtimes = false,
             .start_independent_maintenance = false,
         }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| return storageOwnerStatusFromError(err);
-        const encoded = std.json.Stringify.valueAlloc(owner_response_allocator, binding, .{}) catch |err| return storageOwnerStatusFromError(err);
+        const encoded = std.json.Stringify.valueAlloc(owner_buffer_allocator, binding, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         return .ok;
     }
@@ -11296,7 +11308,7 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         var descriptor = std.json.parseFromSlice(?persistence.Descriptor, context.alloc, request.native_inspection_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         defer descriptor.deinit();
         const observed = db_mod.DB.inspectUnpublishedNativeImage(context.alloc, request.path.slice(), context.backend_runtime.ptr(), descriptor.value, .{ .resource_manager = &context.resources.resource_manager, .lsm_cache = &context.resources.lsm_cache, .hbc_cache = &context.resources.hbc_cache }) catch |err| return storageOwnerStatusFromError(err);
-        const encoded = std.json.Stringify.valueAlloc(owner_response_allocator, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
+        const encoded = std.json.Stringify.valueAlloc(owner_buffer_allocator, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         return .ok;
     }
@@ -11334,7 +11346,7 @@ pub fn storageOwnerMergeArtifactsPage(owner_ptr: ?*anyopaque, request: *const ke
         }
         handle.alloc.free(rows);
     }
-    const encoded = data_raft_projection_wire.encodeGroupStatePageAlloc(owner_response_allocator, .{ .entries = rows, .exhausted = rows.len == 0 }) catch |err|
+    const encoded = data_raft_projection_wire.encodeGroupStatePageAlloc(owner_buffer_allocator, .{ .entries = rows, .exhausted = rows.len == 0 }) catch |err|
         return storageOwnerStatusFromError(err);
     out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
     return .ok;
@@ -11354,7 +11366,7 @@ pub fn storageOwnerMergeCleanupKeysPage(owner_ptr: ?*anyopaque, request: *const 
         }
         handle.alloc.free(rows);
     }
-    const encoded = data_raft_projection_wire.encodeGroupStatePageAlloc(owner_response_allocator, .{ .entries = rows, .exhausted = rows.len == 0 }) catch |err|
+    const encoded = data_raft_projection_wire.encodeGroupStatePageAlloc(owner_buffer_allocator, .{ .entries = rows, .exhausted = rows.len == 0 }) catch |err|
         return storageOwnerStatusFromError(err);
     out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
     return .ok;

@@ -894,7 +894,7 @@ const ProjectionFixture = struct {
                 for (0..64) |_| {
                     _ = try input.validate(.{});
                     var writer: std.Io.Writer = .fixed(self.output);
-                    try @import("array/binary.zig").encode(input, &writer, .{});
+                    try @import("array/binary.zig").encode(budget.allocator(), input, &writer, .{});
                     result.checksum += writer.end;
                 }
                 result.checksum +%= std.hash.Wyhash.hash(0, self.output);
@@ -902,7 +902,11 @@ const ProjectionFixture = struct {
             .array_wire => {
                 for (0..64) |_| {
                     var writer: std.Io.Writer = .fixed(self.output);
-                    if (direct) try @import("array/binary.zig").encode(self.array, &writer, .{}) else try @import("array/binary.zig").encodeGeneric(self.array, &writer, .{});
+                    const binary = @import("array/binary.zig");
+                    if (direct)
+                        try binary.encode(budget.allocator(), self.array, &writer, .{})
+                    else
+                        try binary.encodeGeneric(budget.allocator(), self.array, &writer, .{});
                     std.mem.doNotOptimizeAway(self.output.ptr);
                     result.checksum += writer.end;
                 }

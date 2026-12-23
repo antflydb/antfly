@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1455 passed 2,193 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1464 logged 10 statement expirations and ended with HTTP 409 during a checkpoint. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1455 retired all 1,224 decisions but exceeded 3 GiB peak RSS. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1468 passed 4,009 reads across 1,200 replacements on 2bebd977cd. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1468 had no statement expirations or internal apply/read-index timeouts after the 1464 failure. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1468 retired all 1,224 decisions with 2,482,272 KiB peak combined RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
@@ -750,6 +750,24 @@ never replay an unconfirmed mutation to collect more samples.
 - [ ] Repeat the combined workload. Check WAL maintenance progress,
   durable-to-applied lag, write uncertainty and all statement outcomes.
   A green component run does not clear 1461 or 1464.
+
+- [x] 1467 rebuilt 2bebd977cd and passed all 54 Raft snapshot
+  publication tests. 1468 repeated the 1461 workload on that binary.
+  All 4,009 reads passed (3,817 accelerated and 192 forced scans).
+  No admission expirations, read-index or apply timeouts. The two
+  activation topology changes occurred before measurement. Recovery
+  reported 34 unavailable reads. All 1,224 decisions retired. Peak
+  sampled RSS was 2,482,272 KiB and disk was 693,756 KiB. Throughput
+  was 3.63 reads/s over 1,105.751 s. Write, materialized and scan
+  p99 were 2,145, 2,589 and 12,294 ms. Host load reached 29 on
+  14 CPUs. Qualification still requires a controlled comparison.
+- [ ] Requalify after merging 75ca18cee1 (#2226). Its adaptive WAL
+  checkpoint thresholds and separate reclamation change the tested
+  storage behavior. Preserve main's tenant writer decoder 282 and
+  capability read probe tag 22. Mounted statement activation uses
+  decoder 283 and tags 23 and 24. Upgrade all experimental peers
+  before enabling the mounted timeline. Earlier development builds
+  reused the tenant capability numbers and are not compatible.
 
 #### Native reader boundary
 

@@ -456,6 +456,7 @@ pub const PersistentReplicaState = struct {
         }
         try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, self.io());
         try fs_paths.syncDirPortable(self.io(), self.layout.log_dir);
+        @import("../../storage/wal_runtime.zig").recordRaft(buffer.items.len, true);
         self.durable_snapshot = snapshotIdentity(snapshot.metadata);
         if (self.prepared_snapshot_receipt) |receipt| {
             if (std.meta.eql(receipt.identity, self.durable_snapshot)) self.durable_snapshot_receipt = receipt;

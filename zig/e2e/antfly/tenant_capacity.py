@@ -108,10 +108,12 @@ def measure(
     *,
     duration_seconds=0,
     rows_per_tenant=1,
+    sample_tenants=None,
 ):
+    sample = tenants if sample_tenants is None else sample_tenants
     if (
         not endpoints
-        or tenants < max(3, len(endpoints))
+        or not max(3, len(endpoints)) <= sample <= tenants
         or not len(endpoints) <= clients <= 128
         or rounds < 1
         or not math.isfinite(duration_seconds)
@@ -174,8 +176,11 @@ def measure(
                 retries = 0
                 with requests.Session() as session:
                     session.trust_env = False
-                    for offset in range(slot, tenants, clients):
-                        i = tenants - 1 - offset if hot else offset
+                    for offset in range(slot, sample, clients):
+                        # The same disjoint strata, including both endpoints,
+                        # are read in reverse order for the skewed workload.
+                        pos = sample - 1 - offset if hot else offset
+                        i = pos * (tenants - 1) // (sample - 1)
                         index = (offset + int(hot) + turn) % len(endpoints)
                         for tenant in [f"t{i}", "t0"] if hot else [f"t{i}"]:
                             latency, count = read(session, index, tenant)
@@ -200,7 +205,7 @@ def measure(
                 for t, is_t0 in endpoint
                 if not is_t0
             )
-            if len(others) != tenants - 1 or len(times) != tenants * (2 if hot else 1):
+            if len(others) != sample - 1 or len(times) != sample * (2 if hot else 1):
                 raise RuntimeError("partial workload")
             other_p99 = others[len(others) * 99 // 100]
             if not hot:
@@ -210,6 +215,7 @@ def measure(
                     "round": turn,
                     "hot": hot,
                     "tenants": tenants,
+                    "sample_tenants": sample,
                     "rows_per_tenant": rows_per_tenant,
                     "verified_rows": len(times) * rows_per_tenant,
                     "clients": clients,

@@ -22,6 +22,7 @@ const common_config = @import("antfly_local_sources").common_config;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const metadata_api = @import("api.zig");
 const table_manager = @import("table_manager.zig");
+const RestoreReadiness = @import("restore_readiness.zig");
 const raft_catalog = @import("../raft/storage/catalog.zig");
 const backup_restore = @import("../raft/storage/backup_restore.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
@@ -644,14 +645,16 @@ fn collectLocalRestoreProgressFromSources(
         out.deinit(alloc);
     }
 
+    var restores = try RestoreReadiness.init(alloc, tables, ranges);
+    defer restores.deinit();
+    if (restores.active.count() == 0) return &.{};
     for (hosted_group_ids) |group_id| {
         if (group_id == metadata_group_id) continue;
-        const range = findRange(ranges, group_id) orelse continue;
-        const table = findTable(tables, range.table_id) orelse continue;
-        const restore = resolveRestoreIntent(range, table) orelse continue;
+        const owner = restores.active.getPtr(group_id) orelse continue;
+        const restore = resolveRestoreIntent(owner.range.*) orelse continue;
 
         var state: restore_state_contract.State = if (options.shard_db_adapter) |adapter|
-            (try adapter.restoreState(alloc, table.name, group_id)) orelse continue
+            (try adapter.restoreState(alloc, owner.table_name, group_id)) orelse continue
         else state: {
             if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
             const io = options.shared_io orelse return error.StorageKernelOwnerUnavailable;
@@ -690,7 +693,7 @@ fn collectLocalRestoreProgressFromSources(
             const progress_location = try alloc.dupe(u8, restore.location);
             errdefer alloc.free(progress_location);
             break :blk .{
-                .table_id = table.table_id,
+                .table_id = owner.range.table_id,
                 .node_id = local_node_id,
                 .group_id = group_id,
                 .backup_id = progress_backup_id,
@@ -766,7 +769,7 @@ pub fn applyRestoreIntentIfNeededWithRuntime(
     open_options: backups_api.OpenOptions,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
 ) !void {
-    const restore = resolveRestoreIntent(range, table) orelse return;
+    const restore = resolveRestoreIntent(range) orelse return;
     try backup_restore.applyRestoreSnapshotToPathWithOptions(alloc, path, group_id, .{
         .backup_id = restore.backup_id,
         .artifact_backup_id = restore.artifact_backup_id,
@@ -789,11 +792,8 @@ pub fn applyRestoreIntentIfNeededWithRuntime(
     });
 }
 
-fn resolveRestoreIntent(
-    range: table_manager.RangeRecord,
-    table: table_manager.TableRecord,
-) ?RestoreIntentSource {
-    if (range.restore_backup_id.len > 0 and range.restore_location.len > 0) {
+fn resolveRestoreIntent(range: table_manager.RangeRecord) ?RestoreIntentSource {
+    if (RestoreReadiness.activeRange(&range)) {
         return .{
             .backup_id = range.restore_backup_id,
             .artifact_backup_id = range.restore_artifact_backup_id,
@@ -806,7 +806,6 @@ fn resolveRestoreIntent(
             .native_manifest_sha256 = range.restore_native_manifest_sha256,
         };
     }
-    _ = table;
     return null;
 }
 
@@ -1564,12 +1563,12 @@ fn implementationTests() type {
                 "/unused/control-unit-must-not-open-this-path",
                 100,
                 7,
-                &.{ 100, 2001 },
+                &.{ 100, 2002, 2003, 2001 },
                 &.{.{
                     .table_id = 9,
                     .name = "docs",
                 }},
-                &.{.{
+                &.{ .{ .group_id = 2002, .table_id = 9, .start_key = "" }, .{ .group_id = 2003, .table_id = 8, .start_key = "", .restore_backup_id = "backup-1", .restore_location = "s3://backups/backup-1" }, .{
                     .group_id = 2001,
                     .table_id = 9,
                     .start_key = "doc:a",
@@ -1579,7 +1578,7 @@ fn implementationTests() type {
                     .restore_location = "s3://backups/backup-1",
                     .restore_snapshot_path = "backup-1/groups/2001",
                     .restore_artifact_sha256 = "abc123",
-                }},
+                } },
                 .{ .shard_db_adapter = source.adapter() },
             );
             defer {

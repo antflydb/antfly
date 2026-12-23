@@ -123,6 +123,52 @@ pub const Cache = struct {
     }
 };
 
+const api = @import("api.zig");
+
+/// Internal peer and planning pages use the AdminSnapshot wire format. Omit
+/// only zero counters that readers already default to zero. Preserve required
+/// fields, nonzero observations, and the full catalog and diagnostic formats.
+const CompactView = struct {
+    snapshot: *const api.AdminSnapshot,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(api.AdminSnapshot).@"struct".field_names) |name| {
+            try writer.objectField(name);
+            if (comptime std.mem.eql(u8, name, "status")) {
+                try self.writeStatus(writer);
+            } else {
+                try writer.write(@field(self.snapshot, name));
+            }
+        }
+        try writer.endObject();
+    }
+
+    fn writeStatus(self: @This(), writer: anytype) !void {
+        @setEvalBranchQuota(10_000);
+        const info = @typeInfo(api.MetadataStatus).@"struct";
+        try writer.beginObject();
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            const value = @field(self.snapshot.status, name);
+            const omit = switch (@typeInfo(Field)) {
+                .int => if (comptime attrs.defaultValue(Field)) |default| default == 0 and value == 0 else false,
+                else => false,
+            };
+            if (!omit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
+};
+
+pub fn encodeAdminBounded(alloc: std.mem.Allocator, snapshot: *const api.AdminSnapshot, limit: usize) ![]u8 {
+    if (snapshot.peer_view or snapshot.planning_view)
+        return encodeBounded(alloc, CompactView{ .snapshot = snapshot }, limit);
+    return encodeBounded(alloc, snapshot, limit);
+}
+
 pub fn encode(alloc: std.mem.Allocator, value: anytype) ![]u8 {
     return encodeBounded(alloc, value, max_snapshot_bytes);
 }

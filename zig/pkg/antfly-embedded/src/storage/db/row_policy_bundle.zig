@@ -42,10 +42,19 @@ pub const receipt_encoded_len: usize = 112;
 pub const MutationRequirements = struct {
     values: std.StringHashMapUnmanaged(role_authority.MutationRequirement) = .empty,
     sql: bool,
+    prefix: ?[]const u8 = null,
 
-    pub fn init(alloc: std.mem.Allocator, predicates: anytype, principal: *const role_authority.Payload) !MutationRequirements {
-        var result: MutationRequirements = .{ .sql = principal.purpose == .sql_write };
+    pub fn init(alloc: std.mem.Allocator, predicates: anytype, principal: *const role_authority.Payload, records: []const policies.Record) !MutationRequirements {
+        var result: MutationRequirements = .{ .sql = principal.purpose.sqlMutation() };
         errdefer result.deinit(alloc);
+        for (records) |record| {
+            if (record.tenant_writer_version == 0) continue;
+            if (record.tenant_writer_version != 1 or principal.purpose != .tenant_sql_v1 or result.prefix != null) return error.RowPolicyAuthenticationRequired;
+            const range = try role_authority.tenant_scope.Range.init(alloc, principal.tenant_id orelse return error.RowPolicyAuthenticationRequired, null);
+            alloc.free(range.to);
+            result.prefix = range.from;
+        }
+        if (principal.purpose == .tenant_sql_v1 and result.prefix == null) return error.RowPolicyAuthenticationRequired;
         for (predicates) |predicate| {
             const requirement = predicate.row_policy_requirement;
             if (requirement == .native) continue;
@@ -57,6 +66,7 @@ pub const MutationRequirements = struct {
         return result;
     }
     pub fn deinit(self: *MutationRequirements, alloc: std.mem.Allocator) void {
+        if (self.prefix) |prefix| alloc.free(prefix);
         self.values.deinit(alloc);
     }
     pub fn needsSelect(self: *const MutationRequirements) bool {
@@ -65,9 +75,34 @@ pub const MutationRequirements = struct {
         return false;
     }
     pub fn forKey(self: *const MutationRequirements, key_bytes: []const u8) !role_authority.MutationRequirement {
-        return self.values.get(key_bytes) orelse if (self.sql) error.RowPolicyAuthenticationRequired else .native;
+        const intent = self.values.get(key_bytes) orelse return if (self.sql) error.RowPolicyAuthenticationRequired else .native;
+        // Updates and deletes must find an existing RLS-visible row. They
+        // may address legacy keys until the copy has drained the table.
+        if (self.prefix) |prefix| if (intent.isInsert() and !role_authority.tenant_scope.Range.accepts(prefix, key_bytes)) return error.RowPolicyDenied;
+        return intent;
     }
 };
+
+test "writer barrier refuses stale intents and scopes only new identities" {
+    const a = std.testing.allocator;
+    const records = [_]policies.Record{.{ .id = 1, .generation = 2, .table_id = 1, .schema_version = 1, .schema_digest = @splat(1), .name = "antfly_tenant_key", .commands = .{ .insert = true }, .roles = &.{"PUBLIC"}, .tenant_writer_version = 1 }};
+    var p: role_authority.Payload = .{ .principal = "alice", .table_id = 1, .table = "docs", .database = "default", .access = .write, .roles = &.{}, .auth_revision = 1, .policy_generation = 2, .catalog_epoch = 1, .expires = 100, .tenant_id = "a" };
+    const Predicate = struct { key: []const u8, row_policy_requirement: role_authority.MutationRequirement = .insert_select };
+    const guards = [_]Predicate{ .{ .key = "t/YQ/ok" }, .{ .key = "t/Yg/foreign" }, .{ .key = "t/YQ/bad/suffix" }, .{ .key = "legacy" }, .{ .key = "old", .row_policy_requirement = .update_select } };
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.purpose = .sql_write;
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.purpose = .tenant_sql_v1;
+    p.tenant_id = null;
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, MutationRequirements.init(a, &guards, &p, &records));
+    p.tenant_id = "a";
+    var req = try MutationRequirements.init(a, &guards, &p, &records);
+    defer req.deinit(a);
+    try std.testing.expect((try req.forKey("t/YQ/ok")).isInsert());
+    try std.testing.expect((try req.forKey("old")).isUpdate());
+    for (guards[1..4]) |guard| try std.testing.expectError(error.RowPolicyDenied, req.forKey(guard.key));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, req.forKey("unguarded"));
+}
 
 /// Exact owner-local durable evidence returned only after the bundle,
 /// catalog phase and Raft applied marker have committed in one transaction.
@@ -384,7 +419,7 @@ pub const Installed = struct {
             .ordinary, .normalize_select => .select,
             .update, .update_select => .update_old,
             .delete, .delete_select => .delete,
-            .normalize, .integrity, .sql_write => return error.RowPolicyAuthenticationRequired,
+            .normalize, .integrity, .sql_write, .tenant_sql_v1 => return error.RowPolicyAuthenticationRequired,
         };
         const evaluation = try self.captureEvaluationUsingLayout(alloc, schema, layout, principal, action);
         errdefer evaluation.deinit();

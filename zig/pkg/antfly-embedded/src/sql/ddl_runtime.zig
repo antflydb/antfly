@@ -49,7 +49,7 @@ fn commandTag(statement: ast.Statement) ![]const u8 {
         .create_table => "CREATE TABLE",
         .drop_table => "DROP TABLE",
         .policy_ddl => |ddl| switch (ddl.action) {
-            .create => "CREATE POLICY",
+            .create => if (ddl.tenant_key != null) "ALTER TABLE" else "CREATE POLICY",
             .alter => "ALTER POLICY",
             .drop => "DROP POLICY",
             .enable => "ALTER TABLE ENABLE ROW LEVEL SECURITY",

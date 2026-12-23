@@ -1218,6 +1218,8 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
 
 class ThreeByThreeBackupCluster:
     auth_enabled = False
+    data_node_count = 3
+    repair_placements = False
 
     @property
     def data_status_requires_auth(self) -> bool:
@@ -1233,7 +1235,7 @@ class ThreeByThreeBackupCluster:
         *,
         online_merge_enabled: bool | None = None,
         backend="raft",
-        data_node_count: int = 3,
+        data_node_count: int | None = None,
         automatic_split_bytes: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -1244,7 +1246,9 @@ class ThreeByThreeBackupCluster:
         )
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
-        self.data_node_ids = range(4, 4 + data_node_count)
+        if data_node_count is not None:
+            self.data_node_count = data_node_count
+        self.data_node_ids = range(4, 4 + self.data_node_count)
         self.backend = backend
         self.process_env = dict(os.environ)
         if backend == "quepaxa":
@@ -1275,9 +1279,11 @@ class ThreeByThreeBackupCluster:
                 )
                 for port in self.metadata_admin_ports
             ]
-            self.data_ports = list(self.port_reservations.reserve_many(data_node_count))
+            self.data_ports = list(
+                self.port_reservations.reserve_many(self.data_node_count)
+            )
             self.data_raft_ports = list(
-                self.port_reservations.reserve_many(data_node_count)
+                self.port_reservations.reserve_many(self.data_node_count)
             )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
@@ -1409,6 +1415,7 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": "quepaxa",
+                        "repair_placements": self.repair_placements,
                     }
                 )
             )
@@ -1785,10 +1792,13 @@ class ThreeByThreeBackupCluster:
         return False
 
     def fully_replicated_topology(
-        self, table_name: str, *, shard_count: int = 3
+        self, table_name: str, *, shard_count: int = 3, node_ids=None
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(self.data_node_ids)
+        if node_ids is None:
+            node_ids = getattr(self, "data_node_ids", range(4, 7))
+        expected_node_ids = set(node_ids)
+        backend = getattr(self, "backend", "raft")
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
@@ -1845,7 +1855,10 @@ class ThreeByThreeBackupCluster:
                 if isinstance(status, dict)
                 and int(status.get("group_id", 0)) in group_ids
             }
-            if self.backend == "quepaxa":
+            # The initial admission file survives voter retirement. When
+            # moving replicas, use the current voter reports for the exact
+            # placement on every catalog replica instead.
+            if backend == "quepaxa" and not self.repair_placements:
                 if not all(
                     (
                         self.root
@@ -1857,7 +1870,8 @@ class ThreeByThreeBackupCluster:
                 ):
                     return None
             elif set(statuses) != group_ids or any(
-                status.get("leader_known") is not True
+                status.get("leader_known") is not (backend == "raft")
+                or (backend == "quepaxa" and not status.get("voter_set_known"))
                 or status.get("voter_count_known") is not True
                 or int(status.get("voter_count", 0)) != 3
                 or int(status.get("healthy_voter_reports", 0)) < 3
@@ -2167,7 +2181,7 @@ class ThreeByThreeBackupCluster:
         for attribute in ("data_procs", "metadata_procs"):
             try:
                 stop_processes(list(reversed(getattr(self, attribute))))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - rethrow all failures after both roles stop
                 failures.append(error)
             else:
                 setattr(self, attribute, [])
@@ -3191,7 +3205,7 @@ def test_three_by_three_automatically_splits_oversized_shard(
         for index, (key, expected) in enumerate(rows.items()):
             endpoint = recovery_endpoints[index % len(recovery_endpoints)]
 
-            def row_matches():
+            def row_matches(endpoint=endpoint, key=key, expected=expected):
                 try:
                     result = session.get(
                         f"{endpoint}/tables/{table}/documents/{key}",

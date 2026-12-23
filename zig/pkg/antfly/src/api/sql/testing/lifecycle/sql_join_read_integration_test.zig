@@ -47,6 +47,7 @@ const Campaign = struct {
     tenant_authorization: []const u8 = "",
     approved: ?local.common_config.TenantProfile.Table = null,
     tenant_keys: bool = false,
+    native_text: bool = false,
 
     pub fn configureAuth(manager: *@import("../../../../usermgr/mod.zig").UserManager) !void {
         const users = @import("../../../../usermgr/mod.zig");
@@ -217,6 +218,13 @@ const Campaign = struct {
             rows[1].key = "t/YmV0YQ/Yg";
         }
         try seed(ctx, "tenant_docs", schema, rows);
+        if (self.native_text) {
+            var index = try fixture.request(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, "/db/v1/tables/tenant_docs/indexes/tenant_text", .POST,
+                \\{"name":"tenant_text","type":"full_text"}
+            );
+            defer index.deinit(ctx.alloc);
+            try std.testing.expect(index.status >= 200 and index.status < 300);
+        }
         if (self.tenant_keys and runBenchmark()) try seedBenchmark(ctx);
         try self.activatePolicy(ctx, a);
     }
@@ -518,9 +526,12 @@ const GrantCampaign = struct {
         const grant = try std.json.parseFromSliceLeaky(Json, a,
             \\{"enabled":true,"revision":1,"audience_id":"red"}
         , .{});
+        const tool_grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red","tenant_tools":true}
+        , .{});
         try Campaign.seed(ctx, "tenant_grants", grant_schema, &.{
             .{ .key = try key(a), .value = grant },
-            .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+            .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = tool_grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
         if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE") != null) {
@@ -569,7 +580,7 @@ const GrantCampaign = struct {
         const a = std.testing.allocator;
         const port = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_TEST_PORT");
         const external: ?local.common_config.TenantProfile.ExternalACL = if (port) |value| .{ .authority_id = 17, .port = try std.fmt.parseInt(u16, value, 10), .encrypted = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY") != null } else null;
-        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
+        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .tenant_tools = true, .max_concurrent_requests = 1, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
         defer a.free(input);
         const config = try local.common_config.Config.parseFromSlice(a, input);
         self.config.deinit();
@@ -624,28 +635,32 @@ const GrantCampaign = struct {
         return digest;
     }
 
-    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) !void {
-        const access = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{}));
+    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) !struct { digest: []const u8, bytes: usize } {
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{});
+        const access = try stagePage(ctx, a, raw);
         const body = try std.json.Stringify.valueAlloc(a, .{ .enabled = true, .revision = 1, .audience_id = "red", .publication = pub1, .access_digest = access, .access_expires = expires }, .{});
         const key1 = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ key1, body }));
+        return .{ .digest = access, .bytes = raw.len };
     }
 
     fn accessCampaign(self: *@This(), ctx: *fixture.Context, basic: *fixture.Context, a: std.mem.Allocator, params: []const Json) !void {
         // Table IDs are assigned at startup. Bind the same three rows as
         // the SDK fixture to this instance's actual membership relation.
         const table = self.base.approved.?.table_id;
-        const block = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+        const block_body = try std.json.Stringify.valueAlloc(a, .{
             .scope = .{ .tenant_id = "alpha", .audience_id = "red", .collection = "handbook", .generation = 8, .table_id = table, .dimensions = 2 },
             .start = 0,
             .values = [_][]const u8{ "[1,0]", "[-1,0]", "[1,0]" },
-        }, .{}));
-        const page = try stagePage(ctx, a, try std.fmt.allocPrint(a,
+        }, .{});
+        const block = try stagePage(ctx, a, block_body);
+        const page_body = try std.fmt.allocPrint(a,
             \\{{"tenant_id":"alpha","audience_id":"red","collection":"handbook","generation":8,"vectors":[{{"digest":"{s}","rows":3}}],"revisions":[1,1,1],
             \\"rows":[["a","john","Red handbook","/4A=","[]"],["b","john","Other source","AYA=","[]"],["r","root","Root","/4A=","[\"john\"]"]],
             \\"angular":[{{"bucket":14,"docs":[0,2]}}],"terms":[]}}
-        , .{block}));
-        const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+        , .{block});
+        const page = try stagePage(ctx, a, page_body);
+        const root_body = try std.json.Stringify.valueAlloc(a, .{
             .version = 3,
             .tenant_id = "alpha",
             .audience_id = "red",
@@ -657,24 +672,61 @@ const GrantCampaign = struct {
             .pages = [_][]const u8{page},
             .page_rows = [_]u16{3},
             .last_ids = [_][]const u8{"r"},
-        }, .{}));
+        }, .{});
+        const root = try stagePage(ctx, a, root_body);
         const pub1: search.Publication = .{ .table_id = table, .collection = "handbook", .generation = 8, .digest = root };
         const owner = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         const expiry = 4102444800;
         // The legacy publisher cannot make a version 3 root readable.
         try self.publish(ctx, a, root, 8, &.{});
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, try key(a), "Bw==", expiry);
+        _ = try accessGrant(ctx, a, pub1, try key(a), "Bw==", expiry);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "/w==", expiry);
+        _ = try accessGrant(ctx, a, pub1, owner, "/w==", expiry);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "Bw==", 1);
+        _ = try accessGrant(ctx, a, pub1, owner, "Bw==", 1);
         try readIndex(basic, a, null);
-        try accessGrant(ctx, a, pub1, owner, "Bw==", expiry);
+        const visibility = try accessGrant(ctx, a, pub1, owner, "Bw==", expiry);
         try readIndex(basic, a, "Red handbook");
         try probe(basic, params, null);
 
         const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        // An exact read loads the entire publication. Charge the bitmap
+        // to an explicit tenant limit along with all published objects.
+        const index = @import("../../execution/tenant_index.zig");
+        const cut: grants.Cut = .{
+            .version = 1,
+            .revision = 1,
+            .audience_id = "red",
+            .publication = pub1,
+            .grant_key = owner,
+            .access_digest = visibility.digest,
+            .access_expires = expiry,
+        };
+        const permission = [_]Json{ .{ .string = "alpha" }, .{ .string = "red" }, .{ .string = "handbook" } };
+        const bytes = root_body.len + visibility.bytes + page_body.len + block_body.len;
+        for ([_]usize{ bytes, bytes - 1 }) |limit| {
+            var fence: @import("../../execution/tenant_knowledge.zig").Fence = .{};
+            const result = index.search(a, ctx.alloc, metadata, .{}, .{ .vector = &.{ 1, 0 }, .exact = true }, "alpha", cut, &.{&permission}, &fence, "basic:tenant-reader", .{ .evidence_bytes = limit });
+            if (limit == bytes) {
+                try std.testing.expectEqual(@as(usize, 2), (try result).hits.len);
+            } else {
+                try std.testing.expectError(error.SqlProgramLimitExceeded, result);
+            }
+        }
+
+        // Enforce the publisher's per-object cap on the manifest itself,
+        // before consulting the visibility record for that publication.
+        {
+            const padded = try a.alloc(u8, (512 << 10) + 1);
+            @memcpy(padded[0..root_body.len], root_body);
+            @memset(padded[root_body.len..], ' ');
+            var oversized = cut;
+            oversized.publication.?.digest = try stagePage(ctx, a, padded);
+            var fence: @import("../../execution/tenant_knowledge.zig").Fence = .{};
+            try std.testing.expectError(error.SqlProgramLimitExceeded, index.search(a, ctx.alloc, metadata, .{}, .{ .vector = &.{ 1, 0 }, .exact = true }, "alpha", oversized, &.{&permission}, &fence, "basic:tenant-reader", .{}));
+        }
+
         const gate = &metadata.tenant_release_test;
         var pending = PendingProbe{ .ctx = basic, .params = params, .indexed = true };
         var group: std.Io.Group = .init;
@@ -689,7 +741,7 @@ const GrantCampaign = struct {
             try ctx.io.sleep(.fromMilliseconds(5), .awake);
         }
         // Only the bitmap pointer changes between admission and release.
-        try accessGrant(ctx, a, pub1, owner, "Bg==", expiry);
+        _ = try accessGrant(ctx, a, pub1, owner, "Bg==", expiry);
         gate.store(0, .release);
         try group.await(ctx.io);
         if (pending.failure) |err| return err;
@@ -772,7 +824,7 @@ const GrantCampaign = struct {
             .page_rows = [_]u16{3},
             .last_ids = [_][]const u8{"r"},
         }, .{}));
-        try accessGrant(ctx, a, .{ .table_id = table, .collection = "handbook", .generation = 9, .digest = root }, try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), "Bw==", 4102444800);
+        _ = try accessGrant(ctx, a, .{ .table_id = table, .collection = "handbook", .generation = 9, .digest = root }, try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), "Bw==", 4102444800);
         const all = try std.json.parseFromSliceLeaky([]const Json, a,
             \\[{"vector":[1,0],"k":2,"exact":true},"tenant_docs"]
         , .{});
@@ -866,6 +918,21 @@ const GrantCampaign = struct {
         var basic = ctx.*;
         basic.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
         try probe(&basic, params, "red source");
+        // Even discovery must be admitted before reading the grant or
+        // materializing a JSON-RPC envelope. Occupy the sole local slot.
+        const tools = "/mcp/v1/tenant";
+        const ping =
+            \\{"jsonrpc":"2.0","method":"ping","id":7}
+        ;
+        try DocumentsCampaign.check(&basic, tools, ping, 200, "\"result\":{}");
+        {
+            const api = &ctx.data.http_server.?;
+            const slot = try api.tenant_admission.acquireRequest(api.owner_alloc, "alpha", api.tenantProfile().?);
+            defer slot.release();
+            try DocumentsCampaign.check(&basic, tools, ping, 429, null);
+            try DocumentsCampaign.check(&basic, tools, "{", 429, null);
+        }
+        try DocumentsCampaign.check(&basic, tools, ping, 200, "\"result\":{}");
         const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
         var read = try @import("../../../../usermgr/mod.zig").Permission.initOwned(ctx.alloc, .table, "*", .read);
         defer read.deinit(ctx.alloc);
@@ -914,6 +981,7 @@ const GrantCampaign = struct {
         defer limited.deinit(ctx.alloc);
         errdefer std.debug.print("cluster admission got {d} {s}\n", .{ limited.status, limited.body });
         try std.testing.expectEqual(@as(u16, 429), limited.status);
+        try DocumentsCampaign.check(&basic, tools, ping, 429, null);
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
             \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","withdrawn":["b"]}}}},"sync_level":"write"}}
         , .{try key(a)}));
@@ -975,14 +1043,34 @@ const GrantCampaign = struct {
                 .environ_map = &probe_env,
                 .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
             });
-            std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
-            if (port != null and std.mem.indexOf(u8, run.stdout, "tenant_external_acl batches=2") == null)
-                return error.TenantExternalACLProbeFailed;
-            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_live_scale rows=10000") == null)
-                return error.TenantIndexProbeFailed;
+            std.debug.print("tenant SDK probe {any}\n{s}{s}", .{ run.term, run.stdout, run.stderr });
+            try checkTenantSDKProbe(run.term, run.stdout, port != null);
         }
     }
 };
+
+fn checkTenantSDKProbe(term: std.process.Child.Term, stdout: []const u8, external_acl: bool) !void {
+    // The SDK stops at the first failed subtest. Migration runs before the optional ACL probe.
+    if (!term.success()) return error.TenantSDKProbeFailed;
+    for ([_][]const u8{ "tenant_index rows=10000", "tenant_acl rows=10000", "tenant_live_scale rows=10000" }) |marker| {
+        if (std.mem.indexOf(u8, stdout, marker) == null) return error.TenantIndexProbeFailed;
+    }
+    if (external_acl and std.mem.indexOf(u8, stdout, "tenant_external_acl batches=2") == null)
+        return error.TenantExternalACLProbeFailed;
+}
+
+test "mounted SQL original joins report SDK termination before missing ACL output" {
+    const required = "tenant_index rows=10000\ntenant_acl rows=10000\ntenant_live_scale rows=10000\n";
+    const complete = required ++ "tenant_external_acl batches=2\n";
+    const ok: std.process.Child.Term = .{ .exited = 0 };
+    try std.testing.expectError(error.TenantSDKProbeFailed, checkTenantSDKProbe(.{ .exited = 1 }, "--- FAIL: TestTenantNativeIndex/migration", true));
+    try std.testing.expectError(error.TenantSDKProbeFailed, checkTenantSDKProbe(.{ .signal = .TERM }, complete, true));
+    try std.testing.expectError(error.TenantIndexProbeFailed, checkTenantSDKProbe(ok, "", true));
+    try std.testing.expectError(error.TenantExternalACLProbeFailed, checkTenantSDKProbe(ok, required, true));
+    try std.testing.expectError(error.TenantIndexProbeFailed, checkTenantSDKProbe(ok, "tenant_external_acl batches=2", true));
+    try checkTenantSDKProbe(ok, required, false);
+    try checkTenantSDKProbe(ok, complete, true);
+}
 
 test "mounted SQL original joins revoke signed grants and partition graph evidence before retrieval" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
@@ -995,6 +1083,8 @@ const DocumentsCampaign = struct {
     pub const cold_catalog = true;
     pub const configureAuth = GrantCampaign.configureAuth;
     config: *local.common_config.Config,
+    adaptive: bool = false,
+    tools_only: bool = false,
     base: Campaign = .{ .tenant_keys = true },
     grants_id: u64 = 0,
     pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
@@ -1015,6 +1105,10 @@ const DocumentsCampaign = struct {
             .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-writer"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        if (self.tools_only) {
+            try self.base.publishTenantPolicy(ctx);
+            return;
+        }
         try Campaign.seed(ctx, "legacy_docs", schema, &.{.{ .key = "one", .value = grant }});
         const legacy = (try fixture.waitServingSchema(ctx, "legacy_docs", 0)).table_id;
         const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
@@ -1054,6 +1148,7 @@ const DocumentsCampaign = struct {
             try std.testing.expect(result.status >= 400 and result.status < 500);
         }
         try check(&admin, "/db/v1/tables/legacy_docs/documents/one", null, 200, "red");
+        self.base.native_text = self.adaptive;
         try self.base.publishTenantPolicy(ctx);
     }
     pub fn afterCatalogDrain(self: *@This()) !void {
@@ -1066,8 +1161,18 @@ const DocumentsCampaign = struct {
         table.sql_set_writes = true;
         table.server_jobs = true;
         table.search_index = true;
+        table.adaptive_search = self.adaptive;
+        if (self.adaptive) {
+            table.native_text_index = "tenant_text";
+            table.native_vector_index = "unavailable_vector";
+        }
         const a = std.testing.allocator;
-        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        const placement: local.common_config.TenantProfile.placement_types.Policy = if (self.adaptive)
+            .{ .overrides = &.{.{ .tenant_id = "alpha", .limits = .{ .maintenance_concurrency = 1 } }} }
+        else
+            .{};
+        const quota: ?local.common_config.TenantProfile.Quota = if (self.tools_only) .{ .concurrent = 1 } else null;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .placement = placement, .pgwire_reads = true, .tenant_tools = self.tools_only, .cluster_quota = quota, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
         defer a.free(raw);
         const config = try local.common_config.Config.parseFromSlice(a, raw);
         self.config.deinit();
@@ -1080,6 +1185,58 @@ const DocumentsCampaign = struct {
         try std.testing.expectEqual(status, result.status);
         if (contains) |value| try std.testing.expect(std.mem.indexOf(u8, result.body, value) != null);
         try std.testing.expect(std.mem.indexOf(u8, result.body, "hidden") == null);
+    }
+    fn checkToolRevocation(ctx: *fixture.Context, reader: *fixture.Context, a: std.mem.Allocator) !void {
+        const Pending = struct {
+            const path = "/mcp/v1/tenant";
+            const lookup =
+                \\{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"tenant_lookup","arguments":{"table":"tenant_docs","key":"t/YWxwaGE/YQ"}}}
+            ;
+            const list =
+                \\{"jsonrpc":"2.0","method":"tools/list","id":2}
+            ;
+            fn run(r: *fixture.Context, discovery: bool) !void {
+                var response = try fixture.request(r.alloc, r.transport, r.reader_headers, r.base, path, .POST, if (discovery) list else lookup);
+                defer response.deinit(r.alloc);
+                if (discovery) {
+                    try std.testing.expectEqual(@as(u16, 403), response.status);
+                    try std.testing.expect(std.mem.indexOf(u8, response.body, "tenant_lookup") == null);
+                    return;
+                }
+                try std.testing.expectEqual(@as(u16, 200), response.status);
+                try std.testing.expect(std.mem.indexOf(u8, response.body, "visible") == null);
+                try std.testing.expect(std.mem.indexOf(u8, response.body, "\"isError\":true") != null);
+            }
+        };
+        const key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        const enable = try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","tenant_tools":true}}}},"sync_level":"write"}}
+        , .{key});
+        try GrantCampaign.write(ctx, "tenant_grants", enable);
+        try check(reader, Pending.path, Pending.lookup, 200, "visible");
+        try check(reader, Pending.path, Pending.list, 200, "tenant_lookup");
+        const gate = &ctx.data.http_server.?.tenant_release_test;
+        for ([_]bool{ false, true }) |discovery| {
+            gate.store(1, .release);
+            defer gate.store(0, .release);
+            var request = try ctx.io.concurrent(Pending.run, .{ reader, discovery });
+            defer request.cancel(ctx.io) catch {};
+            const time = @import("antfly_platform").time;
+            const start = time.monotonicNs();
+            while (gate.load(.acquire) != 2) {
+                if (time.monotonicNs() - start > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
+                try ctx.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            // The result is buffered. Withdraw the grant while the final
+            // quota transaction is still in flight and verify no data escapes.
+            try GrantCampaign.write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+                \\{{"deletes":["{s}"],"sync_level":"write"}}
+            , .{key}));
+            gate.store(0, .release);
+            try request.await(ctx.io);
+            try GrantCampaign.write(ctx, "tenant_grants", enable);
+            try check(reader, Pending.path, Pending.lookup, 200, "visible");
+        }
     }
     const docs = "/db/v1/tables/tenant_docs/documents";
     const batch = "/db/v1/tables/tenant_docs/batch";
@@ -1098,6 +1255,7 @@ const DocumentsCampaign = struct {
         var writer = ctx.*;
         reader.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
         writer.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-writer", "test-only-password") }};
+        if (self.tools_only) return checkToolRevocation(ctx, &reader, a);
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYQ", null, 200, "visible");
         try check(&reader, docs ++ "/t%2FYmV0YQ%2FYg", null, 403, null);
         try check(&reader, docs, "{\"fields\":[\"label\"]}", 200, "visible");
@@ -1120,6 +1278,13 @@ const DocumentsCampaign = struct {
             \\{"indexed":true,"text":"CREATED","vector":[1,0],"fields":["label"]}
         ;
         try check(&reader, search, indexed, 200, "created");
+        const stats =
+            \\{"indexed":true,"text":"visible","fields":["label"],"index_stats":true}
+        ;
+        if (self.adaptive) {
+            try check(&reader, search, stats, 200, "\"complete\":false");
+            try check(&reader, search, stats, 200, "visible");
+        } else try check(&reader, search, stats, 403, null);
         try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"fields\":[\"label\"]}", 200, "created");
         try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"fields\":[\"label\"]}", 200, "created");
         try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"filter_query\":{}}", 400, null);
@@ -1129,7 +1294,7 @@ const DocumentsCampaign = struct {
         try check(&reader, sql, poll, 200, "t/YWxwaGE/Yw");
         try check(&writer, batch, "{\"deletes\":[\"t/YWxwaGE/Yw\"]}", 201, "committed");
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 404, null);
-        try check(&reader, search, indexed, 200, "\"hits\":[]");
+        try check(&reader, search, indexed, 200, if (self.adaptive) "visible" else "\"hits\":[]");
         try check(&reader, sql, poll, 200, "invalidate");
         try check(&reader, sql,
             \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":3},"tenant_docs"]}
@@ -1181,6 +1346,12 @@ const DocumentsCampaign = struct {
             \\{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YmV0YQ/Yg"]},"tenant_docs"]}
         , 403, null);
         try check(&writer, sql, backfill, 200, "\"rows_affected\":1");
+        if (self.adaptive) {
+            try check(&reader, search, stats, 200, "\"plan\":\"inverted\"");
+            try check(&reader, search, "{\"full_text\":\"label:visible\",\"index_stats\":true}", 200, "visible");
+            try check(&reader, search, "{\"full_text\":\"label:hidden\",\"index_stats\":true}", 200, "\"candidates\":0");
+            try check(&reader, search, "{\"indexed\":true,\"index_stats\":true,\"vector\":[0,1]}", 200, "\"plan\":\"scan\"");
+        }
         try check(&reader, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "visible");
         try check(&writer, sql,
             \\{"statement":"INSERT INTO tenant_docs (_id,tenant_id,label,embedding) VALUES ('t/YWxwaGE/dA','alpha','project','[1,0]'),('t/YWxwaGE/dQ','alpha','project','[0,1]') RETURNING label"}
@@ -1202,20 +1373,53 @@ const DocumentsCampaign = struct {
         }
         try many.appendSlice(a, " RETURNING label");
         try check(&writer, sql, try std.json.Stringify.valueAlloc(a, .{ .statement = many.items }, .{}), 200, "\"rows_affected\":129");
+        if (self.adaptive) {
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"candidates\":129");
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"dense_read\":true");
+            try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"index_stats\":true,\"audit_recall\":true}", 200, "\"recall_at_k\":1");
+            try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"index_stats\":true}", 200, "\"plan\":\"angular\"");
+        }
         try check(&writer, sql,
             \\{"statement":"UPDATE tenant_docs SET label='changed' WHERE label='many' RETURNING label"}
         , 200, "\"rows_affected\":129");
         try check(&writer, sql,
             \\{"statement":"DELETE FROM tenant_docs WHERE label='changed' RETURNING _id"}
         , 200, "\"rows_affected\":129");
+        if (self.adaptive) {
+            // After shrink the adaptive planner may switch to exact scan.
+            // Check both the visible result and the retired posting pages.
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"hits\":[]");
+            try check(&reader, search, "{\"text\":\"many\",\"indexed\":true,\"index_stats\":true}", 200, "\"candidates\":0");
+            try check(&reader, search, stats, 200, "\"documents\":1");
+            try check(&reader, search, stats, 200, "\"partitioned_lists\":0");
+        }
         // A queued job must compare the same exact NUMERIC parameter as a
         // synchronous statement, even after the worker reloads its record.
         const submit =
             \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1 AND $2::numeric <> '9007199254740993.1200'::numeric","parameters":["visible",9007199254740993.1200]},"tenant_docs"]}
         ;
         try check(&reader, sql, submit, 403, null);
+        if (self.adaptive) {
+            // Submission and execution share the one maintenance slot.
+            const server = if (ctx.data.http_server) |*d| d else return error.MissingDataApi;
+            const busy = try server.tenant_maintenance.acquire(server.owner_alloc, "alpha", 1);
+            defer busy.release();
+            try check(&writer, sql, submit, 429, "tenant capacity unavailable");
+        }
         try check(&writer, sql, submit, 200, "pending");
-        try check(&writer, sql, submit, 409, null);
+        // The worker may already own that slot. Once admitted, a retry
+        // must conflict even if the job has already completed.
+        for (0..80) |_| {
+            var duplicate = try fixture.request(ctx.alloc, writer.transport, writer.reader_headers, writer.base, sql, .POST, submit);
+            defer duplicate.deinit(ctx.alloc);
+            if (self.adaptive and duplicate.status == 429) {
+                try std.testing.expect(std.mem.indexOf(u8, duplicate.body, "tenant capacity unavailable") != null);
+                try ctx.io.sleep(.fromMilliseconds(30), .awake);
+                continue;
+            }
+            try std.testing.expectEqual(@as(u16, 409), duplicate.status);
+            break;
+        } else return error.TenantJobAdmissionTimedOut;
         const status =
             \\{"statement":"TENANT JOB STATUS $1 ON $2","parameters":[{"id":"campaign"},"tenant_docs"]}
         ;
@@ -1262,6 +1466,7 @@ const DocumentsCampaign = struct {
         try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY hide_visible ON tenant_docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (label = 'other')", null);
         const next = try lifecycle.waitPublication(ctx, pin.table_id, .active, pin.policy_generation.?);
         try check(&writer, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "\"hits\":[]");
+        try check(&writer, search, stats, 403, null);
         try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 404, null);
         try lifecycle.command(ctx, ctx.admin_headers, "DROP POLICY hide_visible ON tenant_docs", null);
         const restored = try lifecycle.waitPublication(ctx, pin.table_id, .active, next);
@@ -1276,6 +1481,18 @@ const DocumentsCampaign = struct {
         try std.testing.expect(std.mem.indexOf(u8, denied.body, "visible") == null);
     }
 };
+
+test "mounted SQL original joins tenant tools recheck access after quota release" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(DocumentsCampaign, .{ .config = &config, .tools_only = true });
+}
+
+test "mounted SQL original joins document profile adaptive tenant indexes verify coverage and authorization" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(DocumentsCampaign, .{ .config = &config, .adaptive = true });
+}
 
 test "mounted SQL original joins document profile fences batch query graph cursor and change polling" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
@@ -1500,4 +1717,116 @@ const TenantQuorumCampaign = struct {
 
 test "mounted SQL original joins tenant reservations survive a three-voter leader transfer and leader loss" {
     try fixture.runWithState(TenantQuorumCampaign, .{});
+}
+
+const TenantRelationalCampaign = struct {
+    pub const native_auth = true;
+    pub const cold_catalog = true;
+    pub const configureAuth = Campaign.configureAuth;
+    config: *local.common_config.Config,
+    base: Campaign = .{ .tenant_keys = true },
+    grants_id: u64 = 0,
+
+    pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
+        return self.config;
+    }
+    pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
+        var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const grants = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"},"audience_id":{"type":"string"},"revision":{"type":"integer"}}}}}}
+        , .{});
+        const grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red"}
+        , .{});
+        try Campaign.seed(ctx, "tenant_grants", grants, &.{
+            .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+        });
+        self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"owner_label","keys":[{"column":"tenant_id"},{"column":"label"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"keyword"},"label":{"type":"keyword"}},"required":["tenant_id","label"],"additionalProperties":false}}}}
+        , .{});
+        const rows = try std.json.parseFromSliceLeaky([]Row, a,
+            \\[{"key":"t/YWxwaGE/YQ","value":{"tenant_id":"alpha","label":"same"}},{"key":"t/YmV0YQ/Yg","value":{"tenant_id":"beta","label":"same"}},{"key":"t/YWxwaGE/Yw","value":{"tenant_id":"alpha","label":"extra"}}]
+        , .{});
+        try Campaign.seed(ctx, "tenant_docs", schema, rows);
+        try self.base.activatePolicy(ctx, a);
+    }
+    pub fn afterCatalogDrain(self: *@This()) !void {
+        var table = self.base.approved.?;
+        table.native_sql_writes = true;
+        const a = std.testing.allocator;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        defer a.free(raw);
+        const config = try local.common_config.Config.parseFromSlice(a, raw);
+        self.config.deinit();
+        self.config.* = config;
+    }
+    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+        _ = try fixture.waitServingSchema(ctx, "tenant_grants", 0);
+        _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        const auth = try fixture.basicAuthorization(ctx.alloc, "tenant-reader", "test-only-password");
+        defer ctx.alloc.free(auth);
+        var tenant = ctx.*;
+        tenant.reader_headers = &.{.{ .name = "authorization", .value = auth }};
+        try Campaign.expectPair(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE label='same'", "alpha", "same");
+        try Campaign.expectPair(&tenant, "SELECT a.tenant_id,b.label FROM tenant_docs a JOIN tenant_docs b ON a.label=b.label WHERE a.label='same' AND b.label='same'", "alpha", "same");
+        try Campaign.expectPair(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE label >= 'extra' ORDER BY label DESC LIMIT 1", "alpha", "same");
+        var other = try query(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE tenant_id='beta' AND label='same'", false, &.{});
+        defer other.deinit(ctx.alloc);
+        try std.testing.expectEqual(200, other.status);
+        var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, other.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(0, parsed.value.rows.len);
+    }
+};
+
+test "mounted SQL original joins tenant scratch shares admission and releases its pages" {
+    const Access = @import("../../execution/tenant_documents.zig").Access;
+    var budget: local.sql_memory_budget = .{ .backing = std.testing.allocator, .limit = 64 << 10 };
+    var region = std.heap.ArenaAllocator.init(budget.allocator());
+    defer region.deinit();
+    var access: Access = undefined;
+    access.a = region.allocator();
+    _ = try access.a.alloc(u8, 4096);
+    const backing = access.scratchAllocator();
+    const remaining = local.sql_memory_budget.headroom(backing).?;
+    try std.testing.expect(remaining < budget.limit);
+    {
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        _ = try scratch.allocator().alloc(u8, 8192);
+        try std.testing.expect(local.sql_memory_budget.headroom(backing).? < remaining);
+        try std.testing.expectError(error.OutOfMemory, scratch.allocator().alloc(u8, remaining));
+        try std.testing.expect(budget.allocationFailureIsLocal());
+    }
+    try std.testing.expectEqual(remaining, local.sql_memory_budget.headroom(backing).?);
+}
+
+test "mounted SQL original joins keep early tenant bindings live across later projections" {
+    const http = @import("../../../http_server.zig");
+    const Access = @import("../../execution/tenant_documents.zig").Access;
+    const a = std.testing.allocator;
+    var permission = try @import("../../../../usermgr/mod.zig").Permission.initOwned(a, .table, "second", .read);
+    defer permission.deinit(a);
+    var identity = (try http.cloneCatalogIdentity(a, .{ .username = @constCast("reader"), .permissions = (&permission)[0..1] })).?;
+    defer identity.deinit(a);
+    try http.projectCatalogIdentity(a, &identity, "first", "table:11111111111111111111111111111111");
+    // Workers and index hydration retain copies of the first binding across
+    // this second projection. Both arrays on the owner are replaced here.
+    var first: Access = undefined;
+    first.caller = &identity;
+    const retained = first;
+    const physical = "table:22222222222222222222222222222222";
+    try http.projectCatalogIdentity(a, &identity, "second", physical);
+    try std.testing.expectEqualStrings("second", retained.caller.logicalTableName(physical));
+    try std.testing.expect(try http.tablePermissionCurrentlyAllowed(retained.caller.*, physical, .read));
+    try std.testing.expect(!try http.tablePermissionCurrentlyAllowed(retained.caller.*, physical, .write));
+}
+
+test "mounted SQL original joins tenant relational index scopes both sides and keeps contradictory predicates" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(TenantRelationalCampaign, .{ .config = &config });
 }

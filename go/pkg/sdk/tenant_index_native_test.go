@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -59,8 +60,6 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(WithTenantBitmapCompression(context.Background()), 7*time.Minute)
-	defer cancel()
 	job := TenantIndexJob{Scope: TenantIndexScope{"alpha", "red", "handbook", 9, table, 16}}
 	rng := rand.New(rand.NewPCG(37, 19))
 	for i := range 10000 {
@@ -75,8 +74,40 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	testNativeTenantMigration(t, ctx, admin)
-	testNativeExternalACL(t, ctx, admin, reader, job.Scope, key)
+	// These workflows share persisted grants and run in order. Give each
+	// its own deadline so optional migration and external checks cannot
+	// consume the time reserved for the final live revocation read.
+	run := func(name string, fn func(*testing.T, context.Context)) {
+		t.Helper()
+		if !t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(WithTenantBitmapCompression(t.Context()), 4*time.Minute)
+			defer cancel()
+			fn(t, ctx)
+		}) {
+			t.FailNow()
+		}
+	}
+	run("migration", func(t *testing.T, ctx context.Context) {
+		testNativeTenantMigration(t, ctx, admin)
+	})
+	if os.Getenv("ANTFLY_TENANT_ACL_TEST_PORT") != "" {
+		run("external", func(t *testing.T, ctx context.Context) {
+			testNativeExternalACL(t, ctx, admin, reader, job.Scope, key)
+		})
+	}
+	var policy TenantIndexPromotion
+	run("publication", func(t *testing.T, ctx context.Context) {
+		policy = testNativePublication(t, ctx, admin, reader, job, key)
+	})
+	run("contribution", func(t *testing.T, ctx context.Context) {
+		testNativeContributionAccess(t, ctx, admin, reader, job, policy, key)
+	})
+	run("live", func(t *testing.T, ctx context.Context) {
+		testNativeLiveKnowledge(t, ctx, admin, reader, job.Scope, policy.Principal, key)
+	})
+}
+
+func testNativePublication(t *testing.T, ctx context.Context, admin, reader *AntflyClient, job TenantIndexJob, key string) TenantIndexPromotion {
 	grant := TenantGrant{Enabled: true, Revision: 1, AudienceID: "red", Withdrawn: []string{"e00000", "e09999"}}
 	if _, err := admin.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: grant}, SyncLevel: SyncLevelWrite}); err != nil {
 		t.Fatal("provisioning", err)
@@ -85,7 +116,7 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil || version == 0 {
 		t.Fatal("provisioned grant", version, err)
 	}
-	policy := TenantIndexPromotion{TenantID: "alpha", AudienceID: "red", Collection: "handbook", TableID: table, Principal: "basic:tenant-reader", Revision: 1, FirstGeneration: job.Scope.Generation, InitialVersion: version}
+	policy := TenantIndexPromotion{TenantID: "alpha", AudienceID: "red", Collection: "handbook", TableID: job.Scope.TableID, Principal: "basic:tenant-reader", Revision: 1, FirstGeneration: job.Scope.Generation, InitialVersion: version}
 	start := time.Now()
 	if _, err := admin.PublishTenantIndex(ctx, job, policy); err != nil {
 		t.Fatal("automatic promotion", err)
@@ -157,8 +188,7 @@ outer:
 	if found < 80 || candidates >= 99980 {
 		t.Fatal("unexpected angular recall or pruning")
 	}
-	testNativeContributionAccess(t, ctx, admin, reader, job, policy, key)
-	testNativeLiveKnowledge(t, ctx, admin, reader, job.Scope, policy.Principal, key)
+	return policy
 }
 
 // Exercise the complete version 4 publisher and native reader without a
@@ -233,8 +263,24 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 		}
 	}
 	check(2, true)
+	// Relocating this exact snapshot preserves its ACL, entity redirects
+	// and traversal. A stale worker cannot undo a newer relocation.
+	oldVersion := issued
+	issued, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, issued, true)
+	if err != nil || issued == oldVersion {
+		t.Fatal("move knowledge pages", err)
+	}
+	if _, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, oldVersion, false); err != ErrTenantGrantConflict {
+		t.Fatal("stale move", err)
+	}
+	check(2, true)
 	delete(access, "b")
 	insert(liveTable, liveKey, doc)
+	check(2, false)
+	issued, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, issued, false)
+	if err != nil {
+		t.Fatal("return knowledge pages", err)
+	}
 	check(2, false)
 	// Losing the ACL map, changing a revision or replacing the
 	// acquisition must not fall back to the original approval.
@@ -277,7 +323,7 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 	insert(liveTable, liveKey, doc)
 	scope.Generation++
 	provider.curated = true
-	handle, err = admin.StageTenantKnowledge(ctx, scope, provider)
+	handle, err = admin.StagePartitionedTenantKnowledge(ctx, scope, provider)
 	if err != nil {
 		t.Fatal(err)
 	}

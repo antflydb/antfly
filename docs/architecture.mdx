@@ -121,6 +121,13 @@ Design: [DB.md: Transaction / HLC Contract](https://github.com/antflydb/antfly/b
 
 ## Runtime and Resources
 
+Tenant isolation applies at the policy and storage read boundaries. Many
+tenants can share tables, indexes and consensus groups. Operators can tune
+[tenant placement and limits](reference/auth.md#tenant-placement-and-limits)
+independently. A busy tenant can have partitioned search postings while
+sharing its primary range, or occupy one or more dedicated ranges under
+Raft or QuePaxa. Neither choice changes the authenticated tenant.
+
 Each node owns one `BackendRuntime`, shared by metadata, data, and every DB opened on the node. It owns bounded `std.Io` executor lanes (general, Raft inbound and outbound, public API, inference, control plane), a durable job lane with per-owner close and drain, and shared storage I/O pools. Subsystems do not spawn private threads. Derived replay, LSM flush and compaction, text merge, enrichment replay, TTL cleanup, and transaction recovery all run as typed work on this runtime. Background execution is an optimization over the inline path, not a separate durability model. That is why the same code runs threaded in a server, inline in tests and embedded use, and under deterministic simulation.
 
 Native query cuts retain immutable files for cursor reads. Filesystem artifact stores use hard links, so expired cuts can keep obsolete run files on disk until collection releases them. Artifact collection is enabled by default, including standalone startup without `--config`; `lake_indexes.artifact_gc` controls its interval, limits, and dry-run mode. The default interval is 30 seconds. Cuts become eligible after expiry plus a 30-second grace period, and active reader leases can defer collection.

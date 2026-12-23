@@ -164,10 +164,12 @@ pub const Reconciler = struct {
                     try self.probeStores(a, group, cut.group, work, client);
                     break :after_probes try group.readWorkCut(work);
                 } else cut;
-                const candidates = try group.store.quepaxaRepairCandidatePageJson(a, planning_cut.group, .{
+                var query: successor.RepairQuery = .{
                     .after = self.repairs.after(),
                     .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
-                });
+                };
+                if (group.tenant_profile) |profile| try query.attach(a, profile);
+                const candidates = try group.store.quepaxaRepairCandidatePageJson(a, planning_cut.group, query);
                 const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
                 if (repairs.plan) |candidate| try group.reserveRepairAt(planning_cut, candidate);
                 try self.repairs.advance(repairs.after);

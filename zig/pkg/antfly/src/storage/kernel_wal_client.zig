@@ -57,6 +57,10 @@ pub const WalOptions = struct {
 };
 
 pub const WAL = struct {
+    pub fn recordQuePaxaFrame(size: usize) void {
+        @import("wal_runtime.zig").recordReplication(0, 0, size);
+    }
+
     clock: @import("antfly_local_sources").storage_sim_runtime.Clock,
     handle: ?*anyopaque = null,
 
