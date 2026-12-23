@@ -1218,10 +1218,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             // as restore, not a second copy of every layout.
             try schema_cache.layouts.putNoClobber(alloc, layout.version, .{ .offset = 0, .len = 0 });
         }
-        try metadata_batch.append(alloc, .{
-            .key = try alloc.dupe(u8, kv.key),
-            .value = try alloc.dupe(u8, kv.value),
-        });
+        try appendKeyValueCopy(alloc, &metadata_batch, kv.key, kv.value);
         metadata_batch_bytes += kv.key.len + kv.value.len;
         if (metadata_batch_bytes >= batch_target_bytes) {
             try flushMetadataBatch(alloc, out, &metadata_batch);
@@ -1251,7 +1248,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             _ = try integrity.validateTransferRecord(item.key, item.value);
             try companions.validateTransferredCompanionsWithScratch(alloc, scan, item.key, item.value, transfer_view);
             if (integrity_catalog == null) return error.IntegrityCatalogChanged;
-            try integrity_batch.append(alloc, .{ .key = try alloc.dupe(u8, item.key), .value = try alloc.dupe(u8, item.value) });
+            try appendKeyValueCopy(alloc, &integrity_batch, item.key, item.value);
             integrity_bytes += item.key.len + item.value.len;
             if (integrity_bytes >= batch_target_bytes) {
                 try flushKeyValueBlock(alloc, out, &integrity_batch, .integrity_batch);
@@ -1281,16 +1278,8 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                 try flushKeyValueBlock(alloc, out, &source_artifact_batch, .source_artifact_batch);
                 source_artifact_bytes = 0;
             }
-            const key = try alloc.dupe(u8, kv.key);
-            var key_owned = true;
-            errdefer if (key_owned) alloc.free(key);
-            const value = try alloc.dupe(u8, kv.value);
-            var value_owned = true;
-            errdefer if (value_owned) alloc.free(value);
-            try source_artifact_batch.append(alloc, .{ .key = key, .value = value });
-            key_owned = false;
-            value_owned = false;
-            source_artifact_bytes += key.len + value.len + 8;
+            try appendKeyValueCopy(alloc, &source_artifact_batch, kv.key, kv.value);
+            source_artifact_bytes += kv.key.len + kv.value.len + 8;
             if (source_artifact_bytes >= batch_target_bytes) {
                 try flushKeyValueBlock(alloc, out, &source_artifact_batch, .source_artifact_batch);
                 source_artifact_bytes = 0;
@@ -1304,10 +1293,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             continue;
 
         if (kv.key.len > 0 and kv.key[0] == internal_keys.identity_namespace) {
-            try identity_batch.append(alloc, .{
-                .key = try alloc.dupe(u8, kv.key),
-                .value = try alloc.dupe(u8, kv.value),
-            });
+            try appendKeyValueCopy(alloc, &identity_batch, kv.key, kv.value);
             identity_batch_bytes += kv.key.len + kv.value.len;
             if (identity_batch_bytes >= batch_target_bytes) {
                 try flushIdentityBatch(alloc, out, &identity_batch);
@@ -1399,12 +1385,8 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                 }
             } else if (internal_keys.isGraphRetirementKey(kv.key)) {
                 _ = @import("graph_cleanup_contract.zig").retirementGeneration(kv.value) catch return error.InvalidBackupRequest;
-                const key = try alloc.dupe(u8, kv.key);
-                errdefer alloc.free(key);
-                const value = try alloc.dupe(u8, kv.value);
-                errdefer alloc.free(value);
-                try relationship_batch.append(alloc, .{ .key = key, .value = value });
-                relationship_batch_bytes += key.len + value.len;
+                try appendKeyValueCopy(alloc, &relationship_batch, kv.key, kv.value);
+                relationship_batch_bytes += kv.key.len + kv.value.len;
                 out.min_reader_version = @max(out.min_reader_version, backup_bundle.retirement_reader_version);
             } else if (internal_keys.isGraphEdgeArtifactKey(kv.key)) {
                 if (try appendRelationshipArtifactEntry(alloc, &relationship_batch, kv.key, kv.value)) {
@@ -1820,6 +1802,18 @@ fn flushKeyValueBlock(
         alloc.free(e.value);
     }
     batch.clearRetainingCapacity();
+}
+
+fn appendKeyValueCopy(
+    alloc: Allocator,
+    batch: *std.ArrayListUnmanaged(backup_codec.KeyValueEntry),
+    key: []const u8,
+    value: []const u8,
+) !void {
+    try batch.ensureUnusedCapacity(alloc, 1);
+    const owned_key = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned_key);
+    batch.appendAssumeCapacity(.{ .key = owned_key, .value = try alloc.dupe(u8, value) });
 }
 
 fn deinitKeyValueBatch(alloc: Allocator, batch: *std.ArrayListUnmanaged(backup_codec.KeyValueEntry)) void {
@@ -7838,6 +7832,18 @@ test "ordered artifact inventory portable backup preserves authored dense and sp
         defer alloc.free(restored);
         try std.testing.expectEqualSlices(u8, expected, restored);
     }
+}
+
+test "portable backup export releases partial key and value copies" {
+    const Case = struct {
+        fn run(alloc: Allocator) !void {
+            var batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
+            defer deinitKeyValueBatch(alloc, &batch);
+            try appendKeyValueCopy(alloc, &batch, "first", "metadata");
+            try appendKeyValueCopy(alloc, &batch, "second", "identity");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "portable embedding imports release partially prepared writes" {
