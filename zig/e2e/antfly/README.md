@@ -399,7 +399,9 @@ separate fault, SQL semantics and durability suites.
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
-recovery after a cold restart, grouped sources, foreign keys, row policies,
+recovery after a cold restart, replay after a terminal PDF failure, three-shard
+chunk search, vector replacement, embedding indexes created before and after
+chunking, grouped sources, foreign keys, row policies,
 credential-filtered document projections after revocation and restart,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, SQL population and lock recovery, collation rename, security
