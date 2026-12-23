@@ -42699,6 +42699,16 @@ static void antfly_metal_residency_keep_alive_start(antfly_metal_decode_runtime 
 // it between requests. ANTFLY_METAL_DISABLE_TOKEN_TABLE_RESIDENCY=1 leaves
 // the table to the system. Smaller tables are left alone.
 #define ANTFLY_METAL_TOKEN_TABLE_RESIDENCY_MIN_BYTES ((size_t)64 * 1024 * 1024)
+// A command queue takes at most 32 residency sets. The token table, the
+// mapped experts and the admitted OCR weights each add their own, so a new
+// set is created only while the queue has room; a buffer left out of a set
+// keeps the system's default residency.
+#define ANTFLY_METAL_QUEUE_RESIDENCY_SET_LIMIT ((size_t)32)
+static bool antfly_metal_queue_has_residency_set_room(antfly_metal_decode_runtime *runtime) {
+    return (size_t)runtime->ocr_residency_sets.count + (runtime->token_table_residency_set != nil ? 1u : 0u) +
+        (runtime->mapped_moe_residency_set != nil ? 1u : 0u) < ANTFLY_METAL_QUEUE_RESIDENCY_SET_LIMIT;
+}
+
 static void antfly_metal_token_table_residency_track(antfly_metal_decode_runtime *runtime, id<MTLBuffer> buffer) {
     if (runtime == NULL || runtime->token_table_residency_buffer == buffer) return;
     if (@available(macOS 15.0, *)) {
@@ -42707,6 +42717,7 @@ static void antfly_metal_token_table_residency_track(antfly_metal_decode_runtime
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_TOKEN_TABLE_RESIDENCY")))) return;
         id<MTLResidencySet> set = runtime->token_table_residency_set;
         if (set == nil) {
+            if (buffer == nil || !antfly_metal_queue_has_residency_set_room(runtime)) return;
             MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
             descriptor.initialCapacity = 1;
             descriptor.label = @"antfly token table";
@@ -43878,7 +43889,7 @@ static void antfly_metal_ocr_residency_track(antfly_metal_decode_runtime *r,size
             if(used<[r->ocr_residency_set_bytes[least] unsignedLongLongValue])least=i;
             if(used<=bucket_cap&&bytes<=bucket_cap-used){bucket=i;break;}
         }
-        if(bucket==SIZE_MAX&&r->ocr_residency_sets.count<32){
+        if(bucket==SIZE_MAX&&antfly_metal_queue_has_residency_set_room(r)){
             MTLResidencySetDescriptor *desc=[MTLResidencySetDescriptor new];desc.initialCapacity=64;desc.label=@"antfly admitted OCR weights";
             NSError *error=nil;id<MTLResidencySet>set=[r->device newResidencySetWithDescriptor:desc error:&error];
             if(set==nil||error!=nil){r->ocr_residency_failed=true;return;}

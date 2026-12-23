@@ -1423,7 +1423,7 @@ fn encodeProjectedImagesFromStoreQualified(
 /// about 14 ms for 8,320 patches of 768; this takes the upload and about
 /// 2 ms of device time. `ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED=1`
 /// keeps the host projection and its rounding.
-fn deviceTemporalPatchEnabled() bool {
+pub fn deviceTemporalPatchEnabled() bool {
     return !platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED") and !qwen3VlProfileEnabled() and
         platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
 }
@@ -2155,8 +2155,6 @@ pub const PreparedImage = struct {
     /// keeps the model lease alive through consumption of its immutable result.
     pub fn projectTemporalPatch(self: *PreparedImage, weights: temporal_patch.Weights, allowance: usize, control: image_work_control.Control) !bool {
         if (qwen3VlProfileEnabled() or platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null) return false;
-        // The device embeds the retained spatial rows; see `embedTemporalPatchOnDevice`.
-        if (self.projected == null and deviceTemporalPatchEnabled()) return false;
         if (self.projected) |ready| {
             if (ready.owner != weights.first.ptr) return error.InvalidPreparedImage;
             try control.check();

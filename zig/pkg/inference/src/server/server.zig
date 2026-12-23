@@ -10283,13 +10283,14 @@ pub const Node = struct {
             if (comptime build_options.enable_metal) if (ctx.model.session.backend() == .metal) {
                 // The model and PAGE leases live through this synchronous request and
                 // its broker submission. Only immutable host weights cross the gate.
-                if (request.patch_allowance.workingLimit(prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size)) |working_bytes| {
+                // The device embeds the retained spatial rows unless that is switched off.
+                if (!qwen3vl_projector.deviceTemporalPatchEnabled()) if (request.patch_allowance.workingLimit(prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size)) |working_bytes| {
                     if (@import("../execution/architecture_session.zig").readerTemporalPatch(ctx.model.session)) |weights| {
                         const projected = try prepared.projectTemporalPatch(weights, working_bytes, request.control.imageWorkControl());
                         if (projected and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
                             std.debug.print("LIGHTONOCR3 cpu_temporal_patch=1 rows={d} width={d}\n", .{ prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size });
                     }
-                }
+                };
             };
             const elapsed = platform.time.monotonicNs() -| started;
             const profile = ctx.model.session.backend() == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
