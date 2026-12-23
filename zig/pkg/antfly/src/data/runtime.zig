@@ -7632,6 +7632,7 @@ pub const DataServer = struct {
         _ = owner_source.withTransactionRecoverySource(transaction_recovery);
         owner_source.completion_recovery = .{ .ptr = self, .enqueue_fn = enqueueCompletionRecovery };
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
+        self.write_source.sealed_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
@@ -8180,6 +8181,49 @@ pub const DataServer = struct {
             break snapshot.fenceForRoute(route);
         } else return error.TopologyChanged;
     }
+
+    // A background job only accelerates a durable sealed decision. It
+    // shares recovery capacity, never retains the request's worker and
+    // cannot strand a decision if this server stops or loses leadership.
+    const RetirementJob = struct {
+        const txn = antfly.public_api.distributed_txn;
+        server: *DataServer,
+        slot: u64,
+        decision: txn.SealedRetirement,
+
+        fn submit(ptr: *anyopaque, decision: *const txn.SealedRetirement) !void {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+            const runtime = server.backend_runtime orelse return error.ResourceBudgetExceeded;
+            if (runtime.durable_jobs.executesInline() or runtime.lane_limits.durable_background < 2)
+                return error.ResourceBudgetExceeded;
+            const recovery = server.write_source.storageOwnerTransactionRecoveryOptions();
+            if (!recovery.enabled or !recovery.replicated_metadata) return error.UnsupportedOperation;
+            const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &decision.txn_id)));
+            try @import("statement_recovery.zig").reserveHint(&server.timeline_recovery_slots, slot, runtime.lane_limits.durable_background);
+            errdefer _ = server.timeline_recovery_slots.fetchAnd(~slot, .release);
+            const job = try server.alloc.create(RetirementJob);
+            errdefer server.alloc.destroy(job);
+            job.* = .{ .server = server, .slot = slot, .decision = decision.* };
+            try runtime.durable_jobs.submit(.{ .owner_id = try server.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "RetirementJob.run", .run = RetirementJob.run, .deinit = RetirementJob.release });
+        }
+
+        fn release(ptr: *anyopaque) void {
+            const job: *@This() = @ptrCast(@alignCast(ptr));
+            _ = job.server.timeline_recovery_slots.fetchAnd(~job.slot, .release);
+            job.server.alloc.destroy(job);
+        }
+
+        fn run(ptr: *anyopaque) !void {
+            const job: *@This() = @ptrCast(@alignCast(ptr));
+            const server = job.server;
+            if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+            var hosted = server.write_source.hosted_transaction_worker;
+            var local = txn.LocalTableWriteParticipantWorker.init(server.write_source.source());
+            const worker = if (hosted) |*remote| remote.worker() else local.worker();
+            try job.decision.run(server.alloc, worker, server.dataRaftIo());
+        }
+    };
 
     const TimelineRecoveryJob = struct {
         server: *DataServer,

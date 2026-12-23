@@ -41,6 +41,7 @@ from test_hourly_statement import (
     hourly_query,
     hourly_resources,
     percentile_99_ms,
+    require_retirement,
     write_phase_bins,
 )
 
@@ -490,6 +491,9 @@ def test_hourly_comparison(stateful_api):
     receipts = []
 
     trace = bool(os.getenv("ANTFLY_STATEMENT_PHASES"))
+    retirement = active and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1"
+    if retirement:
+        require_retirement(api, len(seed_receipts))
     stopped = None
     with ThreadPoolExecutor(4) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
@@ -514,6 +518,8 @@ def test_hourly_comparison(stateful_api):
             clock.append(time.monotonic_ns())
     end = time.monotonic_ns()
     seconds = ((writer_start if isolated else end) - clock[0]) / 1e9
+    if retirement and not stopped:
+        require_retirement(api, len(seed_receipts) + rounds)
     if trace:
         phase_end = api._server.data_log_path.stat().st_size
     sample(batches.total())
@@ -625,6 +631,8 @@ def test_hourly_comparison(stateful_api):
     ), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
     assert sentinel == ["ok", "ok"], report
+    if trace and retirement:
+        assert report["write_phases"].get("write_retirement_handoff"), report
     assert not isolated or outcomes.total() == 4 * rounds, report
     assert not active or advanced(*cuts), report
     assert not compiler_overlap, (

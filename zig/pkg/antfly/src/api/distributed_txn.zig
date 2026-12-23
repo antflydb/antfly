@@ -1877,7 +1877,55 @@ pub const DagSourceResolver = struct {
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
 };
 
+/// Copy only the immutable identity of a sealed, single-table decision.
+/// The seal and participant records remain the durable recovery queue.
+/// No request allocator, worker, caller cancellation or route is retained.
+pub const SealedRetirement = struct {
+    txn_id: db_mod.types.TxnId,
+    groups: [64]u64 = @splat(0),
+    count: usize,
+    table: [1024]u8 = @splat(0),
+    len: usize,
+
+    pub const Port = struct {
+        ptr: *anyopaque,
+        submit: *const fn (*anyopaque, *const SealedRetirement) anyerror!void,
+    };
+
+    fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn) bool {
+        const table = participants[0].table_name;
+        if (table.len == 0 or table.len > 1024 or participants.len < 2 or participants.len > 64) return false;
+        var job = SealedRetirement{ .txn_id = id, .count = participants.len, .len = table.len };
+        @memcpy(job.table[0..table.len], table);
+        for (participants, 0..) |member, i| {
+            if (member.restore_staging_scope != null or member.restore_staging_plan_id != null or
+                !std.mem.eql(u8, table, member.table_name)) return false;
+            job.groups[i] = member.group_id;
+        }
+        port.submit(port.ptr, &job) catch return false;
+        return true;
+    }
+
+    pub fn run(self: *const SealedRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, io: ?std.Io) !void {
+        if (self.len == 0 or self.len > self.table.len or self.count < 2 or self.count > self.groups.len or
+            worker.vtable.acknowledge_many_group == null) return error.InvalidTxnRequest;
+        const table = self.table[0..self.len];
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ids: [64][]const u8 = undefined;
+        var targets: [64]StatementTarget = undefined;
+        for (self.groups[0..self.count], 0..) |group, i| {
+            targets[i] = .{ .group_id = group, .table_name = table };
+            ids[i] = try participantIdForGroupScoped(a, table, group, null, null);
+        }
+        var pending: usize = 0;
+        try retireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id }, targets[0..self.count], ids[0..self.count], .{ .fanout_io = io }, &pending);
+    }
+};
+
 pub const ExecuteOptions = struct {
+    sealed_retirement: ?SealedRetirement.Port = null,
     dag_vote_planner: ?DagVotePlanner = null,
     dag_source_resolver: ?DagSourceResolver = null,
     external_deadline_ns: ?u64 = null,
@@ -3996,6 +4044,9 @@ fn executeMultiTableCommitOnce(
     }
 
     timing.lap("decision", participants.items.len);
+    var delivery_options = options;
+    if (resume_committed or sync_level == .propose or visibility_pending or propagation_pending)
+        delivery_options.sealed_retirement = null;
     runResolveFollowerFanout(
         worker,
         txn_id,
@@ -4005,7 +4056,7 @@ fn executeMultiTableCommitOnce(
         sync_level,
         resume_committed,
         fanout_slots,
-        options,
+        delivery_options,
     );
     timing.lap("delivery", participants.items.len);
     // All slots were reset before follower delivery. Slot zero may now
@@ -6958,8 +7009,25 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id };
     var timing = StatementWriteTimer.start();
-    try delivery.ordered(participants[0], ids[0..1], options);
+    var targets: [64]StatementTarget = undefined;
+    for (participants, 0..) |member, i| targets[i] = .{ .group_id = member.group_id, .table_name = member.table_name };
+    try delivery.ordered(targets[0], ids[0..1], options);
     timing.lap("seal", participants.len);
+    if (!options.retain_terminal and !options.report_post_commit_failure) {
+        if (options.sealed_retirement) |port| {
+            if (SealedRetirement.handoff(port, txn_id, participants)) {
+                timing.lap("retirement_handoff", participants.len);
+                return;
+            }
+        }
+    }
+    try retireStatementParticipants(delivery, targets[0..participants.len], ids, options, pending);
+}
+
+const StatementTarget = struct { table_name: []const u8, group_id: u64 };
+
+fn retireStatementParticipants(delivery: StatementDelivery, participants: []const StatementTarget, ids: []const []const u8, options: ExecuteOptions, pending: *usize) !void {
+    var timing = StatementWriteTimer.start();
     // The seal certifies the entire roster. A follower can retire without
     // observing another follower's retirement. Join every dispatched RPC
     // before examining errors or letting the coordinator retire.
@@ -6993,25 +7061,25 @@ const StatementDelivery = struct {
     worker: ParticipantWorker,
     txn_id: db_mod.types.TxnId,
 
-    fn send(self: @This(), member: ParticipantTxn, ids: []const []const u8) !void {
+    fn send(self: @This(), member: StatementTarget, ids: []const []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         try self.worker.vtable.acknowledge_many_group.?(self.worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .txn_id = self.txn_id, .participants = ids });
     }
 
-    fn task(self: @This(), member: *const ParticipantTxn, ids: []const []const u8, failure: *?anyerror) void {
+    fn task(self: @This(), member: *const StatementTarget, ids: []const []const u8, failure: *?anyerror) void {
         self.send(member.*, ids) catch |err| {
             failure.* = err;
         };
     }
 
-    fn rediscover(self: @This(), member: ParticipantTxn, ids: []const []const u8, options: ExecuteOptions, err: anyerror) !void {
+    fn rediscover(self: @This(), member: StatementTarget, ids: []const []const u8, options: ExecuteOptions, err: anyerror) !void {
         if (!retryStatementDelivery(err)) return err;
         try allowStatementRediscovery(options);
         try self.send(member, ids);
     }
 
-    fn ordered(self: @This(), member: ParticipantTxn, ids: []const []const u8, options: ExecuteOptions) !void {
+    fn ordered(self: @This(), member: StatementTarget, ids: []const []const u8, options: ExecuteOptions) !void {
         self.send(member, ids) catch |err| try self.rediscover(member, ids, options, err);
     }
 };
@@ -7020,7 +7088,12 @@ fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.Tx
     if (participants.len == 0 or participants[0].route_fence == null or participants[0].route_fence.?.statement_timeline == null) return false;
     if (end == participants.len) {
         var pending: usize = 0;
-        finishStatementParticipants(worker, txn_id, participants, ids, slots, options, &pending) catch |err| {
+        var completion = options;
+        if (!committed) completion.sealed_retirement = null;
+        for (slots) |slot| {
+            if (slot.err != null or slot.propagation_pending) completion.sealed_retirement = null;
+        }
+        finishStatementParticipants(worker, txn_id, participants, ids, slots, completion, &pending) catch |err| {
             // The decision has one outstanding delivery barrier. Attribute
             // the failure to its actual target, not every roster member.
             slots[pending].acknowledgement_err = err;
@@ -7753,6 +7826,32 @@ fn implementationTests() type {
             const ready: [3]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
             try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
+            const Queue = struct {
+                job: ?SealedRetirement = null,
+                fn submit(ptr: *anyopaque, job: *const SealedRetirement) !void {
+                    const queue: *@This() = @ptrCast(@alignCast(ptr));
+                    if (queue.job != null) return error.ResourceBudgetExceeded;
+                    queue.job = job.*;
+                }
+            };
+            var queue = Queue{};
+            var opt = ExecuteOptions{ .report_post_commit_failure = false, .sealed_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
+            var failed_seal = Recorder{ .failure = error.ConnectionRefused };
+            try std.testing.expectError(error.ConnectionRefused, finishStatementParticipants(failed_seal.worker(), txn, &ordered_members, &roster, &ready, opt, &pending));
+            try std.testing.expect(queue.job == null);
+            var deferred = Recorder{};
+            try finishStatementParticipants(deferred.worker(), txn, &ordered_members, &roster, &ready, opt, &pending);
+            try std.testing.expectEqual(1, deferred.batches);
+            var fallback = Recorder{};
+            try finishStatementParticipants(fallback.worker(), txn, &ordered_members, &roster, &ready, opt, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, fallback.order[0..4]);
+            try queue.job.?.run(std.testing.allocator, deferred.worker(), null);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, deferred.order[0..4]);
+            queue.job = null;
+            opt.retain_terminal = true;
+            var retained = Recorder{};
+            try finishStatementParticipants(retained.worker(), txn, &ordered_members, &roster, &ready, opt, &pending);
+            try std.testing.expect(queue.job == null and retained.batches == 4);
             var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(2) });
             defer threaded.deinit();
             for ([_]bool{ false, true }) |lose| {

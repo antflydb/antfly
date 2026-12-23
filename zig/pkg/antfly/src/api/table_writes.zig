@@ -7058,6 +7058,7 @@ pub const ProvisionedTableWriteSource = struct {
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_backup_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
+    sealed_retirement: ?distributed_txn.SealedRetirement.Port = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
     dropped_table_cleanup_outer_mutex: ?*Io.Mutex = null,
@@ -23228,6 +23229,7 @@ pub const ProvisionedTableWriteSource = struct {
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
                 .completion = if (live_catalog) self.completion_coordinator else null,
+                .sealed_retirement = if (live_catalog and attempt == .ephemeral) self.sealed_retirement else null,
                 .completion_context = .{ .cancellation = cancellation },
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,

@@ -139,6 +139,14 @@ run_case test_hourly_admission_timeout_accounting timeout-accounting
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
 run_profile stress-medium
+# Require real post-seal handoff and drain every multi-shard decision.
+# The one-row freshness probe falls outside retirement trace accounting.
+(
+    export ANTFLY_STATEMENT_PHASES=1 ANTFLY_COMPARISON_ARM=migrate \
+        ANTFLY_COMPARISON_SIZE=small ANTFLY_COMPARISON_WORKLOAD=isolated \
+        ANTFLY_READER_PERIOD_MS=0 ANTFLY_COMPARISON_REPORT="$reports/handoff.json"
+    run_case test_hourly_comparison handoff test_hourly_comparison
+)
 [[ "$stage" != medium ]] || exit 0
 # Each pause is confined to one disposable fixture. The sibling must
 # finish its writes, read barriers and aggregations before release.

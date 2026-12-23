@@ -13,9 +13,21 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Full runs 1417 and 1419 passed 6,156 reads across 2,400 replacements. | Repeat after integration and verify revocation. |
-| No avoidable search failures | Both passed without public failures or internal timeouts after 1409's fence error. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | Both retired all 1,224 decisions per run and stayed below 3 GiB RSS. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | Run 1424 passed 2,677 reads across 1,200 replacements and ten split cases. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1424 passed without public failures or internal timeouts. Upstream failed 451 of 800 isolated reads. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1424 retired 1,224 decisions and overlapped 11 commits with one scan. Peak RSS was 2.23 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+
+- [ ] **Main rollout.** Repeat the full ladder after the post-seal
+  changes. Require real background handoff, complete retirement and no
+  regression in recovery or split admission. Keep automatic mounted
+  nomination disabled until split handoff works for that owner type.
+- [ ] **Release branch.** Backport only after the main gates pass.
+  Repeat the same correctness, performance and resource tests on v0.3.x.
+- [ ] **Applications.** After native qualification, verify the five
+  authorized sources, including Slack live results, owner isolation and
+  provider revocation. See [connector evidence](#connector-qualification).
+
+### Qualification details
 
 - [ ] **Controlled performance comparison before default activation.**
   Require unmodified upstream, the same candidate with its timeline off,
@@ -485,6 +497,27 @@ never replay an unconfirmed mutation to collect more samples.
   and migrate took 32.56/31.39 s. Investigate the additional write cost.
   Load varied, and verification of temporary binary copies overlapped
   the first upstream read window. These results cannot qualify release.
+
+- [x] Run 1427 at `81c346d72f` built with
+  `zig build antfly-statement-frontier-worker-test antfly -Dstatement-timeline=migrate -Dstrip=true -j1`.
+  All 16 metadata tests passed. The untraced small control returned 332
+  correct reads across 20 replacements and both final freshness probes
+  without a runtime worker switch.
+- [ ] **Sealed decision cleanup.** Preserve synchronous commit, visibility
+  and seal. A live provisioned owner can accept a bounded copy of the
+  transaction ID, table and ordered groups for ephemeral multi-shard
+  writes. Reserve from the recovery budget before returning. Fall back
+  synchronously on contention or shutdown. Recovery must rediscover
+  unfinished cleanup after a crash. Complete follower retirement before
+  coordinator retirement. Split handoff and GC still require retirement.
+  Retained IDs, strict propagation, abort, replay, single-shard and pending
+  visibility paths keep synchronous delivery.
+  - 1426 isolated 100 writes in 33.02 s with 154.55 ms mean delivery.
+    After handoff, run 1429 passed all 11 admission tests. Runs 1430 and
+    1431 took 31.45 and 27.14 s with 97 and 99 observed handoffs. Run
+    1431 returned 400 correct reads and both sentinel checks, retired
+    all 103 decisions, and recorded 92.11 ms mean delivery. Timing
+    varies with load. Require the full ladder and untraced comparison.
 
 #### Native reader boundary
 

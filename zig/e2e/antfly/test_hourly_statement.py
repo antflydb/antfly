@@ -888,6 +888,7 @@ def write_phase_bins(lines, *, trace_duration_ms):
         "decision",
         "delivery",
         "seal",
+        "retirement_handoff",
         "retire_followers",
         "retire_coordinator",
     }
