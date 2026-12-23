@@ -96,6 +96,7 @@ const ScalarInputs = struct {
         .{ "btrim", .trim },
         .{ "cardinality", .cardinality },
         .{ "ceil", .ceil },
+        .{ "ceiling", .ceil },
         .{ "char_length", .length },
         .{ "character_length", .length },
         .{ "chr", .chr },
@@ -105,8 +106,12 @@ const ScalarInputs = struct {
         .{ "convert_from", .convert_from },
         .{ "convert_to", .convert_to },
         .{ "dearmor", .dearmor },
+        .{ "decrypt", .decrypt },
+        .{ "decrypt_iv", .decrypt_iv },
         .{ "difference", .difference },
         .{ "digest", .digest },
+        .{ "encrypt", .encrypt },
+        .{ "encrypt_iv", .encrypt_iv },
         .{ "floor", .floor },
         .{ "greatest", .greatest },
         .{ "hmac", .hmac },
@@ -131,6 +136,7 @@ const ScalarInputs = struct {
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
         .{ "pgp_key_id", .pgp_key_id },
+        .{ "position", .strpos },
         .{ "power", .power },
         .{ "regexp_count", .regexp_count },
         .{ "regexp_instr", .regexp_instr },
@@ -1128,7 +1134,8 @@ const Point = struct {
         const rows = try a.alloc(catalog.Row, 1);
         var private_copies: std.ArrayList([]u8) = .empty;
         errdefer erasePrivateCopies(private_copies.items);
-        rows[0] = try materializeRow(a, self.columns, self.private_names, self.key, row.version orelse return error.InvalidManagedReadResult, value, row.private_value, &private_copies);
+        var projection: PageProjection = .{};
+        rows[0] = try projection.materializeRow(a, self.columns, self.private_names, self.key, row.version orelse return error.InvalidManagedReadResult, value, row.private_value, &private_copies);
         self.result.?.deinit();
         self.result = null;
         return .{ .rows = rows, .owned_arena = owned, .sensitive_bytes = private_copies.items };
@@ -1163,35 +1170,64 @@ fn erasePrivateCopies(bytes: []const []u8) void {
     for (bytes) |copy| std.crypto.secureZero(u8, copy);
 }
 
-fn materializeRow(a: A, columns: []const catalog.Column, private_names: []const []const u8, key: []const u8, version: u64, value: std.json.Value, private: ?[]const u8, copies: *std.ArrayList([]u8)) !catalog.Row {
-    var row: catalog.Row = .{ .id = try a.dupe(u8, key), .version = version, .value = value };
-    if (private) |bytes| {
+/// A page can outlive its cursor. Own the typed column directory once in
+/// the page arena, and keep each row's binary storage independently erasable.
+const PageProjection = struct {
+    layout: ?*const catalog.Row.TypedLayout = null,
+    ordinals: [protected.definition.max_protected_fields]u8 = undefined,
+    selected: PrivateColumns = .empty,
+
+    fn bindLayout(self: *PageProjection, a: A, columns: []const catalog.Column, private_names: []const []const u8) !*const catalog.Row.TypedLayout {
+        if (self.layout) |layout| return layout;
+        if (private_names.len > self.ordinals.len) return error.InvalidSqlBackendResponse;
+        const names = try a.alloc([]const u8, columns.len);
+        var selected: PrivateColumns = .empty;
+        for (columns, names) |column, *name| {
+            name.* = try a.dupe(u8, column.path);
+            if (column.type != .bytea) continue;
+            const ordinal = if (private_names.len == 0) 0 else columnOrdinal(private_names, column.path) orelse return error.InvalidSqlBackendResponse;
+            if (selected.isSet(ordinal)) return error.InvalidSqlBackendResponse;
+            self.ordinals[selected.count()] = @intCast(ordinal);
+            selected.set(ordinal);
+        }
+        if (selected.count() == 0) return error.InvalidManagedReadResult;
+        self.selected = selected;
+        const layout = try catalog.Row.TypedLayout.init(a, names);
+        self.layout = layout;
+        return layout;
+    }
+
+    fn materializeRow(self: *PageProjection, a: A, columns: []const catalog.Column, private_names: []const []const u8, key: []const u8, version: u64, value: std.json.Value, private: ?[]const u8, copies: *std.ArrayList([]u8)) !catalog.Row {
+        var row: catalog.Row = .{ .id = try a.dupe(u8, key), .version = version, .value = value };
+        const bytes = private orelse return row;
+        const layout = try self.bindLayout(a, columns, private_names);
         var private_cells: [protected.definition.max_protected_fields]?[]const u8 = undefined;
-        if (private_names.len != 0)
-            protected.column_values.decodeSubset(bytes, private_names, private_cells[0..private_names.len]) catch return error.InvalidManagedReadResult;
+        if (private_names.len != 0) {
+            const cells = private_cells[0..private_names.len];
+            protected.column_values.decodeSubset(bytes, private_names, cells) catch return error.InvalidManagedReadResult;
+            for (cells, 0..) |cell, ordinal| {
+                if ((cell != null) != self.selected.isSet(ordinal)) return error.Forbidden;
+            }
+        } else private_cells[0] = bytes;
         const scalar = local.sql_scalar;
         const values = try a.alloc(catalog.Row.Cell, columns.len);
-        const names = try a.alloc([]const u8, columns.len);
-        for (columns, values, names) |column, *cell, *name| {
-            name.* = try a.dupe(u8, column.path);
+        const binaries = try a.alloc(scalar.ByteaValue, self.selected.count());
+        try copies.ensureUnusedCapacity(a, binaries.len);
+        var index: usize = 0;
+        for (columns, values) |column, *cell| {
             if (column.type == .bytea) {
-                const binary = try a.create(scalar.ByteaValue);
-                const cell_bytes = if (private_names.len != 0)
-                    private_cells[columnOrdinal(private_names, column.path) orelse return error.InvalidManagedReadResult] orelse return error.Forbidden
-                else
-                    bytes;
-                try copies.ensureUnusedCapacity(a, 1);
-                const copy = try a.dupe(u8, cell_bytes);
+                const copy = try a.dupe(u8, private_cells[self.ordinals[index]].?);
                 copies.appendAssumeCapacity(copy);
-                binary.* = .{ .bytes = copy };
-                cell.* = scalar.Datum.typedBytes(binary);
+                binaries[index] = .{ .bytes = copy };
+                cell.* = scalar.Datum.typedBytes(&binaries[index]);
+                index += 1;
             } else cell.* = scalar.Datum.fromJson(value.object.get(column.path).?);
         }
-        row.typed_cells = .{ .values = values, .layout = try catalog.Row.TypedLayout.init(a, names) };
+        row.typed_cells = .{ .values = values, .layout = layout };
         row.value = .null;
+        return row;
     }
-    return row;
-}
+};
 
 const Range = struct {
     alloc: A,
@@ -1214,6 +1250,7 @@ const Range = struct {
         rows: []catalog.Row,
         count: usize = 0,
         copies: std.ArrayList([]u8) = .empty,
+        projection: PageProjection = .{},
 
         fn append(raw: *anyopaque, row: range_wire.Row) !void {
             const self: *PageBuilder = @ptrCast(@alignCast(raw));
@@ -1222,7 +1259,7 @@ const Range = struct {
             if (self.count == self.rows.len or (last.len != 0 and std.mem.order(u8, last, row.key) != .lt))
                 return error.InvalidManagedReadResult;
             const value = try decodePublicRow(self.alloc, owner.columns, row.json, row.private_value != null);
-            self.rows[self.count] = try materializeRow(self.alloc, owner.columns, owner.private_names, row.key, row.version, value, row.private_value, &self.copies);
+            self.rows[self.count] = try self.projection.materializeRow(self.alloc, owner.columns, owner.private_names, row.key, row.version, value, row.private_value, &self.copies);
             self.count += 1;
         }
     };
@@ -1942,4 +1979,90 @@ test "managed pgcrypto armor binds optional header arrays and skips unrelated co
     const aggregate: Scalar = .{ .call = .{ .name = "count", .star = true, .args = &.{} } };
     const nested: Scalar = .{ .call = .{ .name = "$array", .args = &.{&aggregate} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+}
+
+test "managed pgcrypto AES binds data key IV and mode before opening scans" {
+    const Scalar = local.sql_ast.Scalar;
+    const data: Scalar = .{ .column = "payload" };
+    const key: Scalar = .{ .column = "key_material" };
+    const iv: Scalar = .{ .column = "initial" };
+    const mode: Scalar = .{ .column = "mode" };
+    const args = [_]*const Scalar{ &data, &key, &iv, &mode };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "payload", "key_material", "initial", "mode", "unrelated" },
+        .selected = &selected,
+    };
+    for ([_][]const u8{ "encrypt_iv", "decrypt_iv", "encrypt", "decrypt" }) |name| {
+        selected = .empty;
+        const explicit = std.mem.endsWith(u8, name, "_iv");
+        const args3 = [_]*const Scalar{ &data, &key, &mode };
+        const call: Scalar = .{ .call = .{ .name = name, .args = if (explicit) &args else &args3 } };
+        try ScalarInputs.visitProjection(inputs, &call);
+        try std.testing.expect(selected.isSet(0) and selected.isSet(1) and selected.isSet(3));
+        try std.testing.expectEqual(explicit, selected.isSet(2));
+        try std.testing.expect(!selected.isSet(4));
+        const wrong: Scalar = .{ .call = .{ .name = name, .args = if (explicit) &args3 else &args } };
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &wrong));
+    }
+    const nested: Scalar = .{ .call = .{ .name = "count", .star = true, .args = &.{} } };
+    const invalid: Scalar = .{ .call = .{ .name = "decrypt_iv", .args = &.{ &data, &key, &nested, &mode } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
+}
+
+test "managed page projection shares the owned layout and enforces exact private cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var projection: PageProjection = .{};
+    var copies: std.ArrayList([]u8) = .empty;
+    defer erasePrivateCopies(copies.items);
+    const names = [_][]const u8{ "left", "other", "right" };
+    var right = "right".*;
+    const columns = [_]catalog.Column{
+        .{ .name = &right, .path = &right, .type = .bytea },
+        .{ .name = "left", .path = "left", .type = .bytea },
+    };
+    const frame = try protected.column_values.encode(a, &.{ "left", "right" }, &.{ "", "a" });
+    const frame2 = try protected.column_values.encode(a, &.{ "left", "right" }, &.{ "b", "c" });
+    const one = try projection.materializeRow(a, &columns, &names, "1", 1, .null, frame, &copies);
+    const two = try projection.materializeRow(a, &columns, &names, "2", 2, .null, frame2, &copies);
+    const extra = try protected.column_values.encode(a, &names, &.{ "a", "b", "c" });
+    const missing = try protected.column_values.encode(a, &.{"right"}, &.{"x"});
+    for ([_][]const u8{ extra, missing }) |bad| {
+        try std.testing.expectError(error.Forbidden, projection.materializeRow(a, &columns, &names, "3", 3, .null, bad, &copies));
+    }
+    try std.testing.expectEqual(4, copies.items.len);
+    right[0] = 'X';
+    @memset(frame2, 0);
+    try std.testing.expect(one.typed_cells.?.layout == two.typed_cells.?.layout);
+    try std.testing.expectEqualStrings("", (try one.cell("left")).bytes().?);
+    try std.testing.expectEqualStrings("a", (try one.cell("right")).bytes().?);
+    try std.testing.expectEqualStrings("b", (try two.cell("left")).bytes().?);
+    try std.testing.expectEqualStrings("c", (try two.cell("right")).bytes().?);
+}
+
+test "managed page projection preserves single-column bytes and rejects an unbound payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var copies: std.ArrayList([]u8) = .empty;
+    defer erasePrivateCopies(copies.items);
+    const columns = [_]catalog.Column{.{ .name = "data", .path = "data", .type = .bytea }};
+    var projection: PageProjection = .{};
+    try std.testing.expectError(error.InvalidManagedReadResult, projection.materializeRow(a, &.{}, &.{}, "0", 1, .null, "unexpected", &copies));
+    const one = try projection.materializeRow(a, &columns, &.{}, "1", 1, .null, "a\x00b", &copies);
+    const two = try projection.materializeRow(a, &columns, &.{}, "2", 1, .null, "", &copies);
+    try std.testing.expectEqualStrings("a\x00b", (try one.cell("data")).bytes().?);
+    try std.testing.expectEqualStrings("", (try two.cell("data")).bytes().?);
+    try std.testing.expectEqual(2, copies.items.len);
+}
+
+test "managed row functions exclude volatile calls and recognize SQL aliases" {
+    for (ScalarInputs.row_functions.values()) |function|
+        try std.testing.expect(function.volatility() != .@"volatile");
+    try std.testing.expectEqual(local.sql_scalar.Function.ceil, ScalarInputs.rowFunction("ceiling").?);
+    try std.testing.expectEqual(local.sql_scalar.Function.strpos, ScalarInputs.rowFunction("position").?);
 }

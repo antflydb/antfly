@@ -8804,6 +8804,21 @@ respectively. Managed reads also accept `digest(data, algorithm)` and
 is an SQL value supplied by the caller or read from a column. These
 functions have no access to storage keys. SQL NULL stays NULL.
 
+Managed reads and joins accept the existing pgcrypto AES functions
+`encrypt`, `decrypt`, `encrypt_iv` and `decrypt_iv` for compatibility
+with application values. The binder checks the data, key, IV and mode
+expressions independently. A key or IV read from a protected column
+requires its decrypt grant, even when the result omits that column.
+A missing operand from an outer join produces SQL NULL. The raw functions
+provide no authentication and cannot access Antfly storage keys.
+
+The stripped Debug CLI `4152c1d5645f` passed the PostgreSQL 18.7 Pgwire
+comparison and three encrypted APFS cluster scenarios. The range test
+covered prepared outer joins, grant revocation and leader replacement.
+Shared and independent column roles survived a cold restart. With
+independent roles the prepared statement failed when only the key or IV
+grant was missing and succeeded after the grant was restored.
+
 Managed reads can also use `armor`, `dearmor` and `pgp_key_id` on
 authorized values. ASCII armor encodes bytes for transport and provides
 no confidentiality. The planner checks every element of an `ARRAY[...]`
@@ -8865,7 +8880,13 @@ peaked at 223 MiB on one metadata process, including its other server
 allocations. The populated encrypted test root was preserved for follow-up.
 
 Pgwire leases managed binary results as typed cells and clears the owned
-binary values when releasing each page. On the reopened six-process fixture,
+binary values when releasing each page. The page owns one immutable
+column directory and maps protected columns to enrollment ordinals once.
+Every named private frame must contain exactly the selected columns.
+An empty binary value counts as present. A missing or extra cell stops
+the read before copying the private values into the result.
+
+On the reopened six-process fixture,
 stripped Debug package `b810981c6844` delivered 1,709 of 2,304 rows before
 the connection closed at 30.04 seconds. It delivered the first row in
 1.17 seconds. The execution watchdog counter stayed at zero. This package
@@ -11556,9 +11577,17 @@ retained links. The default check covers the outer envelope alone.
 Use [collect_raft_snapshot_inventory.py](../scripts/collect_raft_snapshot_inventory.py)
 with Python 3.11 or later on a stopped voter or immutable volume copy.
 Supply the physical `group-<group>/node-<node>` directory, independently
-recorded WAL owner and deployment transfer scope. Repeat `--voter` and
-`--directory-envelope-root` for each disk, including a removed voter
-before its group is reclaimed. Keep the inventory outside these roots.
+recorded WAL owner and deployment transfer scope. Keep the inventory
+outside these roots. The single-disk example establishes local coverage
+only. For a membership change, supply the independently recorded live
+roster with `--members`, one `--voter` per live voter and the removed
+IDs with `--retired-members`. Use `--retained NODE_ROOT WAL_OWNER TRANSFER_SCOPE`
+for every old disk, including additional images of a current voter.
+Collect one Raft group at a time. The shared
+[roster check](../scripts/recovery/replica_roster.py) requires a retained
+disk for each listed former voter and never counts a retained image toward
+live membership. Verify each disk with `--directory-envelope-root`.
+Reconcile the physical disk list independently before retirement.
 
 ```sh
 python3.12 scripts/collect_raft_snapshot_inventory.py \
@@ -15781,6 +15810,27 @@ migration or rotation one voter at a time. Quorum health and successful Antfly
 verification gate the next voter.
 
 ### Local recovery and authorization checks
+
+The stripped Debug CLI `4152c1d5645f` passed four graph cold restarts on
+Raft and QuePaxa, with and without backfill. The stopped-voter audit
+checked the live roster and index dependencies before reopening each
+cohort. Separate inventory tests cover removed voters and multiple
+retained images of a live voter.
+
+Managed migration checks the checkpoint and operator authority again after
+inspecting reservations, before staging or publishing. Rotation and
+cancellation repeat the check after opening the table. If a check fails,
+reconcile the checkpoint and credentials before resuming the operation.
+
+Local, GCS and S3 Lite archive drills pin the restored file before opening
+it without a key. Both the denial and the keyed document read must use
+the same file generation and unchanged recovery inputs. The final scan
+uses that original pin. A file replacement invalidates the drill.
+
+Native primary readiness and retained restore receipts use the shared
+bounded enrollment lookup. A historical classical enrollment plus an
+activation marker cannot authenticate a hybrid receipt. The enrollment
+itself must bind the retained verifier.
 
 On a protected primary, graph ownership repair seals its resume key using
 the mounted journal and binds it to the restore source and group. A primary

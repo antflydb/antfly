@@ -2003,17 +2003,19 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     with ExitStack() as resources:
         volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
         rotation = request.node.name == "test_live_replica_rotation_waits_for_quorum"
-        mounted = volume and (range_reads or rotation or strict_pq)
+        mounted = volume and (range_reads or rotation or strict_pq or mixed_relational)
         if mounted:
             from encrypted_volumes import encrypted_image
 
             name = (
                 "managed-checkpoint"
                 if strict_pq
+                else "managed-columns"
+                if mixed_relational
                 else ("managed-range" if range_reads else "managed-rotation")
             )
             tmp_path = resources.enter_context(encrypted_image(name))
-            if range_reads or strict_pq:
+            if range_reads or strict_pq or mixed_relational:
                 monkeypatch.setenv("TMPDIR", str(tmp_path))
         if wide_join:
             spill_root = tmp_path / "managed-sql-spill"
@@ -6280,6 +6282,29 @@ def test_clustered_relational_column_replacement(
                     (row_key, notes_marker),
                     prepare=True,
                 )
+            # Only the IV or key depends on the withheld column.
+            aes_iv = (
+                "SELECT decrypt_iv(encrypt_iv(attachment, %s, notes, 'aes'), "
+                "%s, notes, 'aes') FROM column_records WHERE _id = %s"
+            )
+            aes_key = (
+                "SELECT decrypt(encrypt(notes, attachment, 'aes'), attachment, "
+                "'aes') FROM column_records WHERE _id = %s"
+            )
+            test_key = bytes(range(32))
+
+            def using_notes_iv():
+                return reads.execute(
+                    aes_iv, (test_key, test_key, row_key), binary=True, prepare=True
+                ).fetchall()
+
+            def using_attachment_key():
+                return reads.execute(
+                    aes_key, (row_key,), binary=True, prepare=True
+                ).fetchall()
+
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                using_notes_iv()
             for statement in (notes_select, readback):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     reads.execute(statement, (row_key,), prepare=True)
@@ -6288,6 +6313,8 @@ def test_clustered_relational_column_replacement(
             assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
                 (notes_marker, attachment, 2)
             ]
+            assert using_notes_iv() == [(attachment,)]
+            assert using_attachment_key() == [(notes_marker,)]
             for condition in composite_conditions:
                 assert composite_rows(condition) == [(row_key, row_key)]
             with connect(admin) as conn:
@@ -6295,6 +6322,8 @@ def test_clustered_relational_column_replacement(
             for condition in composite_conditions:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     composite_rows(condition)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                using_attachment_key()
             for statement in (attachment_select, readback):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     reads.execute(statement, (row_key,), prepare=True)
@@ -6303,6 +6332,8 @@ def test_clustered_relational_column_replacement(
             ]
             with connect(admin) as conn:
                 conn.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+            assert using_notes_iv() == [(attachment,)]
+            assert using_attachment_key() == [(notes_marker,)]
             for condition in composite_conditions:
                 assert composite_rows(condition) == [(row_key, row_key)]
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
@@ -7150,6 +7181,21 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_aes():
+            # The right input supplies only key or IV material. The missing
+            # outer-join row makes each strict AES function return SQL NULL.
+            key = bytes(range(32))
+            return reads.execute(
+                "SELECT decrypt(encrypt(r.notes, l.notes, 'aes'), l.notes, 'aes'), "
+                "decrypt_iv(encrypt_iv(r.notes, %s, l.notes, 'aes-cbc'), "
+                "%s, l.notes, 'aes-cbc') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (key, key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def payload_only():
             # Joining on public IDs must not require the unused label secret.
             return reads.execute(
@@ -7792,6 +7838,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     hmac.digest(rows[0][2], rows[-1][2], "sha256"),
                 ),
             ]
+            assert read_mixed(protected_aes) == [
+                (rows[0][2], rows[0][2]),
+                (None, None),
+                (rows[-1][2], rows[-1][2]),
+            ]
             assert protected_armor() == [
                 (rows[0][2], "0123456789ABCDEF"),
                 (rows[1][2], None),
@@ -8041,6 +8092,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_aes,
             protected_armor,
             protected_text,
             protected_escape,
@@ -8170,6 +8222,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_aes,
             protected_armor,
             protected_text,
             protected_escape,
@@ -8974,6 +9027,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             payload_only,
             conditional_projection,
             derived_bytes,
+            protected_aes,
             protected_armor,
             protected_text,
             protected_escape,

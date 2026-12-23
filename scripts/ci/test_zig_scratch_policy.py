@@ -1068,6 +1068,20 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
 
+    def test_native_readiness_and_restore_use_confirmed_enrollment(self):
+        root = ROOT / "antfly/src/metadata"
+        for module, name in (
+            ("native_primary_readiness", "confirmedVerifier"),
+            ("native_restore_acceptance", "verifyRetainedPq"),
+        ):
+            with self.subTest(module=module):
+                flow = function_flow((root / f"{module}.zig").read_text(), name)
+                self.assertNotIn("enrollment.key(", flow)
+                self.assertLess(
+                    flow.index("confirmed=proofs.lookupEnrollment("),
+                    flow.index("proofs.lookupVerifier(reader,group,confirmed)"),
+                )
+
     def test_retained_verifier_requires_the_historical_key_for_hybrid_records(self):
         root = ROOT / "antfly/src/metadata"
         source = (root / "hybrid_proof.zig").read_text()
@@ -1677,6 +1691,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "!c.selected.subsetOf(grant.decrypted_fields)",
             function_flow(cursor, "next"),
         )
+
+    def test_managed_sql_checks_the_whole_private_projection_before_copying(self):
+        source = (
+            ROOT / "antfly/src/api/sql/execution/managed_relation.zig"
+        ).read_text()
+        scalar_inputs = source[source.index("const ScalarInputs = struct") :]
+        visit = function_flow(scalar_inputs, "visit")
+        row = visit.index("if(rowFunction(call.name))")
+        arity = visit.index("validateFunctionArity(function,call.args.len)", row)
+        self.assertIn(
+            "for(call.args)|arg|tryvisit(inputs,arg,false,depth-1);",
+            visit[arity : visit.index("if(!allow_aggregate)", arity)],
+        )
+        materialize = function_flow(source, "materializeRow")
+        decoded = materialize.index("decodeSubset(bytes,private_names,cells)")
+        checked = materialize.index(
+            "(cell!=null)!=self.selected.isSet(ordinal)", decoded
+        )
+        copied = materialize.index("a.dupe(u8,private_cells[")
+        self.assertLess(checked, copied)
+        self.assertIn("copies.appendAssumeCapacity(copy);", materialize[copied:])
 
     def test_managed_reads_revalidate_before_release(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -3503,17 +3538,11 @@ class ScratchPolicy(unittest.TestCase):
         embedded = ROOT / "antfly-embedded/src"
         methods = WRITERS | {"readPositionalAll", "setLength"}
         methods.update({"fileForTest", "openFile", "openFileAbsolute", "readFileAlloc"})
-        paths = {
-            embedded / f"{name}.zig"
-            for name in (
-                "storage/artifact_spool",
-                "postings_run",
-                "spill_sort",
-                "segment",
-                "introducer",
-            )
-        }
-        for name in ("section", "sparse", "search"):
+        # Keep new top-level index helpers and graph operators in scope.
+        # The test runner writes its own event log outside the storage API.
+        paths = set(embedded.glob("*.zig")) - {embedded / "test_runner.zig"}
+        paths.add(embedded / "storage/artifact_spool.zig")
+        for name in ("section", "sparse", "search", "graph"):
             directory = embedded / name
             self.assertTrue(directory.is_dir())
             paths.update(directory.rglob("*.zig"))
@@ -3524,7 +3553,23 @@ class ScratchPolicy(unittest.TestCase):
                 checked = methods
                 if path.name == "postings_run.zig":
                     checked = methods | {"file", "key"}
-                self.assertEqual(list(operations(path.read_text(), checked)), [])
+                # SegmentData uses mmap as a union tag for an already
+                # mapped segment. Account for each reference individually.
+                expected = []
+                if path == embedded / "index.zig":
+                    expected = [
+                        (function, "mmap")
+                        for function in (
+                            "fromMapped",
+                            "initReader",
+                            "bytes",
+                            "isMapped",
+                            "madviseAccessPattern",
+                            "madviseDiscardCleanPages",
+                            "deinit",
+                        )
+                    ]
+                self.assertCountEqual(operations(path.read_text(), checked), expected)
 
     def test_lite_index_staging_inherits_mount_protection(self):
         lite = ROOT / "antfly-embedded/src/storage/lite"
