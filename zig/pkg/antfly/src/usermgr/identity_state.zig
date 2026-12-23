@@ -13,16 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One private, bounded directory snapshot. All mutation inputs are staged
-//! in a request arena. Only the enclosing metadata CAS publishes changes.
+//! Private directory records and indexes share a metadata transaction.
+//! The provisioning sequence orders mutations. Each principal depends only
+//! on the last change to their record and to their current group policies.
 const std = @import("std");
 const model = @import("identity_catalog.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Strings = []const S;
-const External = model.ExternalIdentity;
+pub const External = model.ExternalIdentity;
 const Sha = std.crypto.hash.sha2.Sha256;
-pub const max_bytes = 4 << 20;
 pub fn eq(x: S, y: S) bool {
     return std.mem.eql(u8, x, y);
 }
@@ -30,7 +30,7 @@ fn has(xs: Strings, v: S) bool {
     for (xs) |x| if (eq(x, v)) return true;
     return false;
 }
-fn hex(s: S, n: usize) bool {
+pub fn hex(s: S, n: usize) bool {
     if (s.len != n) return false;
     for (s) |b| if (!std.ascii.isDigit(b) and (b < 'a' or b > 'f')) return false;
     return true;
@@ -45,7 +45,7 @@ pub fn encode(a: A, v: anytype) !S {
     return std.json.Stringify.valueAlloc(a, v, .{});
 }
 pub fn decode(comptime T: type, a: A, v: S) !T {
-    return std.json.parseFromSliceLeaky(T, a, v, .{}) catch return error.Invalid;
+    return std.json.parseFromSliceLeaky(T, a, v, .{ .allocate = .alloc_always }) catch return error.Invalid;
 }
 fn append(a: A, slice: anytype, value: std.meta.Child(@TypeOf(slice.*))) !void {
     const old = slice.*;
@@ -75,52 +75,87 @@ pub const Writer = struct {
         if (!has(self.actions, action)) return error.Forbidden;
     }
 };
-pub const Config = struct {
+pub const Directory = struct {
     directory: S,
     issuer: S,
     services: []const Writer,
-    pub fn parse(a: A, raw: S) !Config {
-        const cfg = try decode(Config, a, raw);
+    fn validate(cfg: Directory, a: A) !void {
         if (!id(cfg.directory) or cfg.issuer.len == 0 or cfg.services.len == 0) return error.InvalidConfig;
         for (cfg.services, 0..) |w, i| {
             if (!id(w.authority) or !hex(w.token_sha256, 64) or w.actions.len == 0) return error.InvalidConfig;
             try distinct(a, w.allowed_roles);
             for (cfg.services[0..i]) |other| if (eq(other.token_sha256, w.token_sha256) or (eq(other.authority, w.authority) and other.source != w.source)) return error.InvalidConfig;
         }
-        return cfg;
     }
-    pub fn authenticate(self: Config, header: S, now: i64) !Writer {
+    pub fn authenticate(self: Directory, header: S, now: i64) !Writer {
         if (!std.mem.startsWith(u8, header, "Bearer ") or header.len < 39 or header.len > 1031) return error.Unauthorized;
         var bytes: [32]u8 = undefined;
         Sha.hash(header[7..], &bytes, .{});
-        const digest = std.fmt.bytesToHex(bytes, .lower);
-        for (self.services) |w| if (std.crypto.timing_safe.eql([64]u8, digest, w.token_sha256[0..64].*) and now < (w.expires_unix orelse std.math.maxInt(i64))) return w;
+        const fingerprint = std.fmt.bytesToHex(bytes, .lower);
+        for (self.services) |w| if (std.crypto.timing_safe.eql([64]u8, fingerprint, w.token_sha256[0..64].*) and now < (w.expires_unix orelse std.math.maxInt(i64))) return w;
         return error.Unauthorized;
     }
 };
 
-const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
-const Record = struct { user: User, generation: u64 = 1 };
-const Roster = struct { writer: S, members: []S };
-const Group = struct {
-    id: S,
-    external_id: S,
-    display_name: S,
-    owner: S,
-    rosters: []Roster = &.{},
-    fn members(self: Group, writer: S) Strings {
-        for (self.rosters) |r| if (eq(r.writer, writer)) return r.members;
-        return &.{};
+pub const Config = struct {
+    directories: []const Directory,
+    pub fn parse(a: A, raw: S) !Config {
+        const dirs = if (std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "["))
+            try decode([]const Directory, a, raw)
+        else blk: {
+            const one = try a.alloc(Directory, 1);
+            one[0] = try decode(Directory, a, raw);
+            break :blk one;
+        };
+        if (dirs.len == 0) return error.InvalidConfig;
+        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        var tokens: std.StringHashMapUnmanaged(void) = .empty;
+        for (dirs) |dir| {
+            try dir.validate(a);
+            if ((try ids.getOrPut(a, dir.directory)).found_existing) return error.InvalidConfig;
+            for (dir.services) |w| if ((try tokens.getOrPut(a, w.token_sha256)).found_existing) return error.InvalidConfig;
+        }
+        return .{ .directories = dirs };
     }
-    fn contains(self: Group, uid: S) bool {
-        for (self.rosters) |r| if (has(r.members, uid)) return true;
-        return false;
+    pub fn lookup(self: Config, directory: S) ?Directory {
+        for (self.directories) |dir| if (eq(dir.directory, directory)) return dir;
+        return null;
     }
 };
+
+pub fn digest(a: A, bytes: S) !S {
+    var hash: [32]u8 = undefined;
+    Sha.hash(bytes, &hash, .{});
+    return a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+}
+pub fn namespace(a: A, dir: S) !S {
+    return std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v2__:", dir, ":" });
+}
+
+const Meta = struct { issuer: S, revision: u64 = 0, users: usize = 0, groups: usize = 0 };
+const User = struct { id: S, identity: External, user_name: S, active: bool, display_name: S = "", region: S = "" };
+const Link = struct { group: S, writer: S };
+const Grant = struct { writer: S, source: Source, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
+const Record = struct { user: User, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
+const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
+const View = struct { id: S, external_id: S, display_name: S, members: Strings };
 const Kind = enum { user, group };
-const Grant = struct { writer: S, source: Source, subject_kind: Kind, id: S, roles: Strings, expires_at: ?S = null, deadline: ?i64 = null };
-const Op = enum { put_user, put_group, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
-const Receipt = struct { writer: S, operation_id: S, digest: S, op: Op, id: S, revision: S, at: i64 };
+const Op = enum { put_user, create_users, put_group, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
+const Receipt = struct {
+    writer: S,
+    operation_id: S,
+    digest: S,
+    op: Op,
+    id: S,
+    revision: S,
+    at: i64,
+    ids: ?Strings = null,
+    fn result(r: Receipt, a: A) !S {
+        if (r.ids) |items| return encode(a, .{ .ids = items, .revision = r.revision });
+        return encode(a, .{ .id = r.id, .revision = r.revision });
+    }
+};
+const Profile = struct { identity: External, user_name: S, display_name: S = "", region: S = "", active: bool };
 pub const Resolved = struct {
     user: User,
     groups: Strings,
@@ -128,246 +163,403 @@ pub const Resolved = struct {
     roles: Strings,
     authorization_revision: S,
     credential_generation: S,
+    directory_revision: S,
     expires_at: ?S,
     deadline: i64,
     pub fn json(self: Resolved, a: A) !S {
-        return std.json.Stringify.valueAlloc(a, .{ .user = self.user, .groups = self.groups, .group_external_ids = self.group_external_ids, .roles = self.roles, .authorization_revision = self.authorization_revision, .credential_generation = self.credential_generation, .expires_at = self.expires_at }, .{ .emit_null_optional_fields = false });
+        return std.json.Stringify.valueAlloc(a, .{
+            .user = self.user,
+            .groups = self.groups,
+            .group_external_ids = self.group_external_ids,
+            .roles = self.roles,
+            .authorization_revision = self.authorization_revision,
+            .directory_revision = self.directory_revision,
+            .credential_generation = self.credential_generation,
+            .expires_at = self.expires_at,
+        }, .{ .emit_null_optional_fields = false });
     }
 };
-pub const Query = struct {
-    kind: enum { users, groups },
-    offset: usize = 0,
-    limit: usize = 100,
-    field: S = "",
-    value: S = "",
-    resource_id: S = "",
-    fn matches(q: Query, resource_id: S, external: S, name: S, display: S) bool {
-        if (q.resource_id.len != 0 and !eq(q.resource_id, resource_id)) return false;
-        if (q.field.len == 0) return true;
-        return eq(q.value, if (eq(q.field, "externalid")) external else if (eq(q.field, "username")) name else if (eq(q.field, "displayname")) display else resource_id);
-    }
-};
-fn less(comptime T: type) fn (void, T, T) bool {
-    return struct {
-        fn lt(_: void, l: T, r: T) bool {
-            return std.mem.lessThan(u8, l.id, r.id);
-        }
-    }.lt;
-}
-pub const State = struct {
-    issuer: S,
-    users: []Record = &.{},
-    groups: []Group = &.{},
-    grants: []Grant = &.{},
-    audit: []Receipt = &.{},
-    fn user(self: State, uid: S) ?*Record {
-        for (self.users) |*u| if (eq(u.user.id, uid)) return u;
-        return null;
-    }
-    fn group(self: State, gid: S) ?*Group {
-        for (self.groups) |*g| if (eq(g.id, gid)) return g;
-        return null;
-    }
-    pub fn resolve(self: State, a: A, revision: u64, external: ?External, uid: ?S, now: i64) !Resolved {
-        const rec = for (self.users) |u| {
-            if (!u.user.active) continue;
-            if (external) |e| {
-                if (u.user.identity.eql(e)) break u;
-            } else if (eq(uid.?, u.user.id)) break u;
-        } else return error.Missing;
-        var groups: std.ArrayList(S) = .empty;
-        var names: std.ArrayList(S) = .empty;
-        var roles: std.ArrayList(S) = .empty;
-        for (self.groups) |g| if (g.contains(rec.user.id)) {
-            try groups.append(a, g.id);
-            try names.append(a, g.external_id);
-        };
-        var deadline: i64 = std.math.maxInt(i64);
-        var expires: ?S = null;
-        for (self.grants) |g| {
-            if (if (g.subject_kind == .user) !eq(g.id, rec.user.id) else !has(groups.items, g.id)) continue;
+pub const Query = struct { kind: enum { users, groups }, offset: usize = 0, limit: usize = 100, field: S = "", value: S = "", resource_id: S = "" };
+const Effective = struct {
+    roles: std.ArrayList(S) = .empty,
+    deadline: i64 = std.math.maxInt(i64),
+    expires: ?S = null,
+    fn add(self: *Effective, a: A, grants: []const Grant, now: i64) !void {
+        for (grants) |g| {
             if (g.deadline) |d| {
                 if (d <= now) continue;
-                if (d < deadline) {
-                    deadline = d;
-                    expires = g.expires_at;
+                if (d < self.deadline) {
+                    self.deadline = d;
+                    self.expires = g.expires_at;
                 }
             }
-            for (g.roles) |role| if (!has(roles.items, role)) try roles.append(a, role);
-        }
-        return .{ .user = rec.user, .authorization_revision = try decimal(a, revision), .credential_generation = try decimal(a, rec.generation), .groups = groups.items, .group_external_ids = names.items, .roles = roles.items, .expires_at = expires, .deadline = deadline };
-    }
-
-    pub fn list(self: State, a: A, revision: u64, writer: Writer, q: Query) !S {
-        try writer.require("identity.read");
-        if (q.limit > 200 or (q.resource_id.len > 0 and !id(q.resource_id)) or !has(&.{ "", "externalid", "username", "displayname", "id" }, q.field)) return error.Invalid;
-        const rev = try decimal(a, revision);
-        if (q.kind == .users) {
-            var items: std.ArrayList(User) = .empty;
-            for (self.users) |r| {
-                const u = r.user;
-                if (q.matches(u.id, u.identity.subject, u.user_name, u.display_name)) try items.append(a, u);
-            }
-            std.mem.sort(User, items.items, {}, less(User));
-            return encode(a, .{ .revision = rev, .total = items.items.len, .items = items.items[@min(q.offset, items.items.len)..@min(q.offset +| q.limit, items.items.len)] });
-        }
-        const View = struct { id: S, external_id: S, display_name: S, members: Strings };
-        var items: std.ArrayList(View) = .empty;
-        for (self.groups) |g| if (q.matches(g.id, g.external_id, "", g.display_name)) try items.append(a, .{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = g.members(writer.authority) });
-        std.mem.sort(View, items.items, {}, less(View));
-        return encode(a, .{ .revision = rev, .total = items.items.len, .items = items.items[@min(q.offset, items.items.len)..@min(q.offset +| q.limit, items.items.len)] });
-    }
-
-    fn lifecycle(self: *State, rec: *Record, revision: u64, event: model.Account.Change) !void {
-        var account = model.Account{ .active = rec.user.active, .id = undefined, .credential_generation = rec.generation, .authorization_revision = revision };
-        _ = try std.fmt.hexToBytes(&account.id, rec.user.id);
-        const updated = try account.changed(revision, event);
-        rec.user.active = updated.active;
-        rec.generation = updated.credential_generation;
-        if (!updated.active) for (self.groups) |*g| {
-            for (g.rosters) |*r| for (r.members, 0..) |uid, i| {
-                if (eq(uid, rec.user.id)) {
-                    remove(&r.members, i);
-                    break;
-                }
-            };
-        };
-    }
-
-    pub const Result = struct { body: S, changed: bool };
-    pub fn apply(self: *State, a: A, rev: u64, w: Writer, raw: S, now: i64, parseDate: *const fn (S) ?i64) !Result {
-        const req = try decode(struct { operation_id: S, expected_revision: S, change: std.json.Value }, a, raw);
-        if (!id(req.operation_id) or req.change != .object) return error.Invalid;
-        const name = req.change.object.get("op") orelse return error.Invalid;
-        if (name != .string) return error.Invalid;
-        const op = std.meta.stringToEnum(Op, name.string) orelse return error.Invalid;
-        try w.require(switch (op) {
-            .replace_roles => "identity.assign",
-            .revoke_credentials => "identity.revoke",
-            else => "identity.provision",
-        });
-        var hash: [32]u8 = undefined;
-        Sha.hash(raw, &hash, .{});
-        const digest = try a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
-        for (self.audit) |r| if (eq(r.writer, w.authority) and eq(r.operation_id, req.operation_id)) {
-            if (!eq(digest, r.digest)) return error.Conflict;
-            return .{ .body = try encode(a, .{ .id = r.id, .revision = r.revision }), .changed = false };
-        };
-        if (!eq(req.expected_revision, try decimal(a, rev))) return error.Conflict;
-        const next = try decimal(a, try std.math.add(u64, rev, 1));
-        const target = try self.mutate(a, rev, w, op, req.change, digest[0..32], now, parseDate);
-        if (self.audit.len >= 1024) self.audit = self.audit[1..];
-        try append(a, &self.audit, .{ .writer = w.authority, .op = op, .operation_id = req.operation_id, .digest = digest, .id = target, .revision = next, .at = now });
-        return .{ .body = try encode(a, .{ .id = target, .revision = next }), .changed = true };
-    }
-    fn change(comptime T: type, a: A, v: std.json.Value) !T {
-        return std.json.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
-    }
-    fn mutate(self: *State, a: A, rev: u64, w: Writer, op: Op, v: std.json.Value, new_id: S, now: i64, parseDate: *const fn (S) ?i64) !S {
-        switch (op) {
-            .put_user => {
-                const p = try change(struct { op: Op, id: ?S = null, identity: External, user_name: S, display_name: S = "", region: S = "", active: bool }, a, v);
-                if (!eq(self.issuer, p.identity.issuer)) return error.Forbidden;
-                if (p.identity.subject.len == 0 or p.user_name.len == 0) return error.Invalid;
-                const u = User{ .id = p.id orelse new_id, .identity = p.identity, .active = p.active, .user_name = p.user_name, .display_name = p.display_name, .region = p.region };
-                for (self.users) |r| if (!eq(u.id, r.user.id) and (eq(u.user_name, r.user.user_name) or u.identity.eql(r.user.identity))) return error.Conflict;
-                if (p.id) |uid| {
-                    const rec = self.user(uid) orelse return error.Missing;
-                    if (!rec.user.identity.eql(p.identity)) return error.Conflict;
-                    try self.lifecycle(rec, rev, if (p.active) .activate else .deactivate);
-                    rec.user = u;
-                } else {
-                    if (self.user(u.id) != null) return error.Conflict;
-                    try append(a, &self.users, .{ .user = u });
-                }
-                return u.id;
-            },
-            .put_group => {
-                const g = try change(struct { op: Op, id: ?S = null, external_id: S, display_name: S, members: []S }, a, v);
-                if (g.external_id.len == 0 or g.display_name.len == 0) return error.Invalid;
-                for ([_]S{ "sso:", "manual:", "role-id:" }) |prefix| if (std.mem.startsWith(u8, g.external_id, prefix)) return error.Invalid;
-                try distinct(a, g.members);
-                for (g.members) |uid| if (!(self.user(uid) orelse return error.Invalid).user.active) return error.Invalid;
-                for (self.groups) |other| if (eq(other.external_id, g.external_id) and !eq(other.id, g.id orelse "")) return error.Conflict;
-                if (g.id == null) {
-                    if (self.group(new_id) != null) return error.Conflict;
-                    try append(a, &self.groups, .{ .id = new_id, .external_id = g.external_id, .display_name = g.display_name, .owner = w.authority });
-                }
-                const entry = self.group(g.id orelse new_id) orelse return error.Missing;
-                if (!eq(entry.external_id, g.external_id)) return error.Conflict;
-                if (!eq(entry.owner, w.authority) and !eq(entry.display_name, g.display_name)) return error.Forbidden;
-                entry.display_name = g.display_name;
-                for (entry.rosters, 0..) |r, i| if (eq(r.writer, w.authority)) {
-                    remove(&entry.rosters, i);
-                    break;
-                };
-                if (g.members.len > 0) try append(a, &entry.rosters, .{ .writer = w.authority, .members = g.members });
-                return entry.id;
-            },
-            .replace_roles => {
-                const g = try change(struct { op: Op, id: S, subject_kind: Kind, source: Source, roles: Strings, expires_at: ?S = null }, a, v);
-                if (g.source != w.source) return error.Forbidden;
-                if (if (g.subject_kind == .user) self.user(g.id) == null else self.group(g.id) == null) return error.Missing;
-                try distinct(a, g.roles);
-                for (g.roles) |role| if (!has(w.allowed_roles, role)) return error.Forbidden;
-                const deadline = if (g.expires_at) |date| parseDate(date) orelse return error.Invalid else null;
-                if (deadline != null and deadline.? <= now) return error.Invalid;
-                for (self.grants, 0..) |prev, i| if (prev.source == g.source and prev.subject_kind == g.subject_kind and eq(prev.writer, w.authority) and eq(prev.id, g.id)) {
-                    remove(&self.grants, i);
-                    break;
-                };
-                if (g.roles.len > 0) try append(a, &self.grants, .{ .writer = w.authority, .source = g.source, .subject_kind = g.subject_kind, .id = g.id, .roles = g.roles, .expires_at = g.expires_at, .deadline = deadline });
-                return g.id;
-            },
-            else => {
-                const cmd = try change(struct { op: Op, id: S }, a, v);
-                if (op == .remove_group) {
-                    for (self.groups, 0..) |g, i| if (eq(g.id, cmd.id)) {
-                        if (!eq(g.owner, w.authority)) return error.Forbidden;
-                        for (g.rosters) |r| if (!eq(r.writer, w.authority)) return error.Conflict;
-                        var n = self.grants.len;
-                        while (n > 0) {
-                            n -= 1;
-                            const grant = self.grants[n];
-                            if (grant.subject_kind == .group and eq(grant.id, cmd.id)) remove(&self.grants, n);
-                        }
-                        remove(&self.groups, i);
-                        return cmd.id;
-                    };
-                    return error.Missing;
-                }
-                try self.lifecycle(self.user(cmd.id) orelse return error.Missing, rev, switch (op) {
-                    .deactivate_user => .deactivate,
-                    .activate_user => .activate,
-                    .revoke_credentials => .revoke_credentials,
-                    else => unreachable,
-                });
-                return cmd.id;
-            },
+            for (g.roles) |role| if (!has(self.roles.items, role)) try self.roles.append(a, role);
         }
     }
 };
+fn change(comptime T: type, a: A, v: std.json.Value) !T {
+    return std.json.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
+}
 
-test "scoped provisioning is immutable, conditional and replay safe" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const w = Writer{ .authority = "a", .source = .scim, .token_sha256 = "0", .actions = &.{ "identity.read", "identity.provision" } };
-    var state = State{ .issuer = "realm" };
-    const raw =
-        \\{"operation_id":"abcdef0123456789abcdef0123456789","expected_revision":"0","change":{"op":"put_user","identity":{"issuer":"realm","subject":"sub"},"user_name":"u","active":true}}
-    ;
-    const parse = struct {
-        fn date(_: S) ?i64 {
-            return null;
+pub fn Catalog(comptime Tx: type) type {
+    return struct {
+        const Self = @This();
+        a: A,
+        tx: *Tx,
+        root: S,
+        meta: Meta,
+        pub fn init(a: A, tx: *Tx, dir: Directory) !Self {
+            var self = Self{ .a = a, .tx = tx, .root = try namespace(a, dir.directory), .meta = .{ .issuer = dir.issuer } };
+            if (try self.get(Meta, "meta", "")) |m| {
+                if (!eq(m.issuer, dir.issuer)) return error.Forbidden;
+                self.meta = m;
+            } else {
+                // Never silently start an empty catalog over the old preview.
+                const old = try std.mem.concat(a, u8, &.{ "\x00\x00__antfly_identity_v1__:", dir.directory, "\x01" });
+                if (try self.raw(old) != null) return error.LegacyDirectory;
+            }
+            return self;
         }
-    }.date;
-    try std.testing.expect((try state.apply(a, 0, w, raw, 1, parse)).changed);
-    state = try decode(State, a, try encode(a, state));
-    try std.testing.expect(!(try state.apply(a, 1, w, raw, 2, parse)).changed);
-    const res = try state.resolve(a, 1, .{ .issuer = "realm", .subject = "sub" }, null, 2);
-    _ = try res.json(a);
-    _ = try state.list(a, 1, w, .{ .kind = .users });
-    _ = try state.list(a, 1, w, .{ .kind = .groups });
-    try std.testing.expectError(error.Missing, state.resolve(a, 1, .{ .issuer = "other", .subject = "sub" }, null, 2));
+        fn key(self: Self, tag: S, suffix: S) !S {
+            return std.mem.concat(self.a, u8, &.{ self.root, tag, ":", suffix });
+        }
+        fn raw(self: Self, k: S) !?S {
+            return self.tx.get(k) catch |err| if (err == error.NotFound) null else err;
+        }
+        fn get(self: Self, comptime T: type, tag: S, suffix: S) !?T {
+            const value = try self.raw(try self.key(tag, suffix)) orelse return null;
+            return decode(T, self.a, value) catch return error.Corrupt;
+        }
+        fn put(self: Self, tag: S, suffix: S, value: anytype) !void {
+            try self.tx.put(try self.key(tag, suffix), try encode(self.a, value));
+        }
+        fn del(self: Self, tag: S, suffix: S) !void {
+            try self.tx.delete(try self.key(tag, suffix));
+        }
+        fn index(self: Self, tag: S, value: S) !?S {
+            return self.get(S, tag, try digest(self.a, value));
+        }
+        fn unique(self: Self, tag: S, value: S, uid: S) !void {
+            if (try self.index(tag, value)) |other| {
+                if (!eq(other, uid)) return error.Conflict;
+            } else try self.put(tag, try digest(self.a, value), uid);
+        }
+        fn displayKey(self: Self, name: S, uid: S) !S {
+            return std.mem.concat(self.a, u8, &.{ try digest(self.a, name), ":", uid });
+        }
+        fn roster(self: Self, gid: S, writer: S) ![]S {
+            return try self.get([]S, "roster", try std.mem.concat(self.a, u8, &.{ gid, writer })) orelse &.{};
+        }
+        fn loadUser(self: Self, uid: S) !Record {
+            if (!id(uid)) return error.Invalid;
+            return try self.get(Record, "user", uid) orelse error.Missing;
+        }
+        fn loadGroup(self: Self, gid: S) !Group {
+            if (!id(gid)) return error.Invalid;
+            return try self.get(Group, "group", gid) orelse error.Missing;
+        }
+        // Every stamp is drawn from the same monotonic directory sequence.
+        // Removing a membership stamps its user, so the former maximum cannot
+        // return after removal. Group policy writes never fan out to members.
+        pub fn effectiveRevision(self: Self, uid: S) !u64 {
+            const rec = try self.loadUser(uid);
+            if (!rec.user.active) return error.Missing;
+            var rev = rec.revision;
+            for (rec.links) |link| rev = @max(rev, (try self.loadGroup(link.group)).policy);
+            return rev;
+        }
+        pub fn resolve(self: Self, external: ?External, uid: ?S, now: i64) !Resolved {
+            const principal = if (external) |e| blk: {
+                if (!eq(self.meta.issuer, e.issuer)) return error.Missing;
+                break :blk try self.index("subject", e.subject) orelse return error.Missing;
+            } else uid orelse return error.Invalid;
+            const rec = try self.loadUser(principal);
+            if (!rec.user.active or (external != null and !external.?.eql(rec.user.identity))) return error.Missing;
+            var effective = Effective{};
+            try effective.add(self.a, rec.grants, now);
+            var groups: std.ArrayList(S) = .empty;
+            var names: std.ArrayList(S) = .empty;
+            var rev = rec.revision;
+            for (rec.links) |link| {
+                if (has(groups.items, link.group)) continue;
+                const g = try self.loadGroup(link.group);
+                rev = @max(rev, g.policy);
+                try groups.append(self.a, g.id);
+                try names.append(self.a, g.external_id);
+                try effective.add(self.a, g.grants, now);
+            }
+            return .{ .user = rec.user, .authorization_revision = try decimal(self.a, rev), .directory_revision = try decimal(self.a, self.meta.revision), .credential_generation = try decimal(self.a, rec.generation), .groups = groups.items, .group_external_ids = names.items, .roles = effective.roles.items, .expires_at = effective.expires, .deadline = effective.deadline };
+        }
+
+        fn page(self: Self, comptime T: type, writer: Writer, q: Query) !S {
+            const users = T == User;
+            const tag = if (users) "user" else "group";
+            const display = if (users) "user-display" else "group-display";
+            const by_display = eq(q.field, "displayname");
+            const a = self.a;
+            var ids: std.ArrayList(S) = .empty;
+            var total: usize = 0;
+            if (eq(q.field, "id") or q.resource_id.len > 0 or eq(q.field, "externalid") or eq(q.field, "username")) {
+                const candidate: ?S = if (q.resource_id.len != 0) q.resource_id else if (eq(q.field, "id")) q.value else if (eq(q.field, "username"))
+                    if (users) try self.index("username", q.value) else null
+                else
+                    try self.index(if (users) "subject" else "external", q.value);
+                if (candidate) |uid| if (id(uid) and try self.raw(try self.key(tag, uid)) != null) {
+                    total = 1;
+                    if (q.offset == 0 and q.limit != 0) try ids.append(a, uid);
+                };
+            } else {
+                // Pages stop after the requested IDs. Unfiltered totals come
+                // from the same metadata snapshot as the ordered ID cursor.
+                const prefix = if (by_display) try self.key(display, try self.displayKey(q.value, "")) else try self.key(tag, "");
+                if (!by_display) total = if (users) self.meta.users else self.meta.groups;
+                if (by_display or (q.limit != 0 and q.offset < total)) {
+                    var cursor = try self.tx.openCursor();
+                    defer cursor.close();
+                    cursor.setKeysOnly();
+                    var item = try cursor.seekAtOrAfter(prefix);
+                    var pos: usize = 0;
+                    while (item) |row| : (item = try cursor.next()) {
+                        if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                        if (pos >= q.offset and ids.items.len < q.limit) try ids.append(a, try a.dupe(u8, row.key[prefix.len..]));
+                        pos += 1;
+                        if (!by_display and ids.items.len == q.limit) break;
+                    }
+                    if (by_display) total = pos;
+                }
+            }
+            const items = try a.alloc(T, ids.items.len);
+            for (ids.items, 0..) |uid, i| {
+                if (users) {
+                    items[i] = (try self.loadUser(uid)).user;
+                } else {
+                    const g = try self.loadGroup(uid);
+                    items[i] = .{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = try self.roster(uid, writer.authority) };
+                }
+            }
+            return encode(a, .{ .revision = try decimal(a, self.meta.revision), .total = total, .items = items });
+        }
+        pub fn list(self: Self, w: Writer, q: Query) !S {
+            try w.require("identity.read");
+            if (q.limit > 200 or (q.resource_id.len > 0 and (!id(q.resource_id) or q.field.len > 0)) or !has(&.{ "", "externalid", "username", "displayname", "id" }, q.field)) return error.Invalid;
+            return switch (q.kind) {
+                .users => self.page(User, w, q),
+                .groups => self.page(View, w, q),
+            };
+        }
+
+        fn storeGroup(self: Self, g: Group) !void {
+            try self.put("group", g.id, g);
+        }
+        fn replaceRoster(self: Self, g: *Group, writer: S, members: Strings) !void {
+            const old = try self.roster(g.id, writer);
+            var next: std.StringHashMapUnmanaged(bool) = .empty;
+            for (members) |uid| {
+                if (!id(uid) or next.contains(uid)) return error.Invalid;
+                try next.put(self.a, uid, false);
+            }
+            for (old) |uid| {
+                if (next.getPtr(uid)) |unchanged| {
+                    unchanged.* = true;
+                    continue;
+                }
+                var rec = try self.loadUser(uid);
+                for (rec.links, 0..) |link, i| {
+                    if (eq(link.writer, writer) and eq(link.group, g.id)) {
+                        remove(&rec.links, i);
+                        break;
+                    }
+                } else return error.Corrupt;
+                rec.revision = self.meta.revision;
+                try self.put("user", uid, rec);
+            }
+            for (members) |uid| {
+                if (next.get(uid).?) continue;
+                var rec = self.loadUser(uid) catch |err| return if (err == error.Missing) error.Invalid else err;
+                if (!rec.user.active) return error.Invalid;
+                try append(self.a, &rec.links, .{ .writer = writer, .group = g.id });
+                rec.revision = self.meta.revision;
+                try self.put("user", uid, rec);
+            }
+            if (members.len > 0) {
+                if (old.len == 0) try append(self.a, &g.writers, writer);
+                try self.put("roster", try std.mem.concat(self.a, u8, &.{ g.id, writer }), members);
+            } else if (old.len > 0) {
+                for (g.writers, 0..) |other, i| if (eq(other, writer)) {
+                    remove(&g.writers, i);
+                    break;
+                };
+                try self.del("roster", try std.mem.concat(self.a, u8, &.{ g.id, writer }));
+            }
+        }
+        fn lifecycle(self: Self, rec: *Record, event: model.Account.Change) !void {
+            var account = model.Account{ .active = rec.user.active, .id = undefined, .credential_generation = rec.generation, .authorization_revision = rec.revision };
+            _ = try std.fmt.hexToBytes(&account.id, rec.user.id);
+            const updated = try account.changed(rec.revision, event);
+            rec.user.active = updated.active;
+            rec.generation = updated.credential_generation;
+            rec.revision = self.meta.revision;
+            if (!updated.active) {
+                for (rec.links) |link| {
+                    var members = try self.roster(link.group, link.writer);
+                    for (members, 0..) |uid, i| if (eq(uid, rec.user.id)) {
+                        remove(&members, i);
+                        break;
+                    };
+                    const suffix = try std.mem.concat(self.a, u8, &.{ link.group, link.writer });
+                    if (members.len == 0) {
+                        var g = try self.loadGroup(link.group);
+                        for (g.writers, 0..) |writer, i| if (eq(link.writer, writer)) {
+                            remove(&g.writers, i);
+                            break;
+                        };
+                        try self.storeGroup(g);
+                        try self.del("roster", suffix);
+                    } else try self.put("roster", suffix, members);
+                }
+                rec.links = &.{};
+            }
+        }
+        fn putUser(self: *Self, p: Profile, existing: ?S, uid: S) !void {
+            if (!eq(self.meta.issuer, p.identity.issuer)) return error.Forbidden;
+            if (p.identity.subject.len == 0 or p.user_name.len == 0 or !id(uid)) return error.Invalid;
+            const user = User{ .id = uid, .identity = p.identity, .active = p.active, .user_name = p.user_name, .display_name = p.display_name, .region = p.region };
+            var rec = Record{ .user = user, .revision = self.meta.revision };
+            if (existing != null) {
+                rec = try self.loadUser(uid);
+                if (!rec.user.identity.eql(p.identity)) return error.Conflict;
+                if (!eq(rec.user.user_name, p.user_name)) try self.del("username", try digest(self.a, rec.user.user_name));
+                if (!eq(rec.user.display_name, p.display_name)) try self.del("user-display", try self.displayKey(rec.user.display_name, uid));
+                try self.lifecycle(&rec, if (p.active) .activate else .deactivate);
+                rec.user = user;
+            } else {
+                if (try self.raw(try self.key("user", uid)) != null) return error.Conflict;
+                self.meta.users += 1;
+            }
+            try self.unique("username", p.user_name, uid);
+            try self.unique("subject", p.identity.subject, uid);
+            try self.put("user-display", try self.displayKey(p.display_name, uid), true);
+            try self.put("user", uid, rec);
+        }
+
+        pub const Result = struct { body: S, changed: bool };
+        pub fn apply(self: *Self, w: Writer, raw_body: S, now: i64, parseDate: *const fn (S) ?i64) !Result {
+            const a = self.a;
+            const req = try decode(struct { operation_id: S, expected_revision: S, change: std.json.Value }, a, raw_body);
+            if (!id(req.operation_id) or req.change != .object) return error.Invalid;
+            const name = req.change.object.get("op") orelse return error.Invalid;
+            if (name != .string) return error.Invalid;
+            const op = std.meta.stringToEnum(Op, name.string) orelse return error.Invalid;
+            try w.require(switch (op) {
+                .replace_roles => "identity.assign",
+                .revoke_credentials => "identity.revoke",
+                else => "identity.provision",
+            });
+            const hash = try digest(a, raw_body);
+            const rid = try std.mem.concat(a, u8, &.{ w.authority, req.operation_id });
+            if (try self.get(Receipt, "receipt", rid)) |prior| {
+                if (!eq(prior.digest, hash)) return error.Conflict;
+                return .{ .body = try prior.result(a), .changed = false };
+            }
+            if (!eq(req.expected_revision, try decimal(a, self.meta.revision))) return error.Conflict;
+            self.meta.revision = try std.math.add(u64, self.meta.revision, 1);
+            const v = req.change;
+            var receipt = Receipt{ .writer = w.authority, .operation_id = req.operation_id, .digest = hash, .op = op, .id = hash[0..32], .revision = try decimal(a, self.meta.revision), .at = now };
+            switch (op) {
+                .put_user => {
+                    const p = try change(struct { op: Op, id: ?S = null, identity: External, user_name: S, display_name: S = "", region: S = "", active: bool }, a, v);
+                    receipt.id = p.id orelse receipt.id;
+                    try self.putUser(.{ .identity = p.identity, .user_name = p.user_name, .display_name = p.display_name, .region = p.region, .active = p.active }, p.id, receipt.id);
+                },
+                .create_users => {
+                    const batch = try change(struct { op: Op, users: []const Profile }, a, v);
+                    if (batch.users.len == 0 or batch.users.len > 256) return error.Invalid;
+                    const ids = try a.alloc(S, batch.users.len);
+                    for (batch.users, 0..) |p, i| {
+                        ids[i] = (try digest(a, try std.fmt.allocPrint(a, "{s}/{d}", .{ hash, i })))[0..32];
+                        try self.putUser(p, null, ids[i]);
+                    }
+                    receipt.ids = ids;
+                },
+                .put_group => {
+                    const g = try change(struct { op: Op, id: ?S = null, external_id: S, display_name: S, members: Strings }, a, v);
+                    if (g.external_id.len == 0 or g.display_name.len == 0) return error.Invalid;
+                    for ([_]S{ "sso:", "manual:", "role-id:" }) |prefix| if (std.mem.startsWith(u8, g.external_id, prefix)) return error.Invalid;
+                    receipt.id = g.id orelse receipt.id;
+                    var entry = Group{ .id = receipt.id, .external_id = g.external_id, .display_name = g.display_name, .owner = w.authority, .policy = self.meta.revision };
+                    if (g.id) |gid| {
+                        entry = try self.loadGroup(gid);
+                        if (!eq(entry.external_id, g.external_id)) return error.Conflict;
+                        if (!eq(entry.display_name, g.display_name)) {
+                            if (!eq(entry.owner, w.authority)) return error.Forbidden;
+                            try self.del("group-display", try self.displayKey(entry.display_name, gid));
+                            entry.display_name = g.display_name;
+                        }
+                    } else {
+                        if (try self.raw(try self.key("group", entry.id)) != null) return error.Conflict;
+                        try self.unique("external", entry.external_id, entry.id);
+                        self.meta.groups += 1;
+                    }
+                    try self.replaceRoster(&entry, w.authority, g.members);
+                    try self.put("group-display", try self.displayKey(entry.display_name, entry.id), true);
+                    try self.storeGroup(entry);
+                },
+                .replace_roles => {
+                    const g = try change(struct { op: Op, id: S, subject_kind: Kind, source: Source, roles: Strings, expires_at: ?S = null }, a, v);
+                    if (g.source != w.source) return error.Forbidden;
+                    try distinct(a, g.roles);
+                    for (g.roles) |role| if (!has(w.allowed_roles, role)) return error.Forbidden;
+                    const deadline = if (g.expires_at) |date| parseDate(date) orelse return error.Invalid else null;
+                    if (deadline != null and deadline.? <= now) return error.Invalid;
+                    receipt.id = g.id;
+                    var user: Record = undefined;
+                    var group: Group = undefined;
+                    const grants = if (g.subject_kind == .user) blk: {
+                        user = try self.loadUser(g.id);
+                        user.revision = self.meta.revision;
+                        break :blk &user.grants;
+                    } else blk: {
+                        group = try self.loadGroup(g.id);
+                        group.policy = self.meta.revision;
+                        break :blk &group.grants;
+                    };
+                    for (grants.*, 0..) |prev, i| if (prev.source == g.source and eq(prev.writer, w.authority)) {
+                        remove(grants, i);
+                        break;
+                    };
+                    if (g.roles.len > 0) try append(a, grants, .{ .writer = w.authority, .source = g.source, .roles = g.roles, .expires_at = g.expires_at, .deadline = deadline });
+                    if (g.subject_kind == .user) try self.put("user", g.id, user) else try self.storeGroup(group);
+                },
+                else => {
+                    const cmd = try change(struct { op: Op, id: S }, a, v);
+                    receipt.id = cmd.id;
+                    if (op == .remove_group) {
+                        var g = try self.loadGroup(cmd.id);
+                        if (!eq(g.owner, w.authority)) return error.Forbidden;
+                        for (g.writers) |other| if (!eq(other, w.authority)) return error.Conflict;
+                        try self.replaceRoster(&g, w.authority, &.{});
+                        try self.del("external", try digest(a, g.external_id));
+                        try self.del("group-display", try self.displayKey(g.display_name, g.id));
+                        try self.del("group", g.id);
+                        self.meta.groups -= 1;
+                    } else {
+                        var rec = try self.loadUser(cmd.id);
+                        try self.lifecycle(&rec, switch (op) {
+                            .deactivate_user => .deactivate,
+                            .activate_user => .activate,
+                            .revoke_credentials => .revoke_credentials,
+                            else => unreachable,
+                        });
+                        try self.put("user", cmd.id, rec);
+                    }
+                },
+            }
+            const slot = try decimal(a, self.meta.revision % 1024);
+            if (try self.get(S, "audit", slot)) |old| try self.del("receipt", old);
+            try self.put("receipt", rid, receipt);
+            try self.put("audit", slot, rid);
+            try self.put("meta", "", self.meta);
+            return .{ .body = try receipt.result(a), .changed = true };
+        }
+    };
 }

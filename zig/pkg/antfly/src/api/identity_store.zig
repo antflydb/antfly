@@ -23,38 +23,32 @@ const oauth = @import("oauth.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 pub const Config = catalog.Config;
-const prefix = "\x00\x00__antfly_identity_v1__:";
-const Key = [prefix.len + 32 + 1]u8;
-const Kind = enum(u8) { directory = 1, credentials = 2 };
-const Snapshot = struct {
-    revision: u64 = 0,
-    data: S = "",
-    fn load(txn: anytype, key: *const Key) !Snapshot {
-        const value = txn.get(key) catch |err| return if (err == error.NotFound) .{} else err;
-        if (value.len <= 8 or value.len > catalog.max_bytes + 8) return error.Corrupt;
-        return .{ .revision = std.mem.readInt(u64, value[0..8], .big), .data = value[8..] };
+const ledger = @import("../usermgr/identity_credentials.zig");
+
+pub fn validate(v: oauth.Verifier, config: ?Config) !void {
+    if (v.config.managed_directory) |directory| {
+        const cfg = (config orelse return error.InvalidConfig).lookup(directory) orelse return error.InvalidConfig;
+        if (v.config.managed_subject == .external and !catalog.eq(cfg.issuer, v.config.issuer)) return error.InvalidConfig;
     }
-    fn directory(self: Snapshot, a: A, issuer: S) !catalog.State {
-        if (self.revision == 0) return .{ .issuer = issuer };
-        const state = catalog.decode(catalog.State, a, self.data) catch return error.Corrupt;
-        if (!catalog.eq(state.issuer, issuer)) return error.Forbidden;
-        return state;
-    }
-};
+    for (v.others) |other| try validate(other, config);
+}
 
 pub const Binding = struct {
+    alloc: A,
     store: *Store,
-    key: Key,
+    dir: catalog.Directory,
+    uid: [32]u8,
     revision: u64,
     pub fn current(self: Binding) bool {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
         var txn = self.store.beginRead() catch return false;
         defer txn.abort();
-        const snapshot = Snapshot.load(&txn, &self.key) catch return false;
-        return snapshot.revision == self.revision;
+        const state = catalog.Catalog(@TypeOf(txn)).init(arena.allocator(), &txn, self.dir) catch return false;
+        return (state.effectiveRevision(&self.uid) catch return false) == self.revision;
     }
 };
-fn open(server: anytype, kind: Kind) !Binding {
-    const config = server.cfg.identity_config orelse return error.Missing;
+fn open(server: anytype) !*Store {
     // Standby replication does not cover this private system namespace.
     if (server.hotStandbyMutationPolicy().failover_safe_mutations_only) return error.Unavailable;
     if (!server.cfg.auth_enabled or server.cfg.user_manager == null or server.tenantProfile() != null) return error.Forbidden;
@@ -64,26 +58,22 @@ fn open(server: anytype, kind: Kind) !Binding {
         .runtime => |s| s,
         else => return error.Unavailable,
     };
-    var key: Key = undefined;
-    @memcpy(key[0..prefix.len], prefix);
-    @memcpy(key[prefix.len..][0..32], config.directory);
-    key[key.len - 1] = @backingInt(kind);
-    return .{ .store = store, .key = key, .revision = 0 };
+    return store;
 }
 
 pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, now: i64) !?Binding {
     const directory = c.managed_directory orelse return null;
-    var binding = try open(server, .directory);
-    const cfg = server.cfg.identity_config.?;
-    if (!catalog.eq(directory, cfg.directory) or !catalog.eq(verified.directory, directory)) return error.Unauthorized;
-    var txn = try binding.store.beginRead();
+    const config = server.cfg.identity_config orelse return error.Missing;
+    const cfg = config.lookup(directory) orelse return error.Unauthorized;
+    if (!catalog.eq(verified.directory, directory)) return error.Unauthorized;
+    const store = try open(server);
+    var txn = try store.beginRead();
     defer txn.abort();
-    const snapshot = try Snapshot.load(&txn, &binding.key);
-    const state = try snapshot.directory(a, cfg.issuer);
+    const state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
     const r = if (c.managed_subject == .external)
-        try state.resolve(a, snapshot.revision, .{ .issuer = c.issuer, .subject = verified.subject }, null, now)
+        try state.resolve(.{ .issuer = c.issuer, .subject = verified.subject }, null, now)
     else
-        try state.resolve(a, snapshot.revision, null, verified.subject, now);
+        try state.resolve(null, verified.subject, now);
     if (!catalog.eq(r.credential_generation, verified.generation) or !catalog.eq(r.authorization_revision, verified.revision)) return error.Unauthorized;
     // Only current rosters and permitted native role IDs select privileges.
     // The portable issuer can additionally contribute manual and SSO grants.
@@ -102,8 +92,8 @@ pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, n
     verified.username = try std.fmt.allocPrint(a, "oauth:{s}:{s}", .{ directory, r.user.id });
     verified.expires = @min(verified.expires, r.deadline);
     verified.metadata = if (oauth.contains(c.attributes, "attr_region") and r.user.region.len > 0) try catalog.encode(a, .{ .attr_region = r.user.region }) else "{}";
-    binding.revision = snapshot.revision;
-    return binding;
+    if (!catalog.id(r.user.id)) return error.Corrupt;
+    return .{ .alloc = server.alloc, .store = store, .dir = cfg, .uid = r.user.id[0..32].*, .revision = try std.fmt.parseInt(u64, r.authorization_revision, 10) };
 }
 
 fn parseDate(s: S) ?i64 {
@@ -117,30 +107,29 @@ fn number(s: ?S, default: usize) !usize {
 pub const Action = enum { resolve, provision, resources, credentials, update_credentials };
 pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S {
     const credentials = action == .credentials or action == .update_credentials;
-    const binding = try open(server, if (credentials) .credentials else .directory);
-    const cfg = server.cfg.identity_config.?;
+    const config = server.cfg.identity_config orelse return error.Missing;
+    const cfg = config.lookup(ctx.param("directory") orelse "") orelse return error.Forbidden;
     const writer = try cfg.authenticate(ctx.header("Authorization") orelse "", now);
-    if (!catalog.eq(ctx.param("directory") orelse "", cfg.directory)) return error.Forbidden;
+    const store = try open(server);
     if (credentials) try writer.require("identity.credentials");
     if (action == .resolve) try writer.require("identity.resolve");
     if (action == .resources) try writer.require("identity.read");
     const raw = (try ctx.body()) orelse "";
-    if (raw.len > catalog.max_bytes or (!credentials and raw.len > 512 * 1024)) return error.Invalid;
+    if (raw.len > 512 * 1024) return error.TooLarge;
     if (action == .credentials or action == .resolve or action == .resources) {
-        var txn = try binding.store.beginRead();
+        var txn = try store.beginRead();
         defer txn.abort();
-        const snap = try Snapshot.load(&txn, &binding.key);
-        if (credentials) return catalog.encode(a, .{ .revision = try catalog.decimal(a, snap.revision), .sealed = snap.data });
-        const state = try snap.directory(a, cfg.issuer);
+        if (credentials) return ledger.read(a, &txn, cfg, (try ctx.queryDecoded("key")) orelse return error.Invalid, now);
+        const state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
         if (action == .resolve) {
             const who = try catalog.decode(@import("../usermgr/identity_catalog.zig").ExternalIdentity, a, raw);
             if (who.subject.len == 0 or who.issuer.len == 0) return error.Invalid;
-            const resolved = try state.resolve(a, snap.revision, who, null, now);
+            const resolved = try state.resolve(who, null, now);
             return resolved.json(a);
         }
         const kind = ctx.param("kind") orelse return error.Invalid;
         if ((ctx.query("field") == null) != (ctx.query("value") == null)) return error.Invalid;
-        return state.list(a, snap.revision, writer, .{
+        return state.list(writer, .{
             .kind = if (catalog.eq(kind, "users")) .users else if (catalog.eq(kind, "groups")) .groups else return error.Invalid,
             .limit = try number(ctx.query("limit"), 100),
             .offset = try number(ctx.query("offset"), 0),
@@ -149,32 +138,21 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
             .value = (try ctx.queryDecoded("value")) orelse "",
         });
     }
-    var txn = try binding.store.beginWrite();
+    var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
-    const snap = try Snapshot.load(&txn, &binding.key);
-    const next = try std.math.add(u64, snap.revision, 1);
-    var data: S = undefined;
-    var response: S = undefined;
-    if (credentials) {
-        const update = try catalog.decode(struct { expected_revision: S, sealed: S }, a, raw);
-        if (!catalog.eq(update.expected_revision, try catalog.decimal(a, snap.revision))) return error.Conflict;
-        if (update.sealed.len < 40 or std.mem.findNone(u8, update.sealed, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != null) return error.Invalid;
-        data = update.sealed;
-        response = try catalog.encode(a, .{ .revision = try catalog.decimal(a, next) });
-    } else {
-        var state = try snap.directory(a, cfg.issuer);
-        const result = try state.apply(a, snap.revision, writer, raw, now, parseDate);
-        if (!result.changed) return result.body;
-        data = try catalog.encode(a, state);
-        response = result.body;
-    }
-    if (data.len > catalog.max_bytes) return error.TooLarge;
-    const encoded = try a.alloc(u8, 8 + data.len);
-    std.mem.writeInt(u64, encoded[0..8], next, .big);
-    @memcpy(encoded[8..], data);
-    try txn.put(&binding.key, encoded);
-    txn.commit() catch |err| return if (err == error.SessionLeaseLost) error.Conflict else err;
+    const result = if (credentials)
+        try ledger.update(a, &txn, cfg, raw, now)
+    else blk: {
+        var state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
+        break :blk try state.apply(writer, raw, now, parseDate);
+    };
+    if (!result.changed) return result.body;
+    txn.commit() catch |err| return switch (err) {
+        error.SessionLeaseLost => error.Conflict,
+        error.TransactionTooLarge => error.TooLarge,
+        else => err,
+    };
     committed = true;
-    return response;
+    return result.body;
 }

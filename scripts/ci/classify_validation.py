@@ -56,6 +56,8 @@ SDK_FILES = {
     "zig/pkg/antfly/src/api/oauth.zig",
     "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
     "zig/pkg/antfly/src/usermgr/identity_state.zig",
+    "zig/pkg/antfly/src/identity_test.zig",
+    "zig/pkg/antfly/src/usermgr/identity_credentials.zig",
     "zig/pkg/antfly/src/api/identity_store.zig",
     "scripts/ci/disposable_cargo_target.sh",
     "scripts/ci/test_disposable_cargo_target.py",

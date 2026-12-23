@@ -157,6 +157,50 @@ pub const Verifier = struct {
     io: std.Io,
     cache: *KeyCache,
     fetch: Fetch,
+    others: []const Verifier = &.{},
+
+    pub fn parse(a: Allocator, io: std.Io, raw: []const u8, fetch: Fetch) !Verifier {
+        const array = std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "[");
+        const entries = if (array) try std.json.parseFromSliceLeaky([]const std.json.Value, a, raw, .{}) else &[_]std.json.Value{.null};
+        if (entries.len == 0 or entries.len > 128) return error.InvalidConfig;
+        const all = try a.alloc(Verifier, entries.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (entries, all) |entry, *v| {
+            const c = try Config.parse(a, if (array) try std.json.Stringify.valueAlloc(a, entry, .{}) else raw);
+            if (entries.len > 1) {
+                const dir = c.managed_directory orelse return error.InvalidConfig;
+                if ((try seen.getOrPut(a, dir)).found_existing) return error.InvalidConfig;
+            }
+            const cache = try a.create(KeyCache);
+            cache.* = .{};
+            v.* = .{ .io = io, .config = c, .cache = cache, .fetch = fetch };
+        }
+        all[0].others = all[1..];
+        return all[0];
+    }
+
+    // The directory hint selects a fixed local verifier. No claim is trusted
+    // until signature verification and the subsequent catalog binding.
+    pub fn select(self: Verifier, a: Allocator, token: []const u8) !Verifier {
+        if (self.others.len == 0) return self;
+        if (token.len > 16384) return error.Unauthorized;
+        var parts = std.mem.splitScalar(u8, token, '.');
+        _ = parts.next();
+        const payload = try decode(a, parts.next() orelse return error.Unauthorized);
+        const claims = try std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{});
+        if (claims != .object) return error.Unauthorized;
+        const hint = try string(claims, "antfly_directory");
+        if (std.mem.eql(u8, hint, self.config.managed_directory.?)) return self;
+        for (self.others) |v| if (std.mem.eql(u8, hint, v.config.managed_directory.?)) return v;
+        return error.Unauthorized;
+    }
+
+    pub fn count(self: Verifier, comptime field: []const u8) u64 {
+        var total = @field(self.cache.*, field).load(.monotonic);
+        for (self.others) |v| total +%= @field(v.cache.*, field).load(.monotonic);
+        return total;
+    }
+
     pub fn verify(self: Verifier, a: Allocator, token: []const u8, now: i64) !Identity {
         if (token.len > 16384) return error.Unauthorized;
         const keys = if (self.config.jwks_file) |path| try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes)) else blk: {

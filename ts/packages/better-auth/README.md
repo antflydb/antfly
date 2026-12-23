@@ -93,6 +93,8 @@ Follow the [native configuration guide](../../../docs/design/enterprise-identity
 
 When SCIM is omitted, the SSO writer also needs `identity.provision`. The SSO resolver still requires an explicit account binding. Use the public Better Auth user ID as the OAuth subject. Request one resource and the database scope on an authorization-code grant with PKCE. Only the resulting RS256 access token is suitable for database login. Session cookies and ID tokens stay with the application.
 
+Scope each bridge to its configured directory and issuer. Give separate directories distinct native service credentials and matching managed verifiers. The bridge uses a resource page's directory revision for provisioning and the resolved user's effective authorization revision for access tokens. A change to another user leaves existing tokens valid unless it changes a shared policy.
+
 SCIM and SSO stage changes in `antflyIdentityProjection` inside the Better Auth transaction. The plugin flushes after commit and before token issuance. Schedule `await bridge.flush()` on a worker to retry outages and deliver batches of up to 100 pending changes. Monitor pending rows and errors. A failed delivery leaves the previous native revision in force. A deactivation followed by reactivation during an outage still invalidates earlier credentials when delivery resumes. Ordinary session deletion advances the native user generation. Use `bridge.revoke(userId)` for account-wide logout and `bridge.deactivate(userId)` on organization offboarding. Both clear database-backed application sessions and OAuth credentials for that user. Invalidate any external application session cache as part of the same offboarding workflow.
 
 ## Cloudflare Workers

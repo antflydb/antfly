@@ -125,11 +125,7 @@ func (l *localCredentials) ClaimBrowser(ctx context.Context, binding string) (st
 func (l *localCredentials) ApproveDevice(ctx context.Context, key string, a Device) error {
 	return l.update(ctx, func(m map[string]*Device) error {
 		d := m[key]
-		if d == nil || d.Browser != "" || d.Subject != "" || a.Subject == "" || a.UserID == "" || d.Nonce == "" || d.Nonce != a.Nonce || !d.Expires.After(time.Now()) {
-			return ErrInvalidGrant
-		}
-		d.Subject, d.UserID, d.Version, d.SSO, d.Nonce = a.Subject, a.UserID, a.Version, slices.Clone(a.SSO), ""
-		return nil
+		return d.approve(a)
 	})
 }
 
@@ -137,20 +133,8 @@ func (l *localCredentials) RedeemDevice(ctx context.Context, key, initialRefresh
 	var result Device
 	err := l.update(ctx, func(m map[string]*Device) error {
 		d := m[key]
-		if d == nil || !d.Expires.After(now) {
-			return ErrInvalidGrant
-		}
-		if now.Before(d.NextPoll) {
-			d.Interval += 5 * time.Second
-			d.NextPoll = now.Add(d.Interval)
-			return ErrSlowDown
-		}
-		if d.Subject == "" {
-			if d.Interval == 0 {
-				d.Interval = 5 * time.Second
-			}
-			d.NextPoll = now.Add(d.Interval)
-			return ErrPending
+		if err := d.poll(now); err != nil {
+			return err
 		}
 		// The lock covers consumption and first issuance. A crash discards
 		// every device, so even an uncertain write cannot be redeemed twice.
@@ -168,4 +152,32 @@ func (l *localCredentials) RedeemDevice(ctx context.Context, key, initialRefresh
 		return Device{}, err
 	}
 	return result, nil
+}
+
+func (d *Device) approve(a Device) error {
+	if d == nil || d.Browser != "" || d.Subject != "" || a.Subject == "" || a.UserID == "" || d.Nonce == "" || d.Nonce != a.Nonce || !d.Expires.After(time.Now()) {
+		return ErrInvalidGrant
+	}
+	d.Subject, d.UserID, d.Version, d.SSO, d.Nonce = a.Subject, a.UserID, a.Version, slices.Clone(a.SSO), ""
+	return nil
+}
+
+func (d *Device) poll(now time.Time) error {
+	if d == nil || !d.Expires.After(now) {
+		return ErrInvalidGrant
+	}
+	if now.Before(d.NextPoll) {
+		d.Interval += 5 * time.Second
+		d.NextPoll = now.Add(d.Interval)
+		return ErrSlowDown
+	}
+	if d.Subject == "" {
+		if d.Interval == 0 {
+			d.Interval = 5 * time.Second
+		}
+		d.NextPoll = now.Add(d.Interval)
+		return ErrPending
+	}
+
+	return nil
 }

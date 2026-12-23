@@ -1323,19 +1323,14 @@ pub fn runFromIterator(
     const oauth_verifier: ?oauth.Verifier = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.oauth.config")) |raw| blk: {
         if (!auth_enabled) return error.InvalidConfig;
         if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
-        const cache = try oauth_alloc.create(oauth.KeyCache);
-        cache.* = .{};
-        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = antfly.public_api.http_server.fetchOAuthKeys };
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
     } else null;
     const identity_config = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.identity.config")) |raw| blk: {
         if (!auth_enabled) return error.InvalidConfig;
         if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
         break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
     } else null;
-    if (oauth_verifier) |verifier| if (verifier.config.managed_directory) |directory| {
-        const cfg = identity_config orelse return error.InvalidConfig;
-        if (!std.mem.eql(u8, cfg.directory, directory) or (verifier.config.managed_subject == .external and !std.mem.eql(u8, cfg.issuer, verifier.config.issuer))) return error.InvalidConfig;
-    };
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
         .oauth_verifier = oauth_verifier,
         .identity_config = identity_config,

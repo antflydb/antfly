@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,8 +14,7 @@ import (
 func TestNativeCredentialReplicas(t *testing.T) {
 	ctx := t.Context()
 	var mu sync.Mutex
-	rev := 0
-	sealed := ""
+	records := make(map[string]sealedEntry)
 	token := RandomID()
 	directory := digest(RandomID())[:32]
 	failed := false
@@ -31,27 +29,37 @@ func TestNativeCredentialReplicas(t *testing.T) {
 		defer mu.Unlock()
 		switch r.Method {
 		case "GET":
-			send(w, 200, map[string]string{"revision": strconv.Itoa(rev), "sealed": sealed})
+			send(w, 200, records[r.URL.Query().Get("key")])
 		case "PUT":
 			var in struct {
-				Expected string `json:"expected_revision"`
-				Sealed   string
+				Entries []credentialChange
+				Collect bool
 			}
-			if json.NewDecoder(r.Body).Decode(&in) != nil {
+			if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Entries) == 0 && !in.Collect {
 				w.WriteHeader(400)
 				return
 			}
-			if in.Expected != strconv.Itoa(rev) {
-				w.WriteHeader(409)
-				return
+			for _, e := range in.Entries {
+				if records[e.Key].Version != e.Expected {
+					w.WriteHeader(409)
+					return
+				}
 			}
-			rev++
-			sealed = in.Sealed
+			for _, e := range in.Entries {
+				if e.Observe {
+					continue
+				}
+				if e.Version == "" {
+					delete(records, e.Key)
+				} else {
+					records[e.Key] = e.sealedEntry
+				}
+			}
 			if failed {
 				w.WriteHeader(503)
 				return
 			}
-			send(w, 200, map[string]string{"revision": strconv.Itoa(rev)})
+			send(w, 200, map[string]bool{"committed": true})
 		default:
 			w.WriteHeader(405)
 		}
@@ -64,6 +72,7 @@ func TestNativeCredentialReplicas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}
 	first, second := open(), open()
@@ -78,7 +87,7 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	check(first.CreateDevice(ctx, key, code, true, time.Now().Add(time.Minute)))
 	check(second.BindBrowser(ctx, code, challenge))
 	mu.Lock()
-	if strings.Contains(sealed, challenge.PKCE) {
+	if strings.Contains(records["device:"+key].Sealed, challenge.PKCE) || len(records) != 3 {
 		t.Error("unsealed challenge")
 	}
 	mu.Unlock()
@@ -124,13 +133,31 @@ func TestNativeCredentialReplicas(t *testing.T) {
 	if err := second.ConsumeAssertion(ctx, assertion, time.Now().Add(time.Minute)); !errors.Is(err, ErrReplay) {
 		t.Fatal("assertion replay", err)
 	}
+	// Independent keys must never share a ciphertext or a global revision.
+	pending, otherKey := digest(RandomID()), digest(RandomID())
+	check(first.CreateDevice(ctx, pending, digest(RandomID()), false, time.Now().Add(time.Minute)))
+	check(first.CreateDevice(ctx, otherKey, digest(RandomID()), false, time.Now().Add(time.Minute)))
+	if _, err := first.RedeemDevice(ctx, pending, "", time.Now()); err != ErrPending {
+		t.Fatal(err)
+	}
+	if _, err := second.RedeemDevice(ctx, pending, "", time.Now()); err != ErrSlowDown {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	records["device:"+otherKey] = records["device:"+pending]
+	mu.Unlock()
+	if _, err := first.RedeemDevice(ctx, otherKey, "", time.Now()); err != ErrUnavailable {
+		t.Fatal("swapped record", err)
+	}
 	other := scope
 	other.Audience = "other"
 	if _, err := cfg.open(ctx, other, api.Client().Transport); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("scope mismatch", err)
 	}
 	mu.Lock()
-	rev++
+	wrong := records[scopeKey]
+	wrong.Version = digest(RandomID())[:32]
+	records[scopeKey] = wrong
 	mu.Unlock()
 	if _, err := cfg.open(ctx, scope, api.Client().Transport); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("wrong revision", err)

@@ -630,7 +630,7 @@ const ResolvedPaths = struct {
 };
 
 const StandaloneHealthSource = struct {
-    oauth_cache: ?*const @import("../api/oauth.zig").KeyCache = null,
+    oauth_metrics: ?@import("../api/oauth.zig").Verifier = null,
     data_server: *antfly.data.runtime.DataServer,
     unified_api_ready: *const std.atomic.Value(bool),
     supervisor: *const antfly.common.runtime_lifecycle.RuntimeSupervisor,
@@ -682,12 +682,12 @@ const StandaloneHealthSource = struct {
         const self: *StandaloneHealthSource = @ptrCast(@alignCast(ptr));
         var data_health = antfly.data.runtime.HealthSource{ .data_server = self.data_server };
         try data_health.metricsWriter().writeMetrics(writer);
-        if (self.oauth_cache) |keys| {
+        if (self.oauth_metrics) |keys| {
             const report = antfly.common.health_server.appendPromMetric;
-            try report(writer, "antfly_oauth_admissions_total", "counter", "Successful OAuth admissions", keys.accepted.load(.monotonic));
-            try report(writer, "antfly_oauth_denials_total", "counter", "Failed OAuth admissions", keys.rejected.load(.monotonic));
-            try report(writer, "antfly_oauth_jwks_refresh_total", "counter", "Successful OAuth signing key downloads", keys.successes.load(.monotonic));
-            try report(writer, "antfly_oauth_jwks_errors_total", "counter", "Failed OAuth signing key downloads", keys.failures.load(.monotonic));
+            try report(writer, "antfly_oauth_admissions_total", "counter", "Successful OAuth admissions", keys.count("accepted"));
+            try report(writer, "antfly_oauth_denials_total", "counter", "Failed OAuth admissions", keys.count("rejected"));
+            try report(writer, "antfly_oauth_jwks_refresh_total", "counter", "Successful OAuth signing key downloads", keys.count("successes"));
+            try report(writer, "antfly_oauth_jwks_errors_total", "counter", "Failed OAuth signing key downloads", keys.count("failures"));
         }
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_state", "gauge", "Runtime supervisor phase (0 starting, 1 ready, 2 quiescing, 3 failed, 4 stopped)", @backingInt(self.supervisor.currentState()));
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_cancelled", "gauge", "Whether process-level runtime cancellation has been requested", @intFromBool(self.supervisor.token().isCancelled()));
@@ -7469,19 +7469,14 @@ pub fn runFromIterator(
     const oauth_verifier: ?oauth.Verifier = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.oauth.config")) |raw| blk: {
         if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
         if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
-        const cache = try oauth_alloc.create(oauth.KeyCache);
-        cache.* = .{};
-        break :blk .{ .io = setup_io.io(), .config = try oauth.Config.parse(oauth_alloc, raw), .cache = cache, .fetch = antfly.public_api.http_server.fetchOAuthKeys };
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
     } else null;
     const identity_config = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.identity.config")) |raw| blk: {
         if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
         if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
         break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
     } else null;
-    if (oauth_verifier) |verifier| if (verifier.config.managed_directory) |directory| {
-        const cfg = identity_config orelse return error.InvalidConfig;
-        if (!std.mem.eql(u8, cfg.directory, directory) or (verifier.config.managed_subject == .external and !std.mem.eql(u8, cfg.issuer, verifier.config.issuer))) return error.InvalidConfig;
-    };
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const trusted_principal_secret = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.secret");
     defer if (trusted_principal_secret) |value| alloc.free(value);
     const trusted_principal_issuer = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.issuer");
@@ -8583,7 +8578,7 @@ pub fn runFromIterator(
     });
     defer http_runtime.deinit();
     var standalone_health = StandaloneHealthSource{
-        .oauth_cache = if (oauth_verifier) |v| v.cache else null,
+        .oauth_metrics = oauth_verifier,
         .data_server = &data_server,
         .unified_api_ready = &unified_api_ready,
         .supervisor = &supervisor,

@@ -2671,7 +2671,7 @@ Minimum tests:
 
 ## Direct OAuth access tokens
 
-See the [enterprise identity design](../design/enterprise-identity.md) for the provider boundaries, revocation guarantees and protected provisioning API. Managed directory tokens also require the live directory revision and credential generation at admission. The server checks the directory revision at execution and commit. The expiration-only behavior below describes external tokens without a managed directory.
+See the [enterprise identity design](../design/enterprise-identity.md) for the provider boundaries, revocation guarantees and protected provisioning API. Managed tokens require the current user and group authorization revision and credential generation at admission. The server checks the effective revision at execution and commit. Unrelated directory edits leave these sessions valid. To configure multiple directories, supply arrays of directory and managed verifier entries as described in the [configuration guide](../design/enterprise-identity.md#multiple-directories). The expiration-only behavior below describes external tokens without a managed directory.
 
 The standalone local engine and metadata API can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. The example uses an absolute path to a public key set.
 

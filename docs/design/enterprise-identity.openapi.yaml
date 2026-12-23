@@ -16,49 +16,75 @@ paths:
     get:
       operationId: readIdentityCredentials
       description: >-
-        Requires identity.credentials. Returns a linearizable snapshot of the
-        encrypted device, replay and refresh state. Empty only at revision zero.
+        Requires identity.credentials. Read one record from the leader.
+        Missing and expired records have empty version and sealed fields
+        and expires_unix zero. The persistent scope record never expires.
+      parameters:
+        - name: key
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/CredentialKey' }
       responses:
         '200':
-          description: Sealed state with cache control set to no-store
+          description: One sealed record with cache control set to no-store
           content:
             application/json:
               schema:
                 type: object
                 additionalProperties: false
-                required: [revision, sealed]
+                required: [version, sealed, expires_unix]
                 properties:
-                  revision: { $ref: '#/components/schemas/Revision' }
-                  sealed: { type: string, pattern: '^[a-zA-Z0-9_-]*$' }
+                  version: { $ref: '#/components/schemas/Version' }
+                  sealed: { type: string, maxLength: 65536, pattern: '^[a-zA-Z0-9_-]*$' }
+                  expires_unix: { type: integer, minimum: 0 }
         default: { $ref: '#/components/responses/Error' }
     put:
       operationId: compareAndSetIdentityCredentials
       description: >-
-        Requires identity.credentials. Authenticate the next revision, directory
-        and federation scope as associated data. Reload and reapply the
-        transition only after a definitive 409. Deny on any uncertain outcome.
+        Requires identity.credentials. Submit distinct keys in one atomic
+        transition up to 512 KiB. Compare all expected versions, using the
+        empty string for absence. An observed key is only a precondition.
+        Empty version and sealed fields delete an existing record. Seal each
+        new value with a fresh random version, authenticating that version,
+        directory, federation scope, key and expiry. Initialize the immutable
+        scope record alone before other writes. Other deadlines must be in
+        the future and at most 25 hours away. A collection request reclaims
+        up to 128 expired entries. Retry only after a definitive 409.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [expected_revision, sealed]
-              properties:
-                expected_revision: { $ref: '#/components/schemas/Revision' }
-                sealed: { type: string, minLength: 40, pattern: '^[a-zA-Z0-9_-]+$' }
+              oneOf:
+                - type: object
+                  required: [entries]
+                  additionalProperties: false
+                  properties:
+                    entries:
+                      type: array
+                      minItems: 1
+                      maxItems: 16
+                      items: { $ref: '#/components/schemas/CredentialChange' }
+                - type: object
+                  required: [collect]
+                  additionalProperties: false
+                  properties:
+                    collect: { const: true }
       responses:
         '200':
-          description: Committed credential revision, independent of directory policy
+          description: Committed transition or count of expiry markers collected
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required: [revision]
-                properties:
-                  revision: { $ref: '#/components/schemas/Revision' }
+                oneOf:
+                  - type: object
+                    required: [committed]
+                    properties:
+                      committed: { const: true }
+                  - type: object
+                    required: [removed]
+                    properties:
+                      removed: { type: integer, minimum: 0, maximum: 128 }
         '409': { description: Reload changed credential state before retrying }
         default: { $ref: '#/components/responses/Error' }
   /identity/v1/directories/{directory}/resolve:
@@ -150,19 +176,23 @@ paths:
                 change:
                   oneOf:
                     - $ref: '#/components/schemas/PutUser'
+                    - $ref: '#/components/schemas/CreateUsers'
                     - $ref: '#/components/schemas/PutGroup'
                     - $ref: '#/components/schemas/Lifecycle'
                     - $ref: '#/components/schemas/ReplaceRoles'
       responses:
         '200':
-          description: Committed resource ID and resulting directory revision
+          description: Resource ID or IDs in batch order and new directory revision
           content:
             application/json:
               schema:
                 type: object
                 additionalProperties: false
-                required: [id, revision]
+                oneOf:
+                  - required: [id, revision]
+                  - required: [ids, revision]
                 properties:
+                  ids: { $ref: '#/components/schemas/IdSet' }
                   id: { $ref: '#/components/schemas/Id' }
                   revision: { $ref: '#/components/schemas/Revision' }
         '409': { description: "Stale revision, replay conflict or immutable binding conflict" }
@@ -183,7 +213,7 @@ components:
     Error:
       description: >-
         HTTP 400 for invalid input, 401 for missing or expired authentication,
-        403 for scope denial, 404 for a missing target and 503 for an
+        403 for scope denial, 404 for a missing target, 413 for capacity and 503 for an
         unavailable authoritative snapshot or uncertain write. Deny on error.
       content:
         application/json:
@@ -194,6 +224,23 @@ components:
             properties:
               code: { type: string, enum: [invalid, unauthorized, forbidden, not_found, conflict, capacity, unavailable] }
   schemas:
+    CredentialKey:
+      type: string
+      pattern: '^((device|code|browser|assertion|refresh|family):[0-9a-f]{64}|scope:0{64})$'
+    Version:
+      type: string
+      pattern: '^([0-9a-f]{32})?$'
+    CredentialChange:
+      type: object
+      additionalProperties: false
+      required: [key, expected_version]
+      properties:
+        key: { $ref: '#/components/schemas/CredentialKey' }
+        expected_version: { $ref: '#/components/schemas/Version' }
+        observe: { type: boolean, default: false }
+        version: { $ref: '#/components/schemas/Version' }
+        sealed: { type: string, maxLength: 65536, pattern: '^([a-zA-Z0-9_-]{40,})?$' }
+        expires_unix: { type: integer, minimum: 0 }
     Id:
       type: string
       pattern: '^[0-9a-f]{32}$'
@@ -236,7 +283,7 @@ components:
     Resolved:
       type: object
       additionalProperties: false
-      required: [user, groups, group_external_ids, roles, authorization_revision, credential_generation]
+      required: [user, groups, group_external_ids, roles, directory_revision, authorization_revision, credential_generation]
       properties:
         user: { $ref: '#/components/schemas/User' }
         groups: { $ref: '#/components/schemas/IdSet' }
@@ -245,9 +292,35 @@ components:
           uniqueItems: true
           items: { type: string, minLength: 1 }
         roles: { $ref: '#/components/schemas/IdSet' }
-        authorization_revision: { $ref: '#/components/schemas/Revision' }
+        directory_revision:
+          $ref: '#/components/schemas/Revision'
+          description: Provisioning precondition for the directory
+        authorization_revision:
+          $ref: '#/components/schemas/Revision'
+          description: Effective user and group policy stamp for managed access tokens
         credential_generation: { $ref: '#/components/schemas/Revision' }
         expires_at: { type: string, format: date-time }
+    CreateUsers:
+      description: Atomic creation of up to 256 users in a single directory revision.
+      type: object
+      additionalProperties: false
+      required: [op, users]
+      properties:
+        op: { const: create_users }
+        users:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [identity, user_name, active]
+            properties:
+              identity: { $ref: '#/components/schemas/ExternalIdentity' }
+              user_name: { type: string, minLength: 1 }
+              display_name: { type: string }
+              region: { type: string }
+              active: { type: boolean }
     PutUser:
       description: Omit id on creation. Updating the identity pair is forbidden.
       type: object

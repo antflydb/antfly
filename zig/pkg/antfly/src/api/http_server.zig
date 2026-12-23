@@ -10119,13 +10119,17 @@ pub const ApiHttpServer = struct {
 
     pub fn authenticateOAuth(self: *ApiHttpServer, token: []const u8) !OAuthAdmission {
         if (self.tenantProfile() != null) return error.Unauthorized;
-        const verifier = self.cfg.oauth_verifier orelse return error.Unauthorized;
-        errdefer _ = verifier.cache.rejected.fetchAdd(1, .monotonic);
+        const configured = self.cfg.oauth_verifier orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const now: i64 = @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s);
+        const verifier = configured.select(a, token) catch {
+            _ = configured.cache.rejected.fetchAdd(1, .monotonic);
+            return error.Unauthorized;
+        };
+        errdefer _ = verifier.cache.rejected.fetchAdd(1, .monotonic);
         var verified = verifier.verify(a, token, now) catch return error.Unauthorized;
         const binding = @import("identity_store.zig").bind(self, a, verifier.config, &verified, now) catch return error.Unauthorized;
         var lease = try manager.acquireSnapshotLease();
