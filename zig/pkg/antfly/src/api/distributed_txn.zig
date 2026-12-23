@@ -3271,6 +3271,10 @@ fn executeMultiTableCommitOnce(
             );
             return switch (failure) {
                 error.UnknownGroup, error.PreDecisionNotProposed => .{ .conflict = participantUnavailableConflict(participants.items[participant_index], .begin) },
+                // As for the coordinator: the abort is durable and a fresh ID
+                // has no older execution, so a moved follower range stays a
+                // definite refusal callers can re-prepare.
+                error.TopologyChanged => if (options.retain_terminal) error.TransactionBeginFailed else error.TopologyChanged,
                 else => error.TransactionBeginFailed,
             };
         }
@@ -8432,6 +8436,7 @@ fn consumerTests() type {
                 reject_origin: bool = false,
                 ambiguous_labelled_begin: bool = false,
                 topology_changed_begin: bool = false,
+                topology_changed_follower: bool = false,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8459,7 +8464,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin,
+                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin or self.topology_changed_follower,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8476,6 +8481,8 @@ fn consumerTests() type {
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
                     if (self.ambiguous_labelled_begin) return error.UnexpectedHttpStatus;
                     if (self.topology_changed_begin) return error.TopologyChanged;
+                    // The coordinator admits BEGIN; the follower's range moved.
+                    if (self.topology_changed_follower and self.begins.items.len != 0) return error.TopologyChanged;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8602,6 +8609,18 @@ fn consumerTests() type {
                     // Only the fresh attempt aborts its coordinator.
                     try std.testing.expectEqual(@as(usize, 1), moved.resolves.items.len);
                     try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, moved.resolves.items[0].status);
+                }
+                {
+                    // The coordinator admits BEGIN, then the follower's range
+                    // moves. After the durable abort, a fresh ID keeps the
+                    // same definite refusal as a coordinator refusal.
+                    var moved_follower: Recorder = .{ .topology_changed_follower = true };
+                    defer moved_follower.deinit(a);
+                    try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), moved_follower.worker(), @splat(32), 10, 11, &labelled, .write, null, .{}));
+                    try std.testing.expectEqual(@as(usize, 1), moved_follower.begins.items.len);
+                    try std.testing.expectEqual(@as(usize, 0), moved_follower.prepares.items.len);
+                    try std.testing.expect(moved_follower.resolves.items.len != 0);
+                    for (moved_follower.resolves.items) |resolve| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, resolve.status);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
