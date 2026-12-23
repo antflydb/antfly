@@ -871,13 +871,31 @@ and 20 writes. Host load ranged from 27 to 43 on 14 CPUs.
   Comparison reports count verified completions by route in the same
   writer window, excluding drain. Isolated reads use the read phase.
   Mean and p99 latencies cover all completions in each category.
-- [ ] Repeat the traced 1478 workload after #2246. Separate routing,
-  descriptor capture, proof waits and execution. Verify that reducing
-  descriptor calls reduces total admission delay without moving waits
-  into transaction delivery. The metadata format reserves revision 283
+- [x] Repeat the traced 1478 workload after #2246. Separate routing,
+  descriptor capture, proof waits and execution.
+  The metadata format reserves revision 283
   for upstream entry catalog changes and 284 for QuePaxa activation.
   Use new clusters for this experiment. Earlier experimental peers
   assigned a different meaning to 283.
+
+- [x] 1485 rebuilt the stripped Debug server at 48b8d60446. Both owner
+  admission tests passed. 1486 and 1487 each rotated 32 batches across
+  16 shards with 12k rows. All 50 and 46 reads were exact and all 35
+  decisions retired in each run. Acquisition p99 was 1109/1321 ms,
+  execution 345/339 ms, release under 1 ms. Materialized mean latency
+  was 767/873 ms and forced scan mean was 1045/1218 ms. The traced
+  acquisition phase spent 57/55 percent securing readers and 26/30
+  percent establishing visibility, including startup probes. Descriptor
+  loading took 93/95 percent of summed per-shard fence time. These
+  overlapping shard timers cannot be added to statement durations.
+- [ ] Distinguish shared descriptor hits, refreshes and independent
+  captures before attributing the remaining cost. Check whether reducing
+  descriptor calls moves delays into transaction delivery. All previous local
+  rates above used stripped Debug builds on a busy host. Use
+  `--optimized` for fast-mode diagnostics. Release comparisons
+  automatically build all arms with `--release=fast` to match
+  `scripts/release/platforms.json`. Repeat on a quiet host before
+  inferring production throughput or enabling automatic activation.
 
 Reproduce from the candidate with clean detached controls. The optional
 release control must match the local origin/v0.3.x ref. Only diagnostics

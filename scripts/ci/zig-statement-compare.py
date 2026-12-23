@@ -82,6 +82,11 @@ def main():
         type=Path,
         help="additional clean origin/v0.3.x checkout for upgrade comparisons",
     )
+    parser.add_argument(
+        "--optimized",
+        action="store_true",
+        help="use release fast builds for diagnostics (automatic for release size)",
+    )
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument(
         "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
@@ -137,7 +142,9 @@ def main():
     arms = (("v03",) if args.release_line else ()) + ARMS
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
+    optimized = args.optimized or args.size == "release"
     manifest = dict(
+        optimize="fast" if optimized else "debug",
         upstream=base,
         release_line=controls["v03"][1] if args.release_line else None,
         candidate=candidate,
@@ -168,6 +175,8 @@ def main():
             prior[key] != manifest[key] for key in ("host", "cpu", "zig", "upstream")
         ):
             parser.error("Comparison platform or baseline changed")
+        if prior.get("optimize", "debug") != manifest["optimize"]:
+            parser.error("Cannot reuse binaries with a different optimization mode")
         original = prior.get("built_candidate", prior["candidate"])
         changed = git(ROOT, "diff", "--name-only", original, candidate, "--")
         if set(changed.splitlines()) - {
@@ -185,6 +194,8 @@ def main():
         dest.mkdir()
         source = controls[arm][0] if arm in controls else ROOT
         cmd = ["zig", "build", "antfly", "-Dstrip=true", "-j1"]
+        if optimized:
+            cmd.append("--release=fast")
         if arm not in controls:
             cmd.append(f"-Dstatement-timeline={arm}")
             if arm == "off":
