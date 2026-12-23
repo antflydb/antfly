@@ -147,6 +147,77 @@ def _proof(server, incarnation, node, action):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_raft_enrollment_promotion_preserves_pq_pin_across_restart():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+
+    def submit(body, *, action="enroll"):
+        return requests.post(
+            server.api_url + "/store-roots/" + action,
+            json=body,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=15,
+        )
+
+    def require_pin(expected):
+        observed = submit(expected, action="enrollment-status")
+        observed.raise_for_status()
+        assert observed.json() == expected
+
+    try:
+        status = requests.get(
+            server.metadata_admin_url + "/metadata/v1/status", timeout=5
+        )
+        status.raise_for_status()
+        incarnation = status.json()["metadata_incarnation"]
+        original = _proof(server, incarnation, 2, "proof")
+        enrolled = submit(original)
+        enrolled.raise_for_status()
+        assert enrolled.json() == original["identity"]
+        promoted = _proof(server, incarnation, 2, "prepare-pq-enrollment")
+        identity = promoted["identity"]
+        binding = promoted["mldsa87"]
+        public = bytes.fromhex(binding["public_key"])
+        assert len(public) == 2592
+        assert len(bytes.fromhex(binding["signature"])) == 4627
+        assert (
+            identity["pq_key_id"]
+            == hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).hexdigest()
+        )
+
+        # Validate both signatures even for an idempotent retry. Keep all
+        # signature lengths intact so these requests reach the verifier.
+        invalid = [
+            {key: value for key, value in promoted.items() if key != "mldsa87"},
+            {**promoted, "signature": original["signature"]},
+            {**promoted, "mldsa87": {**binding, "signature": "00" * 4627}},
+        ]
+        for current in (original["identity"], identity):
+            for request in invalid:
+                assert submit(request).status_code == 400
+            require_pin(current)
+            enrolled = submit(promoted)
+            enrolled.raise_for_status()
+            assert enrolled.json() == identity
+            if current == original["identity"]:
+                server.restart()
+
+        # A forwarded mutation can report an unknown outcome. Never infer
+        # rejection from that response. Read the pin immediately and after
+        # another restart, without a compensating enrollment write.
+        replay = submit(original)
+        assert (replay.status_code, replay.text.strip()) in {
+            (409, "StoreRootEnrollmentChanged"),
+            (503, "MetadataMutationOutcomeUnknown"),
+        }
+        require_pin(identity)
+        server.restart()
+        require_pin(identity)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_standalone_boot_refuses_missing_enrolled_signer():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)

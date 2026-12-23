@@ -279,3 +279,34 @@ def test_checkpoint_verifier_archive_retains_both_root_generations(storage, tmp_
         storage(checkpoint, tmp_path / "conflicting", pin, archive=archive, reject=True)
         checkpoint.write_bytes(_checkpoint([old[2]]))
         storage(checkpoint, tmp_path / "lost-marker", pin, archive=archive, reject=True)
+
+
+def test_checkpoint_verifier_archive_pins_one_root_across_promotion(storage, tmp_path):
+    # The same classical root can acquire its first PQ key. Each checkpoint
+    # must still reconstruct the enrollment that existed at its own cut.
+    identity, verifier, _ = _hybrid_rows(100)
+    previous = _enrollment(99)
+    generations = [(_enrollment(100),), (identity, verifier)]
+    checkpoint = tmp_path / "checkpoint"
+    archives = []
+    for index, rows in enumerate(generations):
+        original = _checkpoint([previous, *rows])
+        checkpoint.write_bytes(original)
+        archive = tmp_path / f"archive-{index}"
+        pin = hashlib.sha256(original).hexdigest()
+        storage(checkpoint, archive, pin, pq_verifiers=index)
+        archives.append((original, pin, archive))
+
+    for index, (original, pin, archive) in enumerate(archives):
+        other = 1 - index
+        output = tmp_path / f"recovered-{index}"
+        checkpoint.write_bytes(_checkpoint([previous]))
+        storage(checkpoint, output, pin, archive=archives[other][2], reject=True)
+        # A compatible store and incarnation cannot authorize overwriting
+        # the other generation's enrollment in either direction.
+        checkpoint.write_bytes(archives[other][0])
+        storage(checkpoint, output, pin, archive=archive, reject=True)
+        checkpoint.write_bytes(_checkpoint([previous]))
+        report = storage(checkpoint, output, pin, archive=archive, pq_verifiers=index)
+        assert report["restored_rows"] == len(generations[index])
+        assert output.read_bytes() == original
