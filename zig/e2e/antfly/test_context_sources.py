@@ -606,6 +606,11 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
 
         result = wait_until(run, timeout_s=30, interval_s=0.2)
         assert result is not None, statement
+        assert result["complete"] is True and result["commit"]["status"] in (
+            "committed",
+            "committed_pending",
+            "committed_repair_required",
+        ), result
         return result
 
     cypher(
