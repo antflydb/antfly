@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import hashlib
 import json
 import os
@@ -398,6 +399,66 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
     table.reclaim_retired_file.assert_not_called()
     assert os.path.samestat(original, path.stat())
     assert original.st_mtime_ns == path.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize("fault", ["sync", "replace", "publishing"])
+def test_completed_retirement_requires_durable_receipt(tmp_path, monkeypatch, fault):
+    from recovery import lifecycle
+
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="aa" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    store = [str(tmp_path), 123, 456, "alice"]
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "retired"
+    state = dict(lifecycle._initial(plan, "retire", store), phase="complete")
+    sync = os.fsync
+
+    def interrupted(fd):
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            raise OSError("unsynced retirement")
+        sync(fd)
+
+    def replace(fd):
+        sync(fd)
+        other = tmp_path / "replacement"
+        other.write_bytes(path.read_bytes())
+        other.chmod(0o600)
+        other.replace(path)
+
+    def read():
+        return lifecycle.completed_retirement(
+            plan, path, operator_secret=secret, store=store
+        )
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A lost directory sync leaves a readable, authenticated receipt.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupted)
+            with pytest.raises(OSError, match="unsynced retirement"):
+                lifecycle._save(path, directory, state, secret)
+        assert path.exists()
+        if fault == "publishing":
+            with pytest.raises(BlockingIOError):
+                read()
+    finally:
+        os.close(directory)
+    with monkeypatch.context() as patch:
+        if fault == "sync":
+            patch.setattr(os, "fsync", interrupted)
+            with pytest.raises(OSError, match="unsynced retirement"):
+                read()
+        elif fault == "replace":
+            patch.setattr(os, "fsync", replace)
+            with pytest.raises(ValueError, match="checkpoint changed"):
+                read()
+    assert read() == state["plan_sha256"]
 
 
 def test_completed_retirement_requires_exact_bound_plan(tmp_path):

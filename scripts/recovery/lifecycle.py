@@ -359,7 +359,15 @@ def completed_retirement(plan, checkpoint, *, operator_secret, store) -> str:
         "invalid operator secret",
     )
     initial = _initial(plan, kind, store)
-    state = _load(Path(checkpoint), operator_secret, initial)
+    # A visible rename can precede the writer's directory sync. Exclude
+    # publication and confirm durability before crediting a missing file.
+    path = Path(checkpoint)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        state = _load(path, operator_secret, initial, directory=directory)
+    finally:
+        os.close(directory)
     _require(
         state["version"] == initial["version"]
         and state["operation"] == kind
