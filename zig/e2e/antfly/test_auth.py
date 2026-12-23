@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -2302,6 +2302,120 @@ def _oauth_fixture(tmp_path, issuer):
         timeout=120,
     )
     return (tmp_path / "oauth.jwt").read_text()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_standalone_oauth_transactions(tmp_path):
+    """Psycopg opens transactions implicitly, including for simple SELECTs."""
+    import shutil
+
+    import psycopg
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or not shutil.which("go"):
+        pytest.skip("requires standalone Antfly and Go")
+
+    role = "role:engineering"
+    issuer = "https://id.example"
+    port = find_free_port()
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        pgwire_port=port,
+        oauth={
+            "issuer": issuer,
+            "audience": "antfly",
+            "jwks_file": str(tmp_path / "oauth.jwks"),
+            "mappings": [{"group": "engineering", "role": role}],
+            "table_grants": [
+                {"role": role, "table": "tx_rows", "operation": op}
+                for op in ("read", "write")
+            ],
+        },
+    )
+
+    def connect(token):
+        return psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname="default",
+            user="__antfly_oauth__",
+            password=token,
+            sslmode="disable",
+            connect_timeout=10,
+        )
+
+    try:
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        for statement in (
+            "CREATE TABLE tx_rows (id BIGINT PRIMARY KEY, region TEXT)",
+            "CREATE TABLE restricted_rows (id BIGINT PRIMARY KEY)",
+        ):
+            admin.post("/sql", {"statement": statement})
+        token = _oauth_fixture(tmp_path, issuer)
+        short = (tmp_path / "expiring.jwt").read_text()
+        expiry = json.loads(base64.urlsafe_b64decode(short.split(".")[1] + "=="))["exp"]
+
+        def ids(conn):
+            return conn.execute("SELECT id FROM tx_rows ORDER BY id").fetchall()
+
+        with connect(token) as writer, connect(token) as observer:
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (1,'west')")
+            assert ids(writer) == [(1,)]
+            assert ids(observer) == []
+            observer.rollback()
+            writer.commit()
+            assert ids(observer) == [(1,)]
+            observer.commit()
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (2,'west')")
+            writer.rollback()
+            assert ids(observer) == [(1,)]
+            observer.rollback()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer.execute("SELECT id FROM restricted_rows")
+            writer.rollback()
+            assert ids(writer) == [(1,)]
+            writer.commit()
+            # Even a valid table writer cannot create a persistent two-phase
+            # transaction that would need a local catalog identity to recover.
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (5,'west')")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer.execute("PREPARE TRANSACTION 'oauth_detached'")
+            writer.rollback()
+            assert ids(observer) == [(1,)]
+
+        # An expired credential cannot commit a write it staged when valid.
+        with closing(connect(short)) as expiring:
+            expiring.execute("INSERT INTO tx_rows (id,region) VALUES (3,'west')")
+            assert ids(expiring) == [(1,), (3,)]
+            time.sleep(max(0, expiry - time.time() + 0.1))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                expiring.commit()
+
+        # Also fence a transaction on a local authorization revision change.
+        with closing(connect(token)) as changing:
+            assert ids(changing) == [(1,)]
+            changing.execute("INSERT INTO tx_rows (id,region) VALUES (4,'east')")
+            admin.put(
+                f"/auth/v1/subjects/{role}/row-filters/tx_rows",
+                {"term": {"region": "west"}},
+            )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                changing.commit()
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname="default",
+            user="admin",
+            password=AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+        ) as local:
+            assert ids(local) == [(1,)]
+    finally:
+        server.stop()
 
 
 def test_standalone_oauth_discovery(tmp_path):

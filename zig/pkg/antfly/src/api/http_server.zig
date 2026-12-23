@@ -2246,7 +2246,7 @@ pub const TableVisibility = enum {
 };
 
 pub const AuthenticatedIdentity = struct {
-    fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
+    pub fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
         const o = self.oauth_policy orelse return true;
         return @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s < o.expires and o.manager.authorization_revision.load(.acquire) == o.revision;
     }

@@ -1536,7 +1536,9 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     };
     var transport: ParticipantTransport = undefined;
     if (cohort.manifest.len != 0) try transport.init(server);
-    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    // Ordinary COMMIT and ROLLBACK settle the already-owned command.
+    // Explicit PREPARE TRANSACTION continues to require a catalog actor.
+    const actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, user);
     source.actor = actor;
     var operation_id: [16]u8 = undefined;
     try server.embedding_provider_runtime.io.randomSecure(&operation_id);

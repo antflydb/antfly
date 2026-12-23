@@ -50,12 +50,23 @@ int main(int argc, char **argv) {
         "oauth_issuer=https://id.example/.well-known/openid-configuration oauth_scope=openid oauth_client_id=antfly-cli require_auth=oauth");
     int ok = 0;
     if (PQstatus(conn) == CONNECTION_OK && transaction) {
-        /* This external role has no local identity for durable SQL ownership. */
         PGresult *begin = PQexec(conn, "BEGIN READ ONLY");
-        const char *state = PQresultErrorField(begin, PG_DIAG_SQLSTATE);
-        ok = PQresultStatus(begin) == PGRES_FATAL_ERROR && state &&
-             !strcmp(state, "42501") && PQtransactionStatus(conn) == PQTRANS_IDLE;
+        ok = PQresultStatus(begin) == PGRES_COMMAND_OK &&
+             PQtransactionStatus(conn) == PQTRANS_INTRANS;
         PQclear(begin);
+        if (ok) {
+            PGresult *rows = PQexec(conn, "SELECT _id FROM docs");
+            ok = PQresultStatus(rows) == PGRES_TUPLES_OK && PQntuples(rows) == 1 &&
+                 !strcmp(PQgetvalue(rows, 0, 0), "visible");
+            PQclear(rows);
+        }
+        if (ok) {
+            PGresult *commit = PQexec(conn, "COMMIT");
+            ok = PQresultStatus(commit) == PGRES_COMMAND_OK &&
+                 !strcmp(PQcmdStatus(commit), "COMMIT") &&
+                 PQtransactionStatus(conn) == PQTRANS_IDLE;
+            PQclear(commit);
+        }
     } else if (PQstatus(conn) == CONNECTION_OK && cursor) {
         PGresult *declare = PQexec(conn, "DECLARE doc_cursor CURSOR WITH HOLD FOR SELECT _id FROM docs");
         ok = PQresultStatus(declare) == PGRES_COMMAND_OK;

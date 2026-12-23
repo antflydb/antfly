@@ -1541,7 +1541,7 @@ pub const Adapter = struct {
             .principal = http_server.transactionPrincipal(self.identity.*) orelse "",
             .instance = try self.server.sql_connection_admission.executionInstance(self.server.embedding_provider_runtime.io),
             .fence = fence.*,
-            .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*),
+            .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*),
         };
     }
     pub fn lockingTransaction(self: *Adapter) ![16]u8 {
