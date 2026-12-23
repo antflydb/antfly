@@ -12296,6 +12296,47 @@ fn logGemma4Memory(self: *CudaCompute) void {
         self.stats.gemma4_ple_host_weight_bytes, self.gemma4.projector_weight_bytes, self.temp_buffers.bytes,
         pinned,                                  self.deferred_device_free_bytes,
     });
+    logResidentWeightInventory(self, physical);
+}
+
+/// Device bytes of the resident weights by role, for the same switch as the
+/// line above: primary storage, BF16 mirror, tensor-core pack, Q8_1 mirror.
+fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_budget.zig").Budget.Snapshot) void {
+    const Role = enum { lookup_table, token_table_and_head, dense_projection, routed_expert, other };
+    var totals: [@typeInfo(Role).@"enum".fields.len][4]u64 = @splat(@splat(0));
+    var counts: [@typeInfo(Role).@"enum".fields.len]u32 = @splat(0);
+    var entries = self.resident_weights.iterator();
+    while (entries.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const tensor = entry.value_ptr;
+        const role: Role = if (std.mem.indexOf(u8, name, "per_layer_token_embd") != null)
+            .lookup_table
+        else if (isLmHeadOrTiedTokenEmbeddingWeightName(name))
+            .token_table_and_head
+        else if (std.mem.indexOf(u8, name, "_exps") != null or std.mem.indexOf(u8, name, "experts") != null)
+            .routed_expert
+        else if (tensor.shape.len == 2 and tensor.quant_type != null)
+            .dense_projection
+        else
+            .other;
+        const index = @backingInt(role);
+        counts[index] += 1;
+        if (tensor.owns_buffer and !tensor.buffer.borrowed) totals[index][0] += tensor.buffer.len;
+        if (tensor.owns_bf16_mirror) totals[index][1] += tensor.bf16_mirror.len;
+        if (tensor.owns_tc_quant) if (tensor.tc_quant) |tc| {
+            totals[index][2] += tc.bytes;
+        };
+        if (tensor.owns_q8_1_mirror) totals[index][3] += tensor.q8_1_mirror.len;
+        if (role == .other or role == .token_table_and_head or role == .lookup_table) if (tensor.buffer.len + tensor.bf16_mirror.len >= 16 << 20)
+            std.log.info("cuda_gemma4_memory_weight name={s} dtype={s} quant={} primary={d} owns={} borrowed={} bf16={d} q8_1={d}", .{
+                name, @tagName(tensor.dtype), tensor.quant_type != null, tensor.buffer.len, tensor.owns_buffer, tensor.buffer.borrowed, tensor.bf16_mirror.len, tensor.q8_1_mirror.len,
+            });
+    }
+    inline for (@typeInfo(Role).@"enum".fields, 0..) |field, index| if (counts[index] != 0)
+        std.log.info("cuda_gemma4_memory_weights role={s} count={d} primary={d} bf16_mirror={d} tensor_core_pack={d} q8_1_mirror={d}", .{
+            field.name, counts[index], totals[index][0], totals[index][1], totals[index][2], totals[index][3],
+        });
+    std.log.info("cuda_gemma4_memory_purposes live={any} peak={any} allocations={d} frees={d}", .{ physical.purpose_live, physical.purpose_peak, physical.allocations, physical.frees });
 }
 
 pub fn beginRequest(ctx: *anyopaque) anyerror!void {
