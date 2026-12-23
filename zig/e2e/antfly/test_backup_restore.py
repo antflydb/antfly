@@ -343,6 +343,8 @@ def _semantic_top_hit(
             {
                 "semantic_search": query,
                 "indexes": [index_name],
+                "hierarchy": {"group_by": {"level": "source"}},
+                "fields": [],
                 "limit": 5,
             },
         )
@@ -374,6 +376,8 @@ def _dense_top_hit(
             {
                 "embeddings": {index_name: vector},
                 "indexes": [index_name],
+                "hierarchy": {"group_by": {"level": "source"}},
+                "fields": [],
                 "limit": 5,
             },
         )
@@ -2143,7 +2147,7 @@ class ThreeByThreeBackupCluster:
         for attribute in ("data_procs", "metadata_procs"):
             try:
                 stop_processes(list(reversed(getattr(self, attribute))))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - re-raise all failures after both roles stop
                 failures.append(error)
             else:
                 setattr(self, attribute, [])
@@ -2300,6 +2304,63 @@ def test_table_backup_restore_round_trip(backup_api):
             timeout_s=60.0,
             interval_s=1.0,
         )
+
+
+def test_portable_restore_reconciles_multiple_indexed_producers(backup_api, tmp_path):
+    table = f"backup_indexed_producers_{time.time_ns()}"
+    backup_api.create_table(table, num_shards=1)
+    for name, field in (("head", "title"), ("parts", "body")):
+        backup_api.put(
+            f"/tables/{table}/artifacts/{name}/enrichment",
+            {
+                "kind": "chunk",
+                "field": field,
+                "chunk_size": 64,
+                "full_text_index": True,
+            },
+        )
+        index = f"{name}_ft"
+        backup_api.create_index(
+            table,
+            index,
+            {"type": "full_text", "field": "text", "sources": [{"artifact": name}]},
+        )
+        backup_api.wait_index_ready(
+            table, index, timeout_s=30, interval_s=0.25, until="complete"
+        )
+
+    def chunks():
+        return backup_api.get(
+            f"/tables/{table}/documents/source?fields=_chunks&artifact_view=seed"
+        )["_chunks"]
+
+    # Deliberately split a short input the configured chunker would keep whole.
+    doc = {"title": "Subject", "body": "abcdefghijklmno"}
+    parts = [
+        {"_chunk_id": 0, "_content": "abcdef", "_start_char": 0, "_end_char": 6},
+        {"_chunk_id": 1, "_content": "ghijklmno", "_start_char": 6, "_end_char": 15},
+    ]
+    backup_api.batch_write(
+        table,
+        inserts={"source": {**doc, "_chunks": {"parts": parts}}},
+        sync_level="full_index",
+    )
+    assert chunks()["parts"] == parts
+    location = _file_location(tmp_path)
+    backup_api.backup_table(
+        table, backup_id="producers", location=location, backup_format="portable"
+    )
+    backup_api.delete_table(table)
+    _wait_until_table_absent(backup_api, table, timeout_s=10, interval_s=0.5)
+    backup_api.restore_table(table, backup_id="producers", location=location)
+    assert wait_until(
+        lambda: _lookup_doc(backup_api, table, "source"), timeout_s=30, interval_s=0.5
+    ), backup_api.debug_logs()
+    assert chunks()["parts"] == parts
+    backup_api.batch_write(
+        table, inserts={"source": {**doc, "tag": "edited"}}, sync_level="full_index"
+    )
+    assert chunks()["parts"] == parts
 
 
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
@@ -2497,6 +2558,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
                     {
                         "semantic_search": "alpha concept",
                         "indexes": ["semantic_chunked_idx"],
+                        "hierarchy": {"group_by": {"level": "source"}},
                         "limit": 5,
                         "fields": ["title", "_chunks", "_embeddings"],
                     },
@@ -3167,7 +3229,7 @@ def test_three_by_three_automatically_splits_oversized_shard(
         for index, (key, expected) in enumerate(rows.items()):
             endpoint = recovery_endpoints[index % len(recovery_endpoints)]
 
-            def row_matches():
+            def row_matches(endpoint=endpoint, key=key, expected=expected):
                 try:
                     result = session.get(
                         f"{endpoint}/tables/{table}/documents/{key}",

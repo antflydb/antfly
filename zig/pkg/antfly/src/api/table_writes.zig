@@ -29785,9 +29785,7 @@ fn reconcileDbArtifactEnrichmentsFromIndexesJson(
     const enrichments = try indexes_api.collectArtifactEnrichmentsFromTableIndexesJsonWithOptions(alloc, indexes_json, embedding_options);
     defer db_mod.types.freeEnrichmentConfigs(alloc, enrichments);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, enrichments);
-    for (enrichments) |cfg| {
-        _ = try db.upsertEnrichment(cfg);
-    }
+    _ = try db.upsertEnrichments(enrichments);
 }
 
 fn parseArtifactEnrichmentConfig(

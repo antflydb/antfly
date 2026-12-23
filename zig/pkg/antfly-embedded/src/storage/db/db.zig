@@ -42383,7 +42383,12 @@ pub const DB = struct {
     }
 
     pub fn upsertEnrichment(self: *DB, cfg: types.EnrichmentConfig) !index_manager_mod.IndexManager.EnrichmentUpsertResult {
-        if (comptime storage_engine.enabled) return storage_engine.call("upsertEnrichment", .{ self, cfg });
+        return (try self.upsertEnrichments(&.{cfg})).singleResult();
+    }
+
+    pub fn upsertEnrichments(self: *DB, configs: []const types.EnrichmentConfig) !index_manager_mod.IndexManager.EnrichmentEnsureSummary {
+        if (configs.len == 0) return .{};
+        if (comptime storage_engine.enabled) return storage_engine.call("upsertEnrichments", .{ self, configs });
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         var replication_mutation = self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
@@ -42397,7 +42402,7 @@ pub const DB = struct {
         }
         try self.enforceVectorMigrationConfigurationGate();
         try self.enforceReplicationWriteGate();
-        return try self.core.upsertEnrichment(cfg);
+        return try self.core.index_manager.upsertEnrichments(self.core.store, configs);
     }
 
     const ResolverCatalogActivity = struct {
@@ -89101,6 +89106,95 @@ test "db relational semantic no-op refreshes authoritative row timestamp" {
     const visible = (try db.get(alloc, "row:refresh")) orelse return error.TestExpectedEqual;
     defer alloc.free(visible);
     try std.testing.expectEqualStrings(value, visible);
+}
+
+test "db portable restore reconciles all indexed producers in one catalog publication" {
+    const a = std.testing.allocator;
+    const reconcile = @import("../../metadata/index_reconcile.zig");
+    var tmp = try TestDirectory.init("restore-catalog");
+    defer tmp.cleanup();
+    const opts = OpenOptions{ .start_index_workers = false, .start_optional_runtime_workers = false };
+    const indexes =
+        \\{"enrichments":[
+        \\  {"name":"head","kind":"chunk","field":"title","chunk_size":32,"full_text_index":true},
+        \\  {"name":"parts","kind":"chunk","field":"body","chunk_size":64,"full_text_index":true}],
+        \\ "head_ft":{"type":"full_text","field":"text","sources":[{"artifact":"head"}]},
+        \\ "parts_ft":{"type":"full_text","field":"text","sources":[{"artifact":"parts"}]}}
+    ;
+    {
+        var db = try DB.open(a, tmp.path(), opts);
+        defer db.close();
+        const hidden = try reconcile.reconcileDbIndexesWithOptions(a, &db, indexes, .{ .restore_build_only = true });
+        try std.testing.expectEqual(2, hidden.indexes_added);
+        try std.testing.expectEqual(0, hidden.enrichments_added);
+        try std.testing.expect(try db.getEnrichment(a, .chunk, "head") == null);
+        const before = db.core.index_manager.writePlanGeneration();
+        const visible = try reconcile.reconcileDbIndexesWithOptions(a, &db, indexes, .{});
+        try std.testing.expectEqual(2, visible.enrichments_added);
+        const after = db.core.index_manager.writePlanGeneration();
+        try std.testing.expectEqual(before + 1, after);
+        const unchanged = try reconcile.reconcileDbIndexesWithOptions(a, &db, indexes, .{});
+        try std.testing.expectEqual(0, unchanged.enrichments_added + unchanged.enrichments_updated);
+        try std.testing.expectEqual(after, db.core.index_manager.writePlanGeneration());
+
+        // A late error must undo both replacements and appends, including
+        // any changes made before the backing array grew.
+        try std.testing.expectError(error.InvalidEnrichmentConfig, reconcile.ensureEnrichments(&db, &.{
+            .{ .name = "head", .kind = .chunk, .field = "changed", .chunk_size = 32 },
+            .{ .name = "new", .kind = .chunk, .field = "title", .chunk_size = 64 },
+            .{ .name = "bad", .kind = .chunk, .field = "body", .chunk_size = 0 },
+        }));
+        try std.testing.expectEqual(after, db.core.index_manager.writePlanGeneration());
+        try std.testing.expect(try db.getEnrichment(a, .chunk, "new") == null);
+        var head = (try db.getEnrichment(a, .chunk, "head")).?;
+        defer head.deinit(a);
+        try std.testing.expectEqualStrings("title", head.field);
+    }
+    var reopened = try DB.open(a, tmp.path(), opts);
+    defer reopened.close();
+    try std.testing.expect(try reopened.getEnrichment(a, .chunk, "new") == null);
+    const visible = try reconcile.reconcileDbIndexesWithOptions(a, &reopened, indexes, .{});
+    try std.testing.expectEqual(0, visible.enrichments_added + visible.enrichments_updated);
+}
+
+test "db portable restore reconciles producer changes after a fenced catalog write" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("restore-catalog-fence");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .identity_namespace = .{ .table_id = 1 }, .executor = .{ .backend = .manual }, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "first", .kind = .chunk, .field = "old", .chunk_size = 64 });
+    const topology = @import("relational/integrity/topology.zig");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("", &digest, .{});
+    const fence = topology.Fence{ .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 1, .role = .backup_snapshot, .namespace = db.core.identity_namespace, .catalog_digest = digest };
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageBegin(&txn, fence);
+        try txn.commit();
+    }
+    const configs = [_]types.EnrichmentConfig{
+        .{ .name = "first", .kind = .chunk, .field = "changed", .chunk_size = 32 },
+        .{ .name = "second", .kind = .chunk, .field = "other", .chunk_size = 32 },
+    };
+    const manager = db.core.index_manager;
+    const generation = manager.writePlanGeneration();
+    // Exercise the transaction guard after staging the execution overlay.
+    try std.testing.expectError(error.IntegrityTopologyBusy, manager.upsertEnrichments(db.core.store, &configs));
+    try std.testing.expectEqual(generation, manager.writePlanGeneration());
+    try std.testing.expectEqualStrings("old", manager.getEnrichment(.chunk, "first").?.source_field);
+    try std.testing.expect(manager.getEnrichment(.chunk, "second") == null);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try topology.stageCancel(&txn, fence);
+        try txn.commit();
+    }
+    const result = try db.upsertEnrichments(&configs);
+    try std.testing.expectEqual(1, result.added);
+    try std.testing.expectEqual(1, result.updated);
+    try std.testing.expectEqual(generation + 1, manager.writePlanGeneration());
 }
 
 test "db portable restore retains caller-supplied chunks and their vectors across edits" {

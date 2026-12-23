@@ -14378,37 +14378,74 @@ pub const IndexManager = struct {
         unchanged,
     };
 
-    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
-        self.catalog_mutex.lockExclusive();
-        defer self.catalog_mutex.unlockExclusive();
-        var internal = try enrichmentFromPublic(self.alloc, cfg);
-        errdefer internal.deinit(self.alloc);
+    pub const EnrichmentEnsureSummary = struct {
+        added: usize = 0,
+        updated: usize = 0,
 
-        try validateEnrichmentConfig(self, internal);
-
-        for (self.enrichments.items) |*entry| {
-            if (!std.mem.eql(u8, entry.name, internal.name)) continue;
-            if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) {
-                internal.deinit(self.alloc);
-                return .unchanged;
-            }
-
-            // Changing the cardinality of a live consumer requires rebuilding its
-            // persisted member mappings, replay state and publication coverage.
-            if (entry.kind == .embedding and internal.kind == .embedding and
-                (entry.embedding_input == .pdf_page_images) != (internal.embedding_input == .pdf_page_images) and
-                try self.embeddingHasIndexConsumer(internal.name)) return error.EnrichmentInUse;
-
-            var previous = entry.*;
-            entry.* = internal;
-            errdefer entry.* = previous;
-            try self.publishEnrichmentsLocked(store);
-            previous.deinit(self.alloc);
-            return .updated;
+        pub fn changed(self: @This()) bool {
+            return self.added != 0 or self.updated != 0;
         }
 
-        try self.appendEnrichmentLocked(store, internal);
-        return .added;
+        pub fn singleResult(self: @This()) EnrichmentUpsertResult {
+            if (self.added != 0) return .added;
+            return if (self.updated != 0) .updated else .unchanged;
+        }
+    };
+
+    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
+        return (try self.upsertEnrichments(store, &.{cfg})).singleResult();
+    }
+
+    /// A hidden restore owner can already have physical consumers of several
+    /// missing producers. Validate and publish the complete graph once, never
+    /// an invalid prefix of the desired definitions.
+    pub fn upsertEnrichments(self: *IndexManager, store: anytype, configs: []const types.EnrichmentConfig) !EnrichmentEnsureSummary {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+
+        const checkpoint = self.enrichments.items.len;
+        const Replacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
+        var replaced: std.ArrayList(Replacement) = .empty;
+        defer replaced.deinit(self.alloc);
+        errdefer {
+            // Appends may move entries. Undo replacements by slot, in reverse
+            // order, before freeing any newly appended definitions.
+            while (replaced.pop()) |undo| {
+                self.enrichments.items[undo.index].deinit(self.alloc);
+                self.enrichments.items[undo.index] = undo.previous;
+            }
+            self.truncateEnrichments(checkpoint);
+        }
+
+        for (configs) |cfg| {
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            errdefer internal.deinit(self.alloc);
+            for (self.enrichments.items, 0..) |*entry, i| {
+                if (!std.mem.eql(u8, entry.name, internal.name)) continue;
+                if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) {
+                    internal.deinit(self.alloc);
+                    break;
+                }
+
+                // Changing the cardinality of a live consumer requires rebuilding its
+                // persisted member mappings, replay state and publication coverage.
+                if (entry.kind == .embedding and internal.kind == .embedding and
+                    (entry.embedding_input == .pdf_page_images) != (internal.embedding_input == .pdf_page_images) and
+                    try self.embeddingHasIndexConsumer(internal.name)) return error.EnrichmentInUse;
+
+                try replaced.append(self.alloc, .{ .index = i, .previous = entry.* });
+                entry.* = internal;
+                break;
+            } else {
+                try self.enrichments.append(self.alloc, internal);
+            }
+        }
+
+        const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
+        if (!summary.changed()) return summary;
+        try self.publishEnrichmentsLocked(store);
+        for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
+        return summary;
     }
 
     pub fn removeEnrichment(self: *IndexManager, store: anytype, kind: types.EnrichmentKind, name: []const u8) !bool {
