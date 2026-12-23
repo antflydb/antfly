@@ -464,10 +464,12 @@ const AbsentGraph = struct {
         try check(ctx);
     }
     /// A graph-indexed table without triggers or incoming FKs, in coordinated
-    /// batches: plain INSERTs commit their UNIQUE work once and refuse a
-    /// duplicate, and a graph edge transform that also changes the UNIQUE
-    /// column is staged by graph preparation, adopted exactly by integrity
-    /// preparation, and refused whole on a duplicate value.
+    /// batches. Raw graph preparation stages every row of a table request
+    /// with a graph write and attaches with reuse_explicit, so integrity
+    /// preparation adopts those stages. Covered: plain INSERTs, an edge
+    /// transform that changes the UNIQUE column (UPDATE adoption), and a
+    /// fresh INSERT beside an edge transform (INSERT adoption, where a second
+    /// stage fails receipt verification). Each refuses whole on a duplicate.
     fn uniqueGraphInsert(ctx: *fixture.Context) !void {
         try command(ctx, "CREATE TABLE unique_graph(id TEXT PRIMARY KEY,n BIGINT UNIQUE)");
         _ = try fixture.waitServingSchema(ctx, "unique_graph", 0);
@@ -492,8 +494,20 @@ const AbsentGraph = struct {
         try scalar(ctx, "SELECT n FROM unique_graph WHERE id='v'", 3);
         try uniqueEdges(ctx, "v", &.{"u"});
         try scalar(ctx, "SELECT count(*) FROM plain_peer WHERE id='t'", 0);
+        // An edge transform on existing x activates graph preparation for the
+        // whole table request, so it also stages the fresh INSERT of y.
+        // Integrity must adopt that INSERT stage; a second INSERT stage of a
+        // previously absent row is rejected by receipt verification.
+        try multiBatch(ctx, "{\"tables\":{\"unique_graph\":{\"inserts\":{\"y\":{\"id\":\"y\",\"n\":5}},\"transforms\":[{\"key\":\"x\",\"operations\":[{\"op\":\"$push\",\"path\":\"_edges.g.R\",\"value\":{\"target\":\"u\"}}]}]},\"plain_peer\":{\"inserts\":{\"o\":{\"id\":\"o\",\"n\":1}}}},\"sync_level\":\"full_index\"}", null);
+        try awaitScalar(ctx, "SELECT n FROM unique_graph WHERE id='y'", 5);
+        try uniqueEdges(ctx, "x", &.{"u"});
+        // The same shape with a duplicate value refuses the whole decision.
+        try multiBatch(ctx, "{\"tables\":{\"unique_graph\":{\"inserts\":{\"z\":{\"id\":\"z\",\"n\":5}},\"transforms\":[{\"key\":\"x\",\"operations\":[{\"op\":\"$push\",\"path\":\"_edges.g.R\",\"value\":{\"target\":\"v\"}}]}]},\"plain_peer\":{\"inserts\":{\"m\":{\"id\":\"m\",\"n\":1}}}},\"sync_level\":\"full_index\"}", 409);
+        try scalar(ctx, "SELECT count(*) FROM unique_graph WHERE id='z'", 0);
+        try uniqueEdges(ctx, "x", &.{"u"});
+        try scalar(ctx, "SELECT count(*) FROM plain_peer WHERE id='m'", 0);
         try scalar(ctx, "SELECT count(*) FROM plain_peer WHERE id='r'", 0);
-        try batch(ctx, "plain_peer", "{\"deletes\":[\"q\",\"s\"],\"sync_level\":\"full_index\"}", 201);
+        try batch(ctx, "plain_peer", "{\"deletes\":[\"q\",\"s\",\"o\"],\"sync_level\":\"full_index\"}", 201);
     }
     fn check(ctx: *fixture.Context) !void {
         try awaitScalar(ctx, "SELECT n FROM plain_graph WHERE id='a'", 3);

@@ -404,14 +404,29 @@ pub const Broker = struct {
     /// Logical OLD may be a staged row. Bind every selected effect to the
     /// coordinator retained physical predicate before producing any receipt.
     pub fn bindPhysicalPredicates(self: *Broker, tables: []const local.api_distributed_txn_contract.TableCommitRequest) !void {
+        // Index each table's predicates by key once rather than scanning them
+        // for every stage. The first match wins, as with a linear scan.
+        const Predicate = @FieldType(local.api_distributed_txn_contract.TableCommitRequest, "predicates");
+        const Guards = std.StringHashMapUnmanaged(std.meta.Child(Predicate));
+        var by_table: std.StringHashMapUnmanaged(Guards) = .empty;
+        defer {
+            var it = by_table.valueIterator();
+            while (it.next()) |guards| guards.deinit(self.a);
+            by_table.deinit(self.a);
+        }
+        for (tables) |table| {
+            const slot = try by_table.getOrPut(self.a, table.table_name);
+            if (slot.found_existing) continue;
+            slot.value_ptr.* = .empty;
+            for (table.predicates) |candidate| {
+                const guard = try slot.value_ptr.getOrPut(self.a, candidate.key);
+                if (!guard.found_existing) guard.value_ptr.* = candidate;
+            }
+        }
         for (self.stages.items) |stage| {
             if (!stage.selected or stage.row.skipped) continue;
-            const table = for (tables) |candidate| {
-                if (std.mem.eql(u8, candidate.table_name, stage.entry.binding.physical_name)) break candidate;
-            } else return error.SqlTriggerCoordinationRequired;
-            const guard = for (table.predicates) |candidate| {
-                if (std.mem.eql(u8, candidate.key, stage.row.key)) break candidate;
-            } else return error.SqlTriggerCoordinationRequired;
+            const guards = by_table.getPtr(stage.entry.binding.physical_name) orelse return error.SqlTriggerCoordinationRequired;
+            const guard = guards.get(stage.row.key) orelse return error.SqlTriggerCoordinationRequired;
             if (guard.expected_version != 0 and guard.expected_content_digest == null) return error.MissingPrimaryObservation;
             if (stage.physical_bound and (stage.preimage_version != guard.expected_version or !std.meta.eql(stage.preimage_digest, guard.expected_content_digest))) return error.VersionConflict;
             stage.preimage_version = guard.expected_version;
@@ -709,11 +724,11 @@ pub const Broker = struct {
         const self: *Broker = @ptrCast(@alignCast(raw));
         try self.root.context.ensureActive();
         const entry = try self.load(input.table);
-        // The broker spans the entire writable CTE. Only SQL requests
-        // adoption, and SQL may already have staged any target, including a
-        // plain one it observed. Adoption is always exact. Only a plain
-        // sibling target that nothing staged enters the integrity overlay
-        // here for the first time.
+        // The broker spans the entire writable CTE. SQL and raw graph
+        // preparation (both attach with reuse_explicit) request adoption, and
+        // either may already have staged any target, including a plain one.
+        // Adoption is always exact. Only a plain sibling target that nothing
+        // staged enters the integrity overlay here for the first time.
         if (input.adopt_existing) {
             var digest: ?catalog.trigger_handoff.Digest = null;
             if (input.after) |value| {
@@ -778,13 +793,11 @@ pub const Broker = struct {
         const self: *Broker = @ptrCast(@alignCast(raw));
         const stage: *Stage = @ptrCast(@alignCast(token));
         // The token is a live, same-owner capability, never a wire pointer.
-        for (self.stages.items) |owned| if (owned == stage) {
-            // Completion is selected here; final WITH CHECK for the whole
-            // unpublished row set precedes every AFTER invocation in finish.
-            try self.selectStage(stage);
-            return;
-        };
-        return error.InvalidSqlTriggerManifest;
+        const owned = self.stage_tokens.get(token) orelse return error.InvalidSqlTriggerManifest;
+        if (owned != stage) return error.InvalidSqlTriggerManifest;
+        // Completion is selected here; final WITH CHECK for the whole
+        // unpublished row set precedes every AFTER invocation in finish.
+        try self.selectStage(stage);
     }
 };
 
