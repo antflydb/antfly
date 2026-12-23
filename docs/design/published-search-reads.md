@@ -13,11 +13,11 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1450 passed 2,015 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1450 had no public failures or internal apply or read-index timeouts. The 1444 connection refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1450 retired 1,224 decisions and overlapped 13 commits with one scan. Peak RSS was 2.77 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1455 passed 2,193 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1455 had no public failures but five apply and 15 read-index timeouts. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1455 retired all 1,224 decisions but exceeded 3 GiB peak RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Run 1450 passed the full ladder. Run 1451 was contaminated by competing builds. Require an isolated
+- [ ] **Main rollout.** Run 1455 failed resource and admission gates. Run 1451 was contaminated by competing builds. Require an isolated
   comparison, investigation of write cost and resolution of the
   intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
@@ -649,6 +649,29 @@ never replay an unconfirmed mutation to collect more samples.
   Direct new split reservations now require the planned parent cover
   and reject stale generation or activation before proposal. Replay
   and rollback are unchanged. Measure the write cost independently.
+
+- [ ] Run 1454 at `f0790deb87` passed 351 component tests but
+  failed the handoff fixture disk guard. Remove obsolete diagnostic
+  executables before starting. Run 1455 passed the component suite
+  and 33 cluster fixtures. The last workload returned 2,024 exact
+  materialized results and 169 correct forced scans in 559.110 s.
+  Their p99s were 1,613 and 4,557 ms. Batch p99 was 965 ms.
+  All decisions retired. **Qualification failed** with 3,303,152 KiB
+  peak RSS (limit 3,145,728), five apply timeouts and 15 read-index
+  timeouts. The first backlog samples name positions 151 and 166
+  on one shard. The diagnostics did not preserve its completion times.
+  Neither the cause nor a relationship to the bounded debt seek is
+  established. Keep both gates unchanged.
+
+- [x] Correlate up to 16 timed-out apply positions with subsequent
+  storage or projection completions by group and index. Keep the
+  workload phase of the timeout. Ten Python fixture checks passed.
+  Run 1456 loaded 120,000 rows but its short rotation count conflicted
+  with resource mode. Run 1457 used 20 rotations without resource mode
+  and enabled stall tracing. It passed 30 reads, retired 44 decisions
+  and recorded three recovery deferrals. The longest decision (5,218 ms)
+  included a 532 ms native commit followed by a 4,623 ms gate hold.
+  This does not attribute run 1455's failures or qualify resource use.
 
 #### Native reader boundary
 

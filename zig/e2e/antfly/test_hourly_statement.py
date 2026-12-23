@@ -347,10 +347,9 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
-def statement_failures(lines, boundaries):
+def phased_lines(lines, boundaries):
     # Boundaries are byte offsets in the disposable process log. Attribute
     # split lines to their start, never to the next workload phase.
-    failures = Counter()
     offset = 0
     phases = iter(boundaries)
     phase = "activation"
@@ -360,6 +359,12 @@ def statement_failures(lines, boundaries):
             phase = next_boundary[1]
             next_boundary = next(phases, None)
         offset += len(line)
+        yield phase, line
+
+
+def statement_failures(lines, boundaries):
+    failures = Counter()
+    for phase, line in phased_lines(lines, boundaries):
         match = re.search(rb"statement_failure phase=(\w+) cause=(\w+)$", line)
         if match:
             failures[phase, *[value.decode("ascii") for value in match.groups()]] += 1
@@ -694,6 +699,58 @@ def test_admission_wait_samples_bound_and_filter():
     )
 
 
+def apply_timeout_evidence(lines, boundaries):
+    """Correlate a timed-out position with its eventual slow worker completion."""
+    timeout = re.compile(
+        rb"data raft apply wait timed out group_id=(\d{1,20}) target=(\d{1,20})\b"
+    )
+    completion = re.compile(
+        rb"warning: ordered (storage|projection) completion group=(\d{1,20}) "
+        rb"index=(\d{1,20}) (?:phase=(\w+) )?elapsed_ms=(\d{1,20})\b"
+    )
+    samples = {}
+    for phase, line in phased_lines(lines, boundaries):
+        if event := timeout.search(line):
+            key = int(event[1]), int(event[2])
+            if len(samples) < 16:
+                samples.setdefault(key, dict(phase=phase))
+        elif samples and (event := completion.match(line)):
+            key = int(event[2]), int(event[3])
+            if key in samples:
+                kind = event[1].decode("ascii")
+                if event[4] in (b"prepare", b"commit"):
+                    kind = event[4].decode("ascii")
+                ms = int(event[5])
+                samples[key][kind] = max(ms, samples[key].get(kind, 0))
+    return samples
+
+
+def test_apply_timeout_evidence_joins_exact_positions_across_phases():
+    first = b"data raft apply wait timed out group_id=7 target=151 applied=150\n"
+    native = b"warning: ordered storage completion group=7 index=151 phase=commit elapsed_ms=5010 result=ok end_ns=1\n"
+    projection = (
+        b"warning: ordered projection completion group=7 index=151 elapsed_ms=180\n"
+    )
+    rows = [
+        first,
+        native,
+        projection,
+        native.replace(b"7 ", b"8 "),
+        projection.replace(b"151", b"152"),
+    ]
+    assert apply_timeout_evidence(rows, [(0, "seed"), (len(first), "rotation")]) == {
+        (7, 151): dict(phase="seed", commit=5010, projection=180)
+    }
+    assert (
+        len(
+            apply_timeout_evidence(
+                [first.replace(b"151", str(i).encode()) for i in range(32)], []
+            )
+        )
+        == 16
+    )
+
+
 def check_statement_admission(path, boundaries):
     # Topology changes during activation invalidate old route proofs. Count
     # these recaptures separately from missed deadlines or ambiguous writes.
@@ -709,6 +766,11 @@ def check_statement_admission(path, boundaries):
     ):
         with path.open(errors="replace") as stream:
             print(f"hourly wait_samples={admission_wait_samples(stream)}")
+    if waits["apply_timeout"]:
+        with path.open("rb") as stream:
+            print(
+                f"hourly stalled_positions={apply_timeout_evidence(stream, boundaries)}"
+            )
     assert not (
         waits["read_index_timeout"]
         or waits["apply_timeout"]
