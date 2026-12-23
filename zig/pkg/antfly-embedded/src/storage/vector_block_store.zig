@@ -6481,6 +6481,21 @@ fn openInternalWithState(
         // Establish durability before a writable owner can reuse that payload.
         try storage.syncFileContentsAbsolute(wal_path);
     }
+    // Publish the replayed extent once on cold writer recovery. Staged
+    // readers and refreshes must never race the publication owner. The
+    // replay above has already repaired or synced the active generation.
+    if (directory_owner != null and prepared == null and previous == null and
+        !read_only and store.manifest != null and wal.committed_bytes > store.wal_committed_bytes)
+    {
+        var durable = store.manifest.?;
+        durable.wal_committed_bytes = wal.committed_bytes;
+        const encoded = try store.encodeManifest(alloc, durable);
+        defer alloc.free(encoded);
+        const current_path = try store.currentPathAlloc();
+        defer alloc.free(current_path);
+        try generation_publication.publishControlFile(alloc, storage, current_path, encoded);
+        store.manifest = durable;
+    }
     store.wal_committed_bytes = wal.committed_bytes;
     store.last_committed_batch = wal.last_committed_batch;
     store.covered_source_sequence = @max(store.covered_source_sequence, wal.covered_source_sequence);
@@ -10080,6 +10095,12 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         var live = try Store.openReaders(a, storage, root, &parent, false, null);
         defer live.deinit();
         try std.testing.expectEqual(@as(u64, 3), live.store.covered_source_sequence);
+        try std.testing.expectEqual(live.store.wal_committed_bytes, live.store.manifest.?.wal_committed_bytes);
+        {
+            var reader = try Store.openReaders(a, storage, root, &parent, true, null);
+            defer reader.deinit();
+            try std.testing.expectEqual(live.store.wal_committed_bytes, reader.store.manifest.?.wal_committed_bytes);
+        }
         try std.testing.expectEqualSlices(f32, &.{7}, (try live.get("later-patient", 3, 1)).vector.vectorView().?);
         const extent = live.store.manifest.?.sealed_wals.slice()[0];
         const path = try live.store.walPathAlloc(extent.generation);

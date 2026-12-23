@@ -849,6 +849,18 @@ pub const Store = struct {
             defer alloc.free(wal_path);
             try storage.syncFileContentsAbsolute(wal_path);
         }
+        // CURRENT can name the active generation before the first append.
+        // Only writer recovery has both validated the commit records and
+        // fenced the WAL (or atomically replaced an incomplete tail).
+        // Keep the segment floor and the sealed extents unchanged.
+        if (mode == .writer and store.wal_protection != null and
+            recovered.replay.committed_bytes > checkpoint.wal_committed_bytes)
+        {
+            var durable = checkpoint;
+            durable.wal_committed_bytes = recovered.replay.committed_bytes;
+            try store.publishCurrent(current_path, &durable.encode());
+            store.checkpoint = durable;
+        }
         store.wal_committed_bytes = recovered.replay.committed_bytes;
         store.wal_has_state_records = replayHasStateRecords(&recovered.replay);
         store.last_committed_batch = recovered.replay.last_committed_batch;
@@ -3420,4 +3432,60 @@ test "enrolled HBC posting metadata reuses authenticated index pages" {
         const last = (try rows.get(a, view, .metadata, count, vectors.max_query_bytes)).?;
         try std.testing.expectEqual(count, std.mem.readInt(u64, last[0..8], .little));
     }
+}
+
+test "enrolled posting vector WAL recovery publishes only the durable replay boundary" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const scope = DirectoryScope.init(&parent, "profiles");
+    var writer = posting_segment.Writer.init(a);
+    defer writer.deinit();
+    try writer.appendBaseAt(7, 1, "private-posting");
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const current = try checkpointCurrentPathAlloc(a, root);
+    defer a.free(current);
+    var committed: u64 = 0;
+    {
+        var store = try Store.openScoped(a, storage, root, false, scope);
+        defer store.deinit();
+        try store.publishCheckpoint(1, 1, bytes);
+        try store.appendCoverage(1, 2, .{});
+        try std.testing.expect(try store.sealWalForCheckpoint());
+        try store.appendCoverage(2, 3, .{});
+        committed = store.wal_committed_bytes;
+        try std.testing.expect(committed > store.checkpoint.?.wal_committed_bytes);
+    }
+    {
+        var reader = try Store.openScoped(a, storage, root, true, scope);
+        defer reader.deinit();
+        try std.testing.expectEqual(committed, reader.wal_committed_bytes);
+        try std.testing.expect(reader.checkpoint.?.wal_committed_bytes < committed);
+    }
+    {
+        var recovered = try Store.openScoped(a, storage, root, false, scope);
+        defer recovered.deinit();
+        try std.testing.expectEqual(committed, recovered.checkpoint.?.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u64, 1), recovered.checkpoint.?.covered_source_sequence);
+        try std.testing.expectEqual(@as(u64, 3), recovered.covered_source_sequence);
+        try std.testing.expectEqual(1, recovered.checkpoint.?.sealed_wal_count);
+    }
+    const pin = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(pin);
+    var again = try Store.openScoped(a, storage, root, false, scope);
+    defer again.deinit();
+    try std.testing.expectEqual(committed, again.checkpoint.?.wal_committed_bytes);
+    const same = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, pin, same);
 }
