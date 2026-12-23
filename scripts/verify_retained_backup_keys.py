@@ -34,6 +34,7 @@ from pathlib import Path
 
 from recovery.archives import (
     repository_member_digest,
+    retained_archive_bindings,
     PLAIN_AFE_PAYLOADS,
     managed_table_inventory,
     validate_archive_metadata,
@@ -3130,7 +3131,199 @@ def history_bindings(item, row):
         )
 
 
-def conflicting_directory_evidence(copies, results):
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def raft_binding(copy):
+    """Preserve wrapper assignments, independent of audit and snapshot order."""
+    fmt = copy["format"]
+    if fmt in RAFT_DIRECTORY_FORMATS:
+        descriptor = copy["descriptor"]
+        identity = {
+            **descriptor,
+            "snapshots": {s["path"]: s for s in descriptor["snapshots"]},
+        }
+        if "historical_checkpoints" in descriptor:
+            identity["historical_checkpoints"] = {
+                pin["path"]: pin["sequence"]
+                for pin in descriptor["historical_checkpoints"]
+            }
+        wrappers = {
+            (w["role"], w["path"]): w["wrapping_key_id"] for w in copy["wrappers"]
+        }
+    else:
+        identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
+        if fmt == "raft_cohort_selection":
+            identity["phase"] = copy["phase"]
+        wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
+    return fmt, identity, wrappers
+
+
+def local_copy_bindings(copy):
+    """Use identical evidence rules within one inventory and across the fleet."""
+    fmt = copy.get("format", "afe")
+    if copy["status"] in ("unverified", "destruction_confirmed"):
+        return
+    if fmt.startswith("directory_"):
+        # Each envelope has its own cipher even when a rewrap preserves
+        # the encrypted artifact. This also applies to an empty WAL,
+        # which has no payload frames to associate with a file digest.
+        if "envelope_cipher" in copy:
+            envelope = (
+                copy["expected_sha256"]
+                if fmt == "directory_key"
+                else copy["envelope_sha256"]
+            )
+            yield ("envelope_cipher", envelope), copy["envelope_cipher"]
+        if fmt == "directory_key":
+            return
+    if fmt in (
+        "directory_primary_checkpoint",
+        "directory_index_checkpoint",
+    ):
+        # The checkpoint digest covers both the manifest and all run
+        # files, even when an audit requested only key dependencies.
+        for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
+            if field in copy:
+                yield (field, copy["expected_sha256"]), copy[field]
+        return
+    if fmt == LAKE_CACHE_FORMAT:
+        # Different nodes may use the same cache root and owner. Only
+        # identical marker bytes must authenticate the same envelope.
+        proof = {k: copy[k] for k in LAKE_CACHE_EVIDENCE}
+        yield copy["expected_sha256"], (fmt, proof)
+        return
+    if fmt in ARTIFACT_ROOTS:
+        # Rewraps can change every envelope byte without changing the
+        # root key. A spool key can also bind different inventory IDs.
+        yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
+        if fmt == "artifact_root":
+            yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
+        # An envelope may span many generations. Only a complete tree
+        # digest pins the payload counts and observed page ciphers.
+        yield (
+            copy["envelope_sha256"],
+            (
+                fmt,
+                copy["namespace"],
+                copy["data_key_id"],
+                copy["wrapping_key_id"],
+                copy["envelope_cipher"],
+            ),
+        )
+        yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
+        return
+    if fmt == "raft_snapshot":
+        # An offline voter can retain a different cut. A fleet cannot
+        # clear a transfer key if any such inventory checked only WALs.
+        yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
+        transfer = tuple(copy.get(field) for field in RAFT_TRANSFER_FIELDS)
+        if "transfer_scope" in copy:
+            # The logical digest covers the cut, witness and transfer
+            # bytes before voter-specific WAL encryption. The transfer
+            # authenticates its group and scope, independent of the node.
+            group = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+            yield (
+                ("raft_snapshot_transfer", copy["digest"]),
+                (group, copy["index"], copy["term"], transfer),
+            )
+            # WAL rewraps and independent voter encryption preserve the
+            # authenticated transfer bytes. Compare exact roles and counts,
+            # even if the same suites are present under different keys.
+            if "transfer_dependencies" in copy:
+                yield (
+                    ("raft_transfer_dependencies", copy["digest"]),
+                    (
+                        copy["transfer_materialization"],
+                        copy["transfer_dependencies"],
+                    ),
+                )
+            if "transfer_ciphers" in copy:
+                yield (
+                    ("raft_transfer_ciphers", copy["digest"]),
+                    copy["transfer_ciphers"],
+                )
+        identity = (
+            fmt,
+            copy["owner"],
+            copy["index"],
+            copy["term"],
+            copy["digest"],
+            copy["cipher"],
+            *transfer,
+        )
+        yield (
+            copy["expected_sha256"],
+            (
+                *identity,
+                copy["ciphertext_digest"],
+                copy["wrapping_key_id"],
+                copy["size_bytes"],
+            ),
+        )
+        if "envelope_cipher" in copy:
+            yield (
+                ("envelope_cipher", copy["expected_sha256"]),
+                copy["envelope_cipher"],
+            )
+        # A header-only rewrap may change the wrapper suite, key and total
+        # length but it preserves the encrypted frames and logical cut.
+        if copy["ciphertext_digest"] != EMPTY_SHA256:
+            yield ("raft_snapshot_payload", copy["ciphertext_digest"]), identity
+        return
+    if fmt.startswith("directory_"):
+        # Rewrapping changes the envelope and wrapping key, not the
+        # authenticated store, position or contents of a retained file.
+        # An empty WAL has no authenticated frame and shares its digest
+        # with every other empty WAL, even across unrelated stores.
+        digest = copy["expected_sha256"]
+        if fmt == "directory_wal_segment" and digest == EMPTY_SHA256:
+            return
+        _, _, fields = directory_artifact_identity(copy)
+        yield digest, (fmt, copy["object_id"], {k: copy[k] for k in fields})
+        for field in (
+            "wal_cipher_counts",
+            "manifest_cipher_counts",
+            "index_cipher",
+            "control_cipher",
+            "source_cipher",
+            "admission_checksum",
+            "segment_checksum",
+            "logical_bytes",
+        ):
+            if field in copy:
+                yield (field, digest), copy[field]
+        if fmt == "directory_index_control":
+            # Local control references may differ. Compare authenticated
+            # membership independent of the order of segment descriptors.
+            yield (
+                ("control_members", digest),
+                (
+                    copy["active_extent"],
+                    copy["sealed_extents"],
+                    {(s["generation"], s.get("shard")): s for s in copy["segments"]},
+                ),
+            )
+        return
+    if fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS:
+        digest = copy["expected_sha256"]
+        yield digest, raft_binding(copy)
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            for name in (*RAFT_DIRECTORY_SCANS, "files"):
+                if name in copy:
+                    yield (name, digest), copy[name]
+        for wrapper in copy["wrappers"]:
+            role = wrapper["role"]
+            member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+            for field in raft_wrapper_cipher_fields(role):
+                if field in wrapper:
+                    yield (field, digest, role, member), wrapper[field]
+        return
+    if fmt in BACKUP_FORMATS:
+        yield from retained_archive_bindings(copy, fmt, local=True)
+
+
+def retention_conflict(copies, results):
     seen = {}
     for item, row in zip(copies, results, strict=True):
         if row["status"] in ("unverified", "destruction_confirmed"):
@@ -3138,8 +3331,11 @@ def conflicting_directory_evidence(copies, results):
         for claims in (directory_bindings, history_bindings):
             for identity, binding in claims(item, row):
                 if seen.setdefault(identity, binding) != binding:
-                    return True
-    return False
+                    return "conflicting_directory_evidence"
+        for identity, binding in local_copy_bindings(row):
+            if seen.setdefault(identity, binding) != binding:
+                return "conflicting_retained_evidence"
+    return None
 
 
 def mark_unverified(result, reason):
@@ -3774,9 +3970,9 @@ def main(argv=None):
         )
     # Keep per-copy dependencies visible even if the aggregate evidence
     # disagrees. A verified replacement cannot clear a conflicting mirror.
-    if conflicting_directory_evidence(copies, results):
+    if reason := retention_conflict(copies, results):
         statuses.add("unverified")
-        report["reason"] = "conflicting_directory_evidence"
+        report["reason"] = reason
     try:
         stable_inventory = current_generations([inventory_generation])
     except OSError:

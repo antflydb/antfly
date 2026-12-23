@@ -1212,7 +1212,7 @@ def test_index_control_requires_authenticated_member_inventory(
         "kind": kind,
         "owner": "primary",
         "envelope": envelope.name,
-        "sha256": "aa" * 32,
+        "sha256": hashlib.sha256(control.read_bytes()).hexdigest(),
         "envelope_sha256": "bb" * 32,
         **index,
     }
@@ -1236,10 +1236,11 @@ def test_index_control_requires_authenticated_member_inventory(
     wal_copies = {}
     for number, (generation, committed_bytes) in enumerate(entries):
         segment = tmp_path / f"{number}.log"
-        segment.write_bytes(b"retained")
+        segment.write_bytes(f"wal-{number:04}".encode())
         copy = dict(
             identity,
             ref=f"wal-{number}",
+            sha256=hashlib.sha256(segment.read_bytes()).hexdigest(),
             path=segment.name,
             format="directory_index_wal",
             generation=generation,
@@ -1270,10 +1271,11 @@ def test_index_control_requires_authenticated_member_inventory(
         segment_ids = [10]
     for number, segment_id in enumerate(segment_ids):
         path = tmp_path / f"{number}.segment"
-        path.write_bytes(b"retained")
+        path.write_bytes(f"seg-{number:04}".encode())
         entry = dict(
             identity,
             ref=f"segment-{number}",
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             path=path.name,
             format="directory_index_artifact",
             kind=retention.CONTROL_SEGMENT_KINDS[kind],
@@ -1364,7 +1366,7 @@ def test_index_control_requires_authenticated_member_inventory(
             store_id=("dd" if mode == "wrong_store" and source != control else "cc")
             * 16,
             wrapping_key_id="key",
-            sha256="aa" * 32,
+            sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
             envelope_sha256="bb" * 32,
             envelope_cipher="aes256-gcm",
             **index,
@@ -3902,7 +3904,16 @@ def test_local_native_archive_matches_direct_envelope(change):
             ],
         ),
     ]
-    assert retention.conflicting_directory_evidence(items, rows) is bool(change)
+    rows[0].update(format="directory_key", expected_sha256=digest)
+    rows[1].update(
+        format="native_primary_afe",
+        expected_sha256="cd" * 32,
+        object_id="34" * 16,
+        wrapping_key_id="outer",
+    )
+    assert retention.retention_conflict(items, rows) == (
+        "conflicting_directory_evidence" if change else None
+    )
 
 
 def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
@@ -4035,6 +4046,7 @@ def test_history_needs_replay_and_stable_journal(
     [
         ("rewrapped", 0),
         ("historical", 1),
+        ("conflicting_alias", 2),
         ("omitted", 2),
         ("omitted_retained", 2),
         ("omitted_normalized", 2),
@@ -4064,7 +4076,10 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
     current.write_bytes(b"snapshot")
     retained = current.parent / "retained" / ("af" * 32 + ".snap")
     retained.parent.mkdir()
-    retained.hardlink_to(current)
+    if change == "historical":
+        retained.write_bytes(b"old-wrap")
+    else:
+        retained.hardlink_to(current)
     keys = tmp_path / "keys"
     keys.touch()
     owner = f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4"
@@ -4116,7 +4131,7 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         report = {
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "wrapping_key_id": "old"
-            if change == "historical" and path == retained
+            if change in ("historical", "conflicting_alias") and path == retained
             else "current",
         }
         if path.name == "directory.key":
@@ -4166,7 +4181,11 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
     )
     report = json.loads(capsys.readouterr().out)
     (coverage,) = report["directory_envelope_coverage"]
-    if exit_code == 2:
+    if change == "conflicting_alias":
+        assert coverage["status"] == "verified"
+        assert report["reason"] == "conflicting_retained_evidence"
+        assert report["copies"][-1]["status"] == "requires_key"
+    elif exit_code == 2:
         assert coverage["status"] == "unverified"
     else:
         assert coverage["status"] == "verified"
@@ -5648,3 +5667,40 @@ def test_directory_counters_require_exact_suite_inventory(fields):
                 )
     with pytest.raises(ValueError):
         retention.directory_cipher_counts({}, fields)
+
+
+@pytest.mark.parametrize("change", [None, "key", "stream", "size", "rewrap"])
+@pytest.mark.parametrize("retiring", ["old", "unused"])
+def test_local_archive_mirrors_reconcile_before_retirement(
+    tmp_path, monkeypatch, capsys, change, retiring
+):
+    copies = [
+        dict(ref=name, format="afe", path=name + ".afe", sha256="ab" * 32)
+        for name in ("original", "mirror")
+    ]
+    if change == "rewrap":
+        copies[1]["sha256"] = "cd" * 32
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+
+    def verified(copy, *_):
+        other = copy["ref"] == "mirror"
+        key = "new" if other and change in ("key", "rewrap") else "old"
+        return dict(
+            status="requires_key" if key == retiring else "verified_other_key",
+            wrapping_key_id=key,
+            object_id="bb" * 16 if other and change == "stream" else "aa" * 16,
+            size_bytes=101 if other and change == "size" else 100,
+        )
+
+    monkeypatch.setattr(retention, "verify_with_deadline", verified)
+    code = retention.main([str(inventory), "--retiring-key", retiring])
+    report = json.loads(capsys.readouterr().out)
+    assert report["copies"][0]["status"] == (
+        "requires_key" if retiring == "old" else "verified_other_key"
+    )
+    if change in (None, "rewrap"):
+        assert code == (1 if retiring == "old" else 0)
+    else:
+        assert code == 2 and report["status"] == "unverified"
+        assert report["reason"] == "conflicting_retained_evidence"

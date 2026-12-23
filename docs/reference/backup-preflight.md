@@ -482,6 +482,10 @@ native primary export. Rewrapping a store preserves its ID and owner.
 
 If these checks disagree locally, the audit exits with code 2 and
 reports `unverified` with reason `conflicting_directory_evidence`.
+The local audit also applies the fleet checks to retained archives,
+snapshot transfers, artifact roots and index files. If identical bytes
+produce inconsistent key assignments, identities or cipher evidence,
+the audit exits with code 2 and reports `conflicting_retained_evidence`.
 Individual copy results still show known dependencies. Resolve the
 disagreement and repeat the audit before retiring any key. These checks
 cannot detect a voter omitted from every inventory.
