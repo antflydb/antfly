@@ -130,6 +130,16 @@ jobs:
             --wheel-dir dist/embedded-packages/python \
             --npm-dir dist/embedded-packages/npm
 
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Qualify encrypted recovery from the installed Linux wheel
+        run: |
+          uv sync --project py/packages/embedded --locked --no-install-project --python "$(command -v python)"
+          PATH="$PWD/py/packages/embedded/.venv/bin:$PATH" bash scripts/packaging/check_embedded_wheel.sh \
+            dist/embedded-packages/python/antfly_embedded-*-py3-none-manylinux_*_x86_64.whl
+
       - name: Seal immutable embedded package snapshot
         env:
           RELEASE_VERSION: ${{ inputs.version }}
