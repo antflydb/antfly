@@ -53,13 +53,24 @@ class Member:
         return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
 
     def verify(self, expected, check_current):
-        if self.progress()["phase"] != expected:
-            raise ValueError("unexpected fleet member checkpoint")
-        if self.step(check_current=check_current)["phase"] != expected:
+        try:
+            receipt = recovery_generation(self.checkpoint)
+        except FileNotFoundError as exc:
+            raise ValueError("unexpected fleet member checkpoint") from exc
+        if self.step(check_current=check_current, verify_phase=expected)[
+            "phase"
+        ] != expected or not current_generations([receipt]):
             raise ValueError("managed fleet verification failed")
+        return receipt
 
     def step(
-        self, *, reclaim=False, cancel=False, check_current=None, before_reclaim=None
+        self,
+        *,
+        reclaim=False,
+        cancel=False,
+        check_current=None,
+        before_reclaim=None,
+        verify_phase=None,
     ):
         import antfly_embedded as af
 
@@ -76,6 +87,7 @@ class Member:
                 reclaim=reclaim,
                 check_current=check_current,
                 before_reclaim=before_reclaim,
+                verify_phase=verify_phase,
                 cancel=cancel,
             )
 
@@ -277,18 +289,25 @@ def run(argv=None):
         def publish(phase, cursor, step=None):
             check_roster()
             pending = bool(step and step["phase"] in {"copying", "staged"})
-            saved = lifecycle._save(
-                control,
-                fd,
-                dict(progress, phase=phase, cursor=cursor, pending=pending),
-                secret,
-            )
+            updated = dict(progress, phase=phase, cursor=cursor, pending=pending)
+            if phase == "cancelled":
+                updated["cancelled_member"] = step is not None
+            saved = lifecycle._save(control, fd, updated, secret)
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
 
         cursor = progress["cursor"]
         phase = progress["phase"]
         if phase == "cancelled":
+            # A stopped rollout may already have published a prefix. Verify it
+            # and any abandoned successor without repeating a cancellation.
+            for member in members[:cursor]:
+                observed.append(member.verify("complete", check_roster))
+            if progress["cancelled_member"]:
+                observed.append(members[cursor].verify("cancelled", check_roster))
+            elif members[cursor].checkpoint.exists():
+                raise ValueError("unexpected cancelled fleet member")
+            check_roster()
             return dict(progress, count=len(members), kind=kind)
         if progress.get("pending") and not members[cursor].checkpoint.exists():
             raise ValueError("missing in-progress member checkpoint")
@@ -309,7 +328,7 @@ def run(argv=None):
             # Reopen the previous member before admitting its successor,
             # without rechecking it for every page of a long copy.
             if cursor and not progress.get("pending"):
-                members[cursor - 1].verify(terminal, check_roster)
+                observed.append(members[cursor - 1].verify(terminal, check_roster))
                 check_roster()
             receipt = members[cursor].step(check_current=check_roster)
             if receipt["phase"] == "cancelled":
@@ -332,7 +351,7 @@ def run(argv=None):
                 and member.progress()["phase"] in {"reclaiming", "complete"}
             ):
                 continue
-            member.verify(expected, check_roster)
+            verified_receipt = member.verify(expected, check_roster)
             # Reclaim rewrites only the current member. Keep every other cold
             # verification pinned until the fleet publishes the next cursor.
             if (
@@ -340,7 +359,7 @@ def run(argv=None):
                 or phase in {"confirming", "complete"}
                 or index != cursor
             ):
-                observed.append(recovery_generation(member.checkpoint))
+                observed.append(verified_receipt)
         if kind != "retire" or phase == "complete" or phase == "confirming":
             return publish("complete", len(members))
         if not args.reclaim:

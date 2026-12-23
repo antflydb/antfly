@@ -73,8 +73,47 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         run(cancel=True)
     with pytest.raises(ValueError, match="explicit cancellation"):
         run()
-    table.rekey_field.return_value = dict(cancelled=True, cleanup="absent")
-    assert run(cancel=True)["phase"] == "cancelled"
+    table.rekey_field.return_value = dict(
+        cancelled=True, file_id=plan["expected_file_id"]
+    )
+    with pytest.raises(ValueError, match="unconfirmed rotation cleanup"):
+        run(cancel=True)
+    table.rekey_field.return_value["cleanup"] = "absent"
+    version = "ab" * 16
+    stale = dict(role="cancelled", presence="missing", version=version)
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file", version=None), stale]
+    )
+    table.policy.return_value = {}
+    with pytest.raises(ValueError, match="missing cancellation record"):
+        run(cancel=True)
+    record = dict(
+        version=list(bytes.fromhex(version)),
+        keys=dict(
+            file_id=list(bytes.fromhex(version)),
+            file_wrapping_key_id="new",
+            field_wrapping_key_id="new",
+        ),
+        cancelled_rekey=dict(
+            operation_id=list(bytes.fromhex(plan["operation_id"])),
+            source_file_id=list(bytes.fromhex(plan["expected_file_id"])),
+        ),
+    )
+    table.policy.return_value = dict(retired_generations=dict(files=[record]))
+    cancelled = run(cancel=True)
+    assert (
+        cancelled["phase"] == "cancelled" and cancelled["cancelled_version"] == version
+    )
+    table.rekey_field.reset_mock()
+    assert run() == cancelled
+    record["keys"]["file_wrapping_key_id"] = "other"
+    with pytest.raises(ValueError, match="identity changed"):
+        run()
+    record["keys"]["file_wrapping_key_id"] = "new"
+    stale["presence"] = "file"
+    with pytest.raises(ValueError, match="cleanup unverified"):
+        run()
+    table.rekey_field.assert_not_called()
     path.write_text(json.dumps(dict(json.loads(path.read_text()), phase="planned")))
     with pytest.raises(ValueError, match="unauthenticated"):
         run()
@@ -218,6 +257,8 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         assert state["phase"] == "copying"
     with pytest.raises(ValueError, match="unexpected managed generation"):
         managed.inspect(tmp_path / "db", options, secret)
+    (candidate_path,) = (tmp_path / "db" / "embedded" / "tables").glob("*-*.aflite")
+    candidate_bytes = candidate_path.read_bytes()
     with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         state = advance(
@@ -228,6 +269,17 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
     (candidate,) = after_cancel["tables"]["docs"]["retired"]
     assert candidate["role"] == "cancelled" and candidate["presence"] == "missing"
     assert candidate["reclaim_plan_sha256"] is None
+    assert not candidate_path.exists()
+    assert state["cancelled_version"] == candidate["version"]
+    # Reintroduce the exact abandoned generation after cleanup. A retry
+    # must report it and leave the recovered bytes untouched.
+    candidate_path.write_bytes(candidate_bytes)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(ValueError, match="cleanup unverified"):
+            advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
+    assert candidate_path.read_bytes() == candidate_bytes
+    candidate_path.unlink()
     rotate = dict(rotation(), expected_file_id=staged["file_id"])
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
@@ -726,9 +778,26 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
             )
             private(f"{name}{i}", json.dumps(plan).encode())
 
-    cancel, _ = campaign("cancel")
+    for i in range(len(rows)):
+        private(f"stop{i}", (tmp_path / f"cancel{i}").read_bytes())
+    stop, stopped_state = campaign("stop")
+    assert stop("--cancel")["phase"] == "cancelled"
+    assert stop()["cancelled_member"] is False
+    assert not list((stopped_state / "members").iterdir())
+    private(stopped_state / "members" / "0.json", b"unexpected")
+    with pytest.raises(ValueError, match="unexpected cancelled fleet member"):
+        stop()
+
+    cancel, cancelled_state = campaign("cancel")
     assert cancel()["step"]["phase"] == "copying"
     assert cancel("--cancel")["phase"] == "cancelled"
+    assert cancel()["phase"] == "cancelled"
+    receipt = cancelled_state / "members" / "0.json"
+    saved = receipt.read_bytes()
+    receipt.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        cancel()
+    private(receipt, saved)
     assert cancel()["phase"] == "cancelled"
     rotate, state = campaign("rotate")
     save = lifecycle._save
@@ -806,7 +875,24 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="verify all"):
         retire("--reclaim")
     assert retire()["phase"] == "verifying"
+    # A verification pass must never rewrite a peer receipt or accept an
+    # equivalent replacement between the native check and roster capture.
+    peer = state / "members" / "1.json"
+    step = managed_fleet.Member.step
+
+    def swap_verified(member, **kwargs):
+        receipt = step(member, **kwargs)
+        if kwargs.get("verify_phase") == "verified" and member.checkpoint == peer:
+            private("other-receipt", peer.read_bytes()).replace(peer)
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", swap_verified)
+        with pytest.raises(ValueError, match="fleet verification failed"):
+            retire()
+    generation = peer.stat()
     assert retire()["phase"] == "verified"
+    assert os.path.samestat(generation, peer.stat())
     # No earlier store can be reclaimed if another member loses its receipt.
     peer = state / "members" / "1.json"
     saved = peer.read_bytes()
@@ -1051,3 +1137,25 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     db.migrate_plaintext_table.assert_not_called()
     table.rekey_field.assert_not_called()
     table.reclaim_retired_file.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["complete", "cancelled", "verified"])
+def test_fleet_verification_never_starts_missing_operation(tmp_path, phase):
+    path = tmp_path / "missing"
+    db = Mock()
+    plan = (
+        rotation()
+        if phase != "verified"
+        else dict(
+            operation="retire",
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+    )
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        advance(
+            db, plan, path, operator_secret=secrets.token_bytes(32), verify_phase=phase
+        )
+    assert not path.exists() and not db.mock_calls

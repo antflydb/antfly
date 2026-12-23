@@ -13066,12 +13066,19 @@ migration, rotation or recovery. The coordinator reopens the previous
 member before advancing to the next and rechecks all stores during
 `verifying`. Rotation uses each plan's row limit. Use `--cancel` to
 abandon the current unpublished candidate and stop further work. Previously
-published members keep their successors.
+published members keep their successors. A cancellation receipt records
+the abandoned generation when one was created. The coordinator checks its
+signed operation, source file and wrapping keys against the plan and
+confirms the candidate is absent. A retry verifies the published prefix
+and the cancellation again. If the file reappears, preserve it for
+inventory and review. Verification never repeats cleanup.
 
 For retirement, wait for `verified`, then repeat with `--reclaim` through
 `complete`. Each removal requires another check of the full roster.
-The coordinator rechecks the other members’ receipts after syncing the
-fleet and member reclaim intents, immediately before removing the file.
+The coordinator verifies each member’s phase while holding the checkpoint
+lock. It retains the original receipt identity throughout verification
+and rechecks the other members’ receipts after syncing the fleet and
+member reclaim intents, immediately before removing the file.
 A changed receipt stops the operation. A retry authenticates the checkpoint
 and syncs its directory before resuming, including after a lost reply.
 Supply

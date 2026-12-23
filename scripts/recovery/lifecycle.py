@@ -253,8 +253,20 @@ def _rotate(table, plan, state, secret, cancel):
     )
     _require(result["cancelled"] is cancel, "unexpected rotation cancellation")
     if cancel:
-        _require(result.get("cleanup") != "deferred", "rotation cleanup deferred")
-        return dict(state, phase="cancelled")
+        cleanup = result.get("cleanup")
+        _require(cleanup != "deferred", "rotation cleanup deferred")
+        _require(
+            cleanup in ("removed", "absent")
+            or (cleanup is None and "rows" not in state),
+            "unconfirmed rotation cleanup",
+        )
+        _require(
+            result.get("file_id") == plan["expected_file_id"],
+            "cancelled source changed",
+        )
+        version = _cancelled_version(table, plan, secret)
+        _require((version is None) == (cleanup is None), "missing cancellation record")
+        return dict(state, phase="cancelled", cancelled_version=version)
     rows = result["rows_copied"]
     file_id = _hex(result["file_id"], 32)
     _require(
@@ -272,6 +284,41 @@ def _rotate(table, plan, state, secret, cancel):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
     _verify_successor(table, plan, file_id, secret)
     return dict(state, phase="complete", file_id=file_id, rows=rows)
+
+
+def _cancelled_version(table, plan, secret):
+    """Verify the signed cancellation and physical removal without repeating cleanup."""
+    _, files = _active(table, plan["expected_file_id"], secret)
+    history = table.policy().get("retired_generations") or {}
+    found = None
+    for item in history.get("files", []):
+        record = item.get("cancelled_rekey")
+        if record is None or _raw(record["operation_id"]).hex() != plan["operation_id"]:
+            continue
+        keys = item["keys"]
+        version = _hex(_raw(item["version"]).hex(), 32)
+        _require(
+            found is None
+            and _raw(record["source_file_id"]).hex() == plan["expected_file_id"]
+            and _raw(keys["file_id"]).hex() == version
+            and keys["file_wrapping_key_id"] == plan["file_key_id"]
+            and keys["field_wrapping_key_id"] == plan["field_key_id"],
+            "cancelled generation identity changed",
+        )
+        matches = [f for f in files if f["version"] == version]
+        _require(
+            len(matches) == 1
+            and matches[0]["role"] == "cancelled"
+            and matches[0]["presence"] == "missing",
+            "cancelled generation cleanup unverified",
+        )
+        found = version
+    return found
+
+
+def _raw(value):
+    # Zig JSON represents valid UTF-8 byte arrays as strings.
+    return value.encode() if isinstance(value, str) else bytes(value)
 
 
 def _verify_successor(table, plan, file_id, secret):
@@ -293,16 +340,14 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
     digest = bytes.fromhex(plan["envelope_sha256"])
     history = table.policy()["retired_generations"]["files"]
 
-    def raw(value):
-        return value.encode() if isinstance(value, str) else bytes(value)
-
     entries = [
         item
         for item in history
-        if (None if item["version"] is None else raw(item["version"]).hex()) == version
+        if (None if item["version"] is None else _raw(item["version"]).hex()) == version
     ]
     _require(
-        len(entries) == 1 and raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
+        len(entries) == 1
+        and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
         "predecessor digest changed",
     )
     if plan["operation"] == "retire" and state["phase"] == "complete":
@@ -389,6 +434,7 @@ def advance(
     store=None,
     check_current=None,
     before_reclaim=None,
+    verify_phase=None,
 ):
     """Validate a plan or advance one durable step. Cancel only an unpublished rotation."""
     kind = _validate(plan)
@@ -399,6 +445,16 @@ def advance(
     _require(
         type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
     )
+    if verify_phase is not None:
+        _require(
+            not (dry_run or reclaim or cancel)
+            and (
+                verify_phase == "complete"
+                or (verify_phase == "verified" and kind == "retire")
+                or (verify_phase == "cancelled" and kind == "rotate")
+            ),
+            "invalid verification phase",
+        )
     initial = _initial(plan, kind, store)
     if dry_run:
         return initial
@@ -411,6 +467,12 @@ def advance(
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = _load(path, operator_secret, initial, directory=directory)
+        if verify_phase is not None:
+            # The fleet may have spent time reopening a store. Verify the
+            # checkpoint under the same lock used for any native operation.
+            _require(
+                state["phase"] == verify_phase, "unexpected fleet member checkpoint"
+            )
 
         def check():
             if check_current is not None:
@@ -442,8 +504,16 @@ def advance(
             return state
 
         if state["phase"] == "cancelled":
+            check()
+            table = db.protected_table(plan["table"])
+            _require(
+                "cancelled_version" in state
+                and _cancelled_version(table, plan, operator_secret)
+                == state["cancelled_version"],
+                "cancelled generation changed",
+            )
             return confirm_terminal()
-        if state["phase"] == "complete":
+        if state["phase"] == "complete" or verify_phase == "verified":
             check()
             # Check current evidence without repeating a side effect, even if
             # the caller repeats the original reclaim or publication request.
