@@ -20550,13 +20550,19 @@ fn processAsset(
             // the producer can verify it, after resolving the same context
             // and checking its skip state. Rebind without a provider call.
             const upgrade = !current and (context_publish != null or prior_receipt != null) and try reusableLocalAsset(runtime, request.doc_key, artifact_name, base, value);
-            if ((current or upgrade) and try reusablePrivateAsset(runtime, artifact_name, key, source_text, raw, producer_cfg.config_json, value)) {
-                if (context_publish != null or upgrade) {
-                    const local = @import("../artifact_local_publication.zig");
-                    const receipt_key = if (upgrade) try local.key(runtime.alloc, key) else null;
+            const local = @import("../artifact_local_publication.zig");
+            const restored = if (!current and !upgrade and context_publish == null and prior_receipt == null)
+                try restoredAssetSeed(runtime, request, artifact_name, key, state_value, reuse_parent, value)
+            else
+                null;
+            defer if (restored) |seed| runtime.alloc.free(seed.key);
+            const rebind = upgrade or restored != null;
+            if ((current or rebind) and try reusablePrivateAsset(runtime, artifact_name, key, source_text, raw, producer_cfg.config_json, value)) {
+                if (context_publish != null or rebind) {
+                    const receipt_key = if (rebind) try local.key(runtime.alloc, key) else null;
                     defer if (receipt_key) |k| runtime.alloc.free(k);
                     const recipe = local.requestRecipe(request);
-                    const receipt = if (upgrade) local.encode(recipe, reuse_parent, value) else undefined;
+                    const receipt = if (restored) |seed| seed.receipt else if (upgrade) local.encode(recipe, reuse_parent, value) else undefined;
                     const writes: []const KVPair = if (receipt_key) |k| &.{.{ .key = k, .value = &receipt }} else &.{};
                     storePutBatchGuardedWithRetry(runtime, writes, &.{}, .{
                         .catalog_generation = publication.generation(),
@@ -20569,7 +20575,7 @@ fn processAsset(
                         .upstream_proof = upstream_proof,
                         .producer_name = artifact_name,
                         .producer_recipe = recipe,
-                        .retained = &.{ .state = .{ .key = state_key, .value = state_value }, .parent = sourceRecordDigest(if (upgrade) base else reuse_parent) },
+                        .retained = &.{ .state = .{ .key = state_key, .value = state_value }, .parent = sourceRecordDigest(if (upgrade) base else reuse_parent), .restored = if (restored) |*seed| seed else null },
                         .prior_receipt = prior_receipt,
                         .dependency = if (context_publish) |publish| .{ .artifact = artifact_name, .publish = publish, .new_version = false } else null,
                     }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -49635,7 +49641,32 @@ fn artifactOutputFence(runtime: *EnrichmentRuntime, key: []const u8) !ArtifactOu
     return .{ .digest = if (current) |bytes| sourceRecordDigest(bytes) else null };
 }
 
-const RetainedAsset = struct { state: KVPair, parent: [32]u8 };
+const RestoredAssetSeed = struct { key: []u8, marker: [64]u8, receipt: [96]u8 };
+
+/// A restored marker binds the complete recipe and exact input and output.
+/// Existing local receipts take precedence, including a stale receipt. Private
+/// and contextual producers must establish their own additional evidence.
+fn restoredAssetSeed(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, name: []const u8, artifact: []const u8, state: []const u8, parent: []const u8, output: []const u8) !?RestoredAssetSeed {
+    const privacy = @import("../../../privacy/document.zig");
+    if (privacy.isManagedArtifactName(name) or privacy.consumerPolicyVersion(name) != null or
+        request.context_sources_json.len != 0 or request.prior_context_json.len != 0) return null;
+    const seeds = @import("../artifact_seed_chunks.zig");
+    const local = @import("../artifact_local_publication.zig");
+    const key = try seeds.assetKeyAlloc(runtime.alloc, request.doc_key, name);
+    var owned = true;
+    defer if (owned) runtime.alloc.free(key);
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    const marker = read.get(key) catch |err| if (err == error.NotFound) return null else return err;
+    if (marker.len != 64) return null;
+    const receipt = local.encode(local.requestRecipe(request), parent, output);
+    const expected = seeds.boundAssetMarker(state, &receipt);
+    if (!std.mem.eql(u8, marker, &expected) or try local.readReceipt(runtime.alloc, &read, artifact) != null) return null;
+    owned = false;
+    return .{ .key = key, .marker = expected, .receipt = receipt };
+}
+
+const RetainedAsset = struct { state: KVPair, parent: [32]u8, restored: ?*const RestoredAssetSeed = null };
 const LocalSourceFence = struct {
     retained: ?*const RetainedAsset = null,
     prior_receipt: ?*const PriorReceipt = null,
@@ -49854,9 +49885,16 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
             // skip state must still match the exact resolved prompt.
             const state = txn.get(retained.state.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
             if (!std.mem.eql(u8, state, retained.state.value)) return error.EnrichmentSourceChanged;
-            var input = try LocalAssetInput.capture(runtime, runtime.alloc, guard.producer_name);
-            defer input.deinit(runtime.alloc);
-            try input.require(runtime.alloc, txn, guard.artifact_key, retained.parent, digest orelse return error.EnrichmentSourceChanged);
+            if (retained.restored) |seed| {
+                const marker = txn.get(seed.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                if (!std.mem.eql(u8, marker, &seed.marker) or
+                    try @import("../artifact_local_publication.zig").readReceipt(runtime.alloc, txn, guard.artifact_key) != null)
+                    return error.EnrichmentSourceChanged;
+            } else {
+                var input = try LocalAssetInput.capture(runtime, runtime.alloc, guard.producer_name);
+                defer input.deinit(runtime.alloc);
+                try input.require(runtime.alloc, txn, guard.artifact_key, retained.parent, digest orelse return error.EnrichmentSourceChanged);
+            }
         }
     }
     if (guard.prior_receipt) |receipt| {

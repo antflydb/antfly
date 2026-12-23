@@ -26,6 +26,8 @@ const lite_restore = @import("../storage/lite/portable_restore.zig");
 const magic = "ANTFLYDBAFB\x00\x01";
 const max_tables = 4096;
 const catalog_key = @import("../storage/lite/embedded_catalog.zig").key;
+const dependencies = @import("context_dependencies.zig");
+const ctx = @import("../storage/db/enrichment/context_sources.zig");
 
 fn imageKey(key: []const u8) bool {
     // Keep the engine's portable primary boundary. Source index checkpoints,
@@ -161,7 +163,14 @@ const Reader = struct {
         return .{ .key = try self.take(key_len), .value = try self.take(value_len) };
     }
 };
-const Image = struct { name: []const u8, id: u64, shard_id: u64, range_id: u64, entries: []const u8 };
+const Image = struct {
+    name: []const u8,
+    id: u64,
+    shard_id: u64,
+    range_id: u64,
+    entries: []const u8,
+    enrichments: ?[]const u8,
+};
 const Archive = struct {
     arena: std.heap.ArenaAllocator,
     next_id: u64,
@@ -199,16 +208,18 @@ fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
         for (images[0..ordinal]) |previous| if (id == previous.id or std.mem.eql(u8, name, previous.name)) return error.InvalidBackupRequest;
         const start = reader.offset;
         var previous: []const u8 = "";
+        var enrichments: ?[]const u8 = null;
         while (true) {
             const key_len = try reader.int(u32);
             if (key_len == 0) break;
             const value_len = std.math.cast(usize, try reader.int(u64)) orelse return error.InvalidBackupRequest;
             const key = try reader.take(key_len);
-            _ = try reader.take(value_len);
+            const value = try reader.take(value_len);
+            if (std.mem.eql(u8, key, @import("../storage/db/artifact_inventory.zig").enrichment_key)) enrichments = value;
             if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
             previous = key;
         }
-        image.* = .{ .name = name, .id = id, .shard_id = shard_id, .range_id = range_id, .entries = payload[start..reader.offset] };
+        image.* = .{ .name = name, .id = id, .shard_id = shard_id, .range_id = range_id, .entries = payload[start..reader.offset], .enrichments = enrichments };
     }
     if (reader.offset != reader.bytes.len) return error.InvalidBackupRequest;
     return .{ .arena = arena, .next_id = next_id, .images = images };
@@ -226,16 +237,54 @@ pub fn validate(alloc: std.mem.Allocator, bytes: []const u8) !void {
     defer archive.deinit();
 }
 
+/// Portable images exclude host routing metadata. Rebuild it from the
+/// imported producer catalogs while each namespace is still unpublished.
+/// Only context declarations outlive decoding a single catalog.
+fn contextIndex(a: std.mem.Allocator, scratch: std.mem.Allocator, images: []const Image) !ctx.InboundIndex {
+    const Entry = struct { name: []const u8, context_sources_json: []const u8 = "" };
+    var declared = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
+    for (images, 0..) |image, i| {
+        const raw = image.enrichments orelse continue;
+        const parsed = std.json.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBackupRequest,
+        };
+        defer parsed.deinit();
+        var identity: ?[]const u8 = null;
+        for (parsed.value) |entry| {
+            if (entry.context_sources_json.len == 0) continue;
+            if (identity == null) identity = if (i == 0) dependencies.root_identity else try dependencies.identityAlloc(a, image.id);
+            try declared.append(a, .{
+                .table_id = identity.?,
+                .name = try a.dupe(u8, entry.name),
+                .context_sources_json = try a.dupe(u8, entry.context_sources_json),
+            });
+        }
+    }
+    return ctx.InboundIndex.build(a, scratch, declared.items, .borrow);
+}
+
+fn stageContext(a: std.mem.Allocator, db: *h.db_mod.DB, index: *const ctx.InboundIndex, id: ?u64) !void {
+    if (index.by_table.count() == 0 and !db.core.index_manager.hasAssetContextSources()) return;
+    const identity = if (id) |value| try dependencies.identityAlloc(a, value) else dependencies.root_identity;
+    const inbound = try dependencies.inboundConfigs(a, index, identity);
+    if (inbound.items.len != 0 or db.core.index_manager.hasAssetContextSources())
+        try db.setContextDependencyHost(identity, inbound.items, null, null);
+}
+
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
 pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, bytes: []const u8) !void {
     var archive = try parse(alloc, bytes);
     defer archive.deinit();
+    const arena = archive.arena.allocator();
+    const index = try contextIndex(arena, alloc, archive.images);
     for (archive.images, 0..) |image, ordinal| {
         const identity: @TypeOf(root.core.identity_namespace) = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
         var reader = Reader{ .bytes = image.entries };
         if (ordinal == 0) {
             try root.importEmbeddedImageIntoUnpublishedEmpty(alloc, &reader, identity);
+            try stageContext(arena, root, &index, null);
             try lite_restore.finalizeRestoredLiteDb(alloc, root);
             continue;
         }
@@ -248,6 +297,7 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
         var db = try h.db_mod.DB.open(alloc, child_path, opts);
         defer db.close();
         try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, &reader, identity);
+        try stageContext(arena, &db, &index, image.id);
         try lite_restore.finalizeRestoredLiteDb(alloc, &db);
     }
     // Reconstruct only live catalog entries; dropped physical namespaces and
