@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -55,10 +56,12 @@ def validate_pins(pins, base, seen):
                 raise ValueError("invalid managed policy pin")
 
 
-def _generation(directory):
+def _generation(directory, visit_file=None):
     from verify_retained_backup_keys import root_generation
 
-    return root_generation(directory, (1 << 63) - 1, independent=True)
+    return root_generation(
+        directory, (1 << 63) - 1, independent=True, visit_file=visit_file
+    )
 
 
 def _filename(table_id, version):
@@ -131,7 +134,7 @@ def _collect(table, secret, reclaimed):
     )
 
 
-def inspect(directory, options, secret, *, reclaimed=()):
+def inspect(directory, options, secret, *, reclaimed=(), mount=None):
     """Run under an external maintenance fence held through fleet verification."""
     import antfly_embedded as af
 
@@ -140,7 +143,7 @@ def inspect(directory, options, secret, *, reclaimed=()):
         raise ValueError("missing managed directory")
     _generation(directory)
     approved = set(reclaimed)
-    with af.open(directory, storage=af.Storage.DIRECTORY) as db:
+    with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         if db.pending_plaintext_migrations(operator_secret=secret):
             raise ValueError("pending plaintext migration")
@@ -214,13 +217,38 @@ def _components(directory, receipt):
         raise ValueError("managed file coverage mismatch")
 
 
-def reconcile(pins, sources, fleet):
+def _verified_generation(directory, envelopes):
+    # The embedded table inventory covers Lite generations. The surrounding
+    # directory keys have independent local audit rows and key providers.
+    def check(path, info):
+        if not path.endswith(b"/directory.key"):
+            return
+        key = Path(os.fsdecode(path))
+        expected = envelopes.get(key)
+        if not expected:
+            raise ValueError("missing managed root envelope audit")
+        with key.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError("changed managed root envelope")
+
+    return _generation(directory, check)
+
+
+def reconcile(pins, sources, fleet, inventory_dir, report):
     from verify_retained_backup_keys import (
         recovery_generation,
         unique_fields,
         RetainedDependencies,
     )
 
+    envelopes = {}
+    for row in report["copies"]:
+        if row["ref"] not in fleet.directory_paths:
+            continue
+        path = (inventory_dir / fleet.directory_paths[row["ref"]]).resolve()
+        if path in envelopes:
+            raise ValueError("duplicate managed envelope audit")
+        envelopes[path] = row["expected_sha256"]
     count = 0
     for pin in pins:
         directory = pin["directory"]
@@ -230,7 +258,7 @@ def reconcile(pins, sources, fleet):
         if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
             raise ValueError("changed managed receipt")
         doc = json.loads(raw, object_pairs_hook=unique_fields)
-        generation = _generation(directory)
+        generation = _verified_generation(directory, envelopes)
         sources.append((directory, generation))
         if (
             type(doc["version"]) is not int

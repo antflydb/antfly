@@ -52,6 +52,8 @@ def run(argv=None):
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--options", required=True, type=Path)
     parser.add_argument("--operator-secret-file", required=True, type=Path)
+    parser.add_argument("--directory-owner")
+    parser.add_argument("--directory-keyring", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--reclaimed-envelope", action="append", default=[])
@@ -63,6 +65,18 @@ def run(argv=None):
     action.add_argument("--cancel", action="store_true")
     action.add_argument("--reclaim", action="store_true")
     args = parser.parse_args(argv)
+    mount = {}
+    if args.directory_owner is not None or args.directory_keyring is not None:
+        if (
+            not args.directory_owner
+            or not args.directory_owner.strip()
+            or not args.directory_keyring
+        ):
+            raise ValueError("expected both directory owner and keyring")
+        mount = dict(
+            directory_owner=args.directory_owner,
+            directory_keyring=args.directory_keyring,
+        )
     if args.command == "advance":
         plan = read_json(args.plan)
         root = args.directory.resolve(strict=True)
@@ -70,7 +84,7 @@ def run(argv=None):
         flags = dict(
             cancel=args.cancel,
             reclaim=args.reclaim,
-            store=[str(root), info.st_dev, info.st_ino],
+            store=[str(root), info.st_dev, info.st_ino, args.directory_owner],
         )
         preview = lifecycle.advance(
             None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
@@ -80,11 +94,17 @@ def run(argv=None):
     directory = args.directory.resolve(strict=True)
     if not (directory / "embedded").is_dir():
         raise ValueError("expected existing embedded directory")
-    from verify_retained_backup_keys import managed_inputs, current_generations
+    from verify_retained_backup_keys import (
+        managed_inputs,
+        current_generations,
+        recovery_generation,
+    )
 
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
     )
+    if mount:
+        observed.append(recovery_generation(args.directory_keyring))
     secret = read_secret(operator)
 
     def checked(result):
@@ -95,14 +115,18 @@ def run(argv=None):
     if args.command == "inspect":
         return checked(
             managed.inspect(
-                directory, options, secret, reclaimed=args.reclaimed_envelope
+                directory,
+                options,
+                secret,
+                mount=mount,
+                reclaimed=args.reclaimed_envelope,
             )
         )
     import antfly_embedded as af
 
     if args.checkpoint.resolve().is_relative_to(directory):
         raise ValueError("keep lifecycle checkpoints outside the store")
-    with af.open(directory, storage=af.Storage.DIRECTORY) as db:
+    with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         return checked(
             lifecycle.advance(

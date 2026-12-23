@@ -49,3 +49,18 @@ def test_provider_acquisition_cannot_switch_managed_authority(
     monkeypatch.setattr(drills, "restore_managed_archive", unexpected)
     with pytest.raises(drills.VerificationError, match="during archive acquisition"):
         recovery.restore(tmp_path / "archive", unexpected)
+
+
+def test_managed_directory_requires_separate_root_audit(tmp_path):
+    import hashlib
+    from recovery.managed import _verified_generation
+
+    key = tmp_path / "directory.key"
+    key.write_bytes(b"first")
+    with pytest.raises(ValueError, match="missing managed root"):
+        _verified_generation(tmp_path, {})
+    approved = {key: hashlib.sha256(b"first").hexdigest()}
+    assert _verified_generation(tmp_path, approved).files == 1
+    key.write_bytes(b"second")
+    with pytest.raises(ValueError, match="changed managed root"):
+        _verified_generation(tmp_path, approved)

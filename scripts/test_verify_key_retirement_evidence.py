@@ -11223,6 +11223,18 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
 
     af = pytest.importorskip("antfly_embedded")
 
+    directory_ring = tmp_path / "root.json"
+    with os.fdopen(
+        os.open(directory_ring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+    ) as stream:
+        json.dump(
+            dict(
+                active="current", keys=[dict(id="current", key=secrets.token_hex(32))]
+            ),
+            stream,
+        )
+    mount = dict(directory_owner="node", directory_keyring=directory_ring)
+
     def create(path):
         options = dict(
             database="main", issuer="hospital", auth_revision=7, catalog_epoch=4
@@ -11244,7 +11256,7 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
                     out,
                 )
             options[role + "_keyring"] = str(keyring)
-        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        with af.open(path, storage=af.Storage.DIRECTORY, **mount) as db:
             db.configure_protected_tables(options, signing_secret=secret)
             db.create_table(
                 "reports",
@@ -11284,6 +11296,10 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
             [
                 "--directory",
                 str(path),
+                "--directory-owner",
+                "node",
+                "--directory-keyring",
+                str(directory_ring),
                 "--options",
                 str(options_path),
                 "--operator-secret-file",
@@ -11313,6 +11329,17 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
     def check():
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
+    assert check()["status"] == evidence.UNVERIFIED
+    inventory_path = tmp_path / local["inventory"]
+    inventory = json.loads(inventory_path.read_bytes())
+    sha = hashlib.sha256((path / "directory.key").read_bytes()).hexdigest()
+    inventory["copies"][0].update(path="live/directory.key", sha256=sha)
+    raw = json.dumps(inventory).encode()
+    inventory_path.write_bytes(raw)
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    reports["local"]["copies"][0]["expected_sha256"] = sha
     result = check()
     assert result["status"] == evidence.DEPENDENCY, result["scopes"]
     old = next(k for k in result["fleet"]["keys"] if k["key"] == "old")
@@ -11322,7 +11349,7 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path):
         if d.get("format") == "managed_directory"
     } == {"active", "retired"}
     digest = doc["tables"]["reports"]["retired"][0]["envelope_sha256"]
-    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    with af.open(path, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         table.rewrap_key("field", "next", operator_secret=secret)

@@ -12814,7 +12814,11 @@ directory offline from inspection through the retirement decision. Use the
 Python embedded SDK and its matching native library. Keep the operator's
 32 raw bytes in a private file and the checkpoint in a private directory
 outside the database. Paths to field and file keyrings in the protected table
-options resolve relative to that JSON file.
+options resolve relative to that JSON file. If the directory primary also
+uses encryption, pass both `--directory-owner` and `--directory-keyring`
+on each call. Include each `directory.key` file in the same scope's local
+inventory. Reconciliation matches those envelope bytes to the audit before
+counting the named table generations.
 
 ```sh
 python scripts/managed_lifecycle.py --directory data --options keys/options.json \

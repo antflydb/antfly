@@ -2602,7 +2602,9 @@ def reconcile(
                     entry,
                     report,
                     inventory[0].read_bytes(),
-                    fleet.directory_paths if "voter_recovery" in recoveries else None,
+                    fleet.directory_paths
+                    if "voter_recovery" in recoveries or "managed_directories" in entry
+                    else None,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
                 )
                 if bindings:
@@ -2613,7 +2615,11 @@ def reconcile(
                     match_destruction_records(entry, report, sources, result)
                     if "managed_directories" in entry:
                         result["managed_generations"] = managed.reconcile(
-                            entry["managed_directories"], sources, fleet
+                            entry["managed_directories"],
+                            sources,
+                            fleet,
+                            entry["inventory"].parent,
+                            report,
                         )
                     if "tenant_backups" in entry:
                         roots = entry["tenant_backup_roots"]
