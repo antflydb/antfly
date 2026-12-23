@@ -16413,9 +16413,20 @@ tests and three storage-owner adapter tests also passed. Native recovery
 must recognize both the validation progress and immutable input keys as
 transaction metadata.
 
-The separate embedded schema root wire verifier still checks Ed25519.
-A successful wire check alone cannot establish enrollment or authorize
-adoption.
+Completed schema audits write ASRP v2 images. ML-DSA-87 signs the
+domain-separated digest of the canonical image facts. The Ed25519
+signature binds that digest and the exact encoded ML-DSA-87 signature.
+The binary reader verifies both signatures before parsing the body.
+The storage client resolves its verifier from the prepared root only
+on completion. For live adoption, metadata checks the image and the
+owner observation against the same enrolled verifier.
+
+An ASRP v1 image can constrain installation lineage when resealing
+after a fresh audit. It cannot complete a new audit. Historical catalog
+verification accepts a released classical image paired with a classical
+observation. A hybrid epoch needs both countersignatures and the
+original enrollment. A mixed pair fails verification.
+
 The inventory detects new direct calls for review. It does not certify
 a proof family's signing or historical recovery policy.
 

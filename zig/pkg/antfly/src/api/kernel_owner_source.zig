@@ -106,7 +106,7 @@ test "native index owner adapter rejects cancellation deadline and foreign group
         try std.testing.expectError(expected, source.captureSchemaPreparationAtRoot(std.testing.failing_allocator, 7, "rows", undefined, "", "", .{ .not_null = &.{} }, undefined, undefined, context));
         try std.testing.expectError(expected, source.attestNativeSchemaOwnerAtRoot(7, "rows", undefined, undefined, undefined, context));
         try std.testing.expectError(expected, source.raftSchemaOwnerObservationAtRoot(7, "rows", undefined, context));
-        try std.testing.expectError(expected, source.stepSchemaOwnerAuditAtRoot(7, "rows", undefined, "", undefined, .{}, context));
+        try std.testing.expectError(expected, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7, "rows", undefined, "", undefined, .{}, context));
         try std.testing.expectError(expected, source.attestRaftSchemaOwnerAtRoot(7, "rows", undefined, undefined, undefined, context));
         try std.testing.expectError(expected, source.applyNativeSchemaOwnerControlAtRoot(7, "rows", undefined, 1, std.time.ns_per_s, undefined, context));
         try std.testing.expectError(expected, source.readNativeIndexClaimSourceAtRoot(std.testing.allocator, 7, "rows", identity, context));
@@ -8406,10 +8406,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .{ .root_generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(lease.entry.generation), .state = state };
     }
 
+    fn loadSchemaAuditVerifier(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, incarnation: u128) !@import("antfly_local_sources").storage_db_root_signing_identity.PqPublicKey {
+        const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try keys.loadPqIdentity(allocator, io, dir, incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        return pq.verifier();
+    }
+
     /// A single physical lease owns the generation and native bounded audit.
     /// The checkpoint/signing directory comes from this provisioned source,
     /// never from a coordinator request. Enrollment is checked independently.
-    pub fn stepSchemaOwnerAuditAtRoot(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, inputs: []const u8, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, budget: @import("antfly_local_sources").storage_db_relational_schema_root_contract.AuditBudget, context: request_operation.RequestContext) !RootedSchemaOwnerAudit {
+    pub fn stepSchemaOwnerAuditAtRoot(self: *ProvisionedKernelOwnerSource, io: std.Io, group_id: u64, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, inputs: []const u8, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, budget: @import("antfly_local_sources").storage_db_relational_schema_root_contract.AuditBudget, context: request_operation.RequestContext) !RootedSchemaOwnerAudit {
         try context.ensureActive();
         try binding.validate();
         try budget.validate();
@@ -8418,7 +8425,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         const normalized = try platformDeadlineContext(context);
         var cancellation = normalized.cancellation;
-        const result = try lease.owner().stepSchemaOwnerAudit(table_name, binding, inputs, .{ .dir = self.replica_root_dir, .incarnation = root.root_incarnation, .public_key = root.public_key }, budget, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
+        const result = try lease.owner().stepSchemaOwnerAudit(table_name, binding, inputs, .{
+            .dir = self.replica_root_dir,
+            .incarnation = root.root_incarnation,
+            .public_key = root.public_key,
+            .verifier = .{ .prepared = .{ .alloc = self.alloc, .io = io, .load = loadSchemaAuditVerifier } },
+        }, budget, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         const generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(lease.entry.generation);
         try context.ensureActive();
         return .{ .root_generation = generation, .result = result };

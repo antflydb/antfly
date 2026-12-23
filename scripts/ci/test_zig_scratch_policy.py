@@ -659,11 +659,64 @@ class HybridProofPolicy(unittest.TestCase):
             direct,
             [
                 ("storage/db/root_audit_checkpoint_io.zig", "verifyPinnedPq"),
+                (
+                    "storage/db/relational/schema_change/schema_root_contract.zig",
+                    "domain",
+                ),
                 ("common/mldsa87.zig", "signWithContext"),
                 ("common/mldsa87.zig", "verifyWithContext"),
                 ("common/mldsa87.zig", "mldsa87"),
                 ("common/mldsa87.zig", "pq_verifier"),
             ],
+        )
+
+    def test_schema_images_bind_both_signatures_to_the_enrolled_root(self):
+        schema = ROOT / "antfly-embedded/src/storage/db/relational/schema_change"
+        wire = (schema / "schema_root_contract.zig").read_text()
+        self.assertIn(
+            '"antfly/schema-validation-qualified-root-image/mldsa87/v2"', wire
+        )
+        signer = function_flow(wire, "signQualified")
+        self.assertLess(
+            signer.index("pq.sign(&digest,image_context)"),
+            signer.index("root.sign(&commitment(digest,&encoded))"),
+        )
+        frame = function_flow(wire, "decodeFrame")
+        for operation in (
+            "verifySignature(public_key,&commitment(",
+            "codec.verify(verifier,&digest,image_context,raw)",
+        ):
+            self.assertLess(
+                frame.index(operation), frame.index("std.json.parseFromSlice(")
+            )
+        self.assertIn(
+            "value.verifyCountersignature(pq_publicorelsereturnerror.InvalidSchemaValidationJob)",
+            function_flow(wire, "requireFor"),
+        )
+        producer = (schema / "schema_root_evidence.zig").read_text()
+        self.assertIn(
+            "tryresult.signQualified(opened.root,&pq)", function_flow(producer, "seal")
+        )
+        self.assertNotIn("decodeHistorical", function_flow(producer, "load"))
+        metadata = ROOT / "antfly/src/metadata"
+        live = function_flow(
+            (metadata / "storage/apply_store.zig").read_text(),
+            "verifySchemaValidationObservationTxnMode",
+        )
+        self.assertLess(
+            live.index("constpublic=tryself.requireRootCountersignatureTxn("),
+            live.index("image.verifyCountersignature(public)"),
+        )
+        historical = function_flow(
+            (metadata / "schema_validation/retained.zig").read_text(), "verifyReceipt"
+        )
+        self.assertIn(
+            "(image.image_mldsa87==null)!=(receipt.schema_validation_mldsa87==null)",
+            historical,
+        )
+        self.assertLess(
+            historical.index("hybrid.retainedRootVerifier("),
+            historical.index("image.verifyCountersignature(public.?)"),
         )
 
     def test_local_audits_authenticate_before_parsing(self):

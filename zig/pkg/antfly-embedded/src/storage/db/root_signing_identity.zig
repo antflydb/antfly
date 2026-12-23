@@ -72,6 +72,14 @@ pub const PqIdentity = struct {
     seed: [32]u8,
     key_id: [32]u8,
 
+    pub fn verifier(self: *const @This()) !PqPublicKey {
+        var pair = try MLDSA87.KeyPair.generateDeterministic(self.seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        const public = pair.public_key.toBytes();
+        if (!std.crypto.timing_safe.eql([32]u8, self.key_id, pqKeyId(&public))) return error.InvalidRootSigningIdentity;
+        return public;
+    }
+
     pub fn sign(self: *const @This(), message: []const u8, context: []const u8) !PqSignature {
         return self.signWithPublic(message, context, null);
     }
@@ -92,6 +100,9 @@ pub const PqIdentity = struct {
 
 pub const PqPublicKey = codec.PqPublicKey;
 pub const PqSignature = codec.PqSignature;
+pub const EncodedSignature = codec.EncodedSignature;
+pub const encodeSignature = codec.encodeSignature;
+pub const decodeSignature = codec.decodeSignature;
 pub const PqVerifier = codec.PqVerifier;
 pub const verifyPq = codec.verify;
 

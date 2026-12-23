@@ -922,6 +922,10 @@ pub fn readRootEpoch(txn: anytype, head: barriers.Head, owner: barriers.Owner, e
         .native_recovery => null,
     };
     try result.validate(head, retained);
+    switch (result.request.proposal) {
+        inline .audited, .audited_native => |audit| try @import("retained.zig").verifyAuditedEpoch(txn, lookup.group, audit),
+        else => {},
+    }
     if (result.source_owner.initialRoot() != owner.initialRoot()) return error.InvalidCatalogRecord;
     if (epoch == 1) {
         var buf: [192]u8 = undefined;
@@ -1196,13 +1200,13 @@ pub fn prepareRootAdoption(txn: anytype, request: roots.Request, context: anytyp
     try request.requireDestination(head, owner, retained);
     switch (request.proposal) {
         .audited => |value| {
-            const checked = try context.verifyAdoption(txn, head, owner, evidence.SignedObservation{ .raft = value.observation });
+            const checked = try context.verifyAdoption(txn, head, owner, evidence.SignedObservation{ .raft = value.observation }, &value.destination);
             if (checked.physical_root_incarnation != value.destination.value.physical_root or
                 !std.mem.eql(u8, &try checked.header.digest(), &try value.destination.value.rows.header.digest())) return error.SchemaValidationJobChanged;
         },
         .bootstrap => |value| try context.verifyBootstrap(txn, head, owner, value),
         .audited_native => |value| {
-            const checked = try context.verifyAdoption(txn, head, owner, evidence.SignedObservation{ .native = value.observation });
+            const checked = try context.verifyAdoption(txn, head, owner, evidence.SignedObservation{ .native = value.observation }, &value.destination);
             if (checked.physical_root_incarnation != value.destination.value.physical_root or
                 !std.meta.eql(checked.header, value.destination.value.rows.header)) return error.SchemaValidationJobChanged;
         },
@@ -1884,7 +1888,7 @@ const TestContext = struct {
         if (self.reject) return error.StoreRootEnrollmentChanged;
         try signed.verifyFor(binding, physical_root);
     }
-    pub fn verifyAdoption(self: *@This(), txn: anytype, head: barriers.Head, owner: barriers.Owner, signed: evidence.SignedObservation) !evidence.VerifiedObservation {
+    pub fn verifyAdoption(self: *@This(), txn: anytype, head: barriers.Head, owner: barriers.Owner, signed: evidence.SignedObservation, _: *const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence) !evidence.VerifiedObservation {
         return self.verify(txn, owner.binding, signed, head.reader_requirements);
     }
     pub fn verifyBootstrap(self: *@This(), _: anytype, head: barriers.Head, owner: barriers.Owner, signed: @import("bootstrap.zig").CertifiedPreparation) !void {
@@ -2398,6 +2402,9 @@ test "schema validation publication root adoption preserves acknowledgements ato
         const key = try historyKey(lookup, 1, .ready, accepted.proofs[@backingInt(barriers.Stage.ready)]).encode(&buf);
         const archived = try a.dupe(u8, try write.get(key));
         defer a.free(archived);
+        const classical_epoch = try a.dupe(u8, try write.get(try (try rootKey(lookup, 1, 1)).encode(&buf)));
+        defer a.free(classical_epoch);
+        try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, try retained_proofs.verifyRecord(a, &write, lookup.group, .root_epoch, classical_epoch));
         const version = try retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, archived);
         try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), version);
         var damaged = try roots.HistoricalProofRecord.decode(archived);

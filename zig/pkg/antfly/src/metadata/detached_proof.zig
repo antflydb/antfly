@@ -19,20 +19,9 @@ const std = @import("std");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 const base64 = std.base64.standard_no_pad;
-pub const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
-
-pub fn encodeSignature(signature: *const signing.PqSignature) EncodedSignature {
-    var encoded: EncodedSignature = undefined;
-    _ = base64.Encoder.encode(&encoded, signature);
-    return encoded;
-}
-
-pub fn decodeSignature(encoded: *const EncodedSignature) !signing.PqSignature {
-    var raw: signing.PqSignature = undefined;
-    base64.Decoder.decode(&raw, encoded) catch return error.Forbidden;
-    if (!std.mem.eql(u8, encoded, &encodeSignature(&raw))) return error.Forbidden;
-    return raw;
-}
+pub const EncodedSignature = signing.EncodedSignature;
+pub const encodeSignature = signing.encodeSignature;
+pub const decodeSignature = signing.decodeSignature;
 
 pub const Family = enum {
     fk_generation,

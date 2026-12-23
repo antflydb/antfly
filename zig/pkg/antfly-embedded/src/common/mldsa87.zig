@@ -46,3 +46,19 @@ pub fn verify(public: *const PqPublicKey, message: []const u8, context: []const 
     const verifier = try PqVerifier.init(public, context);
     try verifier.verify(message, encoded);
 }
+
+const base64 = std.base64.standard_no_pad;
+pub const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(PqSignature))]u8;
+
+pub fn encodeSignature(signature: *const PqSignature) EncodedSignature {
+    var encoded: EncodedSignature = undefined;
+    _ = base64.Encoder.encode(&encoded, signature);
+    return encoded;
+}
+
+pub fn decodeSignature(encoded: *const EncodedSignature) !PqSignature {
+    var raw: PqSignature = undefined;
+    base64.Decoder.decode(&raw, encoded) catch return error.Forbidden;
+    if (!std.mem.eql(u8, encoded, &encodeSignature(&raw))) return error.Forbidden;
+    return raw;
+}

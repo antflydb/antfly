@@ -12118,13 +12118,13 @@ pub const DataServer = struct {
             // Catch-up may still be applying the phase metadata already accepted.
             // Do not repeatedly audit a prefix that cannot possibly be adopted.
             @import("../metadata/schema_validation/root_epoch.zig").requireReplayPhase(control.head, control.owner, header) catch return true;
-            var audited = try source.stepSchemaOwnerAuditAtRoot(group, table, header.binding, "", root, .{}, context);
+            var audited = try source.stepSchemaOwnerAuditAtRoot(io, group, table, header.binding, "", root, .{}, context);
             if (audited.result == .needs_inputs) {
                 _ = self.schema_recovery_input_fetches.fetchAdd(1, .monotonic);
                 const input = try call(self.status_source.ptr, a, context, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = control.owner.ordinal, .projection = .replay_inputs, .source_owner = address } });
                 _ = try local.storage_db_relational_schema_owner_contract.inputParts(input);
                 if (!std.mem.eql(u8, &local.storage_db_relational_schema_owner_contract.hash(input), &header.binding.inputs)) return error.SchemaValidationJobChanged;
-                audited = try source.stepSchemaOwnerAuditAtRoot(group, table, header.binding, input, root, .{}, context);
+                audited = try source.stepSchemaOwnerAuditAtRoot(io, group, table, header.binding, input, root, .{}, context);
             }
             if (audited.result != .complete) {
                 _ = self.schema_recovery_yields.fetchAdd(1, .monotonic);

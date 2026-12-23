@@ -588,18 +588,18 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             std.crypto.secureZero(u8, &audit_signer.seed);
             // The runtime discovers a cold owner before it knows the job and
             // probes its native continuation before downloading immutable ASVI.
-            const cold_probe = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{ .records = 1 }, .{});
+            const cold_probe = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{ .records = 1 }, .{});
             try std.testing.expectEqual(.needs_inputs, std.meta.activeTag(cold_probe.result));
             try std.testing.expectEqualDeep(applied, try control.recoverCommitted());
-            try std.testing.expectError(error.InvalidSchemaValidationJob, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "wrong-inputs", audit_key, .{}, .{}));
+            try std.testing.expectError(error.InvalidSchemaValidationJob, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "wrong-inputs", audit_key, .{}, .{}));
             const changed_inputs = try local.storage_db_relational_schema_owner_contract.encodeInputs(alloc, .{ before_json, tightened, "different-catalog", "[\"id\"]" });
             defer alloc.free(changed_inputs);
-            try std.testing.expectError(error.SchemaValidationJobChanged, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, changed_inputs, audit_key, .{}, .{}));
+            try std.testing.expectError(error.SchemaValidationJobChanged, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, changed_inputs, audit_key, .{}, .{}));
             var audited = false;
             for (0..64) |iteration| {
                 // All later slices borrow the DB-owned snapshot/input state;
                 // no request-owned input bytes survive the initial call.
-                const turn = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+                const turn = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
                 try std.testing.expectEqual(applied.root_generation, turn.root_generation);
                 try std.testing.expect(turn.result != .needs_inputs);
                 if (turn.result == .complete) {
@@ -618,9 +618,9 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             // nor may it destroy progress needed by a subsequent clean slice.
             canceled.store(true, .release);
             try std.testing.expectError(error.Canceled, source.schemaOwnerStateAtRoot(7501, "items", .{ .cancellation = .fromAtomic(&canceled) }));
-            try std.testing.expectError(error.Canceled, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{ .cancellation = .fromAtomic(&canceled) }));
+            try std.testing.expectError(error.Canceled, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{ .cancellation = .fromAtomic(&canceled) }));
             canceled.store(false, .release);
-            const resumed = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{});
+            const resumed = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{});
             try std.testing.expectEqual(.complete, std.meta.activeTag(resumed.result));
             try resumed.result.complete.verify(audit_key.public_key);
             // Drop every current source lease before the real owner closes.
@@ -630,11 +630,11 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             try control.reacquireAfterApply();
             const cold_state = try source.schemaOwnerStateAtRoot(7501, "items", .{});
             try std.testing.expectEqualDeep(recovered_state, cold_state);
-            const cold_again = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{});
+            const cold_again = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{});
             try std.testing.expect(cold_again.result == .needs_inputs);
             var recovered_audit = false;
             for (0..64) |iteration| {
-                const turn = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+                const turn = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
                 try std.testing.expect(turn.result != .needs_inputs);
                 if (turn.result == .complete) {
                     try turn.result.complete.verify(audit_key.public_key);

@@ -1087,7 +1087,30 @@ pub const Owner = struct {
         return result;
     }
 
-    pub const SchemaAuditRoot = struct { dir: []const u8, incarnation: u128, public_key: [32]u8 };
+    pub const SchemaAuditRoot = struct {
+        const PqPublicKey = @import("antfly_local_sources").storage_db_relational_schema_root_contract.PqPublicKey;
+
+        dir: []const u8,
+        incarnation: u128,
+        public_key: [32]u8,
+        // Supplied by the caller outside the archive. Do not access a
+        // signer while the owner is still scanning or requesting inputs.
+        verifier: union(enum) {
+            pinned: *const PqPublicKey,
+            prepared: struct {
+                alloc: std.mem.Allocator,
+                io: std.Io,
+                load: *const fn (std.mem.Allocator, std.Io, []const u8, u128) anyerror!PqPublicKey,
+            },
+        },
+
+        fn pqPublic(self: @This()) !PqPublicKey {
+            return switch (self.verifier) {
+                .pinned => |key| key.*,
+                .prepared => |provider| provider.load(provider.alloc, provider.io, self.dir, self.incarnation),
+            };
+        }
+    };
 
     /// The kernel retains the actual MVCC audit and continuation. Only fixed
     /// progress/signed facts cross back; neither raw rows nor DB pointers do.
@@ -1116,7 +1139,8 @@ pub const Owner = struct {
         var scratch: [wire.AuditResult.max_wire_bytes * 8]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
         const result = try std.json.parseFromSliceLeaky(wire.AuditResult, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
-        try result.requireFor(binding, root.incarnation, root.public_key);
+        const pq_public = if (result == .complete) try root.pqPublic() else null;
+        try result.requireFor(binding, root.incarnation, root.public_key, if (pq_public) |*key| key else null);
         return result;
     }
 

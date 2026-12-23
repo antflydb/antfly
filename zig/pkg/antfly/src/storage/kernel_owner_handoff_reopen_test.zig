@@ -20,6 +20,13 @@ const db_mod = @import("antfly_local_sources").storage_db_db;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const handoff = @import("antfly_local_sources").storage_db_empty_generation_handoff;
 
+fn provisionAuditVerifier(root: []const u8) !@import("antfly_local_sources").storage_db_relational_schema_root_contract.PqPublicKey {
+    const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var pq = try keys.preparePqIdentity(std.testing.allocator, std.testing.io, root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    return pq.verifier();
+}
+
 test "storage owner Raft schema controls cross the checked archive and recover terminal replay" {
     const a = std.testing.allocator;
     const local = @import("antfly_local_sources");
@@ -262,7 +269,8 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             checkpoint = "bounded full-image audit through archive";
             const wire_contract = local.storage_db_relational_schema_root_contract;
             const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
-            const audit_root: client.Owner.SchemaAuditRoot = .{ .dir = root, .incarnation = signing.root_incarnation, .public_key = signing.public_key };
+            const pq_public = try provisionAuditVerifier(root);
+            const audit_root: client.Owner.SchemaAuditRoot = .{ .dir = root, .incarnation = signing.root_incarnation, .public_key = signing.public_key, .verifier = .{ .pinned = &pq_public } };
             var bad_response: abi.OwnedBytes = .{};
             try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_schema_audit_json(peer.handle, &.{ .version = abi.abi_version - 1, .inputs = .{ .ptr = @ptrFromInt(1), .len = 48 } }, &bad_response, &failure));
             try std.testing.expect(bad_response.ptr == null and bad_response.len == 0);
@@ -273,7 +281,14 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             var foreign_binding = binding;
             foreign_binding.fence.namespace.range_id += 1;
             try std.testing.expectError(error.IdentityNamespaceMismatch, peer.stepSchemaOwnerAudit("rows", foreign_binding, candidate.inputs, audit_root, .{}, .{}));
-            const initial = try peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, audit_root, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+            const Unavailable = struct {
+                fn load(_: std.mem.Allocator, _: std.Io, _: []const u8, _: u128) !wire_contract.PqPublicKey {
+                    return error.StoreRootEnrollmentChanged;
+                }
+            };
+            var unavailable = audit_root;
+            unavailable.verifier = .{ .prepared = .{ .alloc = a, .io = std.testing.io, .load = Unavailable.load } };
+            const initial = try peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, unavailable, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
             // A tiny first turn cannot pass row coverage off as complete
             // transaction/debt/history coverage. Resume on a NEW owner.
             try std.testing.expect(initial == .pending);
@@ -302,6 +317,12 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             var wrong_root = audit_root;
             wrong_root.public_key[0] ^= 1;
             try std.testing.expectError(error.InvalidSchemaValidationJob, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, wrong_root, .{}, .{}));
+            var wrong_public = pq_public;
+            wrong_public[0] ^= 1;
+            var wrong_pq = audit_root;
+            wrong_pq.verifier = .{ .pinned = &wrong_public };
+            try std.testing.expectError(error.InvalidSchemaValidationJob, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, wrong_pq, .{}, .{}));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, unavailable, .{}, .{}));
             // Audit and proof-sidecar writes cannot advance the data log or
             // change the schema job, even when a frontend rejects the proof.
             try std.testing.expectEqualDeep(observed, try peer.raftSchemaOwnerObservation("rows", binding, .{}));
@@ -461,9 +482,10 @@ test "storage owner native schema controls cross the checked archive without syn
             }
         } else return error.NativeSchemaValidationDidNotFinish;
         const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, path);
+        const pq_public = try provisionAuditVerifier(path);
         var image_qualified = false;
         for (0..64) |iteration| {
-            const audited = try owner.stepSchemaOwnerAudit("rows", binding, if (iteration == 0) candidate.inputs else "", .{ .dir = path, .incarnation = signing.root_incarnation, .public_key = signing.public_key }, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+            const audited = try owner.stepSchemaOwnerAudit("rows", binding, if (iteration == 0) candidate.inputs else "", .{ .dir = path, .incarnation = signing.root_incarnation, .public_key = signing.public_key, .verifier = .{ .pinned = &pq_public } }, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
             try std.testing.expect(audited != .needs_inputs);
             if (audited == .complete) {
                 try audited.complete.verify(signing.public_key);

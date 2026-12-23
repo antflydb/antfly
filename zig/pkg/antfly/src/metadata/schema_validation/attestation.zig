@@ -830,14 +830,14 @@ test "schema validation attestation pending audit progress never grants full ima
     header.cursor_digest = job.hash("complete");
     const root = try Fixture.root();
     var rows: wire.RowSummary = .{ .header = header, .snapshot_cut = header.updated, .coverage = .full, .records = 1, .rows = 1, .cursor_digest = job.hash("prefix") };
-    try (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key);
+    try (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key, null);
     try std.testing.expectError(error.InvalidSchemaValidationJob, rows.validate());
     rows.records = 3;
-    try std.testing.expectError(error.InvalidSchemaValidationJob, (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key));
+    try std.testing.expectError(error.InvalidSchemaValidationJob, (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key, null));
     rows.records = 1;
     var foreign = header.binding;
     foreign.plan_digest[0] ^= 1;
-    try std.testing.expectError(error.SchemaValidationJobChanged, (wire.AuditResult{ .pending = rows }).requireFor(foreign, root.root_incarnation, root.public_key));
+    try std.testing.expectError(error.SchemaValidationJobChanged, (wire.AuditResult{ .pending = rows }).requireFor(foreign, root.root_incarnation, root.public_key, null));
     try std.testing.expectError(error.InvalidRelationalRowsBudget, (wire.AuditBudget{ .records = 65_537 }).validate());
     try std.testing.expectError(error.InvalidRelationalRowsBudget, (wire.AuditBudget{ .time_ns = 0 }).validate());
 }
@@ -936,13 +936,17 @@ test "schema validation attestation restored destinations join audited images wi
     var destination_origin = source;
     destination_origin.physical_root_incarnation = 23;
     const Sign = struct {
+        fn verifier() !signing.PqPublicKey {
+            return (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
+        }
         fn evidence(facts: wire.Facts, state: local.storage_db_root_signing_identity.State) !wire.Evidence {
             var result: wire.Evidence = .{ .value = facts, .signature = undefined };
-            result.signature = try state.sign(&try result.signatureDigest());
+            const pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = state.root_incarnation, .key_id = signing.pqKeyId(&try verifier()) };
+            try result.signQualified(state, &pq);
             return result;
         }
         fn decode(a: std.mem.Allocator, bytes: []const u8, key: [32]u8) !void {
-            _ = try wire.Evidence.decode(a, bytes, key);
+            _ = try wire.Evidence.decode(a, bytes, key, &try verifier());
         }
     };
     const destination = try Sign.evidence(.{
@@ -985,11 +989,11 @@ test "schema validation attestation restored destinations join audited images wi
     try t.expectError(error.SchemaValidationRuntimeRecoveryRequired, retained.requireDestination(head, owner, try Sign.evidence(facts, root), scope));
     const bytes = try destination.encode(t.allocator);
     defer t.allocator.free(bytes);
-    try t.expectEqualDeep(destination, try wire.Evidence.decode(t.allocator, bytes, root.public_key));
+    try t.expectEqualDeep(destination, try wire.Evidence.decode(t.allocator, bytes, root.public_key, &try Sign.verifier()));
     try t.checkAllAllocationFailures(t.allocator, Sign.decode, .{ bytes, root.public_key });
     bytes[bytes.len - 1] ^= 1;
     var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try t.expectError(error.InvalidSchemaValidationJob, wire.Evidence.decode(failing.allocator(), bytes, root.public_key));
+    try t.expectError(error.InvalidSchemaValidationJob, wire.Evidence.decode(failing.allocator(), bytes, root.public_key, &try Sign.verifier()));
     try t.expectEqual(@as(usize, 0), failing.alloc_index);
 }
 

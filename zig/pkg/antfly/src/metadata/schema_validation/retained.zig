@@ -54,17 +54,17 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
             const Record = (comptime codec(tag)) orelse return baseline;
             const value = Record.decode(bytes) catch return error.InvalidCatalogRecord;
             break :blk switch (tag) {
-                .preparation => try verifyReceipt(a, reader, group, value),
-                .parent => try verifyReceipt(a, reader, group, value.signed),
+                .preparation => try verifyReceipt(a, reader, group, value, null),
+                .parent => try verifyReceipt(a, reader, group, value.signed, null),
                 .proof, .proof_history => obs: {
                     const observation = if (tag == .proof) value else value.signed;
                     break :obs switch (observation) {
-                        inline else => |signed| try verifyReceipt(a, reader, group, signed),
+                        inline else => |signed| try verifyReceipt(a, reader, group, signed, null),
                     };
                 },
                 .root_epoch => switch (value.request.proposal) {
-                    inline .audited, .audited_native => |audit| try verifyReceipt(a, reader, group, audit.observation),
-                    inline .bootstrap, .native_bootstrap => |certificate| try verifyReceipt(a, reader, group, certificate),
+                    inline .audited, .audited_native => |audit| try verifyReceipt(a, reader, group, audit.observation, &audit.destination),
+                    inline .bootstrap, .native_bootstrap => |certificate| try verifyReceipt(a, reader, group, certificate, null),
                 },
                 else => unreachable,
             };
@@ -73,10 +73,27 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
     return if (dual) hybrid.Policy.schema_validation.version() else baseline;
 }
 
-fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype) !bool {
+/// Point reads (including exact retries) already ran Epoch.validate for
+/// classical evidence. Check both hybrid signatures against the historical
+/// enrollment, independently of today's reporter and activation policy.
+pub fn verifyAuditedEpoch(reader: anytype, group: u64, audit: anytype) !void {
+    if (audit.observation.schema_validation_mldsa87 == null and audit.destination.image_mldsa87 == null) return;
+    // Enrollment JSON is bounded to 4 KiB by retainedRootVerifier.
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    _ = try verifyReceipt(fixed.allocator(), reader, group, audit.observation, &audit.destination);
+}
+
+fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype, destination: ?*const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence) !bool {
     // A removed countersignature changes the Ed25519 signing input. Check
     // that choice even when the decoder sees only a classical receipt.
     receipt.proof.verify(try receipt.evidenceDigest()) catch return error.InvalidCatalogRecord;
+    if (destination) |image| {
+        // Only released classical pairs and complete hybrid pairs are valid.
+        if ((image.image_mldsa87 == null) != (receipt.schema_validation_mldsa87 == null) or
+            image.value.signing_root != receipt.proof.identity.root_incarnation) return error.InvalidCatalogRecord;
+        image.verify(receipt.proof.identity.public_key) catch return error.InvalidCatalogRecord;
+    }
     // Every schema proof was admitted under an administrative enrollment.
     // An old Ed25519 receipt can predate PQ promotion, but the embedded
     // public key alone is never evidence of that enrollment.
@@ -89,5 +106,6 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
         return false;
     }
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
+    if (destination) |image| image.verifyCountersignature(public.?) catch return error.InvalidCatalogRecord;
     return true;
 }
