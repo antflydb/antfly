@@ -23450,9 +23450,8 @@ pub const ProvisionedTableWriteSource = struct {
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
-        var selected_route: ?table_catalog.CatalogGroupRoute = null;
-        const resolveOpGroup = struct {
-            fn run(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
+        const Selection = struct {
+            fn resolveOpGroup(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
                 try budget_.checkpointIndex(index);
                 const route = route_snapshot.resolveRouteForKey(key) orelse return error.NotFound;
                 if (current.*) |existing| {
@@ -23461,24 +23460,39 @@ pub const ProvisionedTableWriteSource = struct {
                     current.* = route;
                 }
             }
-        }.run;
-
-        for (table_req.writes, 0..) |write, i| resolveOpGroup(&selected_route, &routing, write.key, budget, i) catch |err| switch (err) {
+            /// The single group every operation of this table request routes
+            /// to, or null when nothing needs a group.
+            fn single(route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, request: distributed_txn.TableCommitRequest, budget_: table_catalog.RoutingBudget) !?table_catalog.CatalogGroupRoute {
+                var current: ?table_catalog.CatalogGroupRoute = null;
+                for (request.writes, 0..) |write, i| try resolveOpGroup(&current, route_snapshot, write.key, budget_, i);
+                for (request.deletes, 0..) |key, i| try resolveOpGroup(&current, route_snapshot, key, budget_, i);
+                for (request.transforms, 0..) |transform, i| try resolveOpGroup(&current, route_snapshot, transform.key, budget_, i);
+                if (current == null and request.commit_requires == .direct_enrichments)
+                    current = route_snapshot.resolveRouteForKey("") orelse return error.NotFound;
+                return current;
+            }
+        };
+        var route = (Selection.single(&routing, table_req, budget) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
+        }) orelse return .{ .committed = .{ .participant_count = 0 } };
+        var fence = routing.fenceForRoute(route);
+        var authoritative: ?table_catalog.AuthoritativeTableRoutingSnapshot = null;
+        defer if (authoritative) |*value| value.deinit(alloc);
+        if (identity) |identified| if (identified.group != route.group_id) {
+            // The observed projection can predate a split that moved these
+            // keys to the named group. Only an authoritative mismatch is a
+            // terminal request error.
+            authoritative = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, self.catalog, table_req.table_name, budget.deadline_ns)) orelse return null;
+            route = (Selection.single(&authoritative.?, table_req, budget) catch |err| switch (err) {
+                error.MultipleGroups => return null,
+                else => return err,
+            }) orelse return .{ .committed = .{ .participant_count = 0 } };
+            // The key names the shard that owns the write, and its digest
+            // binds that group, so retrying it unchanged can never apply.
+            if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
+            fence = authoritative.?.fenceForRoute(route);
         };
-        for (table_req.deletes, 0..) |key, i| resolveOpGroup(&selected_route, &routing, key, budget, i) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
-        };
-        for (table_req.transforms, 0..) |transform, i| resolveOpGroup(&selected_route, &routing, transform.key, budget, i) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
-        };
-        const route = selected_route orelse if (table_req.commit_requires == .direct_enrichments)
-            routing.resolveRouteForKey("") orelse return error.NotFound
-        else
-            return .{ .committed = .{ .participant_count = 0 } };
 
         const batcher = self.raft_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
@@ -23490,14 +23504,10 @@ pub const ProvisionedTableWriteSource = struct {
             .transforms = table_req.transforms,
             .sync_level = sync_level,
         };
-        const fence = routing.fenceForRoute(route);
-        const result = if (identity) |identified| blk: {
-            // The key names the shard that owns the write. Under stable
-            // placement a different owning group never matches, so this is a
-            // terminal request error rather than a retryable topology change.
-            if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
-            break :blk batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id);
-        } else batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
+        const result = if (identity) |identified|
+            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id)
+        else
+            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
         result catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             else => return err,
