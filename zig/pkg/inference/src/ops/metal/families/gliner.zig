@@ -614,7 +614,9 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                 .{ .rows = 17, .framed = true },
                 .{ .rows = 3, .framed = false },
             };
-            for (cases) |case| {
+            for ([_]metal_compute_mod.TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| for (cases) |case| {
+                const route_env = try route.apply();
+                defer route_env.restore();
                 const values = try a.alloc(f32, case.rows * dim);
                 defer a.free(values);
                 for (values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 37)) - 18)) * 0.071;
@@ -653,7 +655,10 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                 try std.testing.expectEqual(before_transfer.host_mirror_download_bytes, after_transfer.host_mirror_download_bytes);
                 try std.testing.expectEqual(before_transfer.to_host_device_calls, after_transfer.to_host_device_calls);
                 if (case.framed) {
-                    try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + 5, after_dispatch.mps_dense_linear_active_frame_calls);
+                    // From 16 rows the encoder tile takes every projection
+                    // but the packed pair, which stays one vendor product.
+                    const vendor_calls: u64 = if (case.rows >= 16 and route == .encoder_tile) 1 else 5;
+                    try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + vendor_calls, after_dispatch.mps_dense_linear_active_frame_calls);
                     try std.testing.expectEqual(before_dispatch.mps_dense_linear_standalone_calls, after_dispatch.mps_dense_linear_standalone_calls);
                 } else {
                     try std.testing.expectEqual(before_dispatch.mps_dense_linear_standalone_calls + 6, after_dispatch.mps_dense_linear_standalone_calls);
@@ -678,7 +683,7 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                     defer a.free(actual);
                     for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
                 }
-            }
+            };
         }
     }
     try std.testing.expectEqual(initial.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);

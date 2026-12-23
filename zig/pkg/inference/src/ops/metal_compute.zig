@@ -50611,20 +50611,63 @@ test "metal_compute: DeBERTa specialty cold preplan cancellation accounts partia
     try std.testing.expectEqual(initial.host_mirror_live_bytes, released.host_mirror_live_bytes);
 }
 
+/// Sets one environment variable for the rest of a test and puts the previous
+/// value back on `restore`. Frame switches are read when a frame begins.
+pub const TestEnvOverride = struct {
+    name: [*:0]const u8,
+    old: ?[:0]u8,
+
+    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+    extern "c" fn unsetenv([*:0]const u8) c_int;
+
+    pub fn set(name: [*:0]const u8, value: [*:0]const u8) !TestEnvOverride {
+        const old = if (@import("antfly_platform").env.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, v, 0) else null;
+        _ = setenv(name, value, 1);
+        return .{ .name = name, .old = old };
+    }
+
+    pub fn restore(self: TestEnvOverride) void {
+        if (self.old) |v| {
+            _ = setenv(self.name, v.ptr, 1);
+            std.testing.allocator.free(v);
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+/// Which route a vendor-batched F32 slot takes at 16 rows and above: the
+/// TensorOps tile inside the frame's compute encoder (the default), or the
+/// vendor matrix product that `ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` keeps.
+pub const TestF32LinearRoute = enum {
+    encoder_tile,
+    vendor_matrix,
+
+    pub fn apply(self: TestF32LinearRoute) !TestEnvOverride {
+        return TestEnvOverride.set("ANTFLY_METAL_DISABLE_F32_ENCODER_MPP", if (self == .vendor_matrix) "1" else "0");
+    }
+};
+
 test "embeddinggemma2 Metal admitted projection cache survives requests cancellation and unload" {
-    try exerciseEmbeddingGemma2ProjectionCache("language_model.layers.0.self_attn.q_proj.weight", "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight");
+    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| {
+        try exerciseEmbeddingGemma2ProjectionCache("language_model.layers.0.self_attn.q_proj.weight", "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", route);
+    }
 }
 
 test "embeddinggemma2 Metal video admitted vision and projector slots survive requests cancellation and unload" {
-    try exerciseEmbeddingGemma2ProjectionCache("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", "language_model.layers.0.self_attn.q_proj.weight");
-    try exerciseEmbeddingGemma2ProjectionCache("embed_vision.embedding_projection.weight", "language_model.layers.0.self_attn.q_proj.weight");
-    try exerciseEmbeddingGemma2ProjectionCache("vision_tower.patch_embedder.input_proj.weight", "language_model.layers.0.self_attn.q_proj.weight");
+    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| {
+        try exerciseEmbeddingGemma2ProjectionCache("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", "language_model.layers.0.self_attn.q_proj.weight", route);
+        try exerciseEmbeddingGemma2ProjectionCache("embed_vision.embedding_projection.weight", "language_model.layers.0.self_attn.q_proj.weight", route);
+        try exerciseEmbeddingGemma2ProjectionCache("vision_tower.patch_embedder.input_proj.weight", "language_model.layers.0.self_attn.q_proj.weight", route);
+    }
 }
 
-fn exerciseEmbeddingGemma2ProjectionCache(name: []const u8, denied_name: []const u8) !void {
+fn exerciseEmbeddingGemma2ProjectionCache(name: []const u8, denied_name: []const u8, route: TestF32LinearRoute) !void {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
+    const route_env = try route.apply();
+    defer route_env.restore();
     const dim = 64;
     const slot_bytes = (dim * dim + dim) * @sizeOf(f32);
     const vision = @import("../models/embedding_gemma2_weight_cache.zig").metalClass(name).? == .vision;
@@ -50699,7 +50742,9 @@ fn exerciseEmbeddingGemma2ProjectionCache(name: []const u8, denied_name: []const
         const output = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = dim, .out_dim = dim })) orelse return error.ExpectedMetalLinear;
         defer cb.free(output);
         const view_bytes = metal_runtime_mod.antfly_metal_decode_runtime_linear_view_bytes(runtime, metal_runtime_mod.decoder_runtime_linear_slot_capacity);
-        try std.testing.expect(view_bytes > 0);
+        // The vendor product caches matrix views of the request's
+        // activations; the encoder tile binds the buffers and caches none.
+        try std.testing.expectEqual(rows < 16 or route == .vendor_matrix, view_bytes > 0);
         try std.testing.expectError(error.MetalLinearViewReleaseFailed, cb.releaseFrameActivationViews());
         try std.testing.expectEqual(view_bytes, metal_runtime_mod.antfly_metal_decode_runtime_linear_view_bytes(runtime, metal_runtime_mod.decoder_runtime_linear_slot_capacity));
         if (iteration == 0) {
