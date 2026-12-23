@@ -679,8 +679,11 @@ For a version 3 through 9 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
-hashes the receipt relative to the registry directory. Keep both files
-stable until verification finishes. The local auditor still checks that
+hashes the receipt relative to the registry directory. Before checking
+the first scope, it records the identity of each receipt selected by the
+pinned inventory and registry. Replacing a receipt during verification
+blocks clearance even if its bytes are identical. Keep the registry and
+receipts stable until verification finishes. The local auditor still checks that
 the copy is physically absent.
 
 Use **version 4** to gate retirement on cold recovery of live directory
@@ -1885,6 +1888,9 @@ python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN" \
 ```
 
 Inspect `fleet.standby_recovery`. Each reference requires distinct files.
+Before checking the first scope, the verifier validates the standby
+inventory against the plan and records the file identities of the CLI,
+checkpoints and public archives. Keep these files stable through clearance.
 Before starting the first CLI process, the verifier checks the approved
 executable digest and every public archive digest. It records each file's
 device, inode, size and timestamps. Immediately before each invocation it

@@ -83,7 +83,6 @@ from recovery.evidence import (
 )
 from recovery.generations import (
     current_generations,
-    recovery_generation,
     root_generation,
 )
 from recovery.index_controls import (
@@ -171,7 +170,7 @@ from recovery.snapshots import (
     verify_mounted_files,
 )
 from recovery.standby import validate_pin as validate_standby_pin
-from recovery.standby import verify_standby
+from recovery.standby import pin_standby_inputs, verify_standby
 from recovery.evidence import VerificationError
 from recovery.aws_inventory import (
     S3_KMS_ALGORITHMS,
@@ -1778,7 +1777,7 @@ def match_tenant_backups(entry, report, sources, fleet):
     return count
 
 
-def match_destruction_records(entry, report, sources, result):
+def match_destruction_records(entry, report, sources, result, roster):
     """Replay the trusted receipt chain. The local auditor checks physical absence."""
     destroyed = [
         row for row in report["copies"] if row["status"] == "destruction_confirmed"
@@ -1813,7 +1812,7 @@ def match_destruction_records(entry, report, sources, result):
         # destruction can legitimately reference one receipt for many copies.
         path = registry[0].parent / record["receipt"]
         if path not in receipts:
-            sources.append(recovery_generation(path))
+            roster.observe_file(path, sources)
             receipts[path] = destruction_receipt_digest(path)
         if receipts[path] != record["receipt_sha256"]:
             raise ValueError("destruction receipt digest differs from registry")
@@ -2019,7 +2018,7 @@ def match_voter_recovery(
 class EvidenceRoster:
     """Hold initial file identities without retaining every report in memory."""
 
-    def __init__(self, entries, recoveries, resume_from):
+    def __init__(self, entries, recoveries, resume_from, *, antfly=None):
         self.files = {}
         for entry in entries:
             self.pin(entry["report"])
@@ -2033,6 +2032,43 @@ class EvidenceRoster:
             self.pin_supplements(recovery)
         if resume_from is not None:
             self.pin(resume_from.absolute())
+        # Defer each error to its own scope so other scopes can still
+        # report known dependencies.
+        self.standby_error = None
+        if standby := recoveries.get("standby_recovery"):
+            try:
+                pin_standby_inputs(
+                    standby,
+                    read_bytes(self.observations(standby["path"])),
+                    antfly,
+                    self.pin,
+                )
+            except (OSError, ValueError) as error:
+                self.standby_error = str(error)
+        self.receipt_errors = {}
+        for entry in entries:
+            if "destruction_records" in entry:
+                try:
+                    self.pin_receipts(entry)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    self.receipt_errors[entry["id"]] = str(error)
+
+    def pin_receipts(self, entry):
+        # A registry can cover unrelated batches. Only follow receipt paths
+        # selected by both the approved inventory and the approved registry.
+        inventory = read_bytes(self.observations(entry["inventory"]))
+        if hashlib.sha256(inventory).hexdigest() != entry["inventory_sha256"]:
+            raise ValueError("inventory digest differs from plan")
+        path = entry["destruction_records"]
+        raw = read_bytes(self.observations(path))
+        if hashlib.sha256(raw).hexdigest() != entry["destruction_records_sha256"]:
+            raise ValueError("destruction registry digest differs from plan")
+        records = json.loads(raw, object_pairs_hook=unique_fields)
+        if not isinstance(records, dict):
+            raise ValueError("expected an object of destruction records")
+        for item in local_inventory(inventory):
+            if item.get("disposition") == "destroyed":
+                self.pin(path.parent / records[item["ref"]]["receipt"])
 
     @staticmethod
     def supplements(scope):
@@ -2075,7 +2111,16 @@ class EvidenceRoster:
             raise ValueError(pins)
         return pins
 
+    def observe_file(self, path, sources):
+        pins = self.observations(path)
+        if not current_generations(pins):
+            raise ValueError("retirement inputs changed before verification")
+        sources.extend(pins)
+        return pins[-1][1]
+
     def observe_supplements(self, scope, sources):
+        if "destruction_records" in scope and scope["id"] in self.receipt_errors:
+            raise ValueError(self.receipt_errors[scope["id"]])
         observed = [
             pin
             for path in dict.fromkeys(self.supplements(scope))
@@ -2787,7 +2832,7 @@ def reconcile(
 
     # Reconcile one evidence cut. In particular, a later scope cannot first
     # select a new generation while an earlier scope is being verified.
-    roster = EvidenceRoster(entries, recoveries, resume_from)
+    roster = EvidenceRoster(entries, recoveries, resume_from, antfly=antfly)
     results, reports, observed = {}, {}, {}
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
@@ -2858,7 +2903,7 @@ def reconcile(
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
                     roster.observe_supplements(entry, sources)
-                    match_destruction_records(entry, report, sources, result)
+                    match_destruction_records(entry, report, sources, result, roster)
                     if "managed_directories" in entry:
                         result["managed_generations"] = managed.reconcile(
                             entry["managed_directories"],
@@ -2967,15 +3012,15 @@ def reconcile(
         )
 
     def observe_standby(path):
-        source = recovery_generation(path)
-        recovery_sources.append(source)
-        return source[1]
+        return roster.observe_file(path, recovery_sources)
 
     for name, recovery in recoveries.items():
         try:
             evidence = roster.read(recovery["path"], recovery_sources)
             roster.observe_supplements(recovery, recovery_sources)
             if name == "standby_recovery":
+                if roster.standby_error is not None:
+                    raise ValueError(roster.standby_error)
                 if (
                     "snapshot_scopes" in recovery
                     and fleet_result["snapshot_recovery"]["status"] != "verified"

@@ -119,6 +119,17 @@ def _copies(pin, raw):
     return copies
 
 
+def pin_standby_inputs(pin, raw, antfly, register):
+    """Only follow inventory paths after checking the plan digest and roster."""
+    copies = _copies(pin, raw)
+    if antfly is not None:
+        register(Path(antfly).absolute())
+    base = pin["path"].parent
+    for row in copies.values():
+        register(base / row["checkpoint"])
+        register(base / row["archive"])
+
+
 def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
     """Run the operator-selected CLI on every retained pair, without repairing it."""
     copies = _copies(pin, raw)

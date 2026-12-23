@@ -2089,6 +2089,28 @@ def destroyed_fleet_copies(inventories, tmp_path, capsys):
     return scope, reports["local"], write, registry, receipt
 
 
+def test_receipt_generation_selected_before_scope_reads(
+    destroyed_fleet_copies, monkeypatch
+):
+    _, _, write, _, receipt = destroyed_fleet_copies
+    read = evidence.EvidenceRoster.read
+
+    def replace_before_read(self, path, sources):
+        monkeypatch.setattr(evidence.EvidenceRoster, "read", read)
+        replacement = receipt.with_suffix(".new")
+        replacement.write_bytes(receipt.read_bytes())
+        replacement.replace(receipt)
+        return read(self, path, sources)
+
+    monkeypatch.setattr(evidence.EvidenceRoster, "read", replace_before_read)
+    result = evidence.reconcile(
+        write(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
 def test_fleet_authenticates_each_batch_receipt_once(
     destroyed_fleet_copies, monkeypatch
 ):
@@ -10540,6 +10562,45 @@ def test_standby_verification_gaps_block_all_keys(standby_plan, standby_cli, cha
         write(binary), lambda: now, antfly=binary, dependency_manifest=True
     )
     _assert_standby_blocks_retirement(result)
+
+
+@pytest.mark.parametrize("target", ["checkpoint", "archive", "binary"])
+def test_standby_inputs_are_pinned_before_first_scope(
+    standby_plan, standby_cli, monkeypatch, target
+):
+    import subprocess
+
+    _, _, write, now, checkpoint, archive = standby_plan
+    binary, _ = standby_cli
+    path = {"checkpoint": checkpoint, "archive": archive, "binary": binary}[target]
+    read = evidence.EvidenceRoster.read
+    replaced = False
+    calls = []
+    run = subprocess.run
+
+    def dispatch(*args, **kwargs):
+        calls.append(args)
+        return run(*args, **kwargs)
+
+    def read_scope(self, source, sources):
+        nonlocal replaced
+        raw = read(self, source, sources)
+        if not replaced and source.parent != checkpoint.parent:
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(path.read_bytes())
+            replacement.chmod(path.stat().st_mode)
+            replacement.replace(path)
+            replaced = True
+        return raw
+
+    monkeypatch.setattr(evidence.EvidenceRoster, "read", read_scope)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    result = evidence.reconcile(
+        write(binary), lambda: now, antfly=binary, dependency_manifest=True
+    )
+    assert replaced
+    _assert_standby_blocks_retirement(result)
+    assert not calls
 
 
 def test_standby_recovery_rejects_replaced_binary(standby_plan, standby_cli):
