@@ -79,6 +79,21 @@ def split_cluster(request):
         failed = bool(report and report.failed)
         try:
             if failed:
+                # Capture exit status before teardown sends any signals.
+                # Keep only local ports and status, never request data.
+                print(
+                    "split node status",
+                    {
+                        "data": [
+                            (port, proc.poll())
+                            for port, proc in zip(
+                                cluster.data_ports, cluster.data_procs
+                            )
+                        ],
+                        "metadata": [proc.poll() for proc in cluster.metadata_procs],
+                    },
+                    flush=True,
+                )
                 print("split diagnostics", split_errors(cluster), flush=True)
         finally:
             cluster.stop(test_failed=failed)

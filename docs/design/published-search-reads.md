@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1432 passed 2,336 reads across 1,200 replacements and ten split cases. | Repeat after integration and verify revocation. |
+| No mixed revisions | 1446 passed 2,232 reads across 1,200 replacements. One split fixture refused a connection in 1444. | Repeat after integration and verify revocation. |
 | No avoidable search failures | 1436 returned 4,061 correct timed reads with migration enabled. Off had 84 timeouts and upstream failed both runs. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1432 retired 1,224 decisions and overlapped 14 commits with one scan. Peak RSS was 2.58 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| Bounded readers with writer progress | 1446 retired 1,224 decisions and overlapped 14 commits with one scan. Peak RSS was 2.91 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Repeat the full ladder after the post-seal
   changes. Require real background handoff, complete retirement and no
@@ -579,6 +579,19 @@ never replay an unconfirmed mutation to collect more samples.
   tests including cancellation and borrowed deadline expiry while a
   competing owner still holds the group. Both left zero queued waiters.
   No timing improvement is inferred from this cancellation fix.
+
+- [ ] Run 1444 at `5af93b97a8` passed 336 component checks and 32
+  fixtures, including prepare, commit and seal recovery. The last split
+  test reached rollback and decision retirement, then a data endpoint
+  refused a query. The cause remains unknown. Six independent runs
+  (1445) passed. Keep pre-teardown process exit codes and local ports
+  in failure output and repeat the full suite.
+- [x] Run 1446 independently exercised the final 120,000-row profile
+  on the same binary. 2,070 materialized and 162 forced scans passed
+  in 567.003 s. Their p99s were 1,607 and 5,106 ms, writer p99 951 ms.
+  Peak combined RSS was 3,048,944 KiB and disk 705,168 KiB. Eight
+  deferred recovery reads, zero apply or read-index timeouts and zero
+  pending decisions. This does not close the split failure.
 
 #### Native reader boundary
 
