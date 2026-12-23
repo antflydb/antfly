@@ -39643,6 +39643,7 @@ const RemoteMetadataSource = struct {
     cached_routing_snapshot: ?*RoutingSnapshotCacheEntry = null,
     cached_routing_snapshot_at_ms: u64 = 0,
     authoritative_routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
+    applied_points: [16]?*AppliedPoint = @splat(null),
     table_routing_slots: [16]TableRoutingSlot = @splat(.{}),
     snapshot_refresh_mutex: std.atomic.Mutex = .unlocked,
     routing_refresh_mutex: std.atomic.Mutex = .unlocked,
@@ -42254,9 +42255,112 @@ const RemoteMetadataSource = struct {
         return remoteTableRoutingWithBudget(self, table_name, self.catalogSource().budget(deadline_ns), linearizable);
     }
 
+    // Only overlapping applied reads share transport. A completed lookup is
+    // never discoverable, and quorum reads always start their own barrier.
+    // The leader borrows the key until it removes the slot under cache_mutex.
+    const AppliedPoint = struct {
+        name: []const u8,
+        generation: u64,
+        refs: std.atomic.Value(usize) = .init(1),
+        ready: std.atomic.Value(bool) = .init(false),
+        value: ?antfly.metadata_api.CatalogRoutingSnapshot = null,
+
+        fn release(point: *@This(), alloc: std.mem.Allocator) void {
+            if (point.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (point.value) |*value| freeRoutingSnapshotOwned(alloc, value);
+            alloc.destroy(point);
+        }
+    };
+
+    const PointLookup = union(enum) { leader: *AppliedPoint, follower: *AppliedPoint, independent };
+
+    fn pointSlot(self: *RemoteMetadataSource, name: []const u8) *?*AppliedPoint {
+        return &self.applied_points[std.hash.Wyhash.hash(0, name) % self.applied_points.len];
+    }
+
+    fn beginPoint(self: *RemoteMetadataSource, name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !PointLookup {
+        try self.lockRoutingBudget(&self.cache_mutex, budget);
+        defer self.cache_mutex.unlock();
+        const slot = self.pointSlot(name);
+        if (slot.*) |point| {
+            if (point.generation != self.snapshot_fence_generation or !std.mem.eql(u8, point.name, name)) return .independent;
+            _ = point.refs.fetchAdd(1, .monotonic);
+            return .{ .follower = point };
+        }
+        const point = self.alloc.create(AppliedPoint) catch return .independent;
+        point.* = .{ .name = name, .generation = self.snapshot_fence_generation };
+        slot.* = point;
+        return .{ .leader = point };
+    }
+
+    fn finishPoint(self: *RemoteMetadataSource, point: *AppliedPoint, value: ?antfly.metadata_api.CatalogRoutingSnapshot) bool {
+        lockAtomic(&self.cache_mutex);
+        const slot = self.pointSlot(point.name);
+        std.debug.assert(slot.* == point);
+        slot.* = null;
+        const current = point.generation == self.snapshot_fence_generation;
+        self.cache_mutex.unlock();
+        point.value = value;
+        point.ready.store(true, .release);
+        return current;
+    }
+
+    fn receivePoint(self: *RemoteMetadataSource, point: *AppliedPoint, name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingSnapshot {
+        while (!point.ready.load(.acquire)) {
+            try budget.checkpoint();
+            // Invalidation makes waiting for this transport pointless.
+            if (self.cache_mutex.tryLock()) {
+                const current = point.generation == self.snapshot_fence_generation;
+                self.cache_mutex.unlock();
+                if (!current) return null;
+            }
+            try budget.sleepNs(@min(budget.deadline_ns.? -| budget.nowNs(), std.time.ns_per_ms));
+        }
+        try budget.checkpoint();
+        const value = point.value orelse return null;
+        try self.lockRoutingBudget(&self.cache_mutex, budget);
+        const current = point.generation == self.snapshot_fence_generation;
+        self.cache_mutex.unlock();
+        if (!current) return null;
+        return try self.copyPoint(value, name, budget);
+    }
+
+    fn copyPoint(self: *RemoteMetadataSource, value: antfly.metadata_api.CatalogRoutingSnapshot, name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRoutingSnapshot {
+        // Compact routing copies omit restore bindings and physical schema.
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
+        return try self.ownedTableRoutingSnapshotUntil(value.metadata_group_id, value.metadata_incarnation, value.catalog_revision, name, value.tables, value.ranges, .{ .deadline_ns = budget.deadline_ns.?, .io = self.io, .cancellation = &cancellation });
+    }
+
     fn remoteTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, input_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const budget = self.routingRetryBudget(input_budget);
+        if (!linearizable) switch (try self.beginPoint(table_name, budget)) {
+            .independent => {},
+            .follower => |point| {
+                defer point.release(self.alloc);
+                // A leader's cancellation or failure cannot determine the
+                // result of a sibling with a different admission budget.
+                if (try self.receivePoint(point, table_name, budget)) |value| return value;
+            },
+            .leader => |point| {
+                defer point.release(self.alloc);
+                const value = self.fetchPoint(table_name, budget, false) catch |err| {
+                    _ = self.finishPoint(point, null);
+                    return err;
+                };
+                if (!self.finishPoint(point, value)) return self.fetchPoint(table_name, budget, false);
+                // Once unregistered no new followers can retain this point.
+                if (point.refs.load(.acquire) == 1) {
+                    point.value = null;
+                    return value;
+                }
+                return self.copyPoint(value, table_name, budget);
+            },
+        };
+        return self.fetchPoint(table_name, budget, linearizable);
+    }
+
+    fn fetchPoint(self: *RemoteMetadataSource, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         while (true) {
             return self.readTableRoutingPass(table_name, budget, linearizable) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => {
@@ -78170,9 +78274,15 @@ fn implementationTests() type {
                     .native_manifest_sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
                 };
                 calls: usize = 0,
+                join: ?*RemoteMetadataSource = null,
+                waiter: ?*RemoteMetadataSource.AppliedPoint = null,
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
+                    if (self.join) |owner| {
+                        self.join = null;
+                        self.waiter = (try owner.beginPoint("docs", owner.catalogSource().budget(std.time.ns_per_s))).follower;
+                    }
                     const body = if (std.mem.endsWith(u8, request.uri, "/capabilities"))
                         try std.json.Stringify.valueAlloc(allocator, antfly.metadata_api.MetadataCapabilities{}, .{})
                     else blk: {
@@ -78241,6 +78351,36 @@ fn implementationTests() type {
                     .native_manifest_size_bytes = range.restore_native_manifest_size_bytes,
                     .native_manifest_sha256 = range.restore_native_manifest_sha256,
                 }));
+            }
+            {
+                const budget = source.catalogSource().budget(deadline);
+                // Join while the transport is in flight, then consume after
+                // the initiating request releases its registration.
+                stub.join = &source;
+                var value = try source.remoteTableRoutingSnapshotWithMode("docs", deadline, false);
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &value);
+                const follower = stub.waiter.?;
+                defer follower.release(alloc);
+                try std.testing.expect(source.pointSlot("docs").* == null);
+                const calls = stub.calls;
+                var copy = (try source.receivePoint(follower, "docs", budget)).?;
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &copy);
+                try std.testing.expectEqual(calls, stub.calls);
+                try std.testing.expect(copy.ranges.ptr != value.ranges.ptr);
+                try std.testing.expectEqualStrings(Stub.identity.snapshot_path, copy.ranges[0].restore_snapshot_path);
+                source.invalidateCache();
+                try std.testing.expect(try source.receivePoint(follower, "docs", budget) == null);
+                const retry = (try source.beginPoint("docs", budget)).leader;
+                defer retry.release(alloc);
+                var canceled = std.atomic.Value(bool).init(true);
+                var interrupted = budget;
+                interrupted.cancellation = .fromAtomic(&canceled);
+                try std.testing.expectError(error.Canceled, source.receivePoint(retry, "docs", interrupted));
+                source.invalidateCache();
+                try std.testing.expect((try source.beginPoint("docs", budget)) == .independent);
+                try std.testing.expect(try source.receivePoint(retry, "docs", budget) == null);
+                try std.testing.expect(!source.finishPoint(retry, null));
+                try std.testing.expect(try source.receivePoint(retry, "docs", budget) == null);
             }
             // The real storage-owner consumer must receive the complete binding,
             // even after this source has populated its compact routing cache.

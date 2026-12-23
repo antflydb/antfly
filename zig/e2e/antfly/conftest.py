@@ -1270,6 +1270,7 @@ def _data_command(
     metadata_admin_base_uri: str,
     root: Path,
     auth_enabled: bool = False,
+    health_port: int | None = None,
 ) -> list[str]:
     command = [
         binary,
@@ -1283,7 +1284,8 @@ def _data_command(
         "--raft-port",
         str(raft_port),
         "--health",
-        "false",
+        "true" if health_port is not None else "false",
+        *(["--health-port", str(health_port)] if health_port is not None else []),
         "--metadata-api",
         metadata_admin_base_uri,
         "--node-id",
@@ -1370,6 +1372,11 @@ class StatefulAntflyServer:
                 self.data_raft_port,
             ) = self.port_reservations.reserve_many(3)
             self.data_ports = (self.port, self.data_raft_port)
+            self.health_port = None
+            if os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1":
+                self.health_port = self.port_reservations.reserve()
+                self.data_ports += (self.health_port,)
+                self.health_url = f"http://{host}:{self.health_port}"
             if self.pgwire_port is not None:
                 self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
@@ -1435,6 +1442,7 @@ class StatefulAntflyServer:
             metadata_admin_base_uri=self.metadata_admin_url,
             root=self.root,
             auth_enabled=self.auth_enabled,
+            health_port=self.health_port,
         )
         if self.data_config_path is not None:
             data_command.extend(["--config", str(self.data_config_path)])

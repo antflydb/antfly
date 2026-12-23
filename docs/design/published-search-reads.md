@@ -14,10 +14,10 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1455 passed 2,193 reads across 1,200 replacements and all ten split cases. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1458 had eight read admission expirations and an HTTP 500 on write preflight. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
+| No avoidable search failures | 1461 recorded 17 statement expirations and a participant BEGIN timeout. The 1444 refusal remains unexplained. | Resolve baseline comparison failures and qualify release settings. |
 | Bounded readers with writer progress | 1455 retired all 1,224 decisions but exceeded 3 GiB peak RSS. | Qualify extended retention, replacement and QuePaxa activation. |
 
-- [ ] **Main rollout.** Runs 1455 and 1458 failed qualification. Require an isolated
+- [ ] **Main rollout.** Runs 1455, 1458 and 1461 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
   intermittent split refusal before automatic migration. Keep automatic mounted
   nomination disabled until split handoff works for that owner type.
@@ -688,6 +688,40 @@ never replay an unconfirmed mutation to collect more samples.
   identities can have earlier attempts. A deadline after entering
   commitPrepared must preserve the decision path's outcome handling.
   Repeat full qualification including HTTP after the change.
+
+- [ ] Run 1460 built the traced migration binary at 7f154907ee plus
+  the descriptor phase probe. Run 1461 used the release-sized
+  distributed-120000-16-20 test with 1,200 requested replacements,
+  statement phases, forced scan, retirement and resource sampling.
+  Set `ANTFLY_HOURLY_MEMORY_TRACE=1` only for diagnosis. It enables a
+  separate local metrics listener and samples storage charges every
+  50 batches. The release ladder clears it. Peak sampled combined RSS
+  through batch 910 was 1,679,664 KiB. This truncated run does not
+  establish a retention bound. Host load exceeded 30 on 14 CPUs.
+  Across approximately 147k fence samples descriptor lookup dominated
+  p99 (41 ms vs 0.25 ms for owner admission and 0.05 ms for proof).
+  17 statement expirations and 14 read-index waits timed out. After
+  batch 917 a participant BEGIN at group 3971743641207402909 position
+  4979 timed out with durable and applied cursors at 4978. The write
+  returned 503 and the transaction aborted, sealed and retired. A
+  5,095 ms WAL append was logged nearby without a group ID. Correlate
+  by group and position before assigning causation. Repeat without
+  competing builds before drawing release performance conclusions.
+
+- [x] Run 1462 passed the two owner descriptor admission tests and
+  the remote point routing test (117/117 build steps). Four Python
+  diagnostics tests passed. Owner admission now propagates the full
+  routing budget through descriptor refresh. Overlapping applied
+  requests for the same table can share one in-flight transport in
+  the same metadata source. Capture a separate full descriptor per
+  consumer, including restore bindings. Stop sharing at publication,
+  cancellation or catalog invalidation. Quorum barriers stay independent.
+  The test joins a second consumer inside a real request stub and checks
+  its copy, deadlines, invalidation and independent resource release.
+  Run the stripped release ladder for the exact test filters.
+- [ ] Measure coalescing under concurrent ingestion. Verify that
+  independent admission deadlines remain effective while a WAL append
+  stalls and that an already usable statement view remains available.
 
 #### Native reader boundary
 

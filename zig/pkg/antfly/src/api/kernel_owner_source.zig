@@ -7043,7 +7043,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         input: ReadControls,
     ) !Lease {
-        return self.acquireWithQueryTrace(group_id, table_name, input, null);
+        return self.acquireWithQueryTrace(group_id, table_name, input, null, null);
     }
 
     fn acquireWithQueryTrace(
@@ -7052,18 +7052,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         input: ReadControls,
         query_id: ?u64,
+        fence_trace: ?*FenceTrace,
     ) !Lease {
         var controls = input;
         try controls.check();
         const budget = controls.catalogBudget(self.catalog);
-        const has_point_projection = self.catalog.vtable.table_routing_snapshot != null;
+        const has_point_projection = (self.catalog.vtable.table_routing_snapshot_with_budget != null or self.catalog.vtable.table_routing_snapshot != null);
         if (!has_point_projection and self.catalog.vtable.linearizable_table_routing_snapshot != null)
             return error.CatalogRoutingUnavailable;
         var refreshed = false;
         while (true) {
             controls = input;
             if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=load_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
+            if (fence_trace) |t| t.enter(.descriptor);
             var descriptor = try self.loadDescriptorForAdmission(self.alloc, group_id, table_name, budget, has_point_projection);
+            if (fence_trace) |t| t.enter(.owner);
             defer descriptor.deinit(self.alloc);
             try controls.check();
             var view = descriptor.view();
@@ -7112,7 +7115,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try input.check();
         // Durable recovery only needs the applied descriptor here. The
         // signed owner binding and writer rejoin current placement separately.
-        const applied = input.durable_catalog and input.historical_raft_apply and self.catalog.vtable.table_routing_snapshot != null;
+        const applied = input.durable_catalog and input.historical_raft_apply and (self.catalog.vtable.table_routing_snapshot_with_budget != null or self.catalog.vtable.table_routing_snapshot != null);
         var descriptor = try self.loadDescriptorForAdmission(self.alloc, group, table, input.catalogBudget(self.catalog), applied);
         defer descriptor.deinit(self.alloc);
         if (descriptor.sql_persistence == null) return self.acquireWithControls(group, table, input);
@@ -11897,7 +11900,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const request_json = try @import("antfly_local_sources").api_local_query_contract.encodeStorageKernelQueryRequestForExecution(alloc, scoped, raw_search_result);
         defer alloc.free(request_json);
         if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_admission at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-        var lease = try self.acquireWithQueryTrace(group_id, table_name, controlsForReadRoute(.forQuery(scoped), route), query_id);
+        var lease = try self.acquireWithQueryTrace(group_id, table_name, controlsForReadRoute(.forQuery(scoped), route), query_id, null);
         defer lease.deinit();
         try table_reads.checkQueryDeadline(req);
         var cancellation = req.cancellation;
@@ -12799,14 +12802,14 @@ pub const ProvisionedKernelOwnerSource = struct {
     // Deliberately omit owner, table, range and request identifiers.
     const FenceTrace = struct {
         const enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
-        const Phase = enum { route, prepare, owner, native, retain, proof, validate };
+        const Phase = enum { route, prepare, owner, native, retain, proof, validate, descriptor };
         const Outcome = enum { failed, busy, acquired, behind, reused };
 
         started: u64,
         last: u64,
         phase: Phase = .route,
         outcome: Outcome = .failed,
-        ns: [7]u64 = @splat(0),
+        ns: [8]u64 = @splat(0),
 
         fn init() ?FenceTrace {
             if (comptime !enabled) return null;
@@ -12824,10 +12827,10 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn emit(self: *const FenceTrace) void {
             const ns = self.ns;
-            std.debug.print("statement_fence start_ns={d} total_us={d} status={d} phase={d} route={d} prepare={d} owner={d} native={d} retain={d} proof={d} validate={d}\n", .{
+            std.debug.print("statement_fence start_ns={d} total_us={d} status={d} phase={d} route={d} prepare={d} owner={d} native={d} retain={d} proof={d} validate={d} descriptor={d}\n", .{
                 self.started, (self.last -| self.started) / 1000, @backingInt(self.outcome), @backingInt(self.phase),
                 ns[0] / 1000, ns[1] / 1000,                       ns[2] / 1000,              ns[3] / 1000,
-                ns[4] / 1000, ns[5] / 1000,                       ns[6] / 1000,
+                ns[4] / 1000, ns[5] / 1000,                       ns[6] / 1000,              ns[7] / 1000,
             });
         }
     };
@@ -12858,7 +12861,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.owner);
         var controls = ReadControls.from(opts).withRoute(route);
         controls.statement_capture = true;
-        var owner = self.acquireWithControls(group, table, controls) catch |err| switch (err) {
+        var owner = self.acquireWithQueryTrace(group, table, controls, null, if (trace) |*t| t else null) catch |err| switch (err) {
             // No owner or fence has been issued. A missing applied
             // descriptor or a draining owner is a busy capture, just like
             // a busy native gate. The cohort will validate the route again
@@ -17335,6 +17338,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
         keep_stale: bool = false,
         missing: bool = false,
         cancel: bool = false,
+        observed_cancel: bool = false,
         canceled: std.atomic.Value(bool) = .init(false),
         const old_tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"old\":{}}" }};
         const new_tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"new\":{}}" }};
@@ -17351,6 +17355,16 @@ test "owner descriptor admission refreshes stale point captures once before exec
             if (self.missing) result.ranges = &.{};
             return result;
         }
+        fn budgeted(ptr: *anyopaque, name: []const u8, budget: table_catalog.RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+            if (authoritative) return confirm(ptr, name, budget.deadline_ns);
+            const result = try capture(ptr, name, budget.deadline_ns);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.canceled.load(.acquire)) {
+                try std.testing.expectError(error.Canceled, budget.checkpoint());
+                self.observed_cancel = true;
+            }
+            return result;
+        }
         fn confirm(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.confirmations += 1;
@@ -17364,7 +17378,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
     };
     for (0..4) |mode| {
         var fixture: Fixture = .{ .keep_stale = mode == 1, .cancel = mode == 2, .missing = mode == 3 };
-        var source = Source.init(std.testing.allocator, "/unused", .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .linearizable_table_routing_snapshot = Fixture.confirm, .free_routing_snapshot = Fixture.freeRouting } }, read_gate.alreadyReadSafeBarrier());
+        var source = Source.init(std.testing.allocator, "/unused", .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .table_routing_snapshot_with_budget = Fixture.budgeted, .linearizable_table_routing_snapshot = Fixture.confirm, .free_routing_snapshot = Fixture.freeRouting } }, read_gate.alreadyReadSafeBarrier());
         defer source.entries.deinit(std.testing.allocator);
         defer source.physical_catalogs.deinit(std.testing.allocator);
         defer source.catalog_observations.deinit(std.testing.allocator);
@@ -17394,6 +17408,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
         } else {
             try std.testing.expectError(if (mode == 1) error.StorageKernelOwnerStaleDescriptor else if (mode == 2) error.Canceled else error.StorageReadTemporarilyUnavailable, source.acquireWithControls(2, "docs", controls));
         }
+        try std.testing.expectEqual(mode == 2, fixture.observed_cancel);
         if (mode == 1) {
             // Repeated stale point reads must still fail ordinary admission.
             // Split reconciliation can borrow the exact fenced owner without

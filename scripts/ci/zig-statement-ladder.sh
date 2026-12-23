@@ -52,6 +52,7 @@ if [[ "$stage" == release ]]; then
     zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
 zig build "${targets[@]}" \
+    -Dtest-filter="remote routing point reads" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="data raft read safety barrier" \
@@ -66,6 +67,7 @@ for required in \
     "placement planner counts established voters outside an incremental planning pass" \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
+    "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
@@ -113,7 +115,7 @@ for required in \
 done
 [[ "$stage" != component ]] || exit 0
 
-unset ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
+unset ANTFLY_HOURLY_MEMORY_TRACE ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
     ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
@@ -147,6 +149,8 @@ for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
 done
 run_case test_hourly_admission_timeout_accounting timeout-accounting
+run_case test_fence_profile_distinguishes_contention_and_rejects_partial_traces fence-profile
+run_case test_storage_charges_exclude_other_metrics_and_labels storage-charges
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
 run_profile stress-medium

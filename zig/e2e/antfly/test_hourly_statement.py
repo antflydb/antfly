@@ -499,6 +499,39 @@ def test_hourly_allocated_kib(tmp_path):
         allocated_kib(tmp_path / "missing")
 
 
+def storage_charges_kib(lines):
+    # Match only fixed memory families, never arbitrary labels or sample data.
+    pattern = re.compile(
+        r"antfly_(resource_host_memory_used_bytes|lsm_(?:mutable|immutable|retired_immutable)_bytes"
+        r'|resource_used_bytes\{slice="[a-z0-9_.]+"\}|lsm_cache_kind_used_bytes\{kind="[a-z0-9_.]+"\}) (\d+)'
+    )
+    charges = {}
+    for line in lines:
+        if match := pattern.fullmatch(line):
+            if int(match[2]) or match[1] == "resource_host_memory_used_bytes":
+                charges[match[1]] = (int(match[2]) + 1023) // 1024
+    return charges
+
+
+def test_storage_charges_exclude_other_metrics_and_labels():
+    assert storage_charges_kib(
+        [
+            "antfly_resource_host_memory_used_bytes 0",
+            'antfly_resource_used_bytes{slice="text_merge.buffers"} 1025',
+            'antfly_lsm_cache_kind_used_bytes{kind="run_table_block"} 1024',
+            "antfly_lsm_mutable_bytes 2048",
+            "antfly_lsm_immutable_bytes 0",
+            'antfly_resource_used_bytes{table="docs"} 42',
+            "antfly_resource_host_memory_limit_bytes 4096",
+        ]
+    ) == {
+        "resource_host_memory_used_bytes": 0,
+        'resource_used_bytes{slice="text_merge.buffers"}': 2,
+        'lsm_cache_kind_used_bytes{kind="run_table_block"}': 1,
+        "lsm_mutable_bytes": 2,
+    }
+
+
 def hourly_resources(server, batch):
     # Measure only the two local fixture processes. RSS includes mapped pages
     # and code. Allocated disk blocks exclude sparse holes and test logs.
@@ -518,6 +551,17 @@ def hourly_resources(server, batch):
         "metadata_wal": allocated_kib(wal),
     }
     print(f"hourly sample_kib batch={batch} {usage}", flush=True)
+    # Opt in for diagnosis only. Scraping storage metrics can affect latency.
+    if os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1" and (
+        not isinstance(batch, int) or batch % 50 == 0
+    ):
+        with requests.get(
+            server.health_url + "/metrics", timeout=3, allow_redirects=False
+        ) as response:
+            response.raise_for_status()
+            charges = storage_charges_kib(response.text.splitlines())
+            assert charges, "Missing storage resource gauges"
+            print(f"hourly charges_kib batch={batch} {charges}", flush=True)
     # Report host pressure separately from the fixture's resource limits.
     # A load average alone cannot attribute latency to the database.
     if hasattr(os, "getloadavg"):
@@ -836,7 +880,7 @@ def test_hourly_admission_timeout_accounting():
 
 
 def fence_profile(lines, *, trace_duration_ms):
-    fields = "start_ns total_us status phase route prepare owner native retain proof validate".split()
+    fields = "start_ns total_us status phase route prepare owner native retain proof validate descriptor".split()
     pattern = re.compile(
         "statement_fence " + " ".join(rf"{key}=(\d+)" for key in fields)
     )
@@ -849,9 +893,12 @@ def fence_profile(lines, *, trace_duration_ms):
         sample = dict(zip(fields, map(int, match.groups()), strict=True))
         total = sample["total_us"]
         residual = total - sum(sample[key] for key in fields[4:])
-        if not 0 <= residual < 7 or total > trace_duration_ms * 1000:
+        if not 0 <= residual < len(fields) - 4 or total > trace_duration_ms * 1000:
             continue
-        if sample["status"] not in (0, 1, 2, 3, 4) or sample["phase"] > 6:
+        if (
+            sample["status"] not in (0, 1, 2, 3, 4)
+            or sample["phase"] >= len(fields) - 4
+        ):
             continue
         outcome = ("failed", "busy", "acquired", "behind", "reused")[sample["status"]]
         if outcome in ("busy", "failed"):
@@ -870,22 +917,29 @@ def fence_profile(lines, *, trace_duration_ms):
 
 def test_fence_profile_distinguishes_contention_and_rejects_partial_traces():
     head = "statement_fence start_ns=123 total_us=1003 status="
-    tail = " route=11 prepare=41 owner=950 native=0 retain=0 proof=0 validate=0"
+    tail = " route=11 prepare=41 owner=950 native=0 retain=0 proof=0 validate=0 descriptor=0"
     bins, worst = fence_profile(
         [
             head + "1 phase=2" + tail,
             head + "2 phase=6" + tail,
             head + "0 phase=0",
-            head + "0 phase=7" + tail,
+            head + "0 phase=8" + tail,
+            head
+            + "0 phase=7"
+            + tail.replace("owner=950", "owner=0").replace(
+                "descriptor=0", "descriptor=950"
+            ),
             head + "4 phase=6" + tail,
         ],
         trace_duration_ms=100,
     )
+    assert bins["fence_failed_at_descriptor"] == {2: 1}
+    assert bins["fence_failed_descriptor"] == {1: 1}
     assert bins["fence_busy_owner"] == {1: 1}
     assert bins["fence_busy_at_owner"] == {2: 1}
     assert bins["fence_acquired_total"] == {2: 1}
     assert bins["fence_reused_total"] == {2: 1}
-    assert "fence_failed_owner" not in bins
+    assert bins["fence_failed_owner"] == {0: 1}
     assert worst["phase"] == 2
 
 

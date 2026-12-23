@@ -2796,11 +2796,27 @@ pub fn appliedTableGroupDescriptor(
     group_id: u64,
     budget: RoutingBudget,
 ) !?TableGroupDescriptorProjection {
+    return pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false);
+}
+
+fn pointGroupDescriptor(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+    authoritative: bool,
+) !?TableGroupDescriptorProjection {
     try budget.checkpoint();
-    const capture = catalog.vtable.table_routing_snapshot orelse return error.CatalogRoutingUnavailable;
     if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
         return error.CatalogRoutingUnavailable;
-    var snapshot = try capture(catalog.ptr, table_name, budget.deadline_ns);
+    const legacy = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
+    var snapshot = if (catalog.vtable.table_routing_snapshot_with_budget) |capture|
+        try capture(catalog.ptr, table_name, budget, authoritative)
+    else if (legacy) |capture|
+        try capture(catalog.ptr, table_name, budget.deadline_ns)
+    else
+        return error.CatalogRoutingUnavailable;
     defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
     try budget.checkpoint();
     return descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id);
@@ -2820,28 +2836,16 @@ pub fn tableGroupDescriptorProjectionControlled(
     // Sources without that capability (including rolling-upgrade peers and
     // simple fixtures) fall through to the coherent admin projection below;
     // never manufacture an owner descriptor from compact routing fields.
-    if (catalog.vtable.table_routing_snapshot) |capture| {
-        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
-            return error.CatalogRoutingUnavailable;
-        try budget.checkpoint();
-        var snapshot = try capture(catalog.ptr, table_name, budget.deadline_ns);
-        defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
-        try budget.checkpoint();
-        if (try descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) |projection|
+    if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.table_routing_snapshot != null) {
+        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false)) |projection|
             return projection;
     }
     // A positive route may already be known while the eventual metadata
     // replica serving this descriptor request is still applying it. Confirm a
     // point miss through the read-index capability before consulting broader
     // lifecycle state; this keeps owner creation free of cache-timing races.
-    if (catalog.vtable.linearizable_table_routing_snapshot) |capture| {
-        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
-            return error.CatalogRoutingUnavailable;
-        try budget.checkpoint();
-        var snapshot = try capture(catalog.ptr, table_name, budget.deadline_ns);
-        defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
-        try budget.checkpoint();
-        if (try descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) |projection|
+    if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
+        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, true)) |projection|
             return projection;
     }
 
