@@ -106012,6 +106012,46 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"first_key\":\"unit:b\"") != null);
 }
 
+test "ordered synchronous extraction queues replay without publishing a local manifest" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("ordered-precompute");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    // Even before the first ordered catalog is installed the dispatcher
+    // identifies a replicated owner. A synchronous waiter cannot generate
+    // an unversioned head while the catalog is catching up.
+    db.local_execution.artifact_publication_dispatcher = .{ .ptr = &db, .enqueue = struct {
+        fn enqueue(_: *anyopaque, _: @import("artifact_publication.zig").Namespace, _: []const u8) !void {
+            return error.UnexpectedPublication;
+        }
+    }.enqueue };
+    defer db.local_execution.artifact_publication_dispatcher = null;
+    const value = "{\"url\":\"data:text/plain,hello\"}";
+    for ([_]types.SyncLevel{ .enrichments, .full_index }) |level| {
+        var extracted = [_]mapper.ExtractedWrite{try mapper.extractWrite(alloc, "doc", value)};
+        defer extracted[0].deinit(alloc);
+        const req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = value }}, .sync_level = level };
+        var prepared = try prepareGeneratedEnrichments(&db, alloc, req, &extracted, local_mutation.generatedPrecomputeMode(req), &.{}, .all, null, null);
+        defer prepared.deinit(alloc);
+        try std.testing.expectEqual(0, prepared.artifact_writes.len);
+        try std.testing.expectEqual(0, prepared.artifact_delete_keys.len);
+        try std.testing.expectEqual(1, prepared.generated_enrichment_refs.len);
+        try std.testing.expectEqualStrings("units", prepared.generated_enrichment_refs[0].artifact_name);
+    }
+}
+
 test "db document extraction skips stable unit local rewrites without text consumers" {
     const alloc = std.testing.allocator;
 
