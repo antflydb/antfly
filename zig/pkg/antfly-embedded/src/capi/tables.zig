@@ -138,6 +138,7 @@ pub fn loadCatalog(handle: *h.Handle) !void {
 /// Explicit database-wide maintenance opens its namespaces; normal open/status
 /// and point access do not require unrelated tables to be healthy.
 pub fn load(handle: *h.Handle) !void {
+    handle.embedded_tables_discovered = false;
     try loadCatalog(handle);
     var names = handle.embedded_table_records.keyIterator();
     while (names.next()) |name| _ = try get(handle, name.*);
@@ -155,14 +156,15 @@ pub fn ensureDiscovered(handle: *h.Handle) !void {
 /// Background discovery isolates a broken namespace and exposes its error in
 /// pending-work diagnostics instead of stranding healthy tables' maintenance.
 pub fn loadAvailable(handle: *h.Handle) !void {
-    // An interrupted rescan must not leave a prior successful discovery cached
-    // after its failure diagnostics have been cleared.
+    // Retain diagnostics until each namespace passes admission. A partial
+    // rescan must not hide a failed cached DB or mark discovery complete.
     handle.embedded_tables_discovered = false;
     try loadCatalog(handle);
-    handle.embedded_table_errors.clearRetainingCapacity();
     var names = handle.embedded_table_records.keyIterator();
     while (names.next()) |name| {
         _ = get(handle, name.*) catch |err| {
+            handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
+            defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
             try handle.embedded_table_errors.put(handle.alloc, name.*, @errorName(err));
             continue;
         };
@@ -268,9 +270,17 @@ pub fn openNamespace(handle: *h.Handle, name: []const u8) !Opened {
     // Exactly one successful admission publishes and discovers the inputs.
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
-    if (table.context_published) return .{ .db = opened.db };
-    try publishContext(handle, table);
+    if (admitted(handle, table)) return .{ .db = opened.db };
+    if (!table.context_published) try publishContext(handle, table);
+    _ = handle.embedded_table_errors.remove(name);
     return opened;
+}
+
+/// Under embedded_table_open_mutex, a cached namespace can still have a
+/// failed recovery or input restoration from the last discovery pass.
+pub fn admitted(handle: *h.Handle, table: *const Table) bool {
+    return table.context_published and
+        (handle.embedded_table_errors.count() == 0 or !handle.embedded_table_errors.contains(table.name));
 }
 
 fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
@@ -280,7 +290,7 @@ fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
     if (handle.embedded_tables.get(name)) |table| return .{
         .db = &table.db,
-        .fresh = if (table.context_published) null else table,
+        .fresh = if (admitted(handle, table)) null else table,
     };
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
     // Reserve before publishing a borrowable table. An allocation failure
@@ -292,7 +302,6 @@ fn getUnrecovered(handle: *h.Handle, name: []const u8) !Opened {
         return err;
     };
     handle.embedded_tables.putAssumeCapacityNoClobber(table.name, table);
-    _ = handle.embedded_table_errors.remove(name);
     return .{ .db = &table.db, .fresh = table };
 }
 
@@ -447,6 +456,8 @@ pub fn finishDrop(handle: *h.Handle, name: []const u8) !void {
         const record = handle.embedded_table_records.fetchRemove(name) orelse return error.UndefinedTable;
         errdefer handle.embedded_table_records.putAssumeCapacity(record.key, record.value);
         try persist(handle);
+        // Diagnostics borrow the durable catalog's name.
+        _ = handle.embedded_table_errors.remove(record.key);
         handle.alloc.free(record.key);
     }
     destroy(handle, table);

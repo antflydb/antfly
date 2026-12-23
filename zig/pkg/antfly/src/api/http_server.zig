@@ -22293,7 +22293,7 @@ pub const ApiHttpServer = struct {
         const caller: ?AuthenticatedIdentity = if (admitted) |ptr| ptr.* else null;
         if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller)) return error.NotFound;
         const context_host = @import("context_host.zig");
-        const ctx_sources = @import("antfly_local_sources").storage_db_enrichment_context_sources;
+        const context_api = @import("antfly_local_sources").storage_db_context_api;
         const tables = try self.contextTablesAlloc(a);
         const source = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const input_identity = try context_host.identityAlloc(a, source.table_id);
@@ -22308,108 +22308,113 @@ pub const ApiHttpServer = struct {
         // tables whose declarations read that output as `_artifacts.<name>`.
         // Same-document chains are expanded by each group.
         const Hop = struct { table: []const u8, key: []const u8, artifact: []const u8 };
-        const Node = struct { table: context_host.TableInfo, key: []const u8, artifact: ?[]const u8, depth: u32, via: []const Hop };
+        const Node = struct { identity: []const u8, key: []const u8, artifact: ?[]const u8, depth: u32, via: []const Hop };
+        const inputs = try context_host.impactIndexAlloc(a, alloc, tables, .{ .collect_fn = collectContextEnrichments }, transitive);
+        const identities = try a.alloc([]const u8, tables.len);
+        for (tables, identities) |t, *id| id.* = try context_host.identityAlloc(a, t.table_id);
         var queue = std.ArrayListUnmanaged(Node).empty;
-        try queue.append(a, .{ .table = source, .key = req.key, .artifact = null, .depth = 0, .via = &.{} });
-        var visited = std.StringHashMapUnmanaged(void).empty;
-        var configs = std.AutoHashMapUnmanaged(u64, []const db_mod.types.EnrichmentConfig).empty;
-        var rows = std.ArrayListUnmanaged(std.json.Value).empty;
+        try queue.append(a, .{ .identity = input_identity, .key = req.key, .artifact = null, .depth = 0, .via = &.{} });
+        var visited = context_api.ImpactVisits{};
+        var out = std.ArrayListUnmanaged(u8).empty;
+        errdefer out.deinit(alloc);
+        try out.print(alloc, "{{\"input\":{f},\"dependents\":[", .{std.json.fmt(.{ .table_id = input_identity, .key = req.key }, .{})});
+        var emitted: u32 = 0;
         var complete = true;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
         var head: usize = 0;
         walk: while (head < queue.items.len) : (head += 1) {
             const node = queue.items[head];
-            const node_identity = try context_host.identityAlloc(a, node.table.table_id);
-            const dependents = try context_host.dependentTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, node.table.name);
-            for (dependents) |dependent| {
-                self.authorizeTableReads(a, request, &.{dependent.name}) catch |err| switch (err) {
+            for (inputs.readers(node.identity)) |*reader| {
+                if (node.artifact) |upstream| if (!reader.consumers.contains(upstream)) continue;
+                const dependent = tables[reader.table];
+                _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+                self.authorizeTableReads(scratch.allocator(), request, &.{dependent.name}) catch |err| switch (err) {
                     error.Forbidden => {
                         complete = false;
                         continue;
                     },
                     else => return err,
                 };
-                const public_name = for (tables, public_names) |t, n| {
-                    if (t.table_id == dependent.table_id) break n;
-                } else dependent.name;
-                const logical_name = for (tables, logical_names) |t, n| {
-                    if (t.table_id == dependent.table_id) break n;
-                } else dependent.name;
-                const own_identity = try context_host.identityAlloc(a, dependent.table_id);
-                const dependent_configs = configs.get(dependent.table_id) orelse blk: {
-                    const parsed = try collectContextEnrichments(a, dependent.indexes_json);
-                    try configs.put(a, dependent.table_id, parsed);
-                    break :blk parsed;
-                };
-                var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), dependent.name, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-                defer span.deinit(a);
+                const public_name = public_names[reader.table];
+                const logical_name = logical_names[reader.table];
+                const own_identity = identities[reader.table];
+                var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+                defer span.deinit(alloc);
                 for (span.group_ids) |group| {
-                    if (rows.items.len >= req.limit) {
+                    if (emitted >= req.limit) {
                         complete = false;
                         break :walk;
                     }
-                    const raw = self.contextGroupReadAlloc(a, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node_identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth, .limit = req.limit - @as(u32, @intCast(rows.items.len)) }) catch |err| switch (err) {
+                    // A page may contain only repeated or filtered results.
+                    // Release it before the next group, retaining only the
+                    // encoded response and the bounded traversal state.
+                    _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+                    const tmp = scratch.allocator();
+                    const raw = self.contextGroupReadAlloc(tmp, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node.identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth - node.depth, .limit = req.limit - emitted }) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {
                             complete = false;
                             continue;
                         },
                     };
-                    const page = try std.json.parseFromSliceLeaky(struct { rows: []std.json.Value, complete: bool }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                    const page = try std.json.parseFromSliceLeaky(struct { rows: []std.json.Value, complete: bool }, tmp, raw, .{ .ignore_unknown_fields = true });
                     if (!page.complete) complete = false;
                     for (page.rows) |row| {
                         if (row != .object) continue;
-                        const row_key = (row.object.get("key") orelse continue);
-                        const row_artifact = (row.object.get("artifact") orelse continue);
+                        const row_key = row.object.get("key") orelse continue;
+                        const row_artifact = row.object.get("artifact") orelse continue;
                         if (row_key != .string or row_artifact != .string) continue;
-                        // Past the first hop, only consumers whose declaration
-                        // reads the regenerated artifact are affected by it.
+                        const path: []const std.json.Value = if (row.object.get("path")) |p| (if (p == .array) p.array.items else &.{}) else &.{};
                         if (node.artifact) |upstream| {
-                            const first = if (row.object.get("path")) |p| (if (p == .array and p.array.items.len != 0 and p.array.items[0] == .string) p.array.items[0].string else row_artifact.string) else row_artifact.string;
-                            const reads = for (dependent_configs) |cfg| {
-                                if (std.mem.eql(u8, cfg.name, first)) break ctx_sources.declarationReadsArtifact(a, cfg.context_sources_json, own_identity, node_identity, upstream);
-                            } else false;
-                            if (!reads) continue;
+                            const first = if (path.len != 0 and path[0] == .string) path[0].string else row_artifact.string;
+                            if (!reader.reads(upstream, first)) continue;
                         }
                         if (!try self.documentVisibleUnder(dependent.name, logical_name, row_key.string, caller)) {
                             complete = false;
                             continue;
                         }
-                        const id = try std.fmt.allocPrint(a, "{d}\x00{s}\x00{s}", .{ dependent.table_id, row_key.string, row_artifact.string });
-                        if ((try visited.getOrPut(a, id)).found_existing) continue;
+                        const version: u64 = if (row.object.get("version")) |v| switch (v) {
+                            .integer => |value| std.math.cast(u64, value) orelse return error.InvalidDependencyState,
+                            .number_string => |value| std.fmt.parseInt(u64, value, 10) catch return error.InvalidDependencyState,
+                            else => return error.InvalidDependencyState,
+                        } else 0;
+                        const visit = (try visited.record(a, reader.table, row_key.string, row_artifact.string, version)) orelse continue;
                         var r = row;
-                        try r.object.put(a, "table", .{ .string = public_name });
+                        try r.object.put(tmp, "table", .{ .string = public_name });
                         if (node.via.len != 0) {
-                            var via = std.json.Array.init(a);
+                            var via = std.json.Array.init(tmp);
                             for (node.via) |hop| {
                                 var o: std.json.ObjectMap = .empty;
-                                try o.put(a, "table", .{ .string = hop.table });
-                                try o.put(a, "key", .{ .string = hop.key });
-                                try o.put(a, "artifact", .{ .string = hop.artifact });
+                                try o.put(tmp, "table", .{ .string = hop.table });
+                                try o.put(tmp, "key", .{ .string = hop.key });
+                                try o.put(tmp, "artifact", .{ .string = hop.artifact });
                                 try via.append(.{ .object = o });
                             }
-                            try r.object.put(a, "via", .{ .array = via });
+                            try r.object.put(tmp, "via", .{ .array = via });
                         }
-                        try rows.append(a, r);
-                        if (!transitive) continue;
-                        if (node.depth + 1 >= req.max_depth) {
-                            // Cut by depth: incomplete only if some table
-                            // could still consume this output.
-                            if ((try context_host.dependentTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, dependent.name)).len != 0) complete = false;
+                        if (emitted != 0) try out.append(alloc, ',');
+                        try out.print(alloc, "{f}", .{std.json.fmt(r, .{})});
+                        emitted += 1;
+                        if (!transitive or !visit.expand) continue;
+                        const depth = node.depth + @as(u32, @intCast(@max(1, path.len)));
+                        if (depth >= req.max_depth) {
+                            for (inputs.readers(own_identity)) |*next| {
+                                if (next.consumers.contains(visit.artifact)) {
+                                    complete = false;
+                                    break;
+                                }
+                            }
                             continue;
                         }
-                        const via = try std.mem.concat(a, Hop, &.{ node.via, &.{.{ .table = public_name, .key = row_key.string, .artifact = row_artifact.string }} });
-                        try queue.append(a, .{ .table = dependent, .key = row_key.string, .artifact = row_artifact.string, .depth = node.depth + 1, .via = via });
+                        const via = try std.mem.concat(a, Hop, &.{ node.via, &.{.{ .table = public_name, .key = visit.key, .artifact = visit.artifact }} });
+                        try queue.append(a, .{ .identity = own_identity, .key = visit.key, .artifact = visit.artifact, .depth = depth, .via = via });
                     }
                 }
             }
         }
-        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, .{
-            .input = .{ .table_id = input_identity, .key = req.key },
-            .dependents = rows.items,
-            .complete = complete,
-            .traversal = req.traversal,
-            .semantics = "possible impact: dependency edges establish that outputs consumed the input, not that regenerated bytes differ",
-        }, .{}), .json = true };
+        try out.print(alloc, "],\"complete\":{},\"traversal\":{f},\"semantics\":\"possible impact: dependency edges establish that outputs consumed the input, not that regenerated bytes differ\"}}", .{ complete, std.json.fmt(req.traversal, .{}) });
+        return .{ .status = 200, .body = try out.toOwnedSlice(alloc), .json = true };
     }
 
     /// Public (logical) names of catalog tables, whose admin records carry

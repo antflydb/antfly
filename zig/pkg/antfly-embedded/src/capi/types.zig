@@ -551,6 +551,7 @@ fn classifyError(err: anyerror) ErrorCode {
         => .invalid_argument,
         error.FileNotFound => .not_found,
         error.Busy,
+        error.ContextSourceTableUnavailable,
         error.ResolverCurationConflict,
         error.IndexArtifactCleanupPending,
         error.WouldBlock,

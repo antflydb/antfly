@@ -355,7 +355,7 @@ fn openTables(a: std.mem.Allocator, root: *h.Handle, unavailable: ?*std.StringHa
     var it = root.embedded_tables.valueIterator();
     while (it.next()) |entry| {
         const table = entry.*;
-        if (!table.context_published) continue;
+        if (!tables.admitted(root, table)) continue;
         open[used] = table.context_host.get(root, table);
         used += 1;
     }
@@ -365,7 +365,7 @@ fn openTables(a: std.mem.Allocator, root: *h.Handle, unavailable: ?*std.StringHa
             var records = root.embedded_table_records.iterator();
             while (records.next()) |entry| {
                 if (root.embedded_tables.get(entry.key_ptr.*)) |table| {
-                    if (table.context_published) continue;
+                    if (tables.admitted(root, table)) continue;
                 }
                 try missing.put(a, try identityAlloc(a, entry.value_ptr.*), {});
             }
@@ -510,7 +510,8 @@ pub fn rejectCrossTableCycles(handle: *h.Handle, configs: []const db_mod.types.E
     var arena = std.heap.ArenaAllocator.init(root.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const open = try openTables(a, root, null);
+    var unavailable = std.StringHashMapUnmanaged(void).empty;
+    const open = try openTables(a, root, &unavailable);
     const owner_id = for (open) |table| {
         if (table.own == handle.database()) break table.own_table_id;
     } else return error.UnknownContextSourceTable;
@@ -521,7 +522,7 @@ pub fn rejectCrossTableCycles(handle: *h.Handle, configs: []const db_mod.types.E
         .source_artifact = cfg.source_artifact_name,
         .context_sources_json = cfg.context_sources_json,
     };
-    try ctx.rejectCrossTableCycles(root.alloc, try declarations(a, open, true), candidates);
+    try ctx.rejectCrossTableCycles(root.alloc, try declarations(a, open, true), candidates, unavailable);
 }
 
 // ---------------------------------------------------------------------------
@@ -547,9 +548,9 @@ const ImpactRequest = struct {
     limit: u32 = 100,
 };
 
-/// Reverse lineage across every open table of the handle. Direct rows are
-/// confirmed against retained manifests; transitive traversal follows
-/// same-document artifact chains (`source_artifact_name`) and is bounded by
+/// Reverse lineage across the catalog, including unopened dependents.
+/// Direct rows are confirmed against retained manifests. Transitive
+/// traversal follows same-document artifact chains (`source_artifact_name`) and is bounded by
 /// `max_depth` and `limit`. `complete` is false whenever a budget was hit.
 pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json: []const u8) ![]u8 {
     const root = rootOf(handle);
@@ -571,7 +572,7 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
     try ctx.appendJsonString(alloc, &out, req.key);
     try out.appendSlice(alloc, "},\"dependents\":[");
     var emitted: usize = 0;
-    var complete = true;
+    try tables.ensureDiscovered(root);
     // Breadth-first over (table, key, artifact): the input row, then
     // (transitively) every dependent output, followed through same-document
     // consumers and into tables whose declarations read it as
@@ -580,17 +581,40 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
     defer arena.deinit();
     const a = arena.allocator();
     const open = try openTables(a, root, null);
+    var complete = open.len - 1 == root.embedded_table_records.count();
+    // The first hop also includes historical manifests whose producer
+    // declaration was removed. Later hops follow live consumers only.
+    const direct = try a.alloc(context_api.ImpactIndex.Dependent, open.len);
+    for (direct, 0..) |*entry, i| entry.* = .{ .table = i };
+    var inputs: ?context_api.ImpactIndex = null;
+    var visited = context_api.ImpactVisits{};
     const Node = struct { identity: []const u8, key: []const u8, artifact: ?[]const u8, depth: u32 };
     var queue = std.ArrayListUnmanaged(Node).empty;
     try queue.append(a, .{ .identity = input_identity, .key = req.key, .artifact = null, .depth = 0 });
-    var visited = std.StringHashMapUnmanaged(void).empty;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
     var head: usize = 0;
     walk: while (head < queue.items.len) : (head += 1) {
         const node = queue.items[head];
-        for (open) |table| {
+        if (node.depth != 0 and inputs == null) {
+            var index = context_api.ImpactIndex{};
+            for (open, 0..) |table, i| {
+                const manager = table.own.core.index_manager;
+                manager.catalog_mutex.lockShared();
+                defer manager.catalog_mutex.unlockShared();
+                for (manager.enrichments.items) |entry| {
+                    if (entry.kind != .asset) continue;
+                    try index.add(a, alloc, i, table.own_table_id, entry.name, entry.context_sources_json, true);
+                }
+            }
+            inputs = index;
+        }
+        const readers = if (inputs) |*index| index.readers(node.identity) else direct;
+        for (readers) |*reader| {
+            if (node.artifact) |upstream| if (!reader.consumers.contains(upstream)) continue;
+            const table = open[reader.table];
             const db = table.own;
             const identity = table.own_table_id;
-            // Own-table inputs are recorded with this table's identity.
             var page = try db.contextImpact(alloc, node.identity, node.key, if (node.depth == 0) revision else null, "", req.limit);
             defer page.deinit(alloc);
             if (page.resume_after != null) complete = false;
@@ -599,32 +623,33 @@ pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json
                     complete = false;
                     break :walk;
                 }
-                // Past the first hop, only consumers whose declaration reads
-                // the regenerated artifact are affected by it.
-                if (node.artifact) |upstream| {
-                    const entry = db.core.index_manager.getEnrichment(.asset, row.artifact) orelse continue;
-                    if (!ctx.declarationReadsArtifact(a, entry.context_sources_json, identity, node.identity, upstream)) continue;
-                }
-                const id = try std.fmt.allocPrint(a, "{s}\x00{s}\x00{s}", .{ identity, row.doc_key, row.artifact });
-                if ((try visited.getOrPut(a, id)).found_existing) continue;
+                if (node.artifact) |upstream| if (!reader.reads(upstream, row.artifact)) continue;
+                const visit = (try visited.record(a, reader.table, row.doc_key, row.artifact, row.version)) orelse continue;
                 try appendImpactRow(alloc, &out, &emitted, identity, row.doc_key, row.artifact, row.version, row.current_version, @tagName(row.freshness), &.{row.artifact});
-                if (!transitive) continue;
+                if (!transitive or !visit.expand) continue;
                 if (node.depth + 1 >= req.max_depth) {
                     complete = false;
                     continue;
                 }
-                const doc_key = try a.dupe(u8, row.doc_key);
-                try queue.append(a, .{ .identity = identity, .key = doc_key, .artifact = try a.dupe(u8, row.artifact), .depth = node.depth + 1 });
-                // Same-document downstream artifacts consume this output too.
-                const budget = if (emitted >= req.limit) 0 else req.limit - emitted;
-                const downstream = try context_api.downstreamImpactPaths(a, db.core.index_manager.enrichments.items, try a.dupe(u8, row.artifact), req.max_depth, budget);
+                try queue.append(a, .{ .identity = identity, .key = visit.key, .artifact = visit.artifact, .depth = node.depth + 1 });
+                // Same-document links consume the same hop budget as
+                // cross-table links. Only queue names owned by visited.
+                _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+                const manager = db.core.index_manager;
+                manager.catalog_mutex.lockShared();
+                defer manager.catalog_mutex.unlockShared();
+                const downstream = try context_api.downstreamImpactPaths(scratch.allocator(), manager.enrichments.items, visit.artifact, req.max_depth - node.depth, req.limit - emitted);
                 if (!downstream.complete) complete = false;
                 for (downstream.paths) |path| {
                     const leaf = path[path.len - 1];
-                    const leaf_id = try std.fmt.allocPrint(a, "{s}\x00{s}\x00{s}", .{ identity, doc_key, leaf });
-                    if ((try visited.getOrPut(a, leaf_id)).found_existing) continue;
-                    try appendImpactRow(alloc, &out, &emitted, identity, doc_key, leaf, 0, true, "candidate", path);
-                    try queue.append(a, .{ .identity = identity, .key = doc_key, .artifact = leaf, .depth = node.depth + 1 });
+                    const child = (try visited.record(a, reader.table, visit.key, leaf, 0)) orelse continue;
+                    try appendImpactRow(alloc, &out, &emitted, identity, visit.key, leaf, 0, true, "candidate", path);
+                    const depth = node.depth + @as(u32, @intCast(path.len));
+                    if (depth >= req.max_depth) {
+                        complete = false;
+                        continue;
+                    }
+                    try queue.append(a, .{ .identity = identity, .key = child.key, .artifact = child.artifact, .depth = depth });
                 }
             }
         }
@@ -735,7 +760,8 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
     defer a.free(path);
     const handle = try api.openLiteHandleAllocWithRuntime(std.heap.c_allocator, path, .{ .profile = .native, .externally_locked = true }, true, null, null);
     const id = try api.publishHandle(handle);
-    defer api.antfly_db_close(id);
+    var closed = false;
+    defer if (!closed) api.antfly_db_close(id);
     for ([_][]const u8{ "orgs", "teams" }) |name| try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice(name), .fromSlice("{}")));
     const orgs = try tables.get(handle, "orgs");
     const teams = try tables.get(handle, "teams");
@@ -750,7 +776,7 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_enrichment_json(id, .fromSlice(summary)));
     var teams_handle: ?*anyopaque = null;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_open_table(id, .fromSlice("teams"), &teams_handle));
-    defer api.antfly_db_close(teams_handle);
+    defer if (!closed) api.antfly_db_close(teams_handle);
     const digest =
         \\{"name":"digest","kind":"asset","field":"body","content_type":"text/plain",
         \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
@@ -799,9 +825,15 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
     const discovered = handle.embedded_tables_discovered;
     handle.embedded_tables_discovered = true;
     const resync = sync(handle);
+    const request =
+        \\{"table":"orgs","key":"org:1","traversal":"transitive","max_depth":4,"limit":10}
+    ;
+    const partial = impactJsonAlloc(a, handle, request);
     handle.embedded_tables_discovered = discovered;
     _ = handle.embedded_table_errors.remove("teams");
     try handle.embedded_tables.put(handle.alloc, removed.key, removed.value);
+    const incomplete = try partial;
+    defer a.free(incomplete);
     try resync;
     var persisted = (try handle.db.contextPersistedInboundAlloc(a)).?;
     defer persisted.deinit();
@@ -810,6 +842,21 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
         kept = true;
     };
     try std.testing.expect(kept);
+
+    // Reopening only the root restores its inputs, not the downstream
+    // tables. Reverse lineage still has to find retained publications.
+    api.antfly_db_close(teams_handle);
+    api.antfly_db_close(id);
+    closed = true;
+    const reopened = try api.openLiteHandleAllocWithRuntime(std.heap.c_allocator, path, .{ .profile = .native, .externally_locked = true }, false, null, null);
+    const reopened_id = try api.publishHandle(reopened);
+    defer api.antfly_db_close(reopened_id);
+    try std.testing.expect(!reopened.embedded_tables.contains("teams"));
+    const result = try impactJsonAlloc(a, reopened, request);
+    defer a.free(result);
+    if (std.mem.indexOf(u8, result, "\"key\":\"team:1\"") == null) return error.MissingReopenedDependent;
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"complete\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, incomplete, "\"complete\":false") != null);
 }
 
 test "capi Lite cross-table context sources: cypher members are the statement's nodes" {
@@ -1079,6 +1126,22 @@ test "capi Lite cross-table context sources reopen mutual named inputs without u
     defer target.release();
     try std.testing.expect(root.embedded_tables.contains("orgs"));
     try std.testing.expect(!root.embedded_tables.contains("other"));
+
+    // A rescan can fail on cached and newly opened namespaces alike.
+    // Successful admission must retire each failure, even on a cache hit.
+    try root.db.core.store.put(marker, "pending");
+    {
+        root.sql_ddl_recovery_needed = true;
+        root.lease_snapshot = true;
+        defer root.lease_snapshot = false;
+        try tables.loadAvailable(root);
+        try std.testing.expectEqual(3, root.embedded_table_errors.count());
+    }
+    try root.db.core.store.delete(marker);
+    _ = try tables.get(root, "teams");
+    try std.testing.expect(!root.embedded_table_errors.contains("teams"));
+    try tables.load(root);
+    try std.testing.expectEqual(0, root.embedded_table_errors.count());
 }
 
 test "capi Lite cross-table context sources restore the default table before its first write" {
@@ -1326,6 +1389,22 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
         \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"orgs":{"document":{"table":"orgs","key_from":"/org"},"fields":["_artifacts.orgsum"]}}}
     ;
+    {
+        // Discovery found the table identity but could not admit its DB.
+        // A missing producer must not turn a cycle into an apparent leaf.
+        const table = handle.embedded_tables.get("orgs").?;
+        handle.context_directory.retire(table, false);
+        table.context_published = false;
+        defer {
+            handle.context_directory.publish(handle.alloc, table) catch unreachable;
+            table.context_published = true;
+        }
+        const discovered = handle.embedded_tables_discovered;
+        handle.embedded_tables_discovered = true;
+        defer handle.embedded_tables_discovered = discovered;
+        try std.testing.expectEqual(h.capi.ErrorCode.busy, api.antfly_db_add_enrichment_json(id, .fromSlice(rootsum)));
+        try std.testing.expect(handle.db.core.index_manager.getEnrichment(.asset, "rootsum") == null);
+    }
     try std.testing.expectEqual(h.capi.ErrorCode.invalid_argument, api.antfly_db_add_enrichment_json(id, .fromSlice(rootsum)));
     try std.testing.expect(handle.db.core.index_manager.getEnrichment(.asset, "rootsum") == null);
 
@@ -1337,4 +1416,8 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
     try std.testing.expectEqual(h.capi.ErrorCode.invalid_argument, api.antfly_db_add_index_json(id, .fromSlice(nested)));
     try std.testing.expect(handle.db.core.index_manager.getEnrichment(.asset, "rootsum") == null);
     try std.testing.expect(handle.db.core.index_manager.get("text") == null);
+
+    // The two revisions of org:1 both have retained publications.
+    if (std.mem.indexOf(u8, impact, "\"historical\":true") == null) return error.MissingHistoricalVersion;
+    try std.testing.expectEqual(1, std.mem.count(u8, impact, "\"historical\":false"));
 }

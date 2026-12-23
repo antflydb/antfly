@@ -88,30 +88,23 @@ pub fn sourceTablesAlloc(a: Allocator, tables: []const TableInfo, collect: Colle
     return out.items;
 }
 
-/// Tables whose enrichments read `source_table` through context sources
-/// (including the table itself for own-table sources): where its reverse
-/// lineage lives.
-pub fn dependentTablesAlloc(a: Allocator, tables: []const TableInfo, collect: CollectEnrichments, source_table: []const u8) ![]const TableInfo {
-    const source = findByName(tables, source_table) orelse return error.NotFound;
-    const source_identity = try identityAlloc(a, source.table_id);
-    var out = std.ArrayListUnmanaged(TableInfo).empty;
-    for (tables) |t| {
-        const configs = try collect.collect_fn(a, t.indexes_json);
-        const reads = for (configs) |cfg| {
-            if (cfg.context_sources_json.len == 0) continue;
-            var config = ctx.parseStoredJson(a, cfg.context_sources_json) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            defer config.deinit();
-            const hit = for (config.sources) |src| {
-                if (if (src.table_id.len == 0) t.table_id == source.table_id else std.mem.eql(u8, src.table_id, source_identity)) break true;
-            } else false;
-            if (hit) break true;
-        } else false;
-        if (reads) try out.append(a, t);
+/// Index one catalog cut for the whole impact walk. All rows for one
+/// dependent are contiguous. Release its decoded index recipes before
+/// opening the next, including when the request has a long-lived arena.
+pub fn impactIndexAlloc(a: Allocator, scratch: Allocator, tables: []const TableInfo, collect: CollectEnrichments, transitive: bool) !local.storage_db_context_api.ImpactIndex {
+    var index = local.storage_db_context_api.ImpactIndex{};
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    for (tables, 0..) |t, i| {
+        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        const tmp = arena.allocator();
+        const configs = try collect.collect_fn(tmp, t.indexes_json);
+        const identity = try identityAlloc(tmp, t.table_id);
+        for (configs) |cfg| {
+            try index.add(a, scratch, i, identity, cfg.name, cfg.context_sources_json, transitive);
+        }
     }
-    return out.items;
+    return index;
 }
 
 /// Every enrichment declaration of every table, with server identities.

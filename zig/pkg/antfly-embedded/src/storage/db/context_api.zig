@@ -57,9 +57,19 @@ pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
 /// queries (and sources declared `snapshot`) never make the artifact
 /// `current`, which is why its freshness reads `unverified`.
 fn appendSourcesTracking(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), db: anytype, artifact: []const u8) !void {
-    const entry = db.core.index_manager.getEnrichment(.asset, artifact) orelse return;
-    if (entry.context_sources_json.len == 0) return;
-    var config = ctx.parseStoredJson(alloc, entry.context_sources_json) catch return;
+    // The catalog owns the stored declaration. Parsing produces an
+    // independent config, so rendering needs no catalog lock.
+    const manager = db.core.index_manager;
+    var config = blk: {
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        const entry = manager.getEnrichment(.asset, artifact) orelse return;
+        if (entry.context_sources_json.len == 0) return;
+        break :blk ctx.parseStoredJson(alloc, entry.context_sources_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+    };
     defer config.deinit();
     for (config.sources, 0..) |source, i| {
         if (i != 0) try out.append(alloc, ',');
@@ -74,6 +84,144 @@ fn appendSourcesTracking(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(
     }
 }
 
+/// Per-request reverse edges for transitive impact. Table indices refer
+/// to the caller's snapshot. Rows from each table must be added together.
+/// Keep only the names needed for traversal, never the parsed declarations.
+pub const ImpactIndex = struct {
+    pub const Dependent = struct {
+        table: usize,
+        consumers: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty,
+
+        pub fn reads(self: *const Dependent, upstream: []const u8, consumer: []const u8) bool {
+            const matches = self.consumers.get(upstream) orelse return false;
+            for (matches.items) |name| if (std.mem.eql(u8, name, consumer)) return true;
+            return false;
+        }
+    };
+
+    by_input: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Dependent)) = .empty,
+
+    pub fn readers(self: *const ImpactIndex, identity: []const u8) []const Dependent {
+        return (self.by_input.get(identity) orelse return &.{}).items;
+    }
+
+    pub fn add(self: *ImpactIndex, arena: std.mem.Allocator, scratch: std.mem.Allocator, table: usize, identity: []const u8, name: []const u8, stored: []const u8, transitive: bool) !void {
+        if (stored.len == 0) return;
+        var config = ctx.parseStoredJson(scratch, stored) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer config.deinit();
+        var owned: ?[]const u8 = null;
+        for (config.sources) |source| {
+            const target = if (source.table_id.len == 0) identity else source.table_id;
+            const slot = try self.by_input.getOrPut(arena, target);
+            if (!slot.found_existing) {
+                slot.key_ptr.* = try arena.dupe(u8, target);
+                slot.value_ptr.* = .empty;
+            }
+            const list = slot.value_ptr;
+            if (list.items.len == 0 or list.getLast().table != table) try list.append(arena, .{ .table = table });
+            if (!transitive) continue;
+            const dep = &list.items[list.items.len - 1];
+            for (source.artifact_names) |artifact| {
+                const row = try dep.consumers.getOrPut(arena, artifact);
+                if (!row.found_existing) {
+                    row.key_ptr.* = try arena.dupe(u8, artifact);
+                    row.value_ptr.* = .empty;
+                }
+                if (row.value_ptr.last()) |last| if (std.mem.eql(u8, last, name)) continue;
+                if (owned == null) owned = try arena.dupe(u8, name);
+                try row.value_ptr.append(arena, owned.?);
+            }
+        }
+    }
+};
+
+test "transitive impact indexes own and foreign readers once and retains only matching names" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var graph = ImpactIndex{};
+            const declaration =
+                \\{"sources":{"self":{"document":{"key_from":"/self"},"fields":["body"]},
+                \\ "a":{"document":{"table_id":"srv:1","key_from":"/a"},"fields":["_artifacts.brief"]},
+                \\ "b":{"document":{"table_id":"srv:1","key_from":"/b"},"fields":["_artifacts.brief"]}}}
+            ;
+            var name = [_]u8{ 'o', 'n', 'e' };
+            try graph.add(a, alloc, 0, "srv:2", &name, declaration, true);
+            @memset(&name, 'x');
+            try graph.add(a, alloc, 0, "srv:2", "two", declaration, true);
+            try graph.add(a, alloc, 1, "srv:3", "three", declaration, true);
+            const readers = graph.readers("srv:1");
+            try std.testing.expectEqual(2, readers.len);
+            try std.testing.expectEqual(2, readers[0].consumers.get("brief").?.items.len);
+            try std.testing.expect(readers[0].reads("brief", "one"));
+            try std.testing.expect(!readers[0].reads("brief", "three"));
+            try std.testing.expect(readers[1].reads("brief", "three"));
+            try std.testing.expectEqual(1, graph.readers("srv:2").len);
+            try std.testing.expect(!graph.readers("srv:2")[0].reads("brief", "one"));
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+/// A retained version is a result in its own right. Traversal, however,
+/// follows the live output only once. Copy the names on the first visit
+/// so readers can release the page that contained them immediately.
+pub const ImpactVisits = struct {
+    const Output = struct { table: usize, key: []const u8, artifact: []const u8 };
+    const Context = struct {
+        pub fn hash(_: @This(), output: Output) u64 {
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(output.table, output.key), output.artifact);
+        }
+        pub fn eql(_: @This(), l: Output, r: Output) bool {
+            return l.table == r.table and std.mem.eql(u8, l.key, r.key) and std.mem.eql(u8, l.artifact, r.artifact);
+        }
+    };
+    const Version = struct { id: u32, version: u64 };
+    const Visit = struct { key: []const u8, artifact: []const u8, expand: bool };
+    outputs: std.HashMapUnmanaged(Output, Version, Context, 80) = .empty,
+    additional: std.AutoHashMapUnmanaged(Version, void) = .empty,
+
+    /// Table indices belong to one snapshot. Version zero is a live
+    /// candidate, suppressed when a retained output has already been seen.
+    pub fn record(self: *ImpactVisits, arena: std.mem.Allocator, table: usize, key: []const u8, artifact: []const u8, version: u64) !?Visit {
+        const slot = try self.outputs.getOrPut(arena, .{ .table = table, .key = key, .artifact = artifact });
+        if (!slot.found_existing) {
+            const names = try std.mem.concat(arena, u8, &.{ key, artifact });
+            slot.key_ptr.key = names[0..key.len];
+            slot.key_ptr.artifact = names[key.len..];
+            slot.value_ptr.* = .{ .id = self.outputs.count(), .version = version };
+        } else {
+            if (version == 0 or version == slot.value_ptr.version) return null;
+            const extra = try self.additional.getOrPut(arena, .{ .id = slot.value_ptr.id, .version = version });
+            if (extra.found_existing) return null;
+        }
+        return .{ .key = slot.key_ptr.key, .artifact = slot.key_ptr.artifact, .expand = !slot.found_existing };
+    }
+};
+
+test "transitive impact reports each version once and follows each output once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var seen = ImpactVisits{};
+    var input = [_]u8{ 'k', 0, 'v' };
+    const first = (try seen.record(a, 1, &input, "a", 2)).?;
+    @memset(&input, 'x');
+    try std.testing.expectEqualStrings("k\x00v", first.key);
+    try std.testing.expect(first.expand);
+    try std.testing.expect(!(try seen.record(a, 1, first.key, "a", 1)).?.expand);
+    for ([_]u64{ 2, 1, 0 }) |v| try std.testing.expect(try seen.record(a, 1, first.key, "a", v) == null);
+    try std.testing.expect((try seen.record(a, 2, first.key, "a", 2)).?.expand);
+    // Component boundaries survive embedded zero bytes.
+    try std.testing.expect((try seen.record(a, 1, "k", "v\x00a", 0)).?.expand);
+    try std.testing.expect(!(try seen.record(a, 1, "k", "v\x00a", 3)).?.expand);
+}
+
 /// One shard's impact rows for an input key: direct dependents confirmed
 /// against retained manifests and, with `transitive`, the same-document
 /// artifacts that consume them. `{"rows":[...],"complete":bool}`.
@@ -83,6 +231,9 @@ pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity:
     try out.appendSlice(alloc, "{\"rows\":[");
     var emitted: usize = 0;
     var complete = true;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var visited = ImpactVisits{};
     var page = try db.contextImpact(alloc, input_identity, key, revision, "", limit);
     defer page.deinit(alloc);
     if (page.resume_after != null) complete = false;
@@ -91,9 +242,13 @@ pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity:
             complete = false;
             break;
         }
+        const visit = (try visited.record(arena.allocator(), 0, r.doc_key, r.artifact, r.version)) orelse continue;
         try appendImpactRow(alloc, &out, &emitted, own_identity, r.doc_key, r.artifact, r.version, r.current_version, @tagName(r.freshness), &.{r.artifact});
-        if (!transitive) continue;
-        if (!try appendDownstreamImpact(alloc, &out, &emitted, db.core.index_manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit)) complete = false;
+        if (!transitive or !visit.expand) continue;
+        const manager = db.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        if (!try appendDownstreamImpact(alloc, &out, &emitted, manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit)) complete = false;
     }
     try out.print(alloc, "],\"complete\":{}}}", .{complete});
     return out.toOwnedSlice(alloc);
@@ -138,6 +293,68 @@ pub fn downstreamImpactPaths(a: std.mem.Allocator, consumers: anytype, root: []c
         }
     }
     return .{ .paths = paths.items, .complete = true };
+}
+
+test "transitive impact pins only the catalog view and emits a shared downstream path once" {
+    const Fixture = struct {
+        const Lock = struct {
+            held: bool = false,
+            acquisitions: usize = 0,
+
+            fn lockShared(self: *@This()) void {
+                std.debug.assert(!self.held);
+                self.held = true;
+                self.acquisitions += 1;
+            }
+
+            fn unlockShared(self: *@This()) void {
+                self.held = false;
+            }
+        };
+        const Entry = struct { name: []const u8, source_artifact_name: []const u8, context_sources_json: []const u8 = "" };
+        const Manager = struct {
+            catalog_mutex: Lock = .{},
+            enrichments: struct { items: []const Entry = &.{.{ .name = "tags", .source_artifact_name = "summary" }} } = .{},
+
+            fn getEnrichment(self: *@This(), _: enum { asset }, _: []const u8) ?Entry {
+                std.debug.assert(self.catalog_mutex.held);
+                return .{ .name = "summary", .source_artifact_name = "", .context_sources_json =
+                \\{"sources":{"org":{"document":{"key_from":"/org"},"fields":["name"]}}}
+                };
+            }
+        };
+        core: struct { index_manager: *Manager },
+
+        fn contextImpact(self: *@This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: []const u8, _: usize) !store.ImpactPage {
+            try std.testing.expect(!self.core.index_manager.catalog_mutex.held);
+            var page = store.ImpactPage{};
+            errdefer page.deinit(a);
+            try page.rows.ensureUnusedCapacity(a, 2);
+            for (1..3) |v| {
+                const name = try a.dupe(u8, "summary");
+                errdefer a.free(name);
+                page.rows.appendAssumeCapacity(.{ .artifact = name, .doc_key = try a.dupe(u8, "doc"), .version = v, .revision = @splat(0), .current_version = v == 2, .freshness = .current });
+            }
+            return page;
+        }
+
+        fn run(a: std.mem.Allocator) !void {
+            var manager = Manager{};
+            var db = @This(){ .core = .{ .index_manager = &manager } };
+            defer std.debug.assert(!manager.catalog_mutex.held);
+            const rows = try groupImpactJsonAlloc(a, &db, "t", "src", "org", null, 3, true, 2);
+            defer a.free(rows);
+            try std.testing.expect(manager.catalog_mutex.acquisitions != 0);
+            try std.testing.expectEqual(1, std.mem.count(u8, rows, "\"path\":[\"summary\",\"tags\"]"));
+            try std.testing.expectEqual(2, std.mem.count(u8, rows, "\"version\":"));
+            try std.testing.expect(std.mem.indexOf(u8, rows, "\"complete\":true") != null);
+            var tracking = std.ArrayListUnmanaged(u8).empty;
+            defer tracking.deinit(a);
+            try appendSourcesTracking(a, &tracking, &db, "summary");
+            try std.testing.expect(std.mem.indexOf(u8, tracking.items, "\"name\":\"org\"") != null);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "transitive impact follows every consumer of an artifact" {

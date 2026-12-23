@@ -289,19 +289,24 @@ def test_cross_table_context_sources_follow_source_changes(
     impact = stateful_api.post(
         f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 50}
     )
-    assert any(
-        row.get("table") == people
+    assert impact["complete"] is True, impact
+    assert not any(row["key"] == "person:2" for row in impact["dependents"]), impact
+    # Both retained publications consumed this source key. Only the latest
+    # publication should be marked current, even if the hint keys sort it last.
+    versions = [
+        row
+        for row in impact["dependents"]
+        if row.get("table") == people
         and row["key"] == "person:1"
         and row["artifact"] == "brief"
-        for row in impact["dependents"]
-    ), (
-        people,
-        [
-            (r.get("table"), r.get("table_id"), r["key"], r["artifact"])
-            for r in impact["dependents"]
-        ],
-    )
-    assert not any(row["key"] == "person:2" for row in impact["dependents"]), impact
+    ]
+    retained = {entry["version"] for entry in plain["versions"]}
+    assert len(retained) >= 2, plain
+    assert {row["version"] for row in versions} == retained, impact
+    assert len(versions) == len(retained)
+    assert [row["version"] for row in versions if not row["historical"]] == [
+        max(retained)
+    ]
 
     # Transitive impact crosses tables: a third table reads the dependents'
     # generated briefs, so its digest is a (via) dependent of the org row.
@@ -347,12 +352,24 @@ def test_cross_table_context_sources_follow_source_changes(
         for row in transitive["dependents"]
         if row["table"] == teams and row["key"] == "team:acme"
     ]
+    assert transitive["complete"] is True, transitive
     assert downstream, transitive
+    assert len({r["version"] for r in downstream}) == len(downstream), downstream
     assert downstream[0]["via"][0] == {
         "table": people,
         "key": "person:1",
         "artifact": "brief",
     }, downstream
+    shallow = stateful_api.post(
+        f"/tables/{orgs}/dependencies/impact",
+        {"key": "org:acme", "traversal": "transitive", "max_depth": 1},
+    )
+    assert shallow["complete"] is False, shallow
+    assert all(row["table"] == people for row in shallow["dependents"]), shallow
+    limited = stateful_api.post(
+        f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 1}
+    )
+    assert limited["complete"] is False and len(limited["dependents"]) == 1, limited
     direct_only = stateful_api.post(
         f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 50}
     )

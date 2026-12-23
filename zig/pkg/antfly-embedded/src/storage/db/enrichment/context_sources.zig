@@ -5561,6 +5561,7 @@ const DeclarationGraph = struct {
     active: std.ArrayListUnmanaged(usize) = .empty,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
     serial: usize = 0,
+    unavailable: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Overlay all replacements at once. Even a new leaf can remove an
     /// existing dependency. Keep same-name entries elsewhere in the catalog.
@@ -5611,6 +5612,10 @@ const DeclarationGraph = struct {
         defer config.deinit();
         for (config.sources) |source| {
             const target = if (source.table_id.len == 0) d.table_id else source.table_id;
+            // A failed namespace open hides both its generated inputs and
+            // the source on which a new inbound route must be installed.
+            // Only block admissions whose reachable graph uses that table.
+            if (self.unavailable.count() != 0 and self.unavailable.contains(target)) return error.ContextSourceTableUnavailable;
             for (source.artifact_names) |name| try self.read(a, id, target, name);
         }
     }
@@ -5658,17 +5663,23 @@ pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichm
         .name = candidate_name,
         .context_sources_json = candidate_json,
         .source_artifact = candidate_source_artifact,
-    }});
+    }}, .empty);
 }
 
 /// Validate one catalog change in dependency order, before publishing any
 /// producer. Each reachable declaration is expanded at most once.
-pub fn rejectCrossTableCycles(alloc: Allocator, declared: []const DeclaredEnrichment, candidates: []const DeclaredEnrichment) !void {
+pub fn rejectCrossTableCycles(
+    alloc: Allocator,
+    declared: []const DeclaredEnrichment,
+    candidates: []const DeclaredEnrichment,
+    unavailable: std.StringHashMapUnmanaged(void),
+) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     var graph = try DeclarationGraph.init(arena.allocator(), declared, candidates);
+    graph.unavailable = unavailable;
     for (candidates, declared.len..) |d, i| {
         if (d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
         if (candidates.len > 1 and graph.names.get(.{ .table = d.table_id, .name = d.name }).? != i) continue;
@@ -5956,12 +5967,19 @@ test "cross-table generated-input cycles are rejected" {
         with_input[1],
         .{ .table_id = "srv:1", .name = "alpha", .source_artifact = "alpha_input" },
     };
-    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycles(alloc, &declared, &batch));
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycles(alloc, &declared, &batch, .empty));
+    // Follow alpha_input to the missing beta, but leave unrelated catalogs
+    // and a batch replacing alpha_input with a leaf usable.
+    var unavailable = std.StringHashMapUnmanaged(void).empty;
+    defer unavailable.deinit(alloc);
+    try unavailable.put(alloc, "srv:2", {});
+    try testing.expectError(error.ContextSourceTableUnavailable, rejectCrossTableCycles(alloc, with_input[1..], batch[1..], unavailable));
+    try rejectCrossTableCycles(alloc, with_input[1..], &.{.{ .table_id = "srv:3", .name = "other", .source_artifact = "leaf" }}, unavailable);
     // Replacing the intermediate with a leaf breaks the old feedback path.
     try rejectCrossTableCycles(alloc, &with_input, &.{
         batch[1],
         .{ .table_id = "srv:1", .name = "alpha_input" },
-    });
+    }, unavailable);
     // A loop two concurrent declarations formed is dropped from topology.
     const looped = [_]DeclaredEnrichment{ declared[0], .{ .table_id = "srv:1", .name = "alpha", .context_sources_json = a_reads_b }, .{ .table_id = "srv:1", .name = "plain" } };
     const acyclic = try acyclicDeclarationsAlloc(alloc, &looped);
