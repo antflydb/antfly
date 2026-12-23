@@ -2690,13 +2690,6 @@ pub fn executeNode(
             const run = cb.vtable.hardActivation orelse return error.UnsupportedPrimitiveOp;
             return run(cb.ptr, V.get(ins[0]), activation);
         },
-        .fused_relu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.relu(V.get(ins[0]));
-        },
-
         .fused_silu_backward, .fused_sigmoid_backward, .fused_prefix_scan_v1, .frozen_span_features_v1 => return error.UnsupportedPrimitiveOp,
         .fused_gated_delta => |params| {
             if (ins.len != 3) return error.InvalidInputShape;
