@@ -2713,6 +2713,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract preserves typed artifact-backed graph configuration",
         "table contract preserves graph metric configuration and rejects malformed nested values",
         "table contract rejects unknown fields in closed nested index objects",
+        "table contract preserves boolean hard separators in chunked indexes",
         "table contract treats nullable nested index fields as omitted",
         "table contract preserves artifact-backed public full text indexes",
         "table contract accepts the transcriber enrichment shorthand",

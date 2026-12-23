@@ -550,7 +550,12 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
         .graph_scorer_level => if (std.mem.eql(u8, field, "weight")) isNumber(value) else if (std.mem.eql(u8, field, "else")) isBool(value) else isString(value),
         .graph_scorer_combine, .graph_scorer_decision => isNumber(value),
         .chunker => chunkerFieldValueMatches(field, value),
-        .chunker_text => if (std.mem.eql(u8, field, "separator")) isString(value) else isInteger(value),
+        .chunker_text => if (std.mem.eql(u8, field, "separator"))
+            isString(value)
+        else if (std.mem.eql(u8, field, "hard_separator"))
+            isBool(value)
+        else
+            isInteger(value),
         .chunker_audio => isInteger(value),
         .chunker_policy => if (std.mem.eql(u8, field, "audio_speaker_turns")) isBool(value) else isInteger(value),
         .chunker_outputs => if (std.mem.eql(u8, field, "targets")) createdValueMatchesShape(.chunker_output_targets, value) else isNonEmptyString(value),
@@ -840,6 +845,7 @@ pub fn isAllowedChunkerTextField(field: []const u8) bool {
     return std.mem.eql(u8, field, "target_tokens") or
         std.mem.eql(u8, field, "overlap_tokens") or
         std.mem.eql(u8, field, "min_chars") or
+        std.mem.eql(u8, field, "hard_separator") or
         std.mem.eql(u8, field, "separator");
 }
 
