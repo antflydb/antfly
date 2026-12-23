@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -71,7 +72,8 @@ type reviewCandidates struct {
 
 func (g pageGeometry) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
-	if receipt.Route != "detected" || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+	plain := receipt.Route == "quality_retry" && receipt.Calls == 1
+	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
 	}
 	var page struct {
@@ -86,6 +88,9 @@ func (g pageGeometry) reviewCandidates() *reviewCandidates {
 	}
 	for _, item := range page.Items {
 		b := item.Box
+		if plain && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
+			return nil
+		}
 		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height || len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
 			return nil
 		}
@@ -162,12 +167,16 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 				return
 			}
 			children["artifact"] = p.units
-		} else if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
+		} else if suffix := q.Get("pipeline"); admin && suffix != "" {
+			if !slices.Contains(pdfGenerations, suffix) {
+				conflict()
+				return
+			}
 			p, _ := selectPipeline(suffix)
 			children["artifact"] = p.units
-		} else if v2, _ := selectPipeline("v2"); c.TextIndex == v2.text {
-			children["artifact"] = v2.units
-		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
+		} else if p, ok := pdfGeneration(c.TextIndex); ok {
+			children["artifact"] = p.units
+		} else if c.TextIndex == "" {
 			children["artifact"] = corpusUnits
 		} else {
 			children["index_alias"] = c.TextIndex
@@ -237,6 +246,10 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 				return
 			}
 			if current != local || v != rev || geometry.Page != local {
+				conflict()
+				return
+			}
+			if admin && q.Get("pipeline") != "" && children["artifact"] != hit.Hierarchy.Artifact.Name {
 				conflict()
 				return
 			}

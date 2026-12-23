@@ -9749,6 +9749,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.doc_identity.",
             "storage.db.doc_set.",
             "storage.db.document_content_hash.",
+            "storage.db.document_extraction_merge.",
             "storage.db.document_mapper.",
             "storage.db.document_query.",
             "storage.db.generation_lifecycle.",
