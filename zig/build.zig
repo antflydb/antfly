@@ -1493,11 +1493,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     // release below must see their shared compiler/linker/runtime consumers.
     for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory", "antfly-api-sql-extension-originals-test", "antfly-metadata-sql-extension-test", "sql-package-callable-test" }) |name|
         unit_gate.dependOn(&b.top_level_steps.get(name).?.step);
-    // The macOS final link adds runtime archives that need the same strip policy.
-    @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
-    @import("antfly_platform").strip_policy.apply(b, strip);
-    @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
-    // Runs last so it sees every test step the build defines.
+    // Runs after every test step is defined but before native link
+    // finalization rewrites macOS test runs to lazy link outputs, which
+    // would hide their test objects from coverage discovery.
     const selections = @import("build_support/antfly/test_gate_coverage.zig").add(b, unit_ownership_baseline, &.{
         .{ .step = "antfly-api-sql-connected-subscription-test", .reason = "requires the disposable PostgreSQL publisher in generate_sql_connected_subscription_reference.py --mounted-antfly" },
         .{ .step = "lite-write-amplification", .reason = "on-demand physical sync measurement, capi-test runs the correctness gates" },
@@ -1505,6 +1503,10 @@ pub fn create(b: *std.Build) ?Artifacts {
         .{ .step = "capi-local-model-test", .reason = "needs installed embedding, reranking and generation models" },
         .{ .step = "antfly-storage-vectorindex-recall-test", .reason = "recall quality measurement; CI qualifies recall through antfly-recall-conformance" },
     });
+    // The macOS final link adds runtime archives that need the same strip policy.
+    @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
+    @import("antfly_platform").strip_policy.apply(b, strip);
+    @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     assignDefaultAggregateMaxRss(
         b,
         selections,

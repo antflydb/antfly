@@ -135,6 +135,8 @@ const Selection = struct {
     suite: Filters = &.{},
     include: Filters = &.{},
     skip: Filters = &.{},
+    /// The run fails when any selected test skips.
+    require_no_skips: bool = false,
 };
 const Run = struct { step: *std.Build.Step, selection: Selection };
 const Selections = std.AutoHashMap(*std.Build.Step.Compile, std.ArrayListUnmanaged(Run));
@@ -167,6 +169,8 @@ fn covers(runs: std.ArrayListUnmanaged(Run), candidate: Selection) bool {
         for (runs.items) |run| {
             const gate = run.selection;
             if (!subset(gate.skip, candidate.skip)) continue;
+            // A run that tolerates skips cannot vouch for a strict one.
+            if (candidate.require_no_skips and !gate.require_no_skips) continue;
             for ([_]Filters{ gate.suite, gate.include }) |required| {
                 if (required.len == 0 or (part.len != 0 and subset(part, required)) or
                     (candidate.include.len != 0 and subset(candidate.include, required))) continue;
@@ -222,6 +226,7 @@ fn collect(alloc: std.mem.Allocator, step: *std.Build.Step, visited: *std.AutoHa
 fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg) ?Selection {
     var lists = [_]std.ArrayList([]const u8){ .empty, .empty, .empty };
     var partitioned = false;
+    var require_no_skips = false;
     // The partition launcher and its executable are not positional filters.
     var i: usize = for (argv, 0..) |arg, index| {
         if (arg == .bytes and std.mem.eql(u8, arg.bytes, "--executable")) break index + 2;
@@ -231,6 +236,10 @@ fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg
         const raw = argv[i].bytes;
         const arg = if (std.mem.eql(u8, raw, "--common-skip-filter")) "--skip-test-filter" else raw;
         if (std.mem.eql(u8, arg, "--list-tests")) return null;
+        if (std.mem.eql(u8, arg, "--require-no-skips")) {
+            require_no_skips = true;
+            continue;
+        }
         if (!std.mem.startsWith(u8, arg, "-")) {
             lists[1].append(alloc, arg) catch @panic("OOM");
             continue;
@@ -256,7 +265,18 @@ fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg
         }
     }
     // All runs of this object already share its compile filters.
-    return .{ .suite = lists[0].items, .include = lists[1].items, .skip = lists[2].items };
+    return .{ .suite = lists[0].items, .include = lists[1].items, .skip = lists[2].items, .require_no_skips = require_no_skips };
+}
+
+test "a permissive run cannot cover a selection that forbids skips" {
+    var runs: std.ArrayListUnmanaged(Run) = .empty;
+    defer runs.deinit(std.testing.allocator);
+    try runs.append(std.testing.allocator, .{ .step = undefined, .selection = .{ .include = &.{"graph"} } });
+    const strict: Selection = .{ .include = &.{"graph atomic"}, .require_no_skips = true };
+    try std.testing.expect(!covers(runs, strict));
+    try std.testing.expect(covers(runs, .{ .include = &.{"graph atomic"} }));
+    runs.items[0].selection.require_no_skips = true;
+    try std.testing.expect(covers(runs, strict));
 }
 
 test "only compatible name domains and anchors imply coverage" {
