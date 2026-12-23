@@ -4904,6 +4904,7 @@ pub const IndexManager = struct {
 
     fn installVectorBlockGeneration(self: *IndexManager, generation: *SharedVectorBlockGeneration) void {
         generation.opened.resource_manager = self.resource_manager;
+        if (self.resource_manager) |manager| generation.opened.attachServingMemory(manager);
         if (generation.opened.external_payloads) |source| if (self.resource_manager) |resources| {
             if (resources.dense_member_bindings and generation.member_bindings == null and
                 generation.opened.scorePrecision() == .authoritative_float32)

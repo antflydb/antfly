@@ -1268,6 +1268,11 @@ pub fn storageOwnerContextMetrics(
     };
     const resources = owner_context.resources.resource_manager.snapshot();
     out_result.read_trim_bytes = resources.read_trim_bytes;
+    out_result.serving_wal_nodes = resources.serving_wal.nodes;
+    out_result.serving_wal_pooled_nodes = resources.serving_wal.pooled_nodes;
+    out_result.serving_wal_chunks = resources.serving_wal.chunks;
+    out_result.serving_wal_replay = resources.serving_wal.replay;
+    out_result.serving_wal_pool = resources.serving_wal.pool;
     out_result.resource_memory = kernel_owner_abi.ContextResourceBudgetStats.fromResourceStats(resources.memory);
     comptime std.debug.assert(@import("antfly_local_sources").storage_resource_manager.slice_count <= kernel_owner_abi.context_resource_slice_capacity);
     const slice_count = resources.slices.len;

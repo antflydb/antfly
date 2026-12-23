@@ -15,26 +15,26 @@
 
 import unittest
 
-from passage_memory_cycles import site_totals, summarize
+from passage_memory_cycles import check_order, site_totals, summarize
 
 
 def receipt(purge=False):
     def point(phase, cycle, anon=100):
-        return dict(
-            phase=phase,
-            cycle=cycle,
-            live=0,
-            blocks=0,
-            views=0,
-            references=0,
-            catalogs=0,
-            catalog_refs=0,
-            retired=0,
-            anon=anon,
-            malloc_used=52,
-            search_us=None,
-            self_rank=None,
-        )
+        return {
+            "phase": phase,
+            "cycle": cycle,
+            "live": 0,
+            "blocks": 0,
+            "views": 0,
+            "references": 0,
+            "catalogs": 0,
+            "catalog_refs": 0,
+            "retired": 0,
+            "anon": anon,
+            "malloc_used": 52,
+            "search_us": None,
+            "self_rank": None,
+        }
 
     samples = [point("baseline", 0)]
     for i in range(2):
@@ -77,7 +77,7 @@ class MemoryCycles(unittest.TestCase):
 
     def test_census_needs_one_record_per_site_at_each_boundary(self):
         lines = [
-            'memory_site {"cycle":%d,"return_address":24,"bytes":16,"count":2}' % c
+            f'memory_site {{"cycle":{c},"return_address":24,"bytes":16,"count":2}}'
             for c in (0, 1, 3)
         ]
         self.assertEqual(site_totals(lines, 4)[1]["0x18"]["bytes"], 16)
@@ -98,6 +98,76 @@ class MemoryCycles(unittest.TestCase):
             last["ann_checkpoint_through"] = cut
             result = summarize(samples, 2, False)
             self.assertEqual(result["serving_checkpoint_advances"], expected)
+
+    def test_live_slots_are_already_in_pool_bytes(self):
+        samples = receipt()
+        sample = samples[3]
+        sample.update(
+            serving_wal_nodes=20,
+            serving_wal_chunks=30,
+            serving_wal_replay=0,
+            serving_wal_pool=100,
+            serving_wal_pooled_nodes=80,
+            serving_wal_retained=150,
+        )
+        summarize(samples, 2, False)
+        sample["serving_wal_retained"] += 80
+        with self.assertRaisesRegex(ValueError, "WAL ownership"):
+            summarize(samples, 2, False)
+        sample["serving_wal_retained"] -= 80
+        samples[-1].update(
+            {k: v for k, v in sample.items() if k.startswith("serving_")}
+        )
+        with self.assertRaisesRegex(ValueError, "WAL ownership"):
+            summarize(samples, 2, False)
+
+    def test_small_page_disposition_is_disjoint(self):
+        samples = receipt()
+        samples[-1].update(
+            small_seen_bytes=8192, small_resident_bytes=4096, small_unmapped_bytes=4096
+        )
+        summarize(samples, 2, False)
+        samples[-1]["small_resident_bytes"] += 4096
+        with self.assertRaisesRegex(ValueError, "page coverage"):
+            summarize(samples, 2, False)
+
+    def test_resident_pages_exclude_tracked_live_spans(self):
+        samples = receipt()
+        for sample in (samples[3], samples[-1]):
+            sample.update(
+                small_seen_bytes=8192,
+                small_resident_bytes=8192,
+                small_unmapped_bytes=0,
+                small_resident_without_live_bytes=4096,
+            )
+        with self.assertRaisesRegex(ValueError, "live allocation page coverage"):
+            summarize(samples, 2, False)
+        samples[-1]["small_resident_without_live_bytes"] = 8192
+        summarize(samples, 2, False)
+        samples[3]["small_resident_without_live_bytes"] = 12288
+        with self.assertRaisesRegex(ValueError, "live allocation page coverage"):
+            summarize(samples, 2, False)
+
+    def test_order_checks_all_hits_and_all_cases(self):
+        samples = receipt()
+        for sample in samples:
+            if sample["phase"] in ("indexed", "resumed"):
+                sample["ordered_rows"] = [0, 4, 3, None]
+        first = check_order(samples, None)
+        for stage, message in (
+            ("indexed", "after reclamation"),
+            ("resumed", "between cases"),
+        ):
+            next(s for s in samples if s["phase"] == stage)["ordered_rows"] = [
+                0,
+                3,
+                4,
+                None,
+            ]
+            with self.assertRaisesRegex(ValueError, message):
+                check_order(samples, first)
+        with self.assertRaisesRegex(ValueError, "missing ordered"):
+            check_order(receipt(), None)
 
     def test_requires_measured_purge(self):
         samples = receipt(True)

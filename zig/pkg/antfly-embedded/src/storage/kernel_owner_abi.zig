@@ -26,8 +26,8 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 92 requires native batch decoders to preserve commit prerequisites.
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
-/// Includes cache occupancy and post-ingest trim counters.
-pub const abi_version: u32 = 0x8000_0067;
+/// Includes physical ownership of the serving vector WAL.
+pub const abi_version: u32 = 0x8000_0068;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -297,6 +297,11 @@ pub const ContextMetricsResult = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
     read_trim_bytes: u64 = 0,
+    serving_wal_nodes: u64 = 0,
+    serving_wal_pooled_nodes: u64 = 0,
+    serving_wal_chunks: u64 = 0,
+    serving_wal_replay: u64 = 0,
+    serving_wal_pool: u64 = 0,
     lsm_cache_peak_used_bytes: u64 = 0,
     lsm_cache_data_block_used_bytes: u64 = 0,
     lsm_cache_data_block_peak_used_bytes: u64 = 0,
