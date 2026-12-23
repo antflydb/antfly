@@ -954,7 +954,7 @@ pub const TableHost = struct {
 /// crosses a runtime boundary. Dispatched proposals use unknownWriteOutcome.
 fn replicaStorageAvailabilityError(err: anyerror) anyerror {
     return switch (err) {
-        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft => error.StorageReadTemporarilyUnavailable,
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota => error.StorageReadTemporarilyUnavailable,
         else => err,
     };
 }

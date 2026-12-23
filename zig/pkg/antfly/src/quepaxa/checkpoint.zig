@@ -66,16 +66,27 @@ pub const CheckpointedApply = struct {
     resume_result: bool = false,
     pending_completion: ?PendingCompletion = null,
     completion_fault: if (builtin.is_test) ?CompletionFault else void = if (builtin.is_test) null else {},
+    completion_failure: if (builtin.is_test) CapacityError else void = if (builtin.is_test) error.NoSpaceLeft else {},
 
     snapshot_state: union(enum) { none, pending: SnapshotClaim, restored: SnapshotClaim } = .none,
 
     const PendingCompletion = struct {
         index: u64,
         hash: [32]u8,
+        failure: CapacityError = error.NoSpaceLeft,
         frame: ?results_mod.Results.PendingFrame = null,
     };
 
     const CompletionFault = enum { partial_receipt, checkpoint_directory_sync };
+    const CapacityError = error{ NoSpaceLeft, DiskQuota };
+
+    fn capacityError(err: anyerror) ?CapacityError {
+        return switch (err) {
+            error.NoSpaceLeft => error.NoSpaceLeft,
+            error.DiskQuota => error.DiskQuota,
+            else => null,
+        };
+    }
 
     /// Caller owns the directory handle and supplies the log while it is
     /// quiescent. Only provision an empty projection with create. Reopen an
@@ -483,7 +494,7 @@ pub const CheckpointedApply = struct {
     pub fn appliedIndex(self: *const CheckpointedApply, group: u64) !u64 {
         if (self.uncertain) return error.ApplicationRecoveryRequired;
         if (self.group != group) return error.WrongApplicationCheckpoint;
-        if (self.pending_completion != null) return error.NoSpaceLeft;
+        if (self.pending_completion) |*pending| return pending.failure;
         return self.index;
     }
 
@@ -605,7 +616,7 @@ pub const CheckpointedApply = struct {
     }
 
     pub fn isApplyRetryable(self: *const CheckpointedApply, err: anyerror) bool {
-        return !self.uncertain and ((err == error.NoSpaceLeft and (self.pending_completion != null or self.resume_result)) or
+        return !self.uncertain and ((capacityError(err) != null and (self.pending_completion != null or self.resume_result)) or
             self.machine.isApplyRetryable(self.group, err));
     }
 
@@ -617,7 +628,7 @@ pub const CheckpointedApply = struct {
         var completion: PendingCompletion = .{ .index = entry.slot.index, .hash = entry.extendPrefix(self.hash) };
         if (self.results) |results| {
             const already_recorded = self.resume_result and (results.recoverRecord(entry.slot.index, entry.value, completion.hash) catch |err| {
-                if (err != error.NoSpaceLeft) self.uncertain = true;
+                if (capacityError(err) == null) self.uncertain = true;
                 return err;
             });
             if (!already_recorded) {
@@ -633,12 +644,15 @@ pub const CheckpointedApply = struct {
             self.resume_result = false;
         } else try application_entry.deliver(self.machine, entry);
         self.finishCompletion(&completion) catch |err| {
-            if (err == error.NoSpaceLeft) self.pending_completion = completion else self.uncertain = true;
+            if (capacityError(err)) |failure| {
+                completion.failure = failure;
+                self.pending_completion = completion;
+            } else self.uncertain = true;
             return err;
         };
     }
 
-    /// After an ENOSPC, retry the authenticated receipt and checkpoint
+    /// After ENOSPC or EDQUOT, retry the authenticated receipt and checkpoint
     /// only. Entry effects are complete and must stay fenced from reads
     /// and snapshots until their completion cursor is durable.
     pub fn resumeCompletion(self: *CheckpointedApply, log: anytype) !bool {
@@ -651,7 +665,7 @@ pub const CheckpointedApply = struct {
             !std.mem.eql(u8, &completion.hash, &(try log.prefixHash(completion.index))))
             return error.WrongApplicationHistory;
         self.finishCompletion(completion) catch |err| {
-            if (err != error.NoSpaceLeft) self.uncertain = true;
+            if (capacityError(err)) |failure| completion.failure = failure else self.uncertain = true;
             return err;
         };
         self.pending_completion = null;
@@ -664,7 +678,7 @@ pub const CheckpointedApply = struct {
             if (builtin.is_test) if (self.completion_fault == .partial_receipt) {
                 const start = try results.prefixBytes(self.index);
                 try results.file.writePositionalAll(self.io, frame.bytes()[0..7], start);
-                return error.NoSpaceLeft;
+                return self.completion_failure;
             };
             try results.writeAppend(completion.index, frame);
             completion.frame = null;
@@ -785,7 +799,7 @@ pub const CheckpointedApply = struct {
         try atomic.file.writeStreamingAll(self.io, bytes);
         try atomic.file.sync(self.io);
         if (replace) try atomic.replace(self.io) else try atomic.link(self.io);
-        if (builtin.is_test) if (self.completion_fault == .checkpoint_directory_sync) return error.NoSpaceLeft;
+        if (builtin.is_test) if (self.completion_fault == .checkpoint_directory_sync) return self.completion_failure;
         try fs.syncDirectoryHandlePortable(self.io, self.dir);
     }
 };

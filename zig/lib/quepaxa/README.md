@@ -1986,13 +1986,15 @@ document in every shard.
 
 The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
 LSM WAL against a modeled device in synchronous and explicitly synced
-asynchronous modes. It injects a failed sync, a full device and a torn
-write separately during a grouped predecessor decision, payload and vote.
+asynchronous modes. It injects a failed sync, a full device, exhausted quota
+and a torn write separately during a grouped predecessor decision, payload
+and vote.
 Each fault suppresses the reply and fences the local replica for both
 ordinary and windowed requests.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
-and payload. The same three faults interrupt catch-up from a compacted donor
+and payload. Sync failure, device exhaustion and torn writes interrupt
+catch-up from a compacted donor
 after the recipient has copied its first history page. After modeled power
 loss the partial WAL still contains records, but recovery rejects it as an
 incomplete voter. The original voter recovers its acknowledged receipt and
@@ -2014,6 +2016,19 @@ the same slot individually. The single reply must still fit the limit
 and pass authentication before the voter can use it.
 The test verifies strong reads and new writes through the live voter,
 then checks exact receipt and catalog recovery after a cold restart.
+
+An exhausted quota can leave the filesystem's reported free space
+unchanged. After `DiskQuota`, a fenced WAL can attempt replay when the
+filesystem reports room for the failed frames. After `NoSpaceLeft`, a
+voter with a free-space observation waits for that much **additional**
+space. Neither check authorizes a vote. Recovery still has to verify
+the durable history, and an append that fails again fences the voter.
+For a completed application awaiting receipt or checkpoint persistence,
+both errors keep reads fenced while the voter retries only the unfinished
+publication. The [HTTP regression](../../bench/consensus/http_replication_test.zig)
+alternates the errors across a partial receipt and directory sync, then
+checks the original result before and after restart. Quota faults are
+injected in tests. The filesystem exhaustion tests exercise actual ENOSPC.
 
 When a split rolls back, the catalog revokes the hidden destination and
 keeps its genesis as a permanent reservation. The source can clear its

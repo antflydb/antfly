@@ -2846,7 +2846,7 @@ pub const RaftTableApplyStateMachine = struct {
 
         fn normalizeProjectionRetry(err: anyerror) anyerror {
             return switch (err) {
-                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
+                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
                 else => err,
             };
         }
@@ -3118,6 +3118,7 @@ pub const RaftTableApplyStateMachine = struct {
                             err == error.StorageReadTemporarilyUnavailable or
                             err == error.ResourceBudgetExceeded or
                             err == error.NoSpaceLeft or
+                            err == error.DiskQuota or
                             err == error.RestoreProjectionCatchUpPending)
                         {
                             // Owner publication/lease and resource admission
@@ -33163,7 +33164,7 @@ pub const DataServer = struct {
                 else => error.WrongReplicaPlacement,
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
-                error.ResourceBudgetExceeded, error.NoSpaceLeft, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                     // The shared projection maps resource pressure to
                     // RaftApplyWriterUnavailable during application.
                     // The selected snapshot can be durable before its local

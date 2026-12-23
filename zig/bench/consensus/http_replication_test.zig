@@ -2587,51 +2587,57 @@ test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reappl
         }
     };
     for ([_]bool{ false, true }) |compact| {
-        var cluster: Cluster = undefined;
-        try cluster.initWithApplication(group_id, 47);
-        defer cluster.deinit();
-        const peer = &cluster.peers[0];
-        var rng = std.Random.DefaultPrng.init(47);
-        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
-        const dir = cluster.dir.dir;
-        var watch: Watch = .{};
-        const observer: Cursor.Observer = .{
-            .ptr = &watch,
-            .apply = Watch.apply,
-            .rejection = Watch.rejection,
-            .compact_tags = if (compact) Cursor.TagCodec.fromEnum(enum { conflict }) else null,
-        };
-        {
-            var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .create, observer);
-            defer sink.deinit();
-            sink.completion_fault = .partial_receipt;
-            try std.testing.expectError(error.NoSpaceLeft, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 2));
-            try std.testing.expectEqual(1, watch.applied);
-            try std.testing.expectError(error.NoSpaceLeft, peer.captureFrozenPrefix(&sink));
-            try std.testing.expectError(error.NoSpaceLeft, peer.readBarrier(&sink, rng.random(), 2, 32));
-            try std.testing.expectEqual(.unavailable, try peer.followOnce(peer.log.local, &sink, 1));
-            try std.testing.expectEqual(1, watch.applied);
+        const Failure = error{ NoSpaceLeft, DiskQuota };
+        for ([_]Failure{ error.NoSpaceLeft, error.DiskQuota }) |receipt_failure| {
+            const checkpoint_failure: Failure = if (receipt_failure == error.NoSpaceLeft) error.DiskQuota else error.NoSpaceLeft;
+            var cluster: Cluster = undefined;
+            try cluster.initWithApplication(group_id, 47);
+            defer cluster.deinit();
+            const peer = &cluster.peers[0];
+            var rng = std.Random.DefaultPrng.init(47);
+            var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+            const dir = cluster.dir.dir;
+            var watch: Watch = .{};
+            const observer: Cursor.Observer = .{
+                .ptr = &watch,
+                .apply = Watch.apply,
+                .rejection = Watch.rejection,
+                .compact_tags = if (compact) Cursor.TagCodec.fromEnum(enum { conflict }) else null,
+            };
+            {
+                var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .create, observer);
+                defer sink.deinit();
+                sink.completion_failure = receipt_failure;
+                sink.completion_fault = .partial_receipt;
+                try std.testing.expectError(receipt_failure, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 2));
+                try std.testing.expectEqual(1, watch.applied);
+                try std.testing.expectError(receipt_failure, peer.captureFrozenPrefix(&sink));
+                try std.testing.expectError(receipt_failure, peer.readBarrier(&sink, rng.random(), 2, 32));
+                try std.testing.expectEqual(.unavailable, try peer.followOnce(peer.log.local, &sink, 1));
+                try std.testing.expectEqual(1, watch.applied);
 
-            // The second fault occurs after replacing the checkpoint file.
-            // Retrying it must preserve the same receipt and application.
-            sink.completion_fault = .checkpoint_directory_sync;
-            try std.testing.expectError(error.NoSpaceLeft, peer.applyOne(&sink));
-            try std.testing.expectError(error.NoSpaceLeft, sink.appliedIndex(group_id));
-            try std.testing.expectEqual(1, watch.applied);
-            sink.completion_fault = null;
-            const cut = try peer.readBarrier(&sink, rng.random(), 1, 32);
-            try std.testing.expectEqual(1, cut);
-            const result = try sink.commandResult(group_id, cut, Log.digest(1, "rejected"), try peer.log.prefixHash(cut));
-            try std.testing.expectError(error.IntentConflict, result.requireSuccess());
-            try std.testing.expect(result.primary_effect_absent);
-            try std.testing.expectEqual(1, watch.applied);
-        }
-        {
-            var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .recover, observer);
-            defer sink.deinit();
-            try std.testing.expectError(error.IntentConflict, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 1));
-            try std.testing.expectEqual(2, try peer.submitResult(2, "fresh", rng.random(), 32, &sink, 1));
-            try std.testing.expectEqual(2, watch.applied);
+                // The second fault occurs after replacing the checkpoint file.
+                // Retrying it must preserve the same receipt and application.
+                sink.completion_failure = checkpoint_failure;
+                sink.completion_fault = .checkpoint_directory_sync;
+                try std.testing.expectError(checkpoint_failure, peer.applyOne(&sink));
+                try std.testing.expectError(checkpoint_failure, sink.appliedIndex(group_id));
+                try std.testing.expectEqual(1, watch.applied);
+                sink.completion_fault = null;
+                const cut = try peer.readBarrier(&sink, rng.random(), 1, 32);
+                try std.testing.expectEqual(1, cut);
+                const result = try sink.commandResult(group_id, cut, Log.digest(1, "rejected"), try peer.log.prefixHash(cut));
+                try std.testing.expectError(error.IntentConflict, result.requireSuccess());
+                try std.testing.expect(result.primary_effect_absent);
+                try std.testing.expectEqual(1, watch.applied);
+            }
+            {
+                var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .recover, observer);
+                defer sink.deinit();
+                try std.testing.expectError(error.IntentConflict, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 1));
+                try std.testing.expectEqual(2, try peer.submitResult(2, "fresh", rng.random(), 32, &sink, 1));
+                try std.testing.expectEqual(2, watch.applied);
+            }
         }
     }
 }

@@ -231,11 +231,16 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         }
 
         fn noteDiskFull(self: *Self, err: anyerror, frames: []const []const u8) void {
-            if (err != error.NoSpaceLeft) return;
+            if (err != error.NoSpaceLeft and err != error.DiskQuota) return;
             var bytes_needed: usize = 0;
             for (frames) |frame| bytes_needed +|= frame.len;
             self.disk_full_bytes = bytes_needed;
-            if (self.capacity_observer) |observer| self.disk_full_free_bytes = observer.freeBytes(observer.ptr);
+            // A quota can be raised without releasing any filesystem blocks.
+            // In that case use the ordinary unknown-baseline capacity check.
+            // Only replay can remove the poison latch.
+            if (err == error.NoSpaceLeft) {
+                if (self.capacity_observer) |observer| self.disk_full_free_bytes = observer.freeBytes(observer.ptr);
+            }
         }
 
         pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
@@ -312,10 +317,23 @@ test "history WAL fallback preserves order and fences ambiguous batch failures" 
     try std.testing.expectEqual(0, failing.memory.rows.items.len);
     try std.testing.expectEqual(null, poisoned.disk_full_bytes);
 
-    failing.failure = error.NoSpaceLeft;
-    var exhausted: Store = .{ .a = a, .wal = &failing, .node = 1 };
-    defer exhausted.deinit();
-    try std.testing.expectError(error.NoSpaceLeft, exhausted.appendHistoryFrames(frames));
-    try std.testing.expectError(error.RecoveryRequired, exhausted.appendFrame("later"));
-    try std.testing.expectEqual(@as(?usize, 15), exhausted.disk_full_bytes);
+    const Capacity = struct {
+        fn available(_: *anyopaque) ?u64 {
+            return 4096;
+        }
+    };
+    for ([_]anyerror{ error.NoSpaceLeft, error.DiskQuota }) |fault| {
+        failing.failure = fault;
+        var exhausted: Store = .{
+            .a = a,
+            .wal = &failing,
+            .node = 1,
+            .capacity_observer = .{ .ptr = &failing, .freeBytes = Capacity.available },
+        };
+        defer exhausted.deinit();
+        try std.testing.expectError(fault, exhausted.appendHistoryFrames(frames));
+        try std.testing.expectError(error.RecoveryRequired, exhausted.appendFrame("later"));
+        try std.testing.expectEqual(@as(?usize, 15), exhausted.disk_full_bytes);
+        try std.testing.expectEqual(@as(?u64, if (fault == error.NoSpaceLeft) 4096 else null), exhausted.disk_full_free_bytes);
+    }
 }

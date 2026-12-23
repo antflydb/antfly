@@ -594,7 +594,7 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
     const second_vote = Command.vote(config, 2, second);
     const third_vote = Command.vote(config, 3, third);
 
-    const Fault = enum { device_full, torn_write, sync_failure };
+    const Fault = enum { device_full, no_space, disk_quota, torn_write, sync_failure };
     for (std.enums.values(Fault)) |fault| {
         for ([_]bool{ false, true }) |no_sync| {
             var device = @import("wal").storage_sim.ModeledDevice.init(a);
@@ -623,14 +623,20 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
                         device.setCapacityBytes(device.usedBytes());
                         break :full error.InjectedDeviceFull;
                     },
+                    .no_space, .disk_quota => full: {
+                        const failure = if (fault == .disk_quota) error.DiskQuota else error.NoSpaceLeft;
+                        device.setCapacityFailure(device.usedBytes(), failure);
+                        break :full failure;
+                    },
                     .torn_write => torn: {
                         device.injectPartialWrite(11);
                         break :torn error.InjectedPartialWriteFault;
                     },
                 };
                 try std.testing.expectError(expected, log.recordWithPredecessor(1, third_vote, third, second.value));
+                try std.testing.expectEqual(fault == .no_space or fault == .disk_quota, log.store.disk_full_bytes != null);
                 switch (fault) {
-                    .device_full => try std.testing.expectEqual(@as(u64, 1), device.deviceFullFaultsConsumed()),
+                    .device_full, .no_space, .disk_quota => try std.testing.expectEqual(@as(u64, 1), device.deviceFullFaultsConsumed()),
                     .torn_write => try std.testing.expectEqual(@as(u64, 1), device.partialWriteFaultsConsumed()),
                     .sync_failure => try std.testing.expect(!device.fail_next_sync),
                 }

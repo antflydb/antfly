@@ -2258,6 +2258,7 @@ pub fn readAvailabilityError(err: anyerror) anyerror {
         error.RecoveryRequired,
         error.ApplicationRecoveryRequired,
         error.NoSpaceLeft,
+        error.DiskQuota,
         => error.MetadataSnapshotUnavailable,
         else => err,
     };

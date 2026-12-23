@@ -1779,7 +1779,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 } else |err| switch (err) {
                     // The local WAL/apply fence remains authoritative. Keep the
                     // listeners available to report loss of catalog authority.
-                    error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => {
+                    error.NoSpaceLeft, error.DiskQuota, error.RecoveryRequired, error.ApplicationRecoveryRequired => {
                         if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
                             std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
                             last_catalog_storage_error = err;
@@ -1807,7 +1807,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 // A hidden placement requires every metadata voter to advertise
                 // the decoder. A missing voter delays placement without taking
                 // the serving quorum down.
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable, error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => null,
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable, error.NoSpaceLeft, error.DiskQuota, error.RecoveryRequired, error.ApplicationRecoveryRequired => null,
                 else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
             };
         }
