@@ -8029,7 +8029,7 @@ pub const NativeFile = struct {
         try destination.writePositionalAll(io, &encoded, 0);
     }
 
-    fn requireSameFileKey(self: *const NativeFile, other: *const NativeFile) !void {
+    pub fn requireSameFileKey(self: *const NativeFile, other: *const NativeFile) !void {
         if (self.page_cipher) |source| {
             const target = other.page_cipher orelse return error.LiteFileKeyMismatch;
             if (!std.mem.eql(u8, &source.file_id, &target.file_id) or

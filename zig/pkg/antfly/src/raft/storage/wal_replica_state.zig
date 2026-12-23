@@ -521,6 +521,8 @@ pub const WalReplicaState = struct {
                 f.close(io_impl.io());
                 return error.InvalidReplicaState;
             } else |err| if (err != error.FileNotFound) return err;
+        } else {
+            try Journal.requirePlaintext(io_impl.io(), wal_dir);
         }
         var wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
         errdefer wal.close();
@@ -2359,6 +2361,9 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         }
         try std.testing.expect(saw_key);
     }
+    // Dropping the managed options at restart must not open an ordinary
+    // writer or create an unprotected applied watermark.
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, WalReplicaState.init(a, layout, .{}));
     for (0..3) |i| {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();

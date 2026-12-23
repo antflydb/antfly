@@ -332,6 +332,18 @@ pub const Journal = union(enum) {
         return try enrollment(io, dir, access) != null;
     }
 
+    /// Before opening a writer without a keyring, reject both complete and
+    /// interrupted enrollment. Only a new or released plaintext WAL can use
+    /// that path. The storage engine still checks the contents under its lock.
+    pub fn requirePlaintext(io: std.Io, path: []const u8) !void {
+        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer dir.close(io);
+        if (try enrollment(io, dir, .recover) != null) return error.LsmDirectoryKeyRequired;
+    }
+
     pub fn forQuePaxa(config: anytype, comptime role: QuePaxa.Role) !Journal {
         const identity = try QuePaxa.fromConfig(config);
         return switch (role) {
@@ -421,12 +433,15 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
     defer std.testing.allocator.free(path);
     const modes = [_]Access{ .provision, .recover, .retained };
     for (modes) |mode| try std.testing.expect(!try Journal.isEnrolled(io, path, mode));
+    try Journal.requirePlaintext(io, path);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "directory.key", .data = "envelope" });
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
     try std.testing.expect(try Journal.enrollment(io, tmp.dir, .provision) == null);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .recover));
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .retained));
     try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = "tag" });
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, Journal.requirePlaintext(io, path));
     for (modes) |mode| {
         try std.testing.expect(try Journal.isEnrolled(io, path, mode));
         const files = (try Journal.enrollment(io, tmp.dir, mode)).?;
@@ -434,6 +449,7 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
         try std.testing.expectEqual(3, files.marker.size);
     }
     try tmp.dir.deleteFile(io, "directory.key");
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
     for (modes) |mode| try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, mode));
     try tmp.dir.createDir(io, "directory.key", .default_dir);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .provision));

@@ -490,7 +490,7 @@ pub fn Archive(comptime Replica: type) type {
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
                 defer a.free(journal_path);
-                var journal = try replica_wal.createArchive(journal_path.ptr, manifest.config);
+                var journal = try replica_wal.createArchive(io, journal_path.ptr, manifest.config);
                 defer journal.close();
                 if (manifest.snapshot) |snapshot| {
                     try peer.log.writeCompactedArchive(a, &journal, Peer.archiveCompaction(snapshot, peer.config.key));

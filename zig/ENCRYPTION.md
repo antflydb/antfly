@@ -434,8 +434,9 @@ through `hybrid_proof.detached` for metadata receipts that carry a separate
 ML-DSA-87 signature. Its domains cover schema validation, logical replication, source apply,
 managed files, cohorts, rotation,
 initial child roots, foreign key retirement, SQL boot and binding, CDC
-initialization, native restore, readiness and drain receipts. The seven
-native readiness and drain domains retain their original spelling. Other
+initialization, native restore, readiness, drain receipts and store-root
+enrollment. Enrollment retains `antfly/store-root-enrollment/v2/ml-dsa-87`.
+The seven native readiness and drain domains retain their original spelling. Other
 detached domains append `/mldsa87/v1`. The registry handles signing,
 verification and canonical unpadded Base64. SQL also retains raw signatures
 in the catalog. Index proofs keep their combined verifier, signature and
@@ -460,7 +461,10 @@ The [architecture checks](../scripts/ci/test_zig_scratch_policy.py) cover
 these storage and query adapters, direct index signature operations and
 metadata access to physical verifier rows. They also flag new direct
 ML-DSA primitive calls and inline ML-DSA domains in metadata adapters.
-Root enrollment verifies the initial key binding separately.
+Root enrollment and Raft checkpoint traffic share the
+[pinned verifier check](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).
+An enrollment retry must match the already selected verifier. Raft keeps
+its route domains and verifies the classical transcript separately.
 The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
 the reporting contract. These checks cover specific integrations.
 Broader backend and operator coverage remains open.
@@ -5471,7 +5475,9 @@ inherits protection when an atomic writer opens. Small writes stay in
 memory. Protected spills reserve space for authentication tags and get a
 disposable key on the first disk write. An absent key never selects
 plaintext I/O. Publication rejects a change in protection and invalidates
-the cached block before importing from disk.
+the cached block before importing from disk. A forwarded mutation or
+staged index publication must match the encrypted file ID and data key.
+Two files using the same wrapping keyring still have independent identities.
 
 Plaintext mounts support mapped artifacts. A protected mount disables
 mapping and direct scratch directory access. The pinned native file also
@@ -9200,8 +9206,10 @@ shards, revocation and regrant during generation, retry and fallback
 checks, and a lineage wait that lost its original admission.
 
 The coordinator checks source and graph permissions before rendering
-custom reranker templates and again before handing candidates to the
-model. A denial prevents fallback delivery on that admission.
+custom reranker templates, before each remote media fetch, at model
+dispatch and before applying returned scores. Graph metric reads and
+relation aggregations recheck the same admission before and after the
+owner call. A denial prevents fallback delivery on that admission.
 For locally authenticated requests, agent generation checks the
 credential and admission revision before each model attempt, including
 retries and fallback providers. The generation runtime checks again after
@@ -11429,7 +11437,11 @@ passed with replica-wide plaintext marker scans.
 #### Shared replica protection
 
 Raft and QuePaxa use the same [journal binding](pkg/antfly/src/storage/replica_protection.zig)
-for encrypted LSM logs. Catalog-controlled Raft replicas resolve the
+for encrypted LSM logs. Before opening a writer without a keyring,
+both backends reject an existing directory envelope or WAL protection
+marker, including interrupted enrollment. A new journal or a released
+plaintext journal can open under the plaintext policy.
+Catalog-controlled Raft replicas resolve the
 WAL owner and apply scope together for initial placement, checkpoint
 staging, verification and retirement. Staging reuses that resolution
 when seeding the WAL and passes the same wrapping key pin to both
@@ -13308,6 +13320,12 @@ as `fleet.json` next to the referenced paths.
   ]
 }
 ```
+
+The [shared recovery loader](../scripts/recovery/authority.py) checks
+configured paths and their resolved targets during each invocation.
+Remounting a byte-identical keyring at the same configured path between
+steps preserves the approved plan digest. Replacing it during a step
+invalidates the check.
 
 Omit both directory mount fields for a root without directory encryption.
 Use absolute source paths in plaintext migration plans. Create an empty,

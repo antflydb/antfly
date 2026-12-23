@@ -1469,6 +1469,32 @@ test "lite encrypted index spills patch and verify blocks before publication" {
         try std.testing.expectError(error.ArtifactProtectionChanged, plain_stage.open(a, &docs.file));
         try std.testing.expectError(error.ArtifactProtectionChanged, plain_stage.prepareImport(&docs.file));
     }
+    // Sharing the same wrapping key does not make two encrypted mounts
+    // interchangeable, even when the destination is a forwarded writer.
+    const other_path = try testPath(a, tmp, "other.aflite");
+    defer a.free(other_path);
+    var other = try docstore.Store.createWithOptions(a, other_path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+    defer other.close();
+    {
+        var stage = staging.Staging.inherit(&docs.file);
+        defer stage.deinit(a, io);
+        try std.testing.expectError(error.LiteFileKeyMismatch, stage.open(a, &other.file));
+        try std.testing.expect(!stage.materialized());
+        try std.testing.expectError(error.LiteFileKeyMismatch, stage.prepareImport(&other.file));
+    }
+    const Target = struct {
+        fn resolve(ptr: *anyopaque) ?*docstore.Store {
+            const target: *docstore.Store = @ptrCast(@alignCast(ptr));
+            return target;
+        }
+    };
+    for ([_]*docstore.Store{ &other, &plain }) |target| {
+        docs.write_target = .{ .ptr = target, .resolve = Target.resolve };
+        defer docs.write_target = null;
+        try std.testing.expectError(error.LiteFileKeyMismatch, storage.writeFileAbsolute("/forwarded", "private"));
+        var target_indexes = Store.init(a, target);
+        try std.testing.expectError(error.FileNotFound, target_indexes.storage().readFileAlloc(a, "/forwarded", 64));
+    }
     const marker = "sensitive index payload";
     @memcpy(bytes[7..][0..marker.len], marker);
     for ([_]enum { publish, corrupt, replay }{ .publish, .corrupt, .replay }) |mode| {
@@ -1484,6 +1510,8 @@ test "lite encrypted index spills patch and verify blocks before publication" {
         const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(sink.ptr));
         if (comptime supports_mapped_artifacts)
             try std.testing.expectError(error.MappedArtifactUnsupported, impl.stage.map(impl.persisted));
+        try std.testing.expectError(error.LiteFileKeyMismatch, impl.stage.open(a, &other.file));
+        try std.testing.expectError(error.LiteFileKeyMismatch, impl.stage.prepareImport(&other.file));
         const fd = impl.stage.file.?;
         const wire_len = artifact_spool.wireLength(2 * block);
         try std.testing.expectEqual(wire_len, (try fd.stat(io)).size);
@@ -1519,6 +1547,11 @@ test "lite encrypted index spills patch and verify blocks before publication" {
         _ = try docs.vacuum();
         try std.testing.expect((try snapshot.readFile()).requiresArtifactProtection());
         try std.testing.expect(docs.file.requiresArtifactProtection());
+        // A pinned pre-vacuum generation and its successor retain the same
+        // mounted file key even though they have different physical handles.
+        var retained = staging.Staging.inherit(try snapshot.readFile());
+        defer retained.deinit(a, io);
+        try retained.prepareImport(&docs.file);
         const output = try tmp.dir.createFile(io, "export", .{ .read = true });
         defer output.close(io);
         for ([_][]const u8{ "/inline", "/index-run" }) |key| {

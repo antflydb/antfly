@@ -102,6 +102,14 @@ pub fn pqKeyId(public: *const PqPublicKey) [32]u8 {
     return digest.finalResult();
 }
 
+/// Both durable receipts and peer proofs must compare the carried verifier
+/// to an independently enrolled fingerprint before accepting the signature.
+/// The protocol adapter selects a fixed domain for its transcript.
+pub fn verifyPinnedPq(expected: [32]u8, public: *const PqPublicKey, message: []const u8, context: []const u8, signature: *const PqSignature) !void {
+    if (!std.crypto.timing_safe.eql([32]u8, expected, pqKeyId(public))) return error.RootVerifierMismatch;
+    try verifyPq(public, message, context, signature);
+}
+
 const Format = enum(u32) {
     ed25519 = 1,
     mldsa87 = 2,

@@ -81,7 +81,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             } else |err| if (err != error.FileNotFound) return err;
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
             defer a.free(path);
-            self.journal = try replica_wal.open(path.ptr, cfg, self.genesis.pending);
+            self.journal = try replica_wal.open(io, path.ptr, cfg, self.genesis.pending);
             errdefer self.journal.close();
             self.log = try self.genesis.openLog(a, &self.journal);
             errdefer self.log.deinit();

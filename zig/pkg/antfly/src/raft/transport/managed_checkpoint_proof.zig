@@ -138,8 +138,10 @@ fn verify(transcript: Transcript, public: *const PublicKey, signature: *const Si
 }
 
 fn verifyEnrolled(expected: KeyId, public: *const PublicKey, message: *const RouteDigest, domain: []const u8, signature: *const Signature) !void {
-    if (!std.crypto.timing_safe.eql(KeyId, expected, keyId(public))) return error.InvalidCheckpointVerifier;
-    try root_signing.verifyPq(public, message, domain, signature);
+    root_signing.verifyPinnedPq(expected, public, message, domain, signature) catch |err| switch (err) {
+        error.RootVerifierMismatch => return error.InvalidCheckpointVerifier,
+        else => return err,
+    };
 }
 
 pub const activation_context = "antfly/raft/checkpoint-policy-activation/v1/ml-dsa-87";

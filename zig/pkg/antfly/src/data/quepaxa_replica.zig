@@ -160,7 +160,7 @@ pub fn Replica(comptime voters: usize) type {
             defer genesis.deinit();
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{layout.root_dir}, 0);
             defer a.free(path);
-            var journal = try replica_wal.open(path.ptr, config, genesis.pending);
+            var journal = try replica_wal.open(io, path.ptr, config, genesis.pending);
             defer journal.close();
             var log = try genesis.openLog(a, &journal);
             defer log.deinit();
@@ -287,7 +287,7 @@ pub fn Replica(comptime voters: usize) type {
             defer a.free(path);
             const compaction = Peer.archiveCompaction(anchor, key);
             {
-                var journal = try replica_wal.open(path.ptr, self.log.config, true);
+                var journal = try replica_wal.open(io, path.ptr, self.log.config, true);
                 defer journal.close();
                 const written = try self.log.writeCompactedVoter(a, &journal, compaction);
                 if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
@@ -437,7 +437,7 @@ pub fn Replica(comptime voters: usize) type {
             stage.* = .{
                 .source = self,
                 .generation = generation,
-                .journal = try replica_wal.open(path.ptr, self.log.config, true),
+                .journal = try replica_wal.open(io, path.ptr, self.log.config, true),
                 .rewrite = undefined,
             };
             errdefer stage.journal.close();
@@ -481,7 +481,7 @@ pub fn Replica(comptime voters: usize) type {
             const key = self.peer.config.key;
             const compaction = Peer.archiveCompaction(donor.snapshot, key);
             {
-                var journal = try replica_wal.open(path.ptr, self.log.config, true);
+                var journal = try replica_wal.open(io, path.ptr, self.log.config, true);
                 defer journal.close();
                 try self.log.writeCaughtUpVoter(a, &journal, &donor.history, compaction);
                 try journal.sync(true);
@@ -804,7 +804,7 @@ pub fn Replica(comptime voters: usize) type {
             else
                 try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
-            self.journal = try replica_wal.open(wal_path.ptr, config, self.genesis.pending);
+            self.journal = try replica_wal.open(io, wal_path.ptr, config, self.genesis.pending);
             errdefer self.journal.close();
             const compacted = if (generation != null) null else if (successor) |input|
                 try self.selectCompactedSuccessor(input, config, peer_config, admitted)

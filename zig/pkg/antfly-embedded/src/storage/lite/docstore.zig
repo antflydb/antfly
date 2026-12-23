@@ -6466,6 +6466,9 @@ pub const Store = struct {
     fn enqueueRequest(self: *Store, plan: MutationPlan, ride_along: bool) !Staged {
         if (self.read_only) return error.ReadOnly;
         if (self.forwardedWriter()) |writer| {
+            // Bind all forwarded mutations, including direct catalog writes
+            // that never allocate an artifact staging file, before enqueue.
+            try self.file.requireSameFileKey(&writer.file);
             var staged = try writer.enqueueRequest(plan, ride_along);
             staged.origin = self;
             return staged;

@@ -291,7 +291,7 @@ def primitive_proof_operations(source, *, signing=False):
 
 def raw_proof_operations(source):
     """Distinguish the four-argument primitive from receipt.verifyPq methods."""
-    methods = {"verifyPq", "signWithContext", "verifyWithContext"}
+    methods = {"verifyPq", "verifyPinnedPq", "signWithContext", "verifyWithContext"}
     if not any(name in source for name in methods | {"/mldsa87/"}):
         return
     ts = tokens(source)
@@ -615,16 +615,14 @@ class HybridProofPolicy(unittest.TestCase):
                 "metadata/detached_proof.zig",
             }
             for op in raw_proof_operations(path.read_text()):
-                if framework and op in {"domain", "verifyPq"}:
+                if framework and op in {"domain", "verifyPq", "verifyPinnedPq"}:
                     continue
                 direct.append((name, op))
-        # Enrollment authenticates the verifier itself. Raft wire proofs
-        # use their own negotiated transport contexts.
+        # Raft wire proofs use their own negotiated transport contexts.
         self.assertEqual(
             sorted(direct),
             [
-                ("metadata/store_root_enrollment.zig", "verifyPq"),
-                ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),
+                ("raft/transport/managed_checkpoint_proof.zig", "verifyPinnedPq"),
             ],
         )
 
@@ -646,7 +644,20 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(codec, "verify"),
         )
         enrolled = function_flow(codec, "verifyEnrolled")
-        self.assertLess(enrolled.index("keyId(public)"), enrolled.index("verifyPq("))
+        self.assertIn(
+            "root_signing.verifyPinnedPq(expected,public,message,domain,signature)catch",
+            enrolled,
+        )
+        detached = (ROOT / "antfly/src/metadata/detached_proof.zig").read_text()
+        self.assertIn(
+            "signing.verifyPinnedPq(pin,public,message,self.context(),raw)catchreturnerror.Forbidden;",
+            function_flow(detached, "verifyPinned"),
+        )
+        identity = (
+            ROOT / "antfly-embedded/src/storage/db/root_signing_identity.zig"
+        ).read_text()
+        pinned = function_flow(identity, "verifyPinnedPq")
+        self.assertLess(pinned.index("pqKeyId(public)"), pinned.index("tryverifyPq("))
 
     def test_native_reporter_enrolls_before_signing_and_rechecks_on_apply(self):
         root = ROOT / "antfly/src"
@@ -1878,6 +1889,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 "openOwner",
                 "isEnrolled",
                 "requireManagedDirectory",
+            ),
+            (
+                "raft/storage/wal_replica_state.zig",
+                "openOwner",
+                "requirePlaintext",
+                "WAL.open",
+            ),
+            (
+                "quepaxa/replica_wal.zig",
+                "openWithPolicy",
+                "requirePlaintext",
+                "WAL.open",
             ),
             ("quepaxa/replica_wal.zig", "readRetained", "isEnrolled", "WAL.open"),
             (
@@ -3490,6 +3513,14 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_lite_forwarding_checks_file_key_before_enqueue(self):
+        source = (ROOT / "antfly-embedded/src/storage/lite/docstore.zig").read_text()
+        flow = function_flow(source, "enqueueRequest")
+        self.assertIn(
+            "tryself.file.requireSameFileKey(&writer.file);",
+            flow[: flow.index("writer.enqueueRequest(")],
+        )
+
     def test_lite_staging_rechecks_mount_and_denies_protected_mappings(self):
         source = (
             ROOT / "antfly-embedded/src/storage/lite/artifact_staging.zig"
@@ -3505,6 +3536,10 @@ class ScratchPolicy(unittest.TestCase):
             flow = function_flow(source, name)
             self.assertIn(
                 f"if(self.protected()!={mount}.requiresArtifactProtection())returnerror.ArtifactProtectionChanged;",
+                flow[: flow.index(use)],
+            )
+            self.assertIn(
+                f"if({mount}!=self.owner)tryself.owner.requireSameFileKey({mount});",
                 flow[: flow.index(use)],
             )
         mapped = function_flow(source, "map")

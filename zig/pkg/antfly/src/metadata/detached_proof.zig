@@ -78,9 +78,11 @@ pub const Family = enum {
     quepaxa_split_cutover,
     quepaxa_successor_readiness,
     raft_return_readiness,
+    store_root_enrollment,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
+            .store_root_enrollment => "antfly/store-root-enrollment/v2/ml-dsa-87",
             .native_proof => "antfly/native-primary-readiness/receipt/v1",
             .native_mount => "antfly/native-primary-readiness/mount/v1",
             .native_retirement_support => "antfly/native-primary-retirement/support/v1",
@@ -129,7 +131,7 @@ pub const Family = enum {
 
     pub fn context(self: Family) []const u8 {
         return switch (self) {
-            .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
+            .store_root_enrollment, .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
             inline else => |family| comptime family.domain() ++ "/mldsa87/v1",
         };
     }
@@ -141,8 +143,7 @@ pub const Family = enum {
     }
 
     pub fn verifyPinned(self: Family, pin: [32]u8, public: *const signing.PqPublicKey, message: []const u8, raw: *const signing.PqSignature) !void {
-        if (!std.mem.eql(u8, &pin, &signing.pqKeyId(public))) return error.Forbidden;
-        try self.verifyRaw(public, message, raw);
+        signing.verifyPinnedPq(pin, public, message, self.context(), raw) catch return error.Forbidden;
     }
 
     pub fn signRaw(self: Family, root: *const signing.PqIdentity, message: []const u8) !signing.PqSignature {
@@ -213,9 +214,17 @@ pub fn admitInstallation(mode: InstallationMode, public: ?*const signing.PqPubli
 }
 
 test "detached proof families preserve wire domains and reject substitution" {
+    const families = comptime std.meta.tags(Family).*;
+    for (families, 0..) |family, i| {
+        const context_bytes = family.context();
+        try std.testing.expect(context_bytes.len > 0 and context_bytes.len <= 255);
+        for (families[0..i]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, context_bytes, other.context()));
+        }
+    }
+
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(51))).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .seed = @splat(51), .root_incarnation = 5, .key_id = signing.pqKeyId(&public) };
-    const families = comptime std.meta.tags(Family).*;
     inline for (families, 0..) |family, i| {
         const encoded = try family.sign(&pq, "receipt");
         const present: ?EncodedSignature = encoded;

@@ -23,7 +23,8 @@ const key_policy = @import("antfly_local_sources").common_config.primary_key_pol
 const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const MLDSA87 = root_keys.MLDSA87;
 pub const max_command_bytes = 32 * 1024;
-pub const pq_context = "antfly/store-root-enrollment/v2/ml-dsa-87";
+const enrollment_proof = @import("detached_proof.zig").Family.store_root_enrollment;
+pub const pq_context = enrollment_proof.context();
 
 pub fn decodeHex(comptime n: usize, input: []const u8) ![n]u8 {
     if (input.len != n * 2) return error.InvalidStoreRootEnrollment;
@@ -186,11 +187,16 @@ pub const HybridProof = struct {
     pub fn sign(self: *@This(), identity: Identity, legacy: root_keys.State, pq: *const root_keys.PqIdentity) !Request {
         if (identity.root_incarnation != pq.root_incarnation or legacy.root_incarnation != pq.root_incarnation or
             !std.mem.eql(u8, &identity.public_key, &legacy.public_key)) return error.InvalidStoreRootEnrollment;
+        // An initial promotion may add a verifier. An explicit catalog pin
+        // must still describe the prepared physical root on a retry.
+        if (identity.pq_key_id) |expected| {
+            if (!std.mem.eql(u8, &expected, &pq.key_id)) return error.InvalidStoreRootEnrollment;
+        }
         var target = identity;
         target.pq_key_id = pq.key_id;
         const digest = try target.digest();
         var public: root_keys.PqPublicKey = undefined;
-        const next_signature = pq.signWithPublic(&digest, pq_context, &public) catch |err| switch (err) {
+        const next_signature = enrollment_proof.signWithVerifier(pq, &digest, &public) catch |err| switch (err) {
             error.InvalidRootSigningIdentity => return error.InvalidStoreRootEnrollment,
             else => return err,
         };
@@ -225,9 +231,8 @@ pub const Request = struct {
         if (self.identity.pq_key_id) |expected| {
             const proof = self.mldsa87 orelse return error.InvalidStoreRootEnrollment;
             const public = try proof.publicBytes();
-            if (!std.mem.eql(u8, &expected, &root_keys.pqKeyId(&public))) return error.InvalidStoreRootEnrollment;
             const sig = try decodeHex(MLDSA87.Signature.encoded_length, proof.signature);
-            root_keys.verifyPq(&public, &digest, pq_context, &sig) catch return error.InvalidStoreRootEnrollment;
+            enrollment_proof.verifyPinned(expected, &public, &digest, &sig) catch return error.InvalidStoreRootEnrollment;
         } else if (self.mldsa87 != null) return error.InvalidStoreRootEnrollment;
     }
 
@@ -360,9 +365,21 @@ test "store root enrollment authenticates its ML-DSA verifier and proof" {
     try std.testing.expectError(error.InvalidStoreRootEnrollment, request.validate());
     const encoded_public = std.fmt.bytesToHex(public, .lower);
     const digest = try identity.digest();
-    const signature = std.fmt.bytesToHex(try root.sign(&digest, pq_context), .lower);
+    // Independent fixture for the original enrollment domain.
+    const signature = std.fmt.bytesToHex(try root.sign(&digest, "antfly/store-root-enrollment/v2/ml-dsa-87"), .lower);
     request.mldsa87 = .{ .public_key = &encoded_public, .signature = &signature };
     try request.validate();
+    const legacy: root_keys.State = .{ .root_incarnation = 7, .seed = seed, .public_key = identity.public_key };
+    var proof: HybridProof = undefined;
+    const promoted = try proof.sign(identity.legacy(), legacy, &root);
+    try std.testing.expectEqualDeep(identity, promoted.identity);
+    try promoted.validate();
+    const retry = try proof.sign(identity, legacy, &root);
+    try retry.validate();
+    var conflict = identity;
+    conflict.pq_key_id.?[0] ^= 1;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, proof.sign(conflict, legacy, &root));
+
     const wrong_public = std.fmt.bytesToHex((try MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes(), .lower);
     request.mldsa87.?.public_key = &wrong_public;
     try std.testing.expectError(error.InvalidStoreRootEnrollment, request.validate());

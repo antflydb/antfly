@@ -18,12 +18,12 @@ const std = @import("std");
 const protection = @import("../storage/replica_protection.zig");
 const wal = @import("../storage/wal_runtime.zig");
 
-pub fn open(path: [*:0]const u8, config: anytype, pending: bool) !wal.WAL {
-    return openWithPolicy(path, config, .wal, if (pending) .provision else .recover);
+pub fn open(io: std.Io, path: [*:0]const u8, config: anytype, pending: bool) !wal.WAL {
+    return openWithPolicy(io, path, config, .wal, if (pending) .provision else .recover);
 }
 
-pub fn createArchive(path: [*:0]const u8, config: anytype) !wal.WAL {
-    return openWithPolicy(path, config, .history, .provision);
+pub fn createArchive(io: std.Io, path: [*:0]const u8, config: anytype) !wal.WAL {
+    return openWithPolicy(io, path, config, .history, .provision);
 }
 
 pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role) !wal.WAL {
@@ -31,7 +31,7 @@ pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime p
     // immutable legacy roots. A protected WAL is opened with its own scope.
     if (!try protection.Journal.isEnrolled(io, std.mem.span(path), .retained))
         return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
-    return openWithPolicy(path, config, purpose, .retained);
+    return openWithPolicy(io, path, config, purpose, .retained);
 }
 
 pub fn bindJournal(options: anytype, buffer: *protection.OwnerBuffer, config: anytype, comptime purpose: protection.QuePaxa.Role, keyring: []const u8, access: protection.Access) !void {
@@ -39,12 +39,15 @@ pub fn bindJournal(options: anytype, buffer: *protection.OwnerBuffer, config: an
     try journal.bind(options, buffer, keyring, access);
 }
 
-fn openWithPolicy(path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access) !wal.WAL {
+fn openWithPolicy(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access) !wal.WAL {
     var buffer: protection.OwnerBuffer = undefined;
     var options: wal.WalOptions = .{ .backend = .lsm, .read_only = access == .retained };
     if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path| {
         try bindJournal(&options, &buffer, config, purpose, keyring_path, access);
-    } else if (access == .retained) return error.LsmDirectoryKeyRequired;
+    } else {
+        if (access == .retained) return error.LsmDirectoryKeyRequired;
+        try protection.Journal.requirePlaintext(io, std.mem.span(path));
+    }
     return wal.WAL.open(path, options);
 }
 

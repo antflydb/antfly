@@ -30,13 +30,16 @@ pub const Staging = struct {
         sealed: *artifact_spool.Spool,
     };
 
+    // The writer borrows its store until publication or abort. A detached
+    // builder can publish through another handle to the same encrypted file.
+    owner: *const native.NativeFile,
     mode: Mode,
     file: ?std.Io.File = null,
     fd_permit: ?storage_io.ProcessNativeFdPermit = null,
     tmp_path: ?[]u8 = null,
 
     pub fn inherit(mount: *const native.NativeFile) Staging {
-        return .{ .mode = if (mount.requiresArtifactProtection()) .pending else .plaintext };
+        return .{ .owner = mount, .mode = if (mount.requiresArtifactProtection()) .pending else .plaintext };
     }
 
     pub fn protected(self: *const Staging) bool {
@@ -68,6 +71,7 @@ pub const Staging = struct {
 
     pub fn open(self: *Staging, allocator: Allocator, mount: *native.NativeFile) !void {
         if (self.protected() != mount.requiresArtifactProtection()) return error.ArtifactProtectionChanged;
+        if (mount != self.owner) try self.owner.requireSameFileKey(mount);
         if (self.materialized()) return;
         const io = mount.runtime();
         var random: [16]u8 = undefined;
@@ -134,6 +138,7 @@ pub const Staging = struct {
 
     pub fn prepareImport(self: *Staging, destination: *const native.NativeFile) !void {
         if (self.protected() != destination.requiresArtifactProtection()) return error.ArtifactProtectionChanged;
+        if (destination != self.owner) try self.owner.requireSameFileKey(destination);
         // Reauthenticate the last cached page from disk during publication.
         if (self.mode == .sealed) self.mode.sealed.cached_start = null;
     }
