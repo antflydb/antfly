@@ -156,6 +156,7 @@ pub const Cache = struct {
 
     const Shard = struct {
         mutex: std.atomic.Mutex = .unlocked,
+        recent: resource_manager_mod.Lifetime.RecentBlocks = .{},
         entries: EntryMap = .empty,
         // Head of each path's entry list. Keys borrow the head entry's path.
         path_heads: std.StringHashMapUnmanaged(*Entry) = .empty,
@@ -755,7 +756,9 @@ pub const Cache = struct {
         if (!ledger.adaptive_blocks) return false;
         const level = ledger.admission_level.load(.monotonic);
         if (level == 0) return false;
-        return ledger.bypassBlock(level, (KeyContext{}).hash(key), resource_manager_mod.LinkedAllocationProbe.one_pass);
+        const hash = (KeyContext{}).hash(key);
+        const shard = &self.shards[hash % self.shards.len];
+        return ledger.bypassBlock(&shard.recent, level, hash, resource_manager_mod.LinkedAllocationProbe.one_pass);
     }
 
     fn putWithBlockCredit(self: *Cache, path: []const u8, run_id: u64, generation: u64, value: Value, byte_cost: usize, block_offset: u64, block_len: u32, force_transient: bool, credit: ?*resource_manager_mod.Reservation) !Handle {
