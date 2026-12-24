@@ -2340,6 +2340,10 @@ typedef struct antfly_metal_decode_runtime {
     size_t deberta_packed_qkv_cache_max_bytes;
     size_t deberta_attention_scratch_max_bytes;
     id<MTLBuffer> linear_weight_buffers[ANTFLY_METAL_LINEAR_SLOT_CAPACITY];
+    // The binding generation at which a slot was declared to live as long as
+    // its model (see antfly_metal_linear_slot_mark_model_lifetime); any later
+    // preparation of the slot advances its generation and ends the mark.
+    uint64_t linear_slot_model_generations[ANTFLY_METAL_LINEAR_SLOT_CAPACITY];
     id<MTLBuffer> linear_bias_buffers[ANTFLY_METAL_LINEAR_SLOT_CAPACITY];
     // Shared all-zero bias buffers by element count. A slot prepared with an
     // all-zero bias (every no-bias linear) binds one of these instead of
@@ -29901,6 +29905,95 @@ int antfly_metal_packed_projection_matches(antfly_metal_decode_runtime *runtime,
     }
     return 1;
 }
+// A pack holds the same bytes as the slots it was packed from. When those
+// slots live as long as their model and each weight spans whole pages, the
+// pack is host-visible storage and every member slot is re-pointed at a
+// no-copy view of its part of the pack, so the pack is the weights' only
+// device copy. ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS=1 keeps both copies.
+static char antfly_metal_pack_view_parent_key;
+
+int antfly_metal_linear_slot_mark_model_lifetime(antfly_metal_decode_runtime *runtime, size_t slot) {
+    if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || !runtime->linear_slot_prepared[slot]) return -1;
+    runtime->linear_slot_model_generations[slot] = antfly_metal_prepared_binding_generation(runtime, 1, slot);
+    return 0;
+}
+
+int antfly_metal_linear_slot_weight_views_pack(antfly_metal_decode_runtime *runtime, size_t slot) {
+    if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || runtime->linear_weight_buffers[slot] == nil) return 0;
+    return objc_getAssociatedObject(runtime->linear_weight_buffers[slot], &antfly_metal_pack_view_parent_key) != nil ? 1 : 0;
+}
+
+static bool antfly_metal_pack_member_views_possible(
+    antfly_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer,
+    size_t count, const size_t *slots, size_t width, const size_t *widths, size_t element_bytes
+) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) ? 1 : 0;
+    if (disabled != 0 || !runtime->device.hasUnifiedMemory) return false;
+    // The frame that packs the members keeps the buffers they give up. A
+    // pack made outside a frame has completed and nothing else is in flight.
+    if (command_buffer != nil ? command_buffer != runtime->active_frame_cb
+                              : (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil)) return false;
+    const size_t page = (size_t)getpagesize();
+    for (size_t i = 0; i < count; ++i) {
+        const size_t slot = slots[i];
+        size_t bytes = 0;
+        if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || !antfly_metal_size_mul3(widths[i], width, element_bytes, &bytes) || bytes == 0 || bytes % page != 0) return false;
+        const uint64_t generation = antfly_metal_prepared_binding_generation(runtime, 1, slot);
+        if (generation == 0 || runtime->linear_slot_model_generations[slot] != generation) return false;
+        id<MTLBuffer> weight = runtime->linear_weight_buffers[slot];
+        if (weight == nil || weight.length != bytes) return false;
+        AntflyMetalBufferObservation *ownership = objc_getAssociatedObject(weight, &antfly_buffer_observation_key);
+        if (ownership == nil || ownership->alias) return false;
+    }
+    return true;
+}
+
+// Whether a pack of these slots, made outside a frame, can be their only
+// copy. The caller then supplies host-visible storage for the pack's weight.
+int antfly_metal_pack_member_views_available(antfly_metal_decode_runtime *runtime, size_t count, const size_t *slots, size_t width, const size_t *widths, size_t element_bytes) {
+    if (runtime == NULL || slots == NULL || widths == NULL || count < 2 || count > 3) return 0;
+    return antfly_metal_pack_member_views_possible(runtime, nil, count, slots, width, widths, element_bytes) ? 1 : 0;
+}
+
+static void antfly_metal_view_pack_members(
+    antfly_metal_decode_runtime *runtime,
+    size_t count, const size_t *slots, size_t width, const size_t *widths, size_t element_bytes,
+    id<MTLBuffer> packed
+) {
+    uint8_t *base = packed.contents;
+    if (base == NULL) return;
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t slot = slots[i];
+        const size_t bytes = widths[i] * width * element_bytes;
+        const size_t member_offset = offset;
+        offset += bytes;
+        if (member_offset + bytes > packed.length) return;
+        id<MTLBuffer> view = antfly_observe_metal_buffer([runtime->device
+            newBufferWithBytesNoCopy:base + member_offset
+                              length:bytes
+                             options:MTLResourceStorageModeShared
+                         deallocator:nil], ANTFLY_BUFFER_ALIAS);
+        if (view == nil) continue;
+        objc_setAssociatedObject(view, &antfly_metal_pack_view_parent_key, packed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // Commands already encoded, the pack's own blit among them, read the
+        // slot's previous buffer and its matrix views until their frames end.
+        bool kept = true;
+        {
+            ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+            id held[] = { runtime->linear_weight_buffers[slot], runtime->linear_mps_left[slot], runtime->linear_mps_right[slot], runtime->linear_mps_result[slot] };
+            for (size_t j = 0; j < sizeof(held) / sizeof(held[0]); ++j) {
+                if (held[j] != nil && antfly_metal_retain_retiring_resource_locked(runtime, held[j]) != 0) kept = false;
+            }
+        }
+        if (!kept) continue;
+        antfly_metal_decode_runtime_invalidate_linear_mps_matrices(runtime, slot);
+        runtime->linear_weight_buffers[slot] = view;
+        antfly_metal_ocr_residency_track(runtime, slot, view);
+    }
+}
+
 // Physical compatibility retains are independent of logical slot generations.
 // Keep the creator alive until every exact alias is gone; clearing a source's
 // declaration alone does not end an SDK root or establish its future B.
@@ -30015,6 +30108,11 @@ int antfly_metal_packed_projection_publish(antfly_metal_decode_runtime *runtime,
     entry->owner_context = owner_context;
     antfly_metal_publish_projection_pack(runtime, entry->count, entry->slots, entry->width, entry->widths,
         (__bridge id<MTLBuffer>)entry->weight, (__bridge id<MTLBuffer>)entry->bias);
+    // The pack's command buffer has completed. A host-visible weight root was
+    // supplied for exactly this (antfly_metal_pack_member_views_available).
+    if (((__bridge id<MTLBuffer>)entry->weight).storageMode == MTLStorageModeShared &&
+        antfly_metal_pack_member_views_possible(runtime, nil, entry->count, entry->slots, entry->width, entry->widths, sizeof(float)))
+        antfly_metal_view_pack_members(runtime, entry->count, entry->slots, entry->width, entry->widths, sizeof(float), (__bridge id<MTLBuffer>)entry->weight);
     return 0;
 }
 int antfly_metal_packed_projection_forget(antfly_metal_decode_runtime *runtime, void *handle) {
@@ -30098,14 +30196,16 @@ static int antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
     if (!antfly_metal_size_add(packed_bytes, packed_bias_bytes, &requested_bytes) ||
         !antfly_metal_size_add(cached_bytes, requested_bytes, &projected_cache_bytes) ||
         projected_cache_bytes > antfly_metal_dense_qkv_pack_cache_max_bytes(runtime)) return -4;
-    id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    if (packed == nil || packed_bias == nil) return -2;
     const size_t slots[] = { q_slot, k_slot, v_slot };
     const size_t widths[] = { q_out_dim, kv_out_dim, kv_out_dim };
+    const bool member_views = antfly_metal_pack_member_views_possible(runtime, command_buffer, 3, slots, in_dim, widths, weight_element_bytes);
+    id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:member_views ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+    id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+    if (packed == nil || packed_bias == nil) return -2;
     if (antfly_metal_encode_projection_pack(runtime, command_buffer, 3, slots, in_dim, widths, weight_element_bytes, packed, packed_bias) != 0) return -3;
 
     antfly_metal_publish_projection_pack(runtime, 3, slots, in_dim, widths, packed, packed_bias);
+    if (member_views) antfly_metal_view_pack_members(runtime, 3, slots, in_dim, widths, weight_element_bytes, packed);
     return 0;
 }
 
@@ -30168,14 +30268,16 @@ static int antfly_metal_decode_runtime_ensure_dense_pair_packed_weight(
         if (use > 0) return 0;
     }
     if (antfly_metal_prepare_packed_root_use(runtime, runtime->dense_pair_packed_weight_buffers[a_slot], 2) < 0) return -20;
-    id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    if (packed == nil || packed_bias == nil) return -2;
     const size_t slots[] = { a_slot, b_slot };
     const size_t widths[] = { out_dim, out_dim };
+    const bool member_views = antfly_metal_pack_member_views_possible(runtime, command_buffer, 2, slots, in_dim, widths, weight_element_bytes);
+    id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:member_views ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+    id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+    if (packed == nil || packed_bias == nil) return -2;
     if (antfly_metal_encode_projection_pack(runtime, command_buffer, 2, slots, in_dim, widths, weight_element_bytes, packed, packed_bias) != 0) return -3;
 
     antfly_metal_publish_projection_pack(runtime, 2, slots, in_dim, widths, packed, packed_bias);
+    if (member_views) antfly_metal_view_pack_members(runtime, 2, slots, in_dim, widths, weight_element_bytes, packed);
     return 0;
 }
 
@@ -83578,7 +83680,9 @@ int antfly_metal_decode_runtime_memory_snapshot(
 
     bool mapped_model_buffer_counted = false;
     for (size_t slot = 0; slot < ANTFLY_METAL_LINEAR_SLOT_CAPACITY; ++slot) {
-        antfly_metal_decode_runtime_memory_add_buffer(snapshot, runtime->linear_weight_buffers[slot], &snapshot->dense_linear_bytes);
+        // A view into a pack holds no bytes of its own; the pack is counted below.
+        if (!antfly_metal_linear_slot_weight_views_pack(runtime, slot))
+            antfly_metal_decode_runtime_memory_add_buffer(snapshot, runtime->linear_weight_buffers[slot], &snapshot->dense_linear_bytes);
         antfly_metal_decode_runtime_memory_add_buffer(snapshot, runtime->linear_bias_buffers[slot], &snapshot->dense_linear_bytes);
         if (runtime->linear_weight_buffers[slot] != nil) {
             snapshot->dense_linear_buffer_count += 1;

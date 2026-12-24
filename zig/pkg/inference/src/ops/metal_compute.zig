@@ -8126,6 +8126,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             provider.publishLinearCacheAssumeCapacity(owned_name, .{ .slot = next, .in_dim = in_dim, .out_dim = out_dim, .bytes = reserved, .owner = owner, .immutable_sources = sources });
             provider.embeddinggemma2_linear_cache_bytes += reserved;
             committed = true;
+            _ = metal_runtime.antfly_metal_linear_slot_mark_model_lifetime(raw, next);
             if (getenvBool("ANTFLY_METAL_TRACE_SLOT_CACHE")) std.log.info("metal_slot_cache: model slot published name={s} slot={d} in={d} out={d} f32={} charged={d} model_total={d}", .{ name, next, in_dim, out_dim, f32_bytes != 0, reserved, provider.embeddinggemma2_linear_cache_bytes });
             break :slot next;
         };
@@ -14533,6 +14534,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     const PendingProjectionPack = struct {
         cold: bool,
+        /// Read with the slots' metadata, before any funding.
+        weight_storage: metal_tensor_mod.StorageMode = .private,
         funded: ?FundedProjectionPack = null,
         encoded: ?metal_runtime.PackedProjectionEntry = null,
     };
@@ -14574,7 +14577,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     for (requests[0..index]) |prior| if (std.meta.eql(prior, request)) break :unique false;
                     break :unique true;
                 };
-                entry.* = .{ .cold = cold };
+                entry.* = .{ .cold = cold, .weight_storage = if (cold) self.projectionPackWeightStorage(request) else .private };
                 any_cold = any_cold or cold;
             }
             break :blk any_cold;
@@ -14587,7 +14590,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         try self.retireStaleProjectionPacksOutsideExecution(cb, graph);
         defer for (pending) |*entry| if (entry.funded) |*funded| funded.deinitOutsideExecution();
         for (requests, pending) |request, *entry| {
-            if (entry.cold) entry.funded = try self.fundProjectionPackOutsideExecution(try request.layout(), pin);
+            if (entry.cold) entry.funded = try self.fundProjectionPackOutsideExecution(try request.layout(), entry.weight_storage, pin);
         }
 
         var active = try operation_mod.enter(cb.*, graph, null, .managed);
@@ -14642,7 +14645,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
-    fn fundProjectionPackOutsideExecution(self: *MetalCompute, layout: ProjectionPack.Layout, pin: *const @import("../runtime/tier/admission_domain.zig").Pin) !FundedProjectionPack {
+    /// A pack of model slots whose weights span whole pages becomes their only
+    /// copy: the slots are re-pointed at views of it, which needs host-visible
+    /// storage. Publication checks the slots again.
+    fn projectionPackWeightStorage(self: *MetalCompute, request: ProjectionPack.Request) metal_tensor_mod.StorageMode {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return .private;
+        return if (metal_runtime.antfly_metal_pack_member_views_available(runtime, request.count, &request.slots, request.width, &request.widths, @sizeOf(f32)) != 0) .shared else .private;
+    }
+
+    fn fundProjectionPackOutsideExecution(self: *MetalCompute, layout: ProjectionPack.Layout, weight_storage: metal_tensor_mod.StorageMode, pin: *const @import("../runtime/tier/admission_domain.zig").Pin) !FundedProjectionPack {
         const cache = if (self.data.tier_cache) |*cache| cache else return error.MissingCacheRetirementDomain;
         const node = try self.data.allocator.create(PackedProjectionEntry);
         var pending_owner: ?*ProjectionPack.Owner = null;
@@ -14679,7 +14690,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const host_bytes = try std.math.add(usize, entry_host, storage_host);
         const device = metal_tensor_mod.StandaloneDevice.retain(self.provider_impl.raw_decode_runtime orelse return error.MetalUnavailable) orelse return error.MetalUnavailable;
         defer device.release();
-        const weight_physical = device.allocationBytes(layout.weight_bytes, .private) orelse return error.InvalidPhysicalAllocation;
+        const weight_physical = device.allocationBytes(layout.weight_bytes, weight_storage) orelse return error.InvalidPhysicalAllocation;
         const bias_physical = device.allocationBytes(layout.bias_bytes, .private) orelse return error.InvalidPhysicalAllocation;
         const physical_bytes = try std.math.add(usize, weight_physical, bias_physical);
         const logical_bytes = try std.math.add(usize, layout.weight_bytes, layout.bias_bytes);
@@ -14719,7 +14730,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const charge = try shell.armCacheBackings(&backings);
         pending_charge = charge;
-        const weight = device.allocate(layout.weight_bytes, .private) orelse return error.OutOfMemory;
+        const weight = device.allocate(layout.weight_bytes, weight_storage) orelse return error.OutOfMemory;
         errdefer metal_runtime.antfly_metal_buffer_release(weight);
         const bias = device.allocate(layout.bias_bytes, .private) orelse return error.OutOfMemory;
         errdefer metal_runtime.antfly_metal_buffer_release(bias);
