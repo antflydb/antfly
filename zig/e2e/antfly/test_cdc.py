@@ -4277,7 +4277,9 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
         server.stop()
 
 
-def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None):
+def _exercise_changefeed_pressure(
+    client, api, name, debug_logs, read_state=None, cold_restart=None
+):
     table = f"{api}/tables/{name}"
     feeds = f"{api}/changefeeds"
     stalled = _changefeed_call(
@@ -4289,6 +4291,20 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
     ).json()
     path = f"{feeds}/{stalled['id']}"
     payload = "x" * (9 * 1024**2)
+
+    def committed(table_url, index):
+        try:
+            row = client.get(
+                f"{table_url}/documents/row-{index}",
+                params={"consistency": "read_index", "fields": "ordinal"},
+                timeout=5,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            return False
+        if row.status_code in (404, 503, 504):
+            return False
+        row.raise_for_status()
+        return row.json().get("ordinal") == index
 
     def write(index):
         try:
@@ -4308,23 +4324,9 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
         if response.status_code == 409 and response.text == "write outcome unknown":
             # This unique key was submitted once. Check only the small marker
             # field so recovery does not depend on forwarding a 9 MiB read.
-            def committed():
-                try:
-                    row = client.get(
-                        f"{table}/documents/row-{index}",
-                        params={"consistency": "read_index", "fields": "ordinal"},
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout):
-                    return False
-                if row.status_code in (404, 503, 504):
-                    return False
-                row.raise_for_status()
-                return row.json().get("ordinal") == index
-
-            assert wait_until(committed, timeout_s=30, interval_s=0.2), (
-                f"Write {index} remained uncertain\n{debug_logs()}"
-            )
+            assert wait_until(
+                lambda: committed(table, index), timeout_s=30, interval_s=0.2
+            ), f"Write {index} remained uncertain\n{debug_logs()}"
             return True
         assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
         return True
@@ -4349,17 +4351,34 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
     assert wait_until(reset, timeout_s=60), (
         f"stalled feed remained active\n{debug_logs()}"
     )
-    expired = client.get(
-        f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
-    )
-    assert expired.status_code == 409
+    # The owner has recorded the reset. A gateway may still need a new
+    # authoritative read before it can reject this cursor. Keep the cursor
+    # fixed across the same bounded GET retries as normal changefeed reads.
+    with pytest.raises(requests.HTTPError) as rejected:
+        _changefeed_call(
+            client, "GET", f"{path}/events", params={"after": stalled["cursor"]}
+        )
+    expired = rejected.value.response
+    assert expired.status_code == 409, f"{expired.text}\n{debug_logs()}"
     assert expired.json()["error"] == "changefeed_resynchronization_required"
     # Drive the workload past the hard 256 MiB limit. The public reset can
     # precede physical retirement, so the same write may first be throttled.
     for index in range(22, 29):
-        assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
-            f"Write {index} stayed backpressured\n{debug_logs()}"
-        )
+        assert wait_until(
+            lambda index=index: write(index), timeout_s=60, interval_s=1
+        ), f"Write {index} stayed backpressured\n{debug_logs()}"
+
+    if cold_restart is not None:
+        # Reopen the entire retained prefix and its tail without a warm donor.
+        # Verify markers through a different gateway without rewriting a row.
+        recovered = f"{cold_restart()}/tables/{name}"
+        deadline = time.monotonic() + 90
+        for index in range(29):
+            assert wait_until(
+                lambda index=index: committed(recovered, index),
+                timeout_s=max(0, deadline - time.monotonic()),
+                interval_s=0.2,
+            ), f"Missing row {index} after cold restart\n{debug_logs()}"
 
 
 def test_public_changefeed_oversized_update_requires_narrower_projection():

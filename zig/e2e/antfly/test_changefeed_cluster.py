@@ -612,12 +612,19 @@ def test_distributed_changefeed_releases_history_pressure(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
         ), cluster.debug_logs()
+
+        def cold_restart():
+            cluster.assert_processes_alive()
+            _restart_data_voters(cluster)
+            return cluster.data_api_urls[1]
+
         _exercise_changefeed_pressure(
             client,
             cluster.data_api_urls[0],
             table,
             cluster.debug_logs,
             _changefeed_state_reader(cluster.metadata_admin_urls[1]),
+            cold_restart=cold_restart,
         )
 
 
