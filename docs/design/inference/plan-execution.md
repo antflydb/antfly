@@ -2714,11 +2714,13 @@ Two things were:
 - Every long request freed and reallocated its activations. A
   3,481-token E4B prefill cycles about 1.5 GiB of temporaries against a
   1 GiB cache ceiling: 149 `cuMemAlloc` calls (110 ms) and 74
-  `cuMemFree` (17 ms) a request, 98 and 51 (48 and 8 ms) on E2B. The
-  Gemma 4 ceiling is now 3 GiB (`gemma4_temp_cache_bytes`;
-  `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` still overrides). E4B 493 to 456
-  ms in a pair; the server holds 14,600 MiB against 13,636, E2B 6,987
-  against 6,504.
+  `cuMemFree` (17 ms) a request, 98 and 51 (48 and 8 ms) on E2B. A 3 GiB
+  Gemma 4 ceiling took E4B from 493 to 456 ms in a pair, with the server
+  holding 14,600 MiB against 13,636 (E2B 6,987 against 6,504). It was
+  withdrawn as a default: llama.cpp holds 3,305 and 1,783 MiB for the
+  same models. `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=3072` still selects
+  it, and "One weight copy on the device" below bounds the activations
+  instead.
 - The per-layer input gate ran as a fused Q8_1 integer kernel, 0.65 ms a
   launch at 3,481 rows. From 128 rows it now runs as its tensor-core
   projection, slice and gate product
@@ -2734,6 +2736,10 @@ Two things were:
 A gate product written straight to BF16 was built and measured: no gain
 on E4B (460.6 against 459.1 ms) and different E4B ids, so it is not in
 the tree.
+
+The table below was measured with the 3 GiB ceiling, so its E2B and E4B
+3,481-token rows are not the default's; the current rows are in "One
+weight copy on the device".
 
 Warm servers, ReleaseFast, one-token requests, GPU idle at the start of
 each model, median of seven, first order then the reverse order:
@@ -2767,6 +2773,238 @@ Still level:
 - On A4B at 35 tokens the expert row kernels (37 ms) and the F32 router
   projection (9.5 ms) are unchanged; the block kernels are slower than
   the row kernels below 128 routed rows.
+
+### One weight copy on the device
+
+llama.cpp v1.2.0 holds 3,305, 1,783 and 14,673 MiB of device memory for
+E4B, E2B and A4B after a 3,488-token request. We held 14,600, 6,987 and
+18,983. What it does differently, read from its source and its graph:
+
+- Every Q4_0 product runs as an integer kernel on the GGUF blocks with
+  activations quantized to int8 (one scale a row and 32 inputs), so the
+  only copy of a weight on the device is the quantized one.
+- A prompt is evaluated as 512-row batches and its graph allocator
+  reuses buffers by liveness, so the compute buffer does not grow with
+  the prompt.
+- The per-layer token embedding table is a host `GET_ROWS` (its input
+  layer runs on the CPU). The token embedding table stays on the device:
+  it is tied to the output head.
+
+Where our memory was (ledger of
+`ANTFLY_INFERENCE_CUDA_GEMMA4_MEMORY_STATS=1`, which now lists the
+resident weights by role and copy; MB):
+
+| Model | Weights | Lookup table | Token table and head | Dense Q4_0 | BF16 mirrors | Tensor-core packs | Experts and other |
+|-------|---------|--------------|----------------------|------------|--------------|-------------------|-------------------|
+| E4B | 11,922 | 2,312 | 550 | 2,219 | 4,509 | 2,219 | 112 |
+| E2B | 5,513 | 1,927 | 330 | 1,048 | 1,104 | 1,048 | 56 |
+| A4B | 18,737 | none | 606 | 926 | 3,290 | 825 | 13,090 |
+
+A dense weight had three copies: the GGUF blocks for decode, a BF16
+mirror for the vendor GEMM and a repacked copy for the Q4_0 tensor-core
+kernel.
+
+**Projections on the quantized weights.** `dense_q4_0_i8_projection`
+(`zig/lib/tile`) quantizes F32 rows once into int8 activation tiles (a
+576-byte record for 16 rows and 32 inputs, laid out as the `m16n8k32`
+integer MMA's A fragments, with the 16 scales) and every projection of
+those rows reads the 18-byte GGUF blocks in place: one integer MMA and
+one `fma(weight scale * input scale, dot, acc)` a block. The gated pair
+runs gate and up over shared fragments and writes the activation
+product straight into the down projection's tiles. This is llama.cpp's
+arithmetic (its `quantize_mmq_q8_1` rule and block sums). The device
+check (`scripts/check_cuda_dense_q4_0_i8.cpp`) holds the tiles and every
+projection bit-exact to the Zig reference, and the GELU pair within one
+quantization step. Kernel times on the GB10 against the vendor GEMM on a
+BF16 mirror, ms: 2,048 rows 2560 to 10240 1.15 against 1.33, 10240 to
+2560 1.34 against 1.41, 512 rows 0.32 against 0.38, 32 rows 0.059
+against 0.254; the fused pair at 2,048 rows 2.1 against 3.1 for two
+GEMMs and the gate multiply. The tiles are the route for every packet of
+two or more rows of E2B and E4B and of 128 or more of A4B, so neither
+the mirrors nor (on E2B and E4B) the packs are built, and load admission
+no longer funds them. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores
+both copies and the vendor GEMM.
+
+**The per-layer table off the device.** E2B and E4B keep the per-layer
+token embedding table in mapped host memory and the device kernels
+gather rows through the mapped pointer, the placement E4B had as an
+opt-in (`ANTFLY_INFERENCE_CUDA_GEMMA4_PLE_HOST=0` restores the device
+copy). On the GB10 this moves 2,205 and 1,838 MiB out of the device
+number but not out of memory: host and device memory are the same RAM,
+and the mapped copy is pinned. llama.cpp pays only for the table pages a
+prompt touches, and those are reclaimable file pages. Process resident
+memory beside the device number: 3,400 MiB for us and 3,658 for
+llama.cpp on E4B, 2,679 and 2,904 on E2B, 2,276 and 2,766 on A4B. Two
+ways to close the difference are in "What is left".
+
+**Activations bounded by the chunk.** An idle scheduler gave E2B and E4B
+chunks of up to 2,048 rows; they are now at most 1,024
+(`Geometry.idle_prefill_rows`). 3,481-token requests, ms and device MiB
+afterwards:
+
+| Model | Chunk rows | Antfly | Device MiB | llama.cpp |
+|-------|-----------|--------|-----------|-----------|
+| E4B | 2,048 | 412.5, 411.7 | 4,051 | 467.4, 471.3 |
+| E4B | 1,024 | 419.6, 419.0 | 3,509 | 472.1, 473.3 |
+| E4B | 512 | 473.7, 463.8 | 3,329 | 471.4, 474.4 |
+| E2B | 2,048 | 160.6, 160.2 | 2,535 | 180.0, 180.2 |
+| E2B | 1,024 | 172.3, 171.4 | 1,968 | 179.3, 179.7 |
+| E2B | 512 | 203.5, 197.8 | 1,826 | 179.5, 180.7 |
+| A4B | 2,048 | 945.3, 950.6 | 14,761 | 1,213.6, 1,265.3 |
+| A4B | 512 | 1,220.1 | 14,348 | 1,229.8 |
+
+llama.cpp's own batch size is level with it on E4B and behind it on
+E2B: each chunk costs us 8 to 11 ms beyond its rows. 1,024 rows are
+inside 15% of llama.cpp's memory with every row ahead; A4B is inside it
+at 2,048 rows and keeps them. The token ids of the 3,481-token prompt
+are the same at all three sizes with the tiles.
+
+**Result.** GB10, ReleaseFast, warm servers. Device MiB as `nvidia-smi`
+attributes them to the server, after a 31-token and after a 3,481-token
+request (`scripts/gemma4/cuda_reference/memory_probe.sh`):
+
+| Model | Before | Now | llama.cpp |
+|-------|--------|-----|-----------|
+| E4B | 14,600 | 3,003 and 3,509 | 3,297 and 3,305 |
+| E2B | 6,987 | 1,568 and 1,968 | 1,777 and 1,783 |
+| A4B | 18,983 | 14,958 and 15,556 | 14,667 and 14,673 |
+
+Resident device weights went from 11,922 to 2,882 MB on E4B, 5,513 to
+1,434 on E2B and 18,737 to 15,446 on A4B; idle temporaries after the
+long request are 510, 406 and 609 MiB.
+
+One-token requests, median of seven, first order then the reverse
+(`serve_bench.py`), ms:
+
+| Model | Prompt tokens | Before | Now | llama.cpp |
+|-------|---------------|--------|-----|-----------|
+| E4B | 31 | 45 | 36.5, 36.8 | 45.2, 44.7 |
+| E4B | 198 | 59 | 51.2, 51.7 | 63.0, 62.6 |
+| E4B | 801 | 132 | 135.0, 134.6 | 143.5, 144.7 |
+| E4B | 3,481 | 459 | 414.9, 417.8 | 471.5, 475.1 |
+| E2B | 31 | 18.7 | 18.7, 18.8 | 21.0, 21.6 |
+| E2B | 198 | 26 | 25.0, 25.1 | 31.1, 30.4 |
+| E2B | 801 | 46.5 | 43.1, 42.9 | 60.8, 60.5 |
+| E2B | 3,481 | 175 | 171.5, 171.8 | 180.2, 182.0 |
+| A4B | 35 | 87 | 84.9, 82.7 | 95.8, 94.9 |
+| A4B | 202 | 126 to 142 | 120.2, 119.9 | 160.7, 159.8 |
+| A4B | 805 | 218 to 229 | 283.5, 214.2 | 439.1, 402.3 |
+| A4B | 3,485 | 1,040 | 940.2, 944.6 | 1,200.7, 1,221.3 |
+
+The E2B and E4B 3,481-token "before" is with the withdrawn 3 GiB
+ceiling. The first A4B pass at 805 tokens was disturbed on both arms
+(221.6 and 217.3 against 390.2 and 404.8 in the previous build's pair).
+Decode is unchanged: 71 against 66 to 67 tok/s on E4B, 129 against 120
+on E2B, 83 against 78 on A4B.
+
+**Outputs.** The tiles change the sums, so the three models were
+requalified against llama.cpp (`validate_llama.py`: 64 greedy tokens
+from the same prompt ids; exact matches, and in brackets those plus runs
+that agree until we emit end-of-turn; "previous" is
+`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` on the build before the chunk
+bound, "vendor" the same switch on the final build):
+
+| Model | Set | Previous | Vendor, 1,024-row chunks | Now |
+|-------|-----|----------|--------------------------|-----|
+| E4B | 13 long | 10 (10) | 8 (8) | 7 (8) |
+| E4B | 16 short | 5 (9) | 5 (9) | 5 (8) |
+| E2B | 13 long | 6 (9) | 6 (9) | 5 (8) |
+| E2B | 16 short | 5 (5) | 5 (5) | 8 (9) |
+| A4B | 13 long | 2 (4) | 2 (4) | 3 (6) |
+| A4B | 16 short | 10 (13) | 10 (13) | 10 (13) |
+
+First-token top-1 agrees on every prompt the previous build agreed on
+(13 of 13 and 16 of 16 on E2B and E4B, 13 of 13 and 15 of 16 on A4B) and
+the top-5 overlap is equal or one higher. Mean relative first-token
+logit error against llama.cpp, previous to now: E4B 0.083 to 0.104
+(long) and 0.095 to 0.089 (short), E2B 0.152 to 0.118 and 0.140 to
+0.160, A4B 0.603 to 0.645 and unchanged.
+
+E4B's long set is the one count that fell, 10 to 7, and it is not
+inside the rule this section has used (no fewer exact matches). Every
+flip is at a logit margin under 0.06:
+
+- Lost to the tiles: the 190-token prompt at token 11 (margin 0.047),
+  the 300-token at 11 (0.053), the 2,589-token at 34 (0.036). Gained:
+  the 58-token prompt, which now agrees until end-of-turn at 48.
+- Moved by the chunk bound alone: with the vendor GEMM the 1,083-token
+  and 1,453-token prompts leave llama.cpp at tokens 46 and 44 (margins
+  0.024 and 0.019) once they are two chunks; with the tiles both match
+  for 64 tokens.
+- The 3,473-token prompt leaves at 32 on either path (0.0006 and 0.023).
+
+E2B's long set lost the 464-token prompt at token 23 (0.128) and gained
+none; its short set gained five prompts and lost two (token 20 at
+0.146, token 3 at 0.164). The tiles
+are llama.cpp's activation precision, where the vendor GEMM read
+unquantized activations, so they add a rounding error of llama.cpp's
+size that is not correlated with llama.cpp's: the logit error against
+it does not fall, and near-tied tokens move in both directions.
+
+A4B below 128 rows is where the count could be kept at a price inside
+the bar, so it is: with the tiles everywhere the short set fell from 10
+(13) to 6 (9), with a smaller logit error (0.223 against 0.301). A4B
+packets under 128 rows keep the Q4_0 tensor-core kernel and its pack
+(787 MiB; 83 to 85 against 75 ms at 35 tokens, both ahead of
+llama.cpp's 95).
+`ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS=2` takes the tiles
+and drops the pack.
+
+Greedy ids of the four baseline prompts against the previous build
+(`greedy_ids.sh`): E2B all four unchanged; E4B unchanged at 24, 793 and
+3,473 tokens and different at 190; A4B unchanged at 28 and 194 tokens
+and different at 797 and 3,477. Both switches off reproduce the previous
+build's ids on all twelve.
+
+Other generative models on CUDA. None uses Q4_0 dense weights, so none
+has BF16 mirrors, and none has a lookup table on the device:
+
+- Qwen3 0.6B (Q4_K_M) repacks 126 Q4_K projections for its tensor-core
+  prefill kernel, 176 MiB on a 378 MiB file: 771 MiB after a short
+  request and 1,001 after a 3,632-token one, 595 and 825 without the
+  packs (`ANTFLY_CUDA_QMATMUL_VARIANT=legacy`), llama.cpp 1,498 and
+  1,502. The packs buy 14 ms at 3,632 tokens (268 against 281) and cost
+  4.6 and 14.6 ms at 30 and 205 (28.1 against 23.5, 57.4 against 42.8).
+  llama.cpp is ahead of both on this model at every length (6.8, 16.3,
+  51.7 and 226 ms).
+- LightOnOCR-3 0.8B (Q4_K_M) repacks 40 Q4_K projections, about 45 MB.
+- Qwen4 35B-A3B (Q4_K_M) repacks 140 Q8_0 projections, about 150 MB of
+  a 32.9 GB file.
+- Inkling 2 was not checked.
+
+What is left:
+
+- **E4B's long-set count** (10 to 7). Either accept llama.cpp's
+  activation precision for it or keep the vendor GEMM for E4B at 4,509
+  MB of mirrors and 2,219 of packs. Nothing between the two was found:
+  dequantizing a weight per call keeps the sums but writes 4.5 GB of
+  BF16 a chunk.
+- **The per-layer table on unified memory.** It is off the device
+  number but pinned in host memory. Registering the read-only GGUF
+  mapping with `cuMemHostRegister` (`DEVICEMAP`; the read-only flag is
+  refused) works on the GB10 for a private and for a shared mapping and
+  gives a device pointer with the same bytes, which would drop the copy
+  but still pin the pages. Only a host gather frees them: prefill has
+  its ids on the host, decode chooses its token on the device and would
+  need the id back each step.
+- **Per-chunk cost.** 8 to 11 ms a chunk beyond its rows is what keeps
+  512-row chunks from being the default (another 180 MiB on E4B and 142
+  on E2B). E4B at 801 tokens is 114 ms as 512 and 289 rows against 135
+  as one chunk, while E2B is 57 against 43, so the chunk choice is not
+  yet right for either at that length.
+- **Liveness.** Temporaries are an exact-size cache, not a liveness
+  plan: 510 MiB idle on E4B at 1,024 rows where llama.cpp's compute
+  buffer is about 100.
+- **E4B's planned prefill** still quantizes the query, key and value
+  projections' input three times and runs gate, up and down as three
+  launches where E2B and A4B use one quantize pass and the fused pair.
+- **A4B's pack** (787 MiB) serves only packets under 128 rows. Its
+  admission still carries the 512 MiB prefill scratch reserve.
+- **Q4_K and Q8_0 packs** on Qwen3, LightOnOCR-3 and Qwen4 need a
+  K-quant member of the int8 tile family (per-block minimums add a
+  row-sum term). Qwen3's prefill is behind llama.cpp before that.
+- The host table default has run only on the GB10. A discrete device
+  reads it across the bus on every gather; that latency is not measured.
 
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 

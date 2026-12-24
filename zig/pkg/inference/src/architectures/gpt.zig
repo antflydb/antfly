@@ -13187,9 +13187,9 @@ fn feedForwardWithCleanup(
                     .activation = .silu,
                 })) |fused| return fused;
             }
-            // A multi-row Gemma FFN over Q4_0 weights is one CUDA program on
-            // int8 activation tiles; the backend declines every other case.
-            if (cb.kind() == .cuda and total > 1 and config.family == .gemma and config.activation != .silu) {
+            // A multi-row Gemma 4 FFN over Q4_0 weights is one CUDA program
+            // on int8 activation tiles; the backend declines every other case.
+            if (cb.kind() == .cuda and total > 1 and config.usesGemma4Channels() and config.activation != .silu) {
                 if (try cb.gatedFfnNoBias(&.{
                     .input = input,
                     .gate_weight = gate_w,

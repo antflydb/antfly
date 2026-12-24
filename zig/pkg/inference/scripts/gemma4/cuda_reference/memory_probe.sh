@@ -21,7 +21,8 @@
 #   memory_probe.sh llama <tag> <model.gguf>
 #
 # Prints `MEM <kind> <tag> idle= short= long= short_after= rss_kb=`: MiB as
-# nvidia-smi attributes them to the server's processes, then (ours) the
+# nvidia-smi attributes them to the server's processes (our server loads the
+# model on the first request, so its idle is 0), then (ours) the
 # ledger lines of ANTFLY_INFERENCE_CUDA_GEMMA4_MEMORY_STATS=1: weights by
 # role and copy, live and idle temporaries. On a unified-memory device (GB10)
 # a pinned host allocation is the same physical memory but is not in the
