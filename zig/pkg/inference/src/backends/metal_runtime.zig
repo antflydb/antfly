@@ -49231,6 +49231,45 @@ test "metal prefill scratch reserved for the widest attention is kept by narrowe
     try std.testing.expect(grown.graph_plan_allocations > local.graph_plan_allocations);
 }
 
+test "metal graph plan slots above 8 MiB keep a sixteenth of the request" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // Four hidden-width slots of 16 MiB and five intermediate-width slots of
+    // 64 MiB: a used slot is charged whole, so each keeps a sixteenth above
+    // its request, not the 8 MiB a small slot may keep.
+    const rows: usize = 4096;
+    const hidden: usize = 1024;
+    const intermediate: usize = 4096;
+    const before = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(decoderRuntimeReserveGatedFfnScratch(&provider, rows, hidden, intermediate));
+    const large = runtimeMemorySnapshot(runtime);
+    const requested: u64 = (4 * hidden + 5 * intermediate) * rows * @sizeOf(f32);
+    try std.testing.expectEqual(requested + requested / 16, large.graph_plan_bytes - before.graph_plan_bytes);
+
+    // A request that creeps inside the headroom keeps every slot.
+    try std.testing.expect(decoderRuntimeReserveGatedFfnScratch(&provider, rows + rows / 16, hidden, intermediate));
+    const crept = runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(large.graph_plan_allocations, crept.graph_plan_allocations);
+    try std.testing.expectEqual(large.graph_plan_bytes, crept.graph_plan_bytes);
+
+    // Small slots still double on their first allocation.
+    var small = try metal_native_provider.MetalNativeProvider.create();
+    defer small.deinitOwned();
+    const small_runtime = small.raw_decode_runtime orelse return error.SkipZigTest;
+    const small_before = runtimeMemorySnapshot(small_runtime);
+    try std.testing.expect(decoderRuntimeReserveGatedFfnScratch(&small, 16, hidden, intermediate));
+    const doubled = runtimeMemorySnapshot(small_runtime);
+    const small_requested: u64 = (4 * hidden + 5 * intermediate) * 16 * @sizeOf(f32);
+    try std.testing.expectEqual(2 * small_requested, doubled.graph_plan_bytes - small_before.graph_plan_bytes);
+}
+
 test "metal native decoder runtime bf16 multi-row linear matches identity projection" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
