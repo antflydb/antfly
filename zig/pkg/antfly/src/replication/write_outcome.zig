@@ -28,6 +28,25 @@ pub const Outcome = enum {
     }
 };
 
+/// Classify one failed HTTP attempt before considering any prior attempts,
+/// transaction state or request identity. Explicit send evidence overrides
+/// the error name. Older executors can prove only a refused connection.
+pub fn transportFailure(delivery: @import("antfly_local_sources").common_http_http_common.RequestDeliveryTracker.State, err: anyerror) Outcome {
+    return switch (delivery) {
+        .not_sent => .rejected,
+        .may_have_been_sent => .unknown,
+        .unknown => if (err == error.ConnectionRefused) .rejected else .unknown,
+    };
+}
+
+test "transport failure preserves possible delivery even on connection refusal" {
+    for ([_]anyerror{ error.Timeout, error.ConnectionRefused, error.ConnectionResetByPeer, error.Canceled }) |err| {
+        try std.testing.expect(transportFailure(.not_sent, err).mayResubmit());
+        try std.testing.expectEqual(Outcome.unknown, transportFailure(.may_have_been_sent, err));
+        try std.testing.expectEqual(err == error.ConnectionRefused, transportFailure(.unknown, err).mayResubmit());
+    }
+}
+
 /// Scope this classifier to the stateless batch coordinator. Only its
 /// explicit pre-dispatch and durable-abort markers permit a new attempt.
 pub fn batchFailure(err: anyerror) Outcome {

@@ -19,7 +19,8 @@ const metadata_api = @import("../metadata/api.zig");
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const transactions_mod = @import("antfly_local_sources").storage_transactions;
 const tracing = @import("antfly_local_sources").tracing_antfly_trace_writer;
-const http_common = @import("../raft/transport/http_common.zig");
+const http_common = @import("antfly_local_sources").common_http_http_common;
+const write_outcome = @import("../replication/write_outcome.zig");
 const raft_host = @import("../raft/host.zig");
 const http_client_mod = @import("http_client.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
@@ -1189,13 +1190,7 @@ fn shouldTryAnotherPreDecisionAttempt(
     err: anyerror,
     delivery_tracker: *const http_common.RequestDeliveryTracker,
 ) bool {
-    const delivery = delivery_tracker.load();
-    // An executor or client that explicitly proves no bytes were sent may
-    // safely retry regardless of the local failure class. Unknown delivery is
-    // fail-closed except for connection refusal, which occurs before a TCP
-    // connection exists and therefore cannot have delivered the request.
-    return delivery == .not_sent or
-        (delivery == .unknown and err == error.ConnectionRefused);
+    return write_outcome.transportFailure(delivery_tracker.load(), err).mayResubmit();
 }
 
 fn preDecisionSetupNotProposed(group_id: u64, stage: []const u8, err: anyerror) error{PreDecisionNotProposed} {
@@ -4436,7 +4431,7 @@ pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror 
     // A resumed stable ID may already have a decision despite this attempt
     // stopping before dispatch.
     const fresh = !options.retain_terminal or options.fresh_retained_id;
-    return @import("../replication/write_outcome.zig").preDispatchRoutingError(err, fresh);
+    return write_outcome.preDispatchRoutingError(err, fresh);
 }
 
 fn routeSpecialParticipants(

@@ -11,7 +11,9 @@ Raft and QuePaxa order commands within a group. Hot standby tracks a deployment'
 
 ## Retrying writes
 
-The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
+The HTTP clients for metadata, transaction participants, forwarded batches and backups classify each transport failure with `write_outcome.transportFailure`. An executor can prove it sent no bytes. An executor without delivery tracking can establish non-delivery only on connection refusal. Once transmission may have started, even a connection refusal leaves the attempt unknown.
+
+A rejection describes one attempt. It cannot resolve an earlier ambiguous attempt under the same identity. The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
 
 ## Qualifying recovery
 

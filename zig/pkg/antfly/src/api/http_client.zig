@@ -23,7 +23,8 @@ const route_metadata_api = @import("../metadata/api.zig");
 const metadata_transition_state = @import("../metadata/transition_state.zig");
 const db_api = @import("antfly_source_root").antfly_sources.physical_db;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
-const http_common = @import("../raft/transport/http_common.zig");
+const http_common = @import("antfly_local_sources").common_http_http_common;
+const write_outcome = @import("../replication/write_outcome.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
 const internal_batch_forwarding = @import("internal_batch_forwarding.zig");
 const algebraic_partials_wire = @import("algebraic_partials_wire.zig");
@@ -1542,7 +1543,7 @@ pub const ApiHttpClient = struct {
             .cancellation = &cancellation,
         }) catch |err| {
             const delivery = delivery_tracker.load();
-            if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused)) {
+            if (!write_outcome.transportFailure(delivery, err).mayResubmit()) {
                 std.log.warn("backup shard outcome unknown group_id={d} delivery={s} err={s}", .{ group_id, @tagName(delivery), @errorName(err) });
                 return error.BackupOutcomeAmbiguous;
             }
@@ -1597,7 +1598,7 @@ pub const ApiHttpClient = struct {
         }) catch |err| {
             if (delivery_tracker) |tracker| {
                 const delivery = tracker.load();
-                if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused))
+                if (!write_outcome.transportFailure(delivery, err).mayResubmit())
                     return error.BackupOutcomeAmbiguous;
             }
             return err;
@@ -4568,9 +4569,7 @@ pub const ApiHttpClient = struct {
             .delivery_tracker = if (forwarding != null) &delivery_tracker else null,
         }) catch |err| {
             const delivery = delivery_tracker.load();
-            if (forwarding != null and delivery != .not_sent and
-                !(delivery == .unknown and err == error.ConnectionRefused))
-            {
+            if (forwarding != null and !write_outcome.transportFailure(delivery, err).mayResubmit()) {
                 // An executor that cannot identify its send boundary remains
                 // unknown, except for a refused connection that never existed.
                 // An explicit post-send phase always wins over the error name.

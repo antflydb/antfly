@@ -30,7 +30,8 @@ const metadata_transition_state = @import("transition_state.zig");
 const topology_protocol = @import("topology_protocol.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const raft_routes = @import("../raft/transport/routes.zig");
-const http_common = @import("../raft/transport/http_common.zig");
+const http_common = @import("antfly_local_sources").common_http_http_common;
+const write_outcome = @import("../replication/write_outcome.zig");
 const routes = @import("http_routes.zig");
 
 const max_snapshot_admission_retries: usize = 8;
@@ -1749,7 +1750,7 @@ pub const MetadataHttpClient = struct {
             .cancellation = cancellation,
             .max_response_bytes = max_response_bytes,
         }, self.internal_service) catch |err| {
-            if (delivery.load() == .not_sent or (delivery.load() == .unknown and err == error.ConnectionRefused)) {
+            if (write_outcome.transportFailure(delivery.load(), err).mayResubmit()) {
                 possible_submission = false;
                 delivery.markNotSent();
                 return error.RaftMutationRequestNotSent;
@@ -1883,7 +1884,7 @@ pub const MetadataHttpClient = struct {
         const wire_limit = if (success_limit) |limit| @max(limit, dispatch_rejection.len) else null;
         possible_submission = true;
         var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery, .cancellation = cancellation, .max_response_bytes = wire_limit }, self.internal_service) catch |err| {
-            if (delivery.load() == .not_sent or (delivery.load() == .unknown and err == error.ConnectionRefused)) {
+            if (write_outcome.transportFailure(delivery.load(), err).mayResubmit()) {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
             }
@@ -2060,9 +2061,7 @@ pub const MetadataHttpClient = struct {
             .delivery_tracker = &delivery_tracker,
         }, self.internal_service) catch |err| {
             const delivery = delivery_tracker.load();
-            if (delivery == .not_sent or
-                (delivery == .unknown and err == error.ConnectionRefused))
-            {
+            if (write_outcome.transportFailure(delivery, err).mayResubmit()) {
                 return error.RaftMutationRequestNotSent;
             }
             return error.MetadataMutationOutcomeUnknown;
@@ -2465,7 +2464,7 @@ pub const MetadataHttpClient = struct {
         request.delivery_tracker = &delivery;
         var response = internal_service_auth.executeRequest(self.alloc, self.executor, request, self.internal_service) catch |err| {
             const state = delivery.load();
-            if (state == .not_sent or (state == .unknown and err == error.ConnectionRefused))
+            if (write_outcome.transportFailure(state, err).mayResubmit())
                 return error.RaftMutationRequestNotSent;
             return error.MetadataMutationOutcomeUnknown;
         };
