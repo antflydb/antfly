@@ -3458,6 +3458,30 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             graph,
         )
 
+    def test_graph_alias_inherits_source_cut_after_physical_resolution(self):
+        graph = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
+        flow = function_flow(graph, "ensureTable")
+        resolved = flow.index("owned_name=physical")
+        source = flow.index(
+            "allowedandstd.mem.eql(u8,owned_name,self.source_table)", resolved
+        )
+        published = flow.index("self.tables.put(", source)
+        inherited = flow[source:published]
+        for field in (
+            "topology_epoch",
+            "identity_read_generation",
+            "identity_read_generations",
+            "resolved_doc_filter",
+            "resolved_doc_filter_wire_context",
+        ):
+            self.assertIn(f"{field}=self.source.{field};", inherited)
+        self.assertIn("self.source.exclusion_query_json", inherited)
+        self.assertIn("self.source.filter_query_json", inherited)
+        self.assertIn(
+            "catalogGraphProjectsEndpoints(self.alloc,self.catalog,owned_name,",
+            inherited,
+        )
+
     def test_graph_projection_requires_target_owner_admission(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         flow = function_flow(source, "authorizeProjection")

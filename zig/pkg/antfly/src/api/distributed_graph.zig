@@ -2957,29 +2957,11 @@ const GraphNodeAdmissionContext = struct {
         var identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration = &.{};
         var resolved_doc_filter: ?*const anyopaque = null;
         var resolved_doc_filter_wire_context: ?db_mod.types.ResolvedDocFilterWireContext = null;
-        var allowed = false;
+        var allowed = std.mem.eql(u8, table_name, self.source_table);
         var requires_admission = false;
         var requires_hydration = false;
 
-        if (std.mem.eql(u8, table_name, self.source_table)) {
-            topology_epoch = self.source.topology_epoch;
-            identity_read_generation = self.source.identity_read_generation;
-            identity_read_generations = self.source.identity_read_generations;
-            resolved_doc_filter = self.source.resolved_doc_filter;
-            resolved_doc_filter_wire_context = self.source.resolved_doc_filter_wire_context;
-            allowed = true;
-            requires_hydration = self.source.filter_query_json.len > 0 or
-                self.source.exclusion_query_json.len > 0 or
-                self.source.resolved_doc_filter != null;
-            if (self.source.filter_query_json.len > 0) {
-                filter_query_json = try self.alloc.dupe(u8, self.source.filter_query_json);
-                filter_query_json_live = true;
-            }
-            if (self.source.exclusion_query_json.len > 0) {
-                exclusion_query_json = try self.alloc.dupe(u8, self.source.exclusion_query_json);
-                exclusion_query_json_live = true;
-            }
-        } else {
+        if (!allowed) {
             self.worker.reachLifecycle(.{
                 .phase = .target_authorization_started,
                 .table_name = table_name,
@@ -2994,13 +2976,11 @@ const GraphNodeAdmissionContext = struct {
                 owned_name = physical;
                 authorization.physical_table_name = null;
             }
-            const exists = authorization.allowed and
-                try table_catalog.tableExistsUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
-            topology_epoch = if (exists)
-                try table_catalog.topologyEpochUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog))
-            else
-                0;
-            allowed = exists;
+            allowed = authorization.allowed;
+            if (allowed and !std.mem.eql(u8, owned_name, self.source_table)) {
+                allowed = try table_catalog.tableExistsUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
+                if (allowed) topology_epoch = try table_catalog.topologyEpochUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
+            }
             requires_hydration = self.source.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
             if (authorization.filter_query_json) |filter| {
                 filter_query_json = filter;
@@ -3009,7 +2989,30 @@ const GraphNodeAdmissionContext = struct {
             }
         }
 
-        if (self.node_filter.filter_query_json) |node_filter_json| {
+        // A logical graph endpoint can resolve back to the source. Preserve
+        // both its own grant and the original source membership and read cut.
+        const source_owner = allowed and std.mem.eql(u8, owned_name, self.source_table);
+        if (source_owner) {
+            topology_epoch = self.source.topology_epoch;
+            identity_read_generation = self.source.identity_read_generation;
+            identity_read_generations = self.source.identity_read_generations;
+            resolved_doc_filter = self.source.resolved_doc_filter;
+            resolved_doc_filter_wire_context = self.source.resolved_doc_filter_wire_context;
+            requires_hydration = requires_hydration or
+                self.source.exclusion_query_json.len > 0 or
+                self.source.resolved_doc_filter != null;
+            if (self.source.exclusion_query_json.len > 0) {
+                exclusion_query_json = try self.alloc.dupe(u8, self.source.exclusion_query_json);
+                exclusion_query_json_live = true;
+            }
+        }
+        const predicates = [_]?[]const u8{
+            if (source_owner and self.source.filter_query_json.len > 0 and
+                !std.mem.eql(u8, filter_query_json, self.source.filter_query_json)) self.source.filter_query_json else null,
+            self.node_filter.filter_query_json,
+        };
+        for (predicates) |predicate| {
+            const node_filter_json = predicate orelse continue;
             if (filter_query_json.len == 0) {
                 filter_query_json = try self.alloc.dupe(u8, node_filter_json);
                 filter_query_json_live = true;
@@ -3034,7 +3037,7 @@ const GraphNodeAdmissionContext = struct {
         // A concrete graph name can be retired and recreated after alias
         // binding. Preserve the producer cut before handing this identity to
         // shard expansion and hydration, which enforce it on every read.
-        if (allowed and std.mem.eql(u8, owned_name, self.source_table)) {
+        if (source_owner) {
             for (self.source.index_alias_fences) |fence| {
                 if (std.mem.eql(u8, fence.name, self.graph_index_name) and
                     fence.incarnation != graph_index_identity.incarnation)
@@ -3046,7 +3049,7 @@ const GraphNodeAdmissionContext = struct {
             .table_name = owned_name,
             .topology_epoch = topology_epoch,
             .graph_index_identity = graph_index_identity,
-            .projects_endpoints = if (allowed) try catalogGraphProjectsEndpoints(self.alloc, self.catalog, table_name, self.graph_index_name, graph_index_identity) else false,
+            .projects_endpoints = if (allowed) try catalogGraphProjectsEndpoints(self.alloc, self.catalog, owned_name, self.graph_index_name, graph_index_identity) else false,
             .identity_read_generation = identity_read_generation,
             .identity_read_generations = identity_read_generations,
             .filter_query_json = filter_query_json,
@@ -15189,6 +15192,17 @@ test "artifact graph expansion scopes every named traversal before fanout" {
 
         paged: bool = false,
 
+        fn authorize(_: ?*const anyopaque, a: std.mem.Allocator, logical: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            try std.testing.expectEqualStrings("alias", logical);
+            const physical = try a.dupe(u8, "docs");
+            errdefer a.free(physical);
+            return .{
+                .allowed = true,
+                .physical_table_name = physical,
+                .filter_query_json = try a.dupe(u8, "{\"doc_id\":[\"a\",\"b\"]}"),
+            };
+        }
+
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.seen[0] or self.seen[1]) return error.Forbidden;
@@ -15281,6 +15295,18 @@ test "artifact graph expansion scopes every named traversal before fanout" {
             \\{"conjuncts":[{"doc_id":["a"]},{"term":{"path":"/status","term":"open"}}]}
         , state.filter_query_json);
         try std.testing.expectEqual(@as(?u64, 9), state.identity_read_generation);
+        parent.source.table_authorizer = .{ .ctx = null, .authorize_table = Probe.authorize };
+        parent.source.exclusion_query_json = "{\"doc_id\":[\"b\"]}";
+        const alias = try parent.ensureTable("alias");
+        try std.testing.expect(alias.requires_hydration);
+        try std.testing.expect(alias.projects_endpoints);
+        try std.testing.expectEqual(parent.source.topology_epoch, alias.topology_epoch);
+        try std.testing.expectEqualStrings("docs", alias.table_name);
+        try std.testing.expectEqual(parent.source.identity_read_generation, alias.identity_read_generation);
+        try std.testing.expectEqualStrings(parent.source.exclusion_query_json, alias.exclusion_query_json);
+        try std.testing.expectEqualStrings(
+            \\{"conjuncts":[{"doc_id":["a","b"]},{"doc_id":["a"]}]}
+        , alias.filter_query_json);
         parent.source.index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
         const stale = try evaluator.contextFor(.{ .filter_query_json = authorized.authorization_filter_query_json });
         try std.testing.expectError(error.CatalogGenerationChanged, stale.ensureTable("docs"));
