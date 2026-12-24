@@ -3178,9 +3178,24 @@ For the models without a long prompt the column is the footprint after
 their largest request (512 tokens x 32, 180 s of audio, a full page);
 the same figure moves by up to 150 MB between runs of one binary.
 EmbeddingGemma 2 holds 1,822 after an image. A4B's peak is after the image phase (4,003 to 4,242 against 3,446 to
-3,661 for llama.cpp). The A4B rows need
-`--process-memory-budget-mb 30000`; see the admission item under Not
-done.
+3,661 for llama.cpp). The A4B rows were taken with
+`--process-memory-budget-mb 30000`, which a second long request needed
+then and no longer does.
+
+Under the automatic memory policy the second long A4B request was
+refused (`pressure=live_host`, HTTP 503). Live-host admission took the
+run's whole KV and scratch (2,818 MB) from what the system reports
+available less its 9 GiB reserve, while the Metal runtime still held the
+previous run's KV planes and plan slots (1,982 and 124 MB), which that
+report already counts. A generation run is now credited what the runtime
+measured when the last run ended (`RetainedRunWorkspace`), so the same
+request takes 712 MB. With 10.4 GiB reported available, 1,546 MB above
+the reserve, the build before answers one long request and refuses the
+next two; this one answers all three with the same text and holds 2,845,
+2,844 and 2,844 MB after them. Policy limits still count the whole run.
+A run larger than any the planes have served allocates new ones before
+the old are released and is charged in full, as is a run that follows
+one whose end was not measured.
 
 llama-server keeps a host prompt cache (8 GiB by default), so its
 footprint grows with the number of different prompts it has served and
@@ -3285,15 +3300,11 @@ the 10 ms and 8 ms by which the long rows lead llama.cpp and more.
     and 310 MiB as float16) and a 76 MiB float16 logits table.
   - Gemma 4 A4B holds 4,003 to 4,242 MB after an image against 3,446 to
     3,661 for llama.cpp with one prompt served. Not attributed.
-  - A second long A4B request is refused (`pressure=live_host`, HTTP
-    503) under the automatic memory policy. Live-host admission charges
-    the run's whole KV and scratch against what the system reports
-    available, and the Metal runtime still holds the previous run's KV
-    and plan buffers (2.3 GB), so those bytes are charged twice. The run
-    should keep a retained lease for them (`AdmissionLease.retain`, as
-    EmbeddingGemma 2 does) or be credited the runtime's
-    `attention_span_bytes` and `graph_plan_bytes`.
-    `--process-memory-budget-mb` avoids the dynamic policy.
+  - A generation run is credited the Metal runtime's retained KV planes
+    and plan slots only while no other run of the model is admitted, so
+    long requests queued behind one another are each still charged in
+    full. The long A4B request's estimate is also 712 MB above what the
+    runtime holds for it, and that part is taken from the host each time.
   - The tiled Q4_0 projection is now no faster than the row kernels it
     replaces, so the route and its library can go. The A4B trial switch
     `ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4` runs through it and
