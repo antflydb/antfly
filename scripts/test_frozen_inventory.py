@@ -153,3 +153,25 @@ def test_staged_pair_keeps_its_physical_journal(voter, frozen):
     (staged / "change_journal/directory.key").unlink()
     with pytest.raises(ValueError):
         collect()
+
+
+def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):
+    from recovery.evidence import enrollment_envelopes
+    from recovery.index_controls import index_primary, secondary_envelopes
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    for primary in (frozen, image, archive):
+        (primary / "index_repair.checkpoint").write_bytes(b"repair")
+    rows = {Path(row["path"]): row for row in collect()["copies"]}
+    for primary in (frozen, image, archive):
+        key = primary / "directory.key"
+        repair = primary / "index_repair.checkpoint"
+        lane = primary / "indexes/graph/forward"
+        assert rows[repair]["envelope"] == str(key)
+        assert rows[repair]["owner"] == rows[key]["owner"]
+        assert enrollment_envelopes(lane / "wal.protection") == (key,)
+        assert secondary_envelopes(lane / "manifest.bin") == (key,)
+        assert secondary_envelopes(repair) == (key,)
+        # Omitting the coverage declaration cannot hide a physical root.
+        assert index_primary({"format": "directory_key"}, key) == primary

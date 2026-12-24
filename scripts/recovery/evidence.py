@@ -107,7 +107,7 @@ def inherited_journal_marker(envelope):
     return envelope.parent / "change_journal" / "wal.protection"
 
 
-def table_primary(directory):
+def mutable_table_primary(directory):
     """Recognize a live, frozen or staged table independently of its inventory."""
     return (
         re.fullmatch(
@@ -116,6 +116,27 @@ def table_primary(directory):
         )
         is not None
     )
+
+
+def frozen_checkpoint(directory):
+    """A sealed generation or installed copy owns its own secondary files."""
+    if directory.name.startswith("frozen-archive-"):
+        return bool(
+            re.fullmatch(r"frozen-archive-[0-9a-f]{64}", directory.name)
+            and mutable_table_primary(directory.parent)
+        )
+    return bool(
+        len(directory.name) == 64
+        and re.fullmatch(r"[0-9a-f]{64}", directory.name)
+        and re.fullmatch(
+            r"table-db\.frozen-import-[0-9a-f]{64}\.generation-images",
+            directory.parent.name,
+        )
+    )
+
+
+def table_primary(directory):
+    return mutable_table_primary(directory) or frozen_checkpoint(directory)
 
 
 def enrollment_envelopes(marker):
@@ -136,16 +157,7 @@ def enrollment_envelopes(marker):
     # They have no mutable WAL marker to reveal a missing envelope.
     if marker.name in ("generation-image.json", "manifest.bin"):
         image = marker.parent
-        if (
-            re.fullmatch(
-                r"table-db\.frozen-import-[0-9a-f]{64}\.generation-images",
-                image.parent.name,
-            )
-            and re.fullmatch(r"[0-9a-f]{64}", image.name)
-        ) or (
-            table_primary(image.parent)
-            and re.fullmatch(r"frozen-archive-[0-9a-f]{64}", image.name)
-        ):
+        if frozen_checkpoint(image):
             return (image / "directory.key",)
     if marker.name != "wal.protection":
         return ()

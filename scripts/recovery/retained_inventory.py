@@ -26,6 +26,8 @@ from recovery.evidence import (
     enrollment_envelopes,
     inherited_journal_marker,
     table_primary,
+    mutable_table_primary,
+    frozen_checkpoint,
     table_owners,
     file_generation,
     unique_fields,
@@ -560,7 +562,11 @@ def retained_table_envelopes(backend, root_id, groups, generations):
     owners = {}
     for path in generations:
         frozen = True
-        if path.parent in groups and path.name != "table-db" and table_primary(path):
+        if (
+            path.parent in groups
+            and path.name != "table-db"
+            and mutable_table_primary(path)
+        ):
             group = path.parent
             if ".restore-stage-" in path.name:
                 # Generation exchange keeps the source owner, but each
@@ -575,17 +581,7 @@ def retained_table_envelopes(backend, root_id, groups, generations):
                 if marker not in generations:
                     raise ValueError(f"missing frozen table enrollment: {path}")
                 required = enrollment_envelopes(marker)
-        elif path.parent.parent in groups and (
-            (
-                table_primary(path.parent)
-                and re.fullmatch(r"frozen-archive-[0-9a-f]{64}", path.name)
-            )
-            or (
-                path.parent.name.startswith("table-db.frozen-import-")
-                and path.parent.name.endswith(".generation-images")
-                and re.fullmatch(r"[0-9a-f]{64}", path.name)
-            )
-        ):
+        elif path.parent.parent in groups and frozen_checkpoint(path):
             group = path.parent.parent
             marker = path / "manifest.bin"
             required = enrollment_envelopes(marker)
