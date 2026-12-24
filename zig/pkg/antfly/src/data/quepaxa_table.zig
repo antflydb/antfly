@@ -678,7 +678,18 @@ pub const TableHost = struct {
         return recover(entry.work.ptr, self.alloc, &read, plan, accepted, signer);
     }
 
+    pub fn deliverSuccessor(self: *TableHost, a: std.mem.Allocator, read: StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: signing.State) !Activation.Split.Installed {
+        if (read.participant != null or selected.group != read.fence.route.group_id or selected.quepaxa == null or
+            !std.meta.eql(try self.preparedBaselineRange(read, install.plan.next, try install.plan.next.digest(a)), selected))
+            return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(selected.group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const deliver = entry.work.deliver_successor orelse return error.ReadUnavailable;
+        return deliver(entry.work.ptr, a, &read, install, selected, verifier, signer);
+    }
+
     const Work = struct {
+        deliver_successor: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, runtime.DataServer.SplitInstallation, Activation.Range, KernelOwner.StatementVerifier, signing.State) anyerror!Activation.Split.Installed = null,
         baseline_phase: ?*const fn (*anyopaque, std.mem.Allocator, u64) anyerror!BaselinePhase = null,
         order_barrier: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, Barrier) anyerror!Activation.OwnerProof = null,
         installed_owner: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.OwnerProof = null,
@@ -1341,7 +1352,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .order_barrier = orderMountedBarrier, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .submit_statement = submitMountedStatement, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .deliver_successor = deliverMountedSuccessor, .installed_owner = proveMountedOwner, .order_barrier = orderMountedBarrier, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .submit_statement = submitMountedStatement, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -1672,10 +1683,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         /// The checkpoint cursor, prefix and native receipt must describe
         /// one applied state. The configuration is a replay identity only.
         fn statementWait(self: *Self, read: *const TableHost.StatementRead) !ConsensusWait {
+            if (!self.publicServing()) return error.InvalidTimelineOwner;
+            return self.boundStatementWait(read);
+        }
+
+        // Only a verified split reservation can reach this on a hidden child.
+        fn boundStatementWait(self: *Self, read: *const TableHost.StatementRead) !ConsensusWait {
             const fence = read.fence;
             try read.cancellation.check();
             try fence.admission_cancellation.check();
-            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
+            if (self.binding.native_first or self.binding.restore_binding != null or
                 self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
                 fence.route.execution != .replicated or fence.route.group_id != self.peer.log.config.group or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
@@ -1744,6 +1761,85 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const held = try projection.observeMergeMembership(alloc, group);
             if (held.installed()) return .installed;
             return if (held.statement_drain != null) .drained else .legacy;
+        }
+
+        fn deliverMountedSuccessor(ptr: *anyopaque, a: std.mem.Allocator, read: *const TableHost.StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: signing.State) !Activation.Split.Installed {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const group = selected.group;
+            const plan = install.plan;
+            if (group == plan.destination) {
+                const split = self.binding.split_binding orelse return error.InvalidTimelineOwner;
+                if (split.destination_group != group or split.reservation.transition_id != plan.transition or
+                    split.reservation.attempt_epoch != plan.attempt or split.reservation.source_group_id != plan.source)
+                    return error.InvalidTimelineOwner;
+            } else if (!self.publicServing()) return error.InvalidTimelineOwner;
+            const quorum = try self.boundStatementWait(read);
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            const config = selected.quepaxa orelse return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or signer.root_incarnation != selected.placement.root or
+                !std.meta.eql(try checkpoint.placementFor(group, config.epoch, read.fence), selected.placement) or
+                !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
+                return error.InvalidTimelineOwner;
+            const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const target = @import("statement_entry.zig").Target{ .table = read.table, .descriptor = read.descriptor.view(), .fence = &read.fence };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const Capture = struct {
+                mount: *Self,
+                expected: Activation.QuePaxaConfig,
+                member: u64,
+                parent: ?Activation.Split.Frozen,
+                prefix: Peer.AppliedPrefix = undefined,
+                command: ?[]const u8 = null,
+                slot: u64 = 0,
+
+                pub fn open(c: *@This(), index: u64) !void {
+                    const peer = c.mount.peer;
+                    const cfg = peer.log.config;
+                    if (cfg.node != c.member or cfg.application != try c.mount.binding.applicationId() or
+                        !cfg.ordered_membership or !std.meta.eql(cfg.incarnation orelse return error.InvalidTimelineOwner, c.mount.binding.metadata_incarnation) or
+                        !std.meta.eql(try Activation.QuePaxaConfig.init(cfg.epoch, cfg.application, &cfg.members), c.expected)) return error.InvalidTimelineOwner;
+                    if (c.parent) |parent| {
+                        const pos = parent.progress.position;
+                        if (pos.term != cfg.epoch or pos.index > index) return error.InvalidTimelinePosition;
+                        const prior = try peer.appliedPrefixLocked(pos.index);
+                        if (!std.meta.eql(prior.cut.hash, parent.prefix_hash orelse return error.InvalidTimelineOwner))
+                            return error.PrefixChanged;
+                    }
+                    if (c.command) |bytes| {
+                        if (index != c.slot) return error.InvalidTimelinePosition;
+                        c.prefix = try peer.executedPrefixLocked(index, cfg.epoch, c.slot, bytes);
+                    } else c.prefix = try peer.appliedPrefixLocked(index);
+                }
+            };
+            var capture = Capture{ .mount = self, .expected = config, .member = selected.placement.node, .parent = if (group == plan.destination) null else install.frozen };
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
+            const previous = try runtime.DataServer.storePriorTarget(a, store, group, plan);
+            if (!previous.installed) {
+                const active = try store.raftBatchProtocolVersionForRequest(group);
+                // A hidden destination has only the bootstrap protocol.
+                // Probe the complete roster before the successor atomically
+                // raises its durable decoder floor with the new route.
+                const required = if (group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_timeline_batch_floor;
+                if (active < required or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+                const bytes = try install.preflight(a, store, verifier, target, selected, config.epoch, capture.prefix.cut.index);
+                _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+            }
+            const record = try store.installedStatementRoute(a, group);
+            defer record.deinit();
+            if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
+            // Reconstruct with the original route, including its catalog
+            // revision. A later route observation is not the chosen command.
+            capture.slot = record.value.installed.index;
+            capture.command = try @import("statement_route.zig").encodeSuccessor(a, install.delivery.decision, install.delivery.parent_key, record.value.target(), record.value.copy_predecessor);
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
+            const prefix = Activation.QuePaxaPrefix{ .config = config, .index = capture.slot, .hash = capture.prefix.cut.hash };
+            const receipt = try Activation.Split.Installed.recoverAt(a, plan, selected, install.frozen, install.delivery.parent_key, install.sequence, &record.value, verifier, signer, prefix);
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
+            if (!std.meta.eql(prefix.hash, capture.prefix.cut.hash)) return error.PrefixChanged;
+            return receipt;
         }
 
         fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {

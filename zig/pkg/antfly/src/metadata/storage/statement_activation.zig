@@ -982,11 +982,23 @@ pub const Split = struct {
         }
 
         pub fn recover(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State) !Installed {
+            return recoverAt(a, plan, range, proof, parent_key, sequence, record, db, signer, null);
+        }
+
+        /// For mounted recovery the quorum must first authenticate the
+        /// command at the installed slot against the delivered decision.
+        pub fn recoverAt(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Installed {
+            if ((range.quepaxa != null) != (prefix != null)) return error.InvalidTimelineOwner;
+            if (prefix) |cut_prefix| {
+                if (!std.meta.eql(range.quepaxa.?, cut_prefix.config)) return error.InvalidTimelineOwner;
+                if (record.installed.term != cut_prefix.config.epoch or record.installed.index != cut_prefix.index)
+                    return error.InvalidTimelinePosition;
+            }
             if (record.fence.route.group_id != range.group) return error.InvalidTimelineOwner;
             try record.verifySplitSide(a, plan, .next);
             const cut = try successor(plan, range, proof, parent_key, sequence, record.copy_predecessor, record.installed);
             const checked = try db.verifyOrderedTimelineSuccessor(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
-            return sign(plan, range, cut, checked, signer);
+            return signAt(plan, range, cut, checked, signer, prefix);
         }
 
         /// Resolve the parent key from durable historical enrollment and the

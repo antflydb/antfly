@@ -3308,6 +3308,13 @@ pub const ApplyStore = struct {
                         const owner = prefix orelse return error.MissingTimelineBaseline;
                         if (installation != null or existing_route != null) return error.InvalidTimelinePosition;
                         installation = try statement_control.decodeInstall(alloc, owner.group, .{ .term = entry.term, .index = entry.index }, entry.data);
+                        if (installation.?.replacement) |cut| {
+                            if (cut.plan.prior.usesQuePaxa() or cut.plan.next.usesQuePaxa()) {
+                                const floor = @import("../../common/data_raft_protocol.zig").mounted_successor_batch_floor;
+                                if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
+                                    try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
+                            }
+                        }
                         statement_effect = installation.?.record.installed;
                         continue;
                     }

@@ -329,7 +329,7 @@ pub const Installation = struct {
         // a leadership claim. Reject mismatches even on duplicate replay.
         if (!std.meta.eql(selected.quepaxa, config)) return error.InvalidTimelineOwner;
         if (config) |active| {
-            if (self.replacement != null or active.epoch != self.record.installed.term) return error.InvalidTimelinePosition;
+            if (active.epoch != self.record.installed.term) return error.InvalidTimelinePosition;
         }
         const ns = lease.binding.namespace;
         if (lease.group != self.record.fence.route.group_id or ns.table_id != intent.table or

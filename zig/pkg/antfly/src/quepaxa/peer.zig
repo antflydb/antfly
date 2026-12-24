@@ -1314,6 +1314,16 @@ pub fn Peer(comptime Log: type) type {
             return .{ .config = self.log.config, .cut = .{ .index = index, .hash = try self.log.prefixHash(index) } };
         }
 
+        /// Called under the snapshot lock. A compacted log still has the
+        /// ordered digest and original epoch. A snapshot anchor by itself
+        /// does not prove execution of a particular command.
+        pub fn executedPrefixLocked(self: *Self, applied: u64, epoch: u64, index: u64, command: []const u8) !AppliedPrefix {
+            if (index == 0 or index > applied or applied > self.log.committed) return error.PrefixChanged;
+            const slot = try self.log.executedCommand(index, command) orelse return error.PrefixChanged;
+            if (slot.epoch != epoch or epoch != self.log.config.epoch) return error.PrefixChanged;
+            return self.appliedPrefixLocked(index);
+        }
+
         /// Compare the complete admitted history in the same critical
         /// section that starts the proposal. An exact receipt can win after
         /// later slots, but a new command may only win at the original slot.

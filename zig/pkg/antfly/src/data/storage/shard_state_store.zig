@@ -6344,6 +6344,9 @@ test "shard state snapshot recovers the installed statement route after owner re
                     defer raw_read.abort();
                     const installed_route = (try statementRouteTxn(&raw_read, a, 91)).?;
                     defer installed_route.deinit();
+                    const reconstructed = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, installed_route.value.target(), installed_route.value.copy_predecessor);
+                    defer a.free(reconstructed);
+                    try std.testing.expectEqualSlices(u8, successor_bytes, reconstructed);
                     const replaced = try statementHeadTxn(&raw_read, 91);
                     try std.testing.expectEqualDeep(accepted.progress.position, replaced.position);
                     try std.testing.expect(replaced.seal == null);

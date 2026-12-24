@@ -16532,6 +16532,41 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
                 try std.testing.expectError(error.InvalidTimelineOwner, migration.Split.Installed.sign(&prepared_mixed, receiver, child_cut, baseline, signer));
                 var receipt_mixed = try migration.Split.Installed.signAt(&prepared_mixed, receiver, child_cut, baseline, signer, prefix);
                 try receipt_mixed.verify(&prepared_mixed, ordinal, parent_proof, signer.public_key, 43, signer.public_key);
+                const Stored = struct {
+                    fence: struct { route: struct { group_id: u64 } },
+                    installed: @TypeOf(baseline.progress.position),
+                    copy_predecessor: u64,
+                    bounds: [32]u8,
+                    native: visibility.InstalledBaseline,
+
+                    pub fn verifySplitSide(stored: @This(), _: std.mem.Allocator, expected: *const migration.Split.Prepared, side: enum { prior, next }) !void {
+                        if (side != .next or expected.next.ranges.len != 3 or
+                            stored.fence.route.group_id != (if (stored.copy_predecessor != 0) expected.destination else expected.source))
+                            return error.InvalidTimelineOwner;
+                    }
+
+                    pub fn verifyOrderedTimelineSuccessor(stored: @This(), entry: visibility.Entry, expected: [32]u8, parents: []const visibility.Progress, role: visibility.Receiver) !visibility.InstalledBaseline {
+                        if (!std.meta.eql(expected, stored.bounds) or stored.native.progress.position.index != entry.index)
+                            return error.InvalidTimelineBaseline;
+                        _ = try visibility.successorRecord(entry, expected, parents, role);
+                        return stored.native;
+                    }
+                };
+                var stored = Stored{
+                    .fence = .{ .route = .{ .group_id = receiver.group } },
+                    .installed = baseline.progress.position,
+                    .copy_predecessor = predecessor,
+                    .bounds = receiver.bounds,
+                    .native = baseline,
+                };
+                const Install = migration.Split.Installed;
+                try std.testing.expectEqualDeep(receipt_mixed, try Install.recoverAt(a, &prepared_mixed, receiver, parent_proof, signer.public_key, 43, stored, stored, signer, prefix));
+                try std.testing.expectError(error.InvalidTimelineOwner, Install.recover(a, &prepared_mixed, receiver, parent_proof, signer.public_key, 43, stored, stored, signer));
+                var newer = prefix;
+                newer.index += 1;
+                try std.testing.expectError(error.InvalidTimelinePosition, Install.recoverAt(a, &prepared_mixed, receiver, parent_proof, signer.public_key, 43, stored, stored, signer, newer));
+                stored.native.progress.position.index += 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, Install.recoverAt(a, &prepared_mixed, receiver, parent_proof, signer.public_key, 43, stored, stored, signer, prefix));
                 const alternate_parent = try migration.Split.Frozen.signAt(&prepared_mixed, 1, mixed[1].placement, parent_proof.progress, .{ .position = parent_proof.progress.position, .seal = parent_proof.progress.seal }, 43, signer, .{ .config = config, .index = parent_proof.progress.position.index, .hash = @splat(20) });
                 try alternate_parent.verify(&prepared_mixed, 1, 43, signer.public_key);
                 try std.testing.expectError(error.InvalidTimelineBaseline, receipt_mixed.verify(&prepared_mixed, ordinal, alternate_parent, signer.public_key, 43, signer.public_key));

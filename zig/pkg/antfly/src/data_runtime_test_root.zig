@@ -5707,6 +5707,26 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.InvalidTimelineOwner, successor.deliverBaseline(request, plan, digest, signer));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             const delivered = try successor.deliverBaseline(request, rebound, accepted, signer);
+            try std.testing.expectError(error.InvalidTimelinePosition, successor.installBaseline(request, recovered, rebound, accepted));
+            const install_command = try @import("data/statement_route.zig").encodeInstall(a, rebound, accepted, .{
+                .table = request.table,
+                .fence = &request.fence,
+                .descriptor = request.descriptor.view(),
+            }, recovered.predecessor);
+            defer a.free(install_command);
+            // Discard the process that delivered the receipt. The compacted
+            // voter must still acknowledge exactly the same installation.
+            {
+                const voter = &voters[1];
+                var opts = voter.replicaOptions(voter.layout.root_dir, group, 1, null, catalog_fixture.splitAuthority(), null);
+                opts.mode = .recover;
+                voter.host.retire(group);
+                try Replica.compactOffline(successor, opts);
+                voter.replica = try Replica.open(successor, &network.router, opts);
+                voter.host.publish(group, .{ .three = voter.replica }, null);
+                try std.testing.expectEqual(delivered.index, voter.replica.log.compacted_snapshot.?.index);
+                try std.testing.expectEqualDeep(delivered, try successor.recoverBaseline(request, rebound, accepted, signer));
+            }
             try std.testing.expectEqual(.installed, try successor.baselinePhase(group));
             const installed = try successor.observeStatement(request);
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
@@ -5736,7 +5756,7 @@ const QuePaxaWorkHandoff = struct {
             var foreign = signer;
             foreign.root_incarnation += 1;
             try std.testing.expectError(error.InvalidTimelineOwner, successor.recoverBaseline(request, rebound, accepted, foreign));
-            try std.testing.expectError(error.InvalidTimelinePosition, successor.installBaseline(request, recovered, rebound, accepted));
+            try std.testing.expectError(error.PrefixChanged, successor.installBaseline(request, recovered, rebound, accepted));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
 
             const action = mounted.TableHost.StatementAction{ .mutation = .{
@@ -5926,6 +5946,22 @@ const QuePaxaWorkHandoff = struct {
             holder.host.publish(group, .{ .three = holder.replica }, null);
             try std.testing.expectEqual(claim_index, holder.replica.log.compacted_snapshot.?.index);
             try std.testing.expectEqualDeep(decided, try holder.replica.log.committedPosition(claim_index));
+            {
+                const peer = &holder.replica.peer;
+                try peer.mutex.lock(peer.io);
+                defer peer.mutex.unlock(peer.io);
+                const epoch = recovered.config.epoch;
+                const original_cut = try peer.executedPrefixLocked(claim_index, epoch, delivered.index, install_command);
+                try std.testing.expectEqualDeep(delivered.quepaxa.?.hash, original_cut.cut.hash);
+                try std.testing.expectError(error.PrefixChanged, peer.executedPrefixLocked(claim_index, epoch + 1, delivered.index, install_command));
+                try std.testing.expectError(error.PrefixChanged, peer.executedPrefixLocked(claim_index, epoch, claim_index, install_command));
+                try std.testing.expectError(error.PrefixChanged, peer.executedPrefixLocked(delivered.index - 1, epoch, delivered.index, install_command));
+                install_command[0] ^= 1;
+                try std.testing.expectError(error.PrefixChanged, peer.executedPrefixLocked(claim_index, epoch, delivered.index, install_command));
+                install_command[0] ^= 1;
+            }
+            // A retained decision alone cannot authorize a stale native receipt.
+            try std.testing.expectError(error.InvalidTimelinePosition, successor.recoverBaseline(request, rebound, accepted, signer));
             const claimed = try successor.claimWork(group, suspended.generation, .none);
             try std.testing.expectEqual(claim_index, claimed.generation);
             try std.testing.expectEqual(decided.value, claimed.decision);

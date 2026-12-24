@@ -156,7 +156,10 @@ pub const mounted_baseline_batch_floor: u16 = batch_seed_effects_protocol_versio
 pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
 pub const mounted_timeline_profile: u16 = 15;
 pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
-pub const batch_protocol_version: u16 = mounted_timeline_batch_floor;
+// Mixed split decisions carry authenticated mounted parent prefixes.
+// Probe every voter before admission and retain the floor on replay.
+pub const mounted_successor_batch_floor: u16 = mounted_timeline_batch_floor + 1;
+pub const batch_protocol_version: u16 = mounted_successor_batch_floor;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {
