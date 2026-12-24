@@ -49114,6 +49114,51 @@ test "metal packed QKV becomes the only device copy of model-lifetime member wei
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.third), try tensorHostSlice(&again.third));
 }
 
+test "metal prefill scratch reserved for the widest attention is kept by narrower layers" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // A model whose global layers use wider heads than its local ones, by
+    // more than the slack a first reservation is given.
+    const rows: usize = 64;
+    const heads: usize = 8;
+    const kv_heads: usize = 2;
+    const local_dim: usize = 32;
+    const global_dim: usize = 128;
+    const hidden: usize = 128;
+    const intermediate: usize = 512;
+
+    try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&provider, rows, heads, kv_heads, global_dim, hidden, intermediate, 0));
+    const widest = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(widest.graph_plan_allocations != 0);
+    // Local and global layers in any order allocate nothing more and
+    // replace no slot.
+    for ([_]usize{ local_dim, global_dim, local_dim }) |head_dim| {
+        try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&provider, rows, heads, kv_heads, head_dim, hidden, intermediate, 0));
+        const next = runtimeMemorySnapshot(runtime);
+        try std.testing.expectEqual(widest.graph_plan_allocations, next.graph_plan_allocations);
+        try std.testing.expectEqual(widest.graph_plan_bytes, next.graph_plan_bytes);
+        try std.testing.expectEqual(widest.graph_plan_slots, next.graph_plan_slots);
+    }
+
+    // Reserved by the first local layer instead, the first global layer
+    // replaces the query-width slots.
+    var narrow = try metal_native_provider.MetalNativeProvider.create();
+    defer narrow.deinitOwned();
+    const narrow_runtime = narrow.raw_decode_runtime orelse return error.SkipZigTest;
+    try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&narrow, rows, heads, kv_heads, local_dim, hidden, intermediate, 0));
+    const local = runtimeMemorySnapshot(narrow_runtime);
+    try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&narrow, rows, heads, kv_heads, global_dim, hidden, intermediate, 0));
+    const grown = runtimeMemorySnapshot(narrow_runtime);
+    try std.testing.expect(grown.graph_plan_allocations > local.graph_plan_allocations);
+}
+
 test "metal native decoder runtime bf16 multi-row linear matches identity projection" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

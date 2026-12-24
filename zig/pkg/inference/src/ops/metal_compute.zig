@@ -31445,12 +31445,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const attention_input_size = request.num_heads * request.head_dim;
         const kv_dim = request.num_kv_heads * request.head_dim;
+        // The first layer reserves for the widest attention the model has.
+        // Sized by its own heads, the first global layer of a chunk would
+        // grow slots that an earlier layer's commands still hold, and both
+        // generations would be live until that frame retired.
         if (!metal_runtime.decoderRuntimeReservePrefillLayerScratch(
             self.provider_impl,
             rows,
             request.num_heads,
             request.num_kv_heads,
-            request.head_dim,
+            @max(request.head_dim, request.global_head_dim),
             request.hidden_size,
             @max(request.intermediate_size, request.ple_hidden_size),
             request.graph_plan_tail_vocab_size,
