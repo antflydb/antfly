@@ -313,6 +313,11 @@ pub const EncodedTokenRow = struct {
 pub const KvPool = struct {
     pool_id: block.KvPoolId = 0,
     config: KvPoolConfig,
+    /// Blocks ready for reuse, highest id first: `acquire` takes the lowest.
+    /// A sequence that has the pool to itself then holds ascending ids
+    /// whatever order the last one returned them in, so a backend that keeps
+    /// one device row range per block sees its pages as one contiguous span
+    /// and can read them without the page table.
     free_list: std.ArrayListUnmanaged(block.KvBlockId) = .empty,
     blocks: std.ArrayListUnmanaged(KvBlockStorage) = .empty,
     /// Soft cap on the total number of blocks the pool may hold. When set, the
@@ -438,7 +443,20 @@ pub const KvPool = struct {
         if (entry.meta.refcount == 0) return error.InvalidBlockRefcount;
         entry.meta.refcount = 0;
         entry.meta.tokens_written = 0;
-        self.free_list.appendAssumeCapacity(id);
+        self.retire(id);
+    }
+
+    /// Put a block back where `acquire` finds the lowest id first. Capacity
+    /// was reserved when the block was created.
+    fn retire(self: *KvPool, id: block.KvBlockId) void {
+        const free = self.free_list.items;
+        var low: usize = 0;
+        var high: usize = free.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (free[mid] > id) low = mid + 1 else high = mid;
+        }
+        self.free_list.insertAssumeCapacity(low, id);
     }
 
     pub fn retain(self: *KvPool, id: block.KvBlockId) !void {
@@ -452,7 +470,7 @@ pub const KvPool = struct {
         entry.meta.refcount -= 1;
         if (entry.meta.refcount > 0) return false;
         entry.meta.tokens_written = 0;
-        self.free_list.appendAssumeCapacity(id);
+        self.retire(id);
         return true;
     }
 
@@ -1052,6 +1070,27 @@ test "pool reuses released blocks" {
     try pool.release(allocator, first);
     const third = try pool.acquire(allocator);
     try std.testing.expectEqual(first, third);
+}
+
+test "pool reuses the lowest free block first" {
+    const allocator = std.testing.allocator;
+    var pool = KvPool.init(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_kv_heads = 8, .head_dim = 128 });
+    defer pool.deinit(allocator);
+
+    var ids: [6]block.KvBlockId = undefined;
+    for (&ids) |*id| id.* = try pool.acquire(allocator);
+    // Whatever order a sequence returns its blocks in, the next one gets
+    // ascending ids: its pages are one contiguous span.
+    for ([_]usize{ 0, 1, 2, 3, 4, 5 }) |index| try pool.release(allocator, ids[index]);
+    for (0..ids.len) |expected| try std.testing.expectEqual(@as(block.KvBlockId, @intCast(expected)), try pool.acquire(allocator));
+    for ([_]usize{ 3, 5, 0, 4, 1, 2 }) |index| try std.testing.expect(try pool.releaseRef(allocator, ids[index]));
+    for (0..ids.len) |expected| try std.testing.expectEqual(@as(block.KvBlockId, @intCast(expected)), try pool.acquire(allocator));
+    // A partial release refills the gap before the pool grows.
+    try pool.release(allocator, 4);
+    try pool.release(allocator, 1);
+    try std.testing.expectEqual(@as(block.KvBlockId, 1), try pool.acquire(allocator));
+    try std.testing.expectEqual(@as(block.KvBlockId, 4), try pool.acquire(allocator));
+    try std.testing.expectEqual(@as(block.KvBlockId, 6), try pool.acquire(allocator));
 }
 
 test "pool stores kv rows per layer and token" {
