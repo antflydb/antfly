@@ -695,6 +695,8 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertCountEqual(
             direct,
             [
+                ("storage/db/root_signing_identity.zig", "signWithPublic"),
+                ("storage/db/root_audit_checkpoint_io.zig", "signWithPublic"),
                 ("storage/db/root_audit_checkpoint_io.zig", "verifyPinnedPq"),
                 (
                     "storage/db/relational/schema_change/schema_root_contract.zig",
