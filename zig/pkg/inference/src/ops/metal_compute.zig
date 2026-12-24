@@ -44988,6 +44988,127 @@ test "metal_compute: a first-token tail declines inside a frame that was not pla
     try std.testing.expectEqual(@as(?usize, 4), try cb.decoderRuntimeApplyRmsNormLinearArgmax(&request));
 }
 
+test "metal_compute: a prefill frame planned with its tail picks the first token inside the frame" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const width = 32;
+    const vocab = 6;
+
+    // A Q8_0 head, one block a row: a planned tail takes a quantized head,
+    // as the gated models have. Row 4 is the largest for a row of ones.
+    const Head = struct {
+        fn blocks() [vocab * 34]u8 {
+            var bytes: [vocab * 34]u8 = undefined;
+            for (0..vocab) |row| {
+                std.mem.writeInt(u16, bytes[row * 34 ..][0..2], @bitCast(@as(f16, 0.0625)), .little);
+                @memset(bytes[row * 34 + 2 ..][0..32], if (row == 4) 3 else 1);
+            }
+            return bytes;
+        }
+        const raw = blocks();
+        const shape = [_]i64{ vocab, width };
+    };
+    var head_values: [vocab * width]f32 = @splat(0);
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    try addLegacyGlinerMpsTestWeight(&store, "lm_head.weight", &head_values, &Head.shape);
+    store.lazy_weights.getPtr("lm_head.weight").?.quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &Head.raw, .shape = &Head.shape, .raw_owned = false, .allocator = allocator };
+    initPrefetchQueue(&store, allocator);
+    defer deinitPrefetchQueue(&store);
+    defer deinitSharedNativeProvider(&store);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const ones: [width]f32 = @splat(1);
+    const norm = try cb.fromFloat32Shape(&ones, &.{width});
+    defer cb.free(norm);
+    const head = try cb.getWeight("lm_head.weight");
+    defer cb.free(head);
+    const zeros: [width]f32 = @splat(0);
+    const bias = try cb.fromFloat32Shape(zeros[0..vocab], &.{vocab});
+    defer cb.free(bias);
+    var square_data: [width * width]f32 = @splat(0);
+    for (0..width) |i| square_data[i * width + i] = 1;
+    const square = try cb.fromFloat32Shape(&square_data, &.{ width, width });
+    defer cb.free(square);
+    const square_bias = try cb.fromFloat32Shape(&zeros, &.{width});
+    defer cb.free(square_bias);
+    try std.testing.expect(try cb.decoderRuntimePrepareRmsNorm(&.{ .slot = 0, .weight = norm, .hidden_size = width }));
+    try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = head, .bias = bias, .in_dim = width, .out_dim = vocab, .lm_head = true }));
+    try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = 1, .weight = square, .bias = square_bias, .in_dim = width, .out_dim = width }));
+
+    // One gated layer of width-square projections and the tail: the plan a
+    // gated prefill asks for. The layer is planned and not run; the tail's
+    // input is already on the device.
+    const layers = [_]ops.DecoderRuntimeLayerSpec{.{
+        .kv_heads = 1,
+        .head_dim = width,
+        .intermediate_size = width,
+        .kv_layer_index = 0,
+        .shares_kv = false,
+        .sliding_window = 0,
+        .rope_dim = width,
+        .rope_active_dim = width,
+        .rope_theta = 10000,
+        .attn_pre_norm_slot = 0,
+        .attn_post_norm_slot = 0,
+        .ffn_pre_norm_slot = 0,
+        .ffn_post_norm_slot = 0,
+        .q_head_norm_slot = 0,
+        .k_head_norm_slot = 0,
+        .q_linear_slot = 1,
+        .k_linear_slot = 1,
+        .v_linear_slot = 1,
+        .attention_linear_slot = 1,
+        .gate_ffn_linear_slot = 1,
+        .up_ffn_linear_slot = 1,
+        .down_ffn_linear_slot = 1,
+        .ple_gate_linear_slot = 1,
+        .ple_proj_linear_slot = 1,
+        .ple_post_norm_slot = 0,
+    }};
+    try std.testing.expect(try cb.decoderRuntimePlanPrefillFrame(&.{
+        .contract = .gemma4_gated_ple_shared_kv,
+        .layer_count = layers.len,
+        .rows = 2,
+        .seq_len = 2,
+        .hidden_size = width,
+        .vocab_size = vocab,
+        .num_attention_heads = 1,
+        .global_head_dim = width,
+        .ple_hidden_size = width,
+        .final_norm_slot = 0,
+        .final_lm_head_slot = 0,
+        .include_tail = true,
+        .layers = &layers,
+    }));
+    // The frame executor hands the tail its window of the frame's contract
+    // once the layers are encoded.
+    var cursor = metal_command_planner.GatedFramePlanCursor.init(compute.active_prefill_frame_plan.?.view());
+    try std.testing.expect(cursor.nextLayer(.{ .shares_kv = false, .value_norm = true }) != null);
+    const tail_window = cursor.nextTailLogits() orelse return error.TestExpectedTailWindow;
+    try std.testing.expect(cursor.complete());
+    compute.active_prefill_frame_tail_contract = compute.prefillFrameTailContract(tail_window) orelse return error.TestExpectedTailContract;
+
+    const hidden = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&ones, &.{ 1, width }));
+    defer cb.free(hidden);
+    const request = ops.DecoderRuntimeApplyRmsNormLinearArgmaxRequest{
+        .input = hidden,
+        .norm_slot = 0,
+        .linear_slot = 0,
+        .hidden_size = width,
+        .eps = 1e-6,
+        .out_dim = vocab,
+    };
+    const hits_before = compute.timing_stats.prefill_frame_tail_contract_hits;
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    errdefer if (cb.decoderRuntimeHasActiveFrame()) cb.decoderRuntimeCancelFrame() catch {};
+    // The tail rides the open frame, completes it and returns the token.
+    try std.testing.expectEqual(@as(?usize, 4), try cb.decoderRuntimeApplyRmsNormLinearArgmax(&request));
+    try std.testing.expect(!cb.decoderRuntimeHasActiveFrame());
+    try std.testing.expectEqual(hits_before + 1, compute.timing_stats.prefill_frame_tail_contract_hits);
+}
+
 test "metal_compute: dense causal attention without kv cache matches native" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
