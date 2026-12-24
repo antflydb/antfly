@@ -454,8 +454,13 @@ stage and an operator-supplied request function. Call
 `collect(stage, request, timeout=30)`. The callback receives the numeric
 node ID, method, path, JSON bytes and keyword arguments `timeout` and
 `max_bytes`. It must authenticate the peer, require success, enforce the
-read limits and return response bytes. The collector bounds the entire
-round and rejects a response that belongs to a different node or group.
+read limits and return response bytes. For a verified placement endpoint
+returning 503, raise `recovery.raft_placement.PlacementBusy`. The collector
+discards the partial round and starts again at the first voter. It retries
+at most ten times with delays from 50 ms up to one second, all within the
+original deadline. Authentication failures, conflicting reports and 409
+responses must stop collection. Capture the joint stage before allowing
+exit. A later stable read cannot recover a missed joint observation.
 
 Collect a JSON array with one observation per group and voter, including
 outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,
@@ -473,6 +478,13 @@ is a full array of voter observations. Pin each complete file. The verifier
 emits two ordered results only if exactly one group exits joint consensus,
 the surviving placements agree, and the exit follows the joint observations.
 Attach each result to its corresponding rolling transition.
+
+If collection spans an operator restart, retain the joint array and
+record its digest independently before exit. Pass the original file as
+`--joint-reports joint.json --joint-reports-sha256 "$JOINT_SHA256"` and
+supply only the stable array in `--reports` with its own digest. Keep the
+same approved stage pair. The verifier checks both captures before
+emitting either result.
 
 ```sh
 python3 scripts/verify_raft_placement.py \

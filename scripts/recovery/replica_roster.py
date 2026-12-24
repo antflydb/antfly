@@ -343,24 +343,28 @@ def check_committed_placements(observed, stage, prior_views=None):
             )
 
 
+def _check_raft_position(report, incoming, outgoing, index):
+    membership = report["membership_index"]
+    applied = report["applied_index"]
+    if (
+        type(membership) is not int
+        or type(applied) is not int
+        or not 0 < membership <= applied < 2**64
+        or (index is not None and membership != index)
+        or report["voters"] != incoming
+        or report["outgoing"] != outgoing
+    ):
+        raise ValueError("invalid Raft membership order or applied progress")
+    return membership
+
+
 def _check_raft_progress(reports, config, previous):
     """Compare log positions only within the same Raft group."""
     incoming = config["voters"]
     outgoing = config.get("outgoing", {}).get("voters", [])
     index = None
     for report in reports.values():
-        membership = report["membership_index"]
-        applied = report["applied_index"]
-        if (
-            type(membership) is not int
-            or type(applied) is not int
-            or not 0 < membership <= applied < 2**64
-            or (index is not None and membership != index)
-            or report["voters"] != incoming
-            or report["outgoing"] != outgoing
-        ):
-            raise ValueError("invalid Raft membership order or applied progress")
-        index = membership
+        index = _check_raft_position(report, incoming, outgoing, index)
     if previous is None:
         return
     for voter, old in previous.items():
@@ -374,6 +378,37 @@ def _check_raft_progress(reports, config, previous):
                 )
         elif reports[voter]["applied_index"] < old["applied_index"]:
             raise ValueError("Raft applied progress regressed")
+
+
+def _decode_raft_report(row):
+    def valid_id(value):
+        return type(value) is int and 0 < value < 2**64
+
+    if not isinstance(row, dict) or row.keys() != {
+        "group_id",
+        "node_id",
+        "relocation_generation",
+        "voters",
+        "outgoing",
+        "membership_index",
+        "applied_index",
+    }:
+        raise ValueError("invalid Raft membership report")
+    if not valid_id(row["group_id"]) or not valid_id(row["node_id"]):
+        raise ValueError("invalid Raft identity")
+    group, node = str(row["group_id"]), str(row["node_id"])
+    report = {
+        "backend": "raft",
+        "generation": row["relocation_generation"],
+        "membership_index": row["membership_index"],
+        "applied_index": row["applied_index"],
+    }
+    for field in ("voters", "outgoing"):
+        values = row[field]
+        if not isinstance(values, list) or not all(map(valid_id, values)):
+            raise ValueError("invalid Raft voter IDs")
+        report[field] = list(map(str, values))
+    return group, node, report
 
 
 def raft_committed_placements(reports, stage):
@@ -390,38 +425,12 @@ def raft_committed_placements(reports, stage):
     if stage["placement"]["backend"] != "raft" or not isinstance(reports, list):
         raise ValueError("expected direct Raft membership reports")
 
-    def valid_id(value):
-        return type(value) is int and 0 < value < 2**64
-
     observed = {}
     for row in reports:
-        if not isinstance(row, dict) or row.keys() != {
-            "group_id",
-            "node_id",
-            "relocation_generation",
-            "voters",
-            "outgoing",
-            "membership_index",
-            "applied_index",
-        }:
-            raise ValueError("invalid Raft membership report")
-        if not valid_id(row["group_id"]) or not valid_id(row["node_id"]):
-            raise ValueError("invalid Raft identity")
-        group, node = str(row["group_id"]), str(row["node_id"])
+        group, node, report = _decode_raft_report(row)
         members = observed.setdefault(group, {})
         if node in members:
             raise ValueError("duplicate Raft membership report")
-        report = {
-            "backend": "raft",
-            "generation": row["relocation_generation"],
-            "membership_index": row["membership_index"],
-            "applied_index": row["applied_index"],
-        }
-        for field in ("voters", "outgoing"):
-            values = row[field]
-            if not isinstance(values, list) or not all(map(valid_id, values)):
-                raise ValueError("invalid Raft voter IDs")
-            report[field] = list(map(str, values))
         members[node] = report
     check_committed_placements(observed, stage)
     return observed

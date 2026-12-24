@@ -21,7 +21,12 @@ import math
 import time
 
 from .evidence import unique_fields
-from .replica_roster import _validate_placement, raft_committed_placements
+from .replica_roster import (
+    _validate_placement,
+    raft_committed_placements,
+    _check_raft_position,
+    _decode_raft_report,
+)
 
 
 ENDPOINT = "/internal/v1/raft/committed-placement-v1"
@@ -30,12 +35,18 @@ MAX_REPLY_BYTES = 64 * 1024
 MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 
 
-def collect(stage, request, *, timeout=30.0, clock=time.monotonic):
+class PlacementBusy(Exception):
+    """The contacted voter explicitly reported temporary placement unavailability."""
+
+
+def collect(stage, request, *, timeout=30.0, clock=time.monotonic, sleep=time.sleep):
     """Return the original decoded reports, in numeric group and voter order.
 
     request(node_id, method, path, body, *, timeout, max_bytes) must address
     the approved voter directly, enforce authentication and a successful
     response, and bound its read by the remaining seconds and byte budget.
+    Raise PlacementBusy only for an authenticated busy response. Each retry
+    starts over at the first voter with the same stage and remaining deadline.
     Both body and response are UTF-8 JSON bytes. The caller pins the returned
     list separately from the approved stage for replay.
     """
@@ -58,10 +69,31 @@ def collect(stage, request, *, timeout=30.0, clock=time.monotonic):
     if placement["backend"] != "raft":
         raise ValueError("expected an approved Raft placement")
 
+    delay = 0.05
+    retries = 10
+    while True:
+        try:
+            return _collect_round(approved, request, remaining)
+        except PlacementBusy:
+            left = remaining()
+            if not retries:
+                raise
+            if left <= delay:
+                raise TimeoutError("insufficient time for Raft placement retry")
+        # Drop the failed round, including any large replies, before sleeping.
+        sleep(delay)
+        delay = min(1.0, 2 * delay)
+        retries -= 1
+
+
+def _collect_round(approved, request, remaining):
     rows = []
     budget = MAX_CAPTURE_BYTES - 2  # JSON array brackets
-    generations = placement["generations"]
+    generations = approved["placement"]["generations"]
     for group in sorted(map(int, generations)):
+        config = approved["groups"][str(group)]
+        outgoing = config.get("outgoing", {}).get("voters", [])
+        membership = None
         # Validated generation keys are the complete incoming/outgoing union.
         for node in sorted(map(int, generations[str(group)])):
             target = {"group_id": group, "node_id": node}
@@ -90,6 +122,23 @@ def collect(stage, request, *, timeout=30.0, clock=time.monotonic):
                 for k, value in target.items()
             ):
                 raise ValueError("Raft response differs from requested group or voter")
+            # Reject an invalid vote before another voter can report busy
+            # and cause the round to be discarded without full reconciliation.
+            try:
+                group_id, node_id, report = _decode_raft_report(row)
+                generation = report["generation"]
+                if (
+                    type(generation) is not int
+                    or generation != generations[group_id][node_id]
+                ):
+                    raise ValueError("invalid relocation generation")
+                membership = _check_raft_position(
+                    report, config["voters"], outgoing, membership
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    "Raft placement differs from approved voter or group progress"
+                ) from exc
             # Compact wire JSON can expand when saved by the caller.
             budget -= max(len(raw), len(json.dumps(row)))
             if budget < 0:

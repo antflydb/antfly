@@ -1693,6 +1693,9 @@ def test_raft_placement_cli_pins_both_inputs(tmp_path, capsys, fault):
         main(args)
         result = json.loads(capsys.readouterr().out)
         assert result["committed_placements"]["17"]["4"]["generation"] == 9
+        with pytest.raises(SystemExit):
+            main([*args, "--joint-reports", args[5], "--joint-reports-sha256", args[7]])
+        assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1782,3 +1785,29 @@ def test_raft_placement_cli_reconciles_joint_exit_atomically(tmp_path, capsys, f
         assert first["committed_placements"]["17"]["1"]["membership_index"] == 17
         assert second["committed_placements"]["17"]["2"]["membership_index"] == 21
         assert "1" not in second["committed_placements"]["17"]
+
+        # An operator restart must preserve the original joint pin even
+        # after the stable configuration becomes the only readable view.
+        split = args[:4]
+        for field, value in (("reports", after), ("joint-reports", before)):
+            path = tmp_path / field
+            raw = json.dumps(value).encode()
+            path.write_bytes(raw)
+            split.extend(
+                [
+                    f"--{field}",
+                    str(path),
+                    f"--{field}-sha256",
+                    hashlib.sha256(raw).hexdigest(),
+                ]
+            )
+        main(split)
+        assert json.loads(capsys.readouterr().out) == [first, second]
+        for invalid in (split[:-2], split[:-4] + split[-2:], split[:-1] + ["0" * 64]):
+            with pytest.raises(SystemExit):
+                main(invalid)
+            assert not capsys.readouterr().out
+        path.write_bytes(raw + b" ")
+        with pytest.raises(SystemExit):
+            main(split)
+        assert not capsys.readouterr().out

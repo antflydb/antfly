@@ -205,3 +205,90 @@ def test_callback_cannot_rebase_approved_generation(stage):
 
     with pytest.raises(ValueError, match="placement differs"):
         raft_placement.collect(stage, request)
+
+
+def test_busy_discards_every_earlier_group_and_keeps_approved_stage(stage):
+    calls = []
+    waits = []
+
+    def request(node, method, path, body, *, timeout, max_bytes):
+        group = json.loads(body)["group_id"]
+        calls.append((group, node))
+        assert timeout == 5 - sum(waits)
+        if not waits and node == 4:
+            stage["placement"]["generations"]["17"].pop("1")
+            raise raft_placement.PlacementBusy()
+        row = reply(group, node)
+        if waits:
+            row["applied_index"] += 20
+        return json.dumps(row).encode()
+
+    rows = raft_placement.collect(
+        stage, request, timeout=5, clock=lambda: sum(waits), sleep=waits.append
+    )
+    expected = [(9, 1), (9, 2), (9, 3), (17, 1), (17, 2), (17, 3), (17, 4)]
+    assert calls == expected * 2
+    assert waits == [0.05]
+    assert [(r["group_id"], r["node_id"]) for r in rows] == expected
+    assert all(r["applied_index"] >= 30 for r in rows)
+
+
+def test_busy_backoff_caps_and_stops_even_if_clock_stalls(stage):
+    waits = []
+    request = Mock(side_effect=raft_placement.PlacementBusy)
+    with pytest.raises(raft_placement.PlacementBusy):
+        raft_placement.collect(stage, request, clock=lambda: 0, sleep=waits.append)
+    assert request.call_count == 11
+    assert waits == [0.05, 0.1, 0.2, 0.4, 0.8] + [1.0] * 5
+
+
+@pytest.mark.parametrize("elapsed", [0, 0.96, 1.1])
+def test_busy_and_sleep_cannot_extend_deadline(stage, elapsed):
+    request = Mock(side_effect=raft_placement.PlacementBusy)
+    sleep = Mock()
+
+    def clock():
+        return 1.1 if sleep.called else elapsed if request.called else 0
+
+    with pytest.raises(TimeoutError):
+        raft_placement.collect(stage, request, timeout=1, clock=clock, sleep=sleep)
+    request.assert_called_once()
+    assert sleep.call_count == int(elapsed == 0)
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError(), PermissionError(), ValueError("busy"), OSError("503")]
+)
+def test_only_explicit_busy_is_retried(stage, error):
+    sleep = Mock()
+    request = Mock(side_effect=[raft_placement.PlacementBusy(), error])
+    with pytest.raises(type(error)) as exc:
+        raft_placement.collect(stage, request, sleep=sleep)
+    assert exc.value is error
+    assert request.call_count == 2
+    sleep.assert_called_once_with(0.05)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"membership_index": 8},
+        {"outgoing": [3]},
+        {"relocation_generation": False},
+        {"voters": [True, 2, 3]},
+        {"unexpected": 1},
+    ],
+)
+def test_busy_cannot_mask_prior_invalid_report(stage, invalid):
+    request = Mock(
+        side_effect=[
+            json.dumps(reply(9, 1)).encode(),
+            json.dumps(dict(reply(9, 2), **invalid)).encode(),
+            raft_placement.PlacementBusy(),
+        ]
+    )
+    sleep = Mock()
+    with pytest.raises(ValueError, match="placement differs"):
+        raft_placement.collect(stage, request, sleep=sleep)
+    assert request.call_count == 2
+    sleep.assert_not_called()

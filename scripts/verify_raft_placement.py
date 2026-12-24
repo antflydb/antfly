@@ -37,10 +37,26 @@ def main(argv=None):
     parser.add_argument("--stage-sha256", required=True)
     parser.add_argument("--reports", required=True)
     parser.add_argument("--reports-sha256", required=True)
+    parser.add_argument(
+        "--joint-reports",
+        help="Pinned joint capture from a previous collection. Supply stable observations in --reports.",
+    )
+    parser.add_argument("--joint-reports-sha256")
     args = parser.parse_args(argv)
+    if (args.joint_reports is None) != (args.joint_reports_sha256 is None):
+        parser.error(
+            "joint capture and its independent digest must be supplied together"
+        )
     try:
         stage = _read_pinned(args.stage, args.stage_sha256)
         reports = _read_pinned(args.reports, args.reports_sha256)
+        if args.joint_reports is not None:
+            if not isinstance(stage, list):
+                parser.error("resuming a joint capture requires both approved stages")
+            reports = [
+                _read_pinned(args.joint_reports, args.joint_reports_sha256),
+                reports,
+            ]
         if isinstance(stage, list):
             result = [
                 {"committed_placements": observed}
