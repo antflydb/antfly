@@ -855,7 +855,7 @@ const StepProfile = struct {
 
     fn report(self: *const StepProfile, step: usize, rows: usize) void {
         if (!self.enabled) return;
-        std.debug.print("whisper_metal_step position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={}", .{ step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope });
+        std.debug.print("whisper_metal_step position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={} schedule={}", .{ step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope, self.assigned != null });
         for (std.enums.values(Bucket), 0..) |bucket, i| {
             std.debug.print(" {s}={d}us", .{ @tagName(bucket), self.totals[i] / std.time.ns_per_us });
         }

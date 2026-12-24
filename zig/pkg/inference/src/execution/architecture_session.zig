@@ -6299,6 +6299,7 @@ fn prepareColdNativeWhisperWithInitial(session: Session, allocator: std.mem.Allo
     return prepareColdWhisperPhases(session, allocator, control, config, geometry, base, encoder, initial_rows) catch |err| switch (err) {
         error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => retry: {
             if (initial_rows == null) return err;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: initial rows={d} declined by admission ({s})\n", .{ initial_rows.?, @errorName(err) });
             const cold = (try prepareColdWhisperPhases(session, allocator, control, config, geometry, base, encoder, null)) orelse return null;
             cold.initial_admission_declined = true;
             break :retry cold;
@@ -6459,6 +6460,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     }
     try self.program.?.schedule.setHostWorkspaceAllocator(allocator);
     trace.mark("cold.initial_phase");
+    if (trace.enabled) std.debug.print("whisper_setup: initial rows={?d} source={} prepared={}\n", .{ initial_rows, initial_source != null, self.program.?.initial != null });
     var requirements = @import("prepared_storage_admission.zig").Builder{ .allocator = metadata.allocator() };
     defer requirements.deinit();
     if (session.run_admission) |policy| {
