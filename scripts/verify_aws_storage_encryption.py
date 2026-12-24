@@ -63,7 +63,7 @@ from recovery.ebs import (
     retirement_report as ebs_retirement_report,
 )
 from recovery.evidence import audit_timestamp
-from recovery.generations import current_generations
+from recovery.generations import current_generations, scratch_identity
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
     descriptor_fields,
@@ -932,7 +932,8 @@ def verify_s3_retirement(audit, recover, args):
     if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
     source = PinnedInventory.load(args.inventory, s3_retirement_inventory, args)
-    observed = list(source.pins)
+    staging = scratch_identity(args.scratch_dir)
+    observed = [*source.pins, staging]
     cli_pins = pin_recovery_cli(args)
     observed.extend(cli_pins)
     copies = source.document
@@ -989,12 +990,16 @@ def verify_s3_retirement(audit, recover, args):
     default_in_use = bool(used)
     in_use = default_in_use
     results = []
+    if not current_generations([staging]):
+        raise VerificationError("S3 recovery scratch directory changed")
     with tempfile.TemporaryDirectory(
         prefix="antfly-s3-retirement-", dir=Path(args.scratch_dir).resolve()
     ) as directory:
         work = Path(directory)
         archive = work / "retained.afe"
         for (key, version), (_, size, etag) in sorted(versions.items()):
+            if not current_generations([staging]):
+                raise VerificationError("S3 recovery scratch directory changed")
             antfly = recovery_cli(args, work)
             copy = copies[key, version]
             if size != copy["size_bytes"]:

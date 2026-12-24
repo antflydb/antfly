@@ -50,7 +50,11 @@ from recovery.evidence import timestamp
 from recovery.key_dependency import BACKUP_FORMATS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.native import read_observations, verify_native
 from recovery.native_primary import verify_primary_restore
-from recovery.generations import current_generations, recovery_generation
+from recovery.generations import (
+    current_generations,
+    recovery_generation,
+    scratch_identity,
+)
 from recovery.evidence import audit_timestamp, unique_fields
 from recovery.retained_inventory import (
     inventory,
@@ -144,6 +148,7 @@ def prepare_copy(options, copy, source, probe):
             for k, v in probe.items()
         },
     )
+    staging = scratch_identity(options.scratch_dir)
     source_generation = recovery_generation(source)
     args.archive_size = source_generation[1][2]
     if fmt == "aflite":
@@ -158,7 +163,7 @@ def prepare_copy(options, copy, source, probe):
             raise VerificationError("managed tables differ from inventory")
         pins = archive.observed
         args = archive.args
-    return PreparedCopy(args, source, (source_generation, *pins), archive)
+    return PreparedCopy(args, source, (source_generation, staging, *pins), archive)
 
 
 def recover_copy(options, prepared, observed):

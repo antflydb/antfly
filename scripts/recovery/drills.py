@@ -36,6 +36,7 @@ from recovery.generations import (
     current_generations,
     recovery_generation,
     scratch_environment,
+    scratch_identity,
 )
 
 from recovery.evidence import canonical_json_sha256 as document_digest
@@ -548,6 +549,8 @@ class ArchiveRecovery:
                 profile,
             )
         )
+        if getattr(self.args, "scratch_dir", None) is not None:
+            self.observed.append(scratch_identity(self.args.scratch_dir))
         self.observed.extend(pin_recovery_cli(self.args))
         self.checks = (
             load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
@@ -567,7 +570,7 @@ class ArchiveRecovery:
 
     def restore_download(self, prefix, download, confirm_provider):
         """Bind a private download to provider checks before and after recovery."""
-        remaining_seconds(self.args.deadline)
+        self.check_inputs()
         with tempfile.TemporaryDirectory(
             prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
         ) as directory:

@@ -28,6 +28,7 @@ from urllib.parse import quote
 
 from recovery.spool import BLOCK, encrypted_spool
 from recovery.gcp import GoogleReader, pages
+from recovery.generations import scratch_identity
 from recovery.retirement_targets import NUMBER
 from recovery.gcs_native import copy_summary, layout, require
 from recovery.authority import PinnedInventory
@@ -222,7 +223,9 @@ def main(argv=None):
         layout(plan)
         digest = source.sha256
 
-        reader = GoogleReader(deadline, sources=source.pins)
+        reader = GoogleReader(
+            deadline, sources=(*source.pins, scratch_identity(args.scratch_dir))
+        )
         result = verify(
             plan, reader.get, reader.media, args.scratch_dir, deadline=deadline
         )

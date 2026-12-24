@@ -248,7 +248,10 @@ def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
     assert args.deadline == 0
 
 
-def test_recovery_rechecks_keyring_after_provider_identity(tmp_path):
+@pytest.mark.parametrize("changed", ["destination", "scratch"])
+def test_recovery_rechecks_inputs_after_provider_identity(tmp_path, changed):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
     for name in ("archive", "destination", "antfly"):
         (tmp_path / name).touch()
     recovery = drills.ArchiveRecovery(
@@ -260,20 +263,24 @@ def test_recovery_rechecks_keyring_after_provider_identity(tmp_path):
             document_sha256="02" * 32,
             archive_keyring=tmp_path / "archive",
             file_keyring=tmp_path / "destination",
-            scratch_dir=tmp_path,
+            scratch_dir=scratch,
         ),
         managed=False,
     )
-    replacement = tmp_path / "replacement"
-    replacement.touch()
-    replacement.replace(tmp_path / "destination")
+    if changed == "scratch":
+        scratch.rename(tmp_path / "original")
+        scratch.mkdir()
+    else:
+        replacement = tmp_path / "replacement"
+        replacement.touch()
+        replacement.replace(tmp_path / "destination")
 
     def unexpected(*args):
         pytest.fail("stale recovery inputs reached provider download")
 
     with pytest.raises(drills.VerificationError, match="during archive acquisition"):
         recovery.restore_download("antfly-restore-", unexpected, unexpected)
-    assert not list(tmp_path.glob("antfly-*"))
+    assert not list(scratch.iterdir())
 
 
 def test_options_use_mount_relative_keyrings_and_pin_both_paths(tmp_path):

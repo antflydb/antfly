@@ -116,6 +116,7 @@ def fixture(fault, rows=None, backup_id="native-4"):
         "record",
         "wrong_zip",
         "damaged_scratch",
+        "replaced_scratch",
         "missing_crypto",
         "missing_entry",
         "changed_entry",
@@ -240,6 +241,9 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
         name = unquote(path).removeprefix(root + "/o/")
         if fault == "replaced_pin":
             rotate_inventory()
+        if fault == "replaced_scratch":
+            scratch_dir.unlink()
+            scratch_dir.symlink_to(tmp_path.parent, target_is_directory=True)
         calls.append(name)
         generation = pins[name]["generation"]
         assert params == dict(
@@ -298,10 +302,16 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
     monkeypatch.setattr(gcp, "response", media)
     inventory = tmp_path / "plan.json"
     inventory.write_text(json.dumps(plan))
+    scratch_dir = tmp_path
+    if fault == "replaced_scratch":
+        scratch_dir = tmp_path / "staging"
+        scratch_dir.symlink_to(tmp_path, target_is_directory=True)
     with redirect_stdout(io.StringIO()) as captured:
         status = native.main(
-            ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
+            ["--inventory", str(inventory), "--scratch-dir", str(scratch_dir)]
         )
+    if fault == "replaced_scratch":
+        scratch_dir.unlink()
     if fault in (None, "damaged_scratch", "late_zip"):
         assert scratch.closed
     out = captured.getvalue()
@@ -313,7 +323,7 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
     report = json.loads(out)
     if fault in ("late_listing", "late_credentials", "replaced_before_download"):
         assert not calls
-    if fault in ("replaced_pin", "late_chunk"):
+    if fault in ("replaced_pin", "replaced_scratch", "late_chunk"):
         assert calls == [prefix + first]
     if fault:
         assert status == 2 and report["status"] == "unverified"

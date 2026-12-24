@@ -119,9 +119,30 @@ def root_generation(
             entries.close()
 
 
+@dataclass(frozen=True)
+class ScratchIdentity:
+    device: int
+    inode: int
+
+    def matches(self, path):
+        try:
+            return scratch_identity(path)[1] == self
+        except (OSError, ValueError):
+            return False
+
+
+def scratch_identity(directory):
+    """Bind the staging mount without pinning its changing contents."""
+    path = os.path.abspath(directory)
+    info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("expected a recovery scratch directory")
+    return path, ScratchIdentity(info.st_dev, info.st_ino)
+
+
 def current_generations(sources):
     for path, observed in sources:
-        if isinstance(observed, RootGeneration):
+        if isinstance(observed, (RootGeneration, ScratchIdentity)):
             if not observed.matches(path):
                 return False
         elif observed is None:
