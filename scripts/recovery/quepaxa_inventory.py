@@ -21,7 +21,7 @@ import re
 
 from recovery.evidence import pin_inventory_file
 from recovery.envelope_rotation import control_inventory, storage_controls
-from recovery.quepaxa import metadata_role
+from recovery.quepaxa import CATALOG_STORES, metadata_role
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_roster import ReplicaRoster
@@ -131,9 +131,9 @@ def collect_replicas(
                     primaries[envelope.parent] = copies[-1]
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
-                if metadata_role(target.owner) is not None and validate_root is None:
+                if CATALOG_STORES.get(metadata_role(target.owner)) == target.path:
                     controls = storage_controls(
-                        envelope.parent, {}, require_logged=True
+                        envelope.parent, {}, require_logged=True, metadata=True
                     )
                     copies.extend(control_inventory(copies[-1], controls))
             if indexes is not None:

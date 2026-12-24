@@ -1708,7 +1708,13 @@ def match_local_inventory(
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
             if require_metadata_controls:
-                check_metadata_controls(inventory_dir, members_in_root, copies)
+                refs = check_metadata_controls(inventory_dir, members_in_root, copies)
+                if coverage.get("metadata_wal_refs", []) != refs:
+                    raise ValueError("metadata WAL coverage differs from inventory")
+                if refs and snapshot_paths is not None:
+                    snapshot_paths.register_metadata_wals(
+                        inventory_dir, members_in_root, refs
+                    )
             digest = secondary_commitment(root, inventory_dir, members_in_root, copies)
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")

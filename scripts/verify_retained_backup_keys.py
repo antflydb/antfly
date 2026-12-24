@@ -1753,8 +1753,12 @@ def reconcile_directory_envelopes(
             continue
         if require_metadata_controls:
             try:
-                check_metadata_controls(inventory_dir, members, by_ref)
-            except (ValueError, KeyError, TypeError):
+                refs = check_metadata_controls(
+                    inventory_dir, members, by_ref, generations=generations
+                )
+                if refs:
+                    report["metadata_wal_refs"] = refs
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError):
                 report.update(
                     status="unverified", reason="incomplete_metadata_wal_controls"
                 )

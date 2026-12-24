@@ -27,7 +27,7 @@ from .authority import read_bytes
 from .drills import verify_denial_diagnostic
 from .evidence import file_generation, unique_fields, pin_inventory_file
 from .generations import recovery_generation
-from .index_controls import WAL_RECEIPTS
+from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .native import verify_directory_control
 from .quepaxa import metadata_role
 from .key_dependency import EnvelopeDependency, valid_name
@@ -148,7 +148,7 @@ def rewrap(binary, path, owner, current, successor):
     )
 
 
-def storage_controls(path, pins, *, require_logged=False):
+def storage_controls(path, pins, *, require_logged=False, metadata=False):
     marker_path = path / "wal.protection"
     try:
         pins[marker_path] = recovery_generation(marker_path)[1]
@@ -184,6 +184,19 @@ def storage_controls(path, pins, *, require_logged=False):
             "invalid current WAL control",
         )
         controls["wal_current"] = current
+        if metadata:
+            for name, spec in WAL_CONTROLS.items():
+                source = wal / name
+                if source == current:
+                    continue
+                try:
+                    pins[source] = recovery_generation(source)[1]
+                except FileNotFoundError:
+                    continue
+                require(spec is not None, "unexpected plaintext WAL seek list")
+                kind, size = spec
+                require(pins[source][2] == size, "invalid metadata WAL control")
+                controls[kind] = source
     return {
         kind: (source, pin_inventory_file(source, pins[source], {})[1])
         for kind, source in controls.items()
@@ -223,12 +236,18 @@ def control_inventory(envelope, controls):
         )
 
 
-def check_store_controls(store, kind, key, members, receipts):
+def check_store_controls(store, kind, key, members, receipts, *, metadata=False):
     if kind not in ("wal_protection", "unlogged_protection"):
         raise ValueError("invalid voter storage mode")
     expected = {store / "wal.protection": kind}
     if kind == "wal_protection":
         expected[store / "wal/index"] = "wal_current"
+        if metadata:
+            for name, spec in WAL_CONTROLS.items():
+                path = store / "wal" / name
+                if path in members:
+                    require(spec is not None, "unexpected plaintext WAL seek list")
+                    expected[path] = spec[0]
     elif store.name == "api-transaction-sessions" or store / "wal/index" in members:
         raise ValueError("unexpected unlogged voter store")
     for path, control in expected.items():
@@ -238,6 +257,7 @@ def check_store_controls(store, kind, key, members, receipts):
         row = receipts[item["ref"]]
         if (
             item["format"] != "directory_manifest_artifact"
+            or row.get("status") == "unverified"
             or item["kind"] != control
             or "lsm_scope" in item
             or item["envelope"] != key["path"]
@@ -251,7 +271,7 @@ def check_store_controls(store, kind, key, members, receipts):
     return members[store / "wal.protection"]["sha256"]
 
 
-def check_metadata_controls(base, items, receipts):
+def check_metadata_controls(base, items, receipts, *, generations=None):
     """Require an authenticated marker and WAL head for each covered metadata key."""
     keys = [
         item
@@ -260,17 +280,17 @@ def check_metadata_controls(base, items, receipts):
         and metadata_role(item["owner"]) is not None
     ]
     if not keys:
-        return
+        return []
     stores = {Path(os.path.abspath(base / key["path"])).parent for key in keys}
     controls = {}
     for item in items:
-        if item["format"] != "directory_manifest_artifact" or item["kind"] not in (
-            "wal_protection",
-            "wal_current",
+        if (
+            item["format"] != "directory_manifest_artifact"
+            or item["kind"] not in WAL_RECEIPTS
         ):
             continue
         path = Path(os.path.abspath(base / item["path"]))
-        store = path.parent if item["kind"] == "wal_protection" else path.parent.parent
+        store = wal_store(path, item["kind"])
         if store not in stores:
             continue
         if path in controls:
@@ -278,4 +298,16 @@ def check_metadata_controls(base, items, receipts):
         controls[path] = item
     for key in keys:
         store = Path(os.path.abspath(base / key["path"])).parent
-        check_store_controls(store, "wal_protection", key, controls, receipts)
+        check_store_controls(
+            store, "wal_protection", key, controls, receipts, metadata=True
+        )
+        if generations is not None:
+            for name in WAL_CONTROLS:
+                path = store / "wal" / name
+                if (path in generations) != (path in controls):
+                    raise ValueError("metadata WAL controls differ from disk")
+    if generations is not None:
+        for path, item in controls.items():
+            if pin_inventory_file(path, generations[path], {})[1] != item["sha256"]:
+                raise ValueError("metadata WAL control changed")
+    return sorted(item["ref"] for item in controls.values())

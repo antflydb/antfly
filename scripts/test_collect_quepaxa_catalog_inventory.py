@@ -244,3 +244,58 @@ def test_retained_metadata_needs_both_wal_controls(tmp_path, role, member):
     path.unlink()
     with pytest.raises(ValueError, match="WAL"):
         collector.collect(SCOPE, [1], [voter], [old])
+
+
+@pytest.mark.parametrize(
+    "name,kind,length",
+    [
+        ("checkpoint.index", "wal_checkpoint", 68),
+        ("replay.index", "wal_replay", 84),
+    ],
+)
+def test_metadata_optional_controls_are_pinned_and_required_on_disk(
+    tmp_path, name, kind, length
+):
+    from recovery.envelope_rotation import check_metadata_controls
+    from recovery.retained_inventory import directory_envelope_members
+
+    voter = replica(tmp_path, 1)
+    root = voter[1]
+    source = root / "wal/wal" / name
+    source.write_bytes(bytes(length))
+    copies = collector.collect(SCOPE, [1], [voter], [])["copies"]
+    member = next(row for row in copies if row.get("kind") == kind)
+    assert member["path"] == str(source)
+    receipts = {
+        row["ref"]: dict(
+            object_id=row["owner"], wrapping_key_id=row["recovery_profile"]
+        )
+        for row in copies
+    }
+
+    def check():
+        generations = directory_envelope_members(root)[2]
+        return check_metadata_controls(root, copies, receipts, generations=generations)
+
+    assert member["ref"] in check()
+    copies.remove(member)
+    with pytest.raises(ValueError, match="differ from disk"):
+        check()
+    copies.append(member)
+    source.write_bytes(b"x" * length)
+    with pytest.raises(ValueError, match="changed"):
+        check()
+    source.unlink()
+    with pytest.raises(ValueError, match="differ from disk"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["checkpoint.index", "replay.index", "replay-main.segments", "replay.segments"],
+)
+def test_metadata_rejects_truncated_or_plaintext_seek_controls(tmp_path, name):
+    voter = replica(tmp_path, 1)
+    (voter[1] / "wal/wal" / name).write_bytes(b"x")
+    with pytest.raises(ValueError):
+        collector.collect(SCOPE, [1], [voter], [])

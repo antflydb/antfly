@@ -39,6 +39,7 @@ from recovery.evidence import (
 from recovery.index_controls import (
     repair_candidate,
     SECONDARY_INDEX_VERSION,
+    WAL_CONTROLS,
     WAL_RECEIPTS,
     wal_store,
     CONTROL_SEGMENT_KINDS,
@@ -727,7 +728,12 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
-                    or (directory.name == "wal" and table_primary(directory.parent))
+                    or (
+                        directory.name == "wal"
+                        and (
+                            item.name in WAL_CONTROLS or table_primary(directory.parent)
+                        )
+                    )
                     or (item.name == "wal.log" and table_primary(directory))
                     or directory.name in INDEX_DIRECTORIES
                     or repair_candidate(item.name)

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .envelope_rotation import check_store_controls
+from .index_controls import WAL_CONTROLS
 from .evidence import (
     frozen_checkpoint,
     mutable_table_primary,
@@ -373,7 +374,9 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
             raise ValueError("invalid metadata WAL protection pin")
         if (
-            check_store_controls(store, "wal_protection", key, members, receipts)
+            check_store_controls(
+                store, "wal_protection", key, members, receipts, metadata=True
+            )
             != marker
         ):
             raise ValueError("voter control differs from approved store")
@@ -527,11 +530,19 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 completion_sha256=pin["completion_sha256"],
             )
         )
+    if metadata_group is not None:
+        metadata_paths = {key.parent / "wal.protection" for key in keys}
+        metadata_paths.update(
+            key.parent / "wal" / name
+            for key in keys
+            for name, spec in WAL_CONTROLS.items()
+            if spec
+        )
     if (
         (
             metadata_group is not None
             and (
-                len(members) != 3 * len(keys)
+                not members.keys() <= (keys | metadata_paths)
                 or (metadata_group[1] is not None and len(rotations) != 3)
             )
         )

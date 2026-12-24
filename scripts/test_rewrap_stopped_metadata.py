@@ -44,6 +44,8 @@ def voter(tmp_path, monkeypatch):
         (directory / "wal.protection").write_bytes(bytes([i + 1]) * 64)
         (directory / "wal").mkdir()
         (directory / "wal/index").write_bytes(bytes([i + 1]) * 68)
+        (directory / "wal/checkpoint.index").write_bytes(bytes([i + 3]) * 68)
+        (directory / "wal/replay.index").write_bytes(bytes([i + 5]) * 84)
         command.append("--" + target.role)
         for j in (0, 1):
             name = f"{target.role}-{j}"
@@ -64,7 +66,7 @@ def voter(tmp_path, monkeypatch):
 
     def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
         assert ring.name == envelope.read_text() + "-0"
-        assert kind in ("wal_protection", "wal_current")
+        assert kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay")
         assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
         assert envelope_digest == hashlib.sha256(envelope.read_bytes()).hexdigest()
 
@@ -207,7 +209,7 @@ def rotated_catalog(voter):
         directory = Path(envelope["path"]).parent
         for item in control_inventory(
             dict(envelope, recovery_profile="live"),
-            storage_controls(directory, {}, require_logged=True),
+            storage_controls(directory, {}, require_logged=True, metadata=True),
         ):
             copies.append(item)
             control = dict(
@@ -219,7 +221,7 @@ def rotated_catalog(voter):
                 envelope_sha256=item["envelope_sha256"],
                 manifest_cipher_counts={"aes256-gcm": 0},
             )
-            if item["kind"] == "wal_current":
+            if item["kind"] != "wal_protection":
                 control["wal_control_hex"] = Path(item["path"]).read_bytes().hex()
             rows.append(control)
     pin = dict(root=str(root), plan="plan", completion="completion")
@@ -347,7 +349,14 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
         retiring_archive_ciphers=[],
         copies=rows,
         directory_envelope_coverage=[
-            dict(path=str(root), status="verified", envelope_count=2)
+            dict(
+                path=str(root),
+                status="verified",
+                envelope_count=2,
+                metadata_wal_refs=sorted(
+                    item["ref"] for item in copies if "kind" in item
+                ),
+            )
         ],
     )
     scope = dict(
@@ -402,7 +411,7 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
     verified = check()
     assert verified["status"] == evidence.CLEAR, verified
     resources = verified["dependency_manifest"]["scopes"][0]["resources"]
-    assert len(resources) == 6
+    assert len(resources) == 10
     for row in resources:
         if row["resource"]["format"] != "directory_key":
             continue
@@ -414,6 +423,11 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
         mounted["fleet"]["voter_recovery"]["mounted_files"]["verified_local_envelopes"]
         == 2
     )
+    unexpected = root / "wal/wal/replay-main.segments"
+    unexpected.write_bytes(b"unlisted")
+    assert check()["status"] == evidence.UNVERIFIED
+    unexpected.unlink()
+    assert check()["status"] == evidence.CLEAR
     # A retained clone can have byte-identical envelopes and the same owner.
     # It cannot establish in-place recovery of the approved live disk.
     for i, directory in enumerate(
@@ -465,7 +479,9 @@ def test_both_metadata_controls_required_before_any_write(
         rotate.run([*approved, "--advance"])
 
 
-@pytest.mark.parametrize("kind", ["wal_current", "wal_protection"])
+@pytest.mark.parametrize(
+    "kind", ["wal_current", "wal_protection", "wal_checkpoint", "wal_replay"]
+)
 @pytest.mark.parametrize(
     "fault",
     [
@@ -473,6 +489,7 @@ def test_both_metadata_controls_required_before_any_write(
         "missing",
         "duplicate",
         "different-profile",
+        "missing-evidence",
         "other-envelope",
         "different-store",
     ],
@@ -491,6 +508,7 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
             envelope_cipher="aes256-gcm",
             status="verified_other_key",
         )
+    audited = sorted(item["ref"] for item in copies if "kind" in item)
     if fault == "missing":
         del copies[target], rows[target]
     elif fault == "duplicate":
@@ -515,9 +533,18 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
     report = dict(
         copies=rows,
         directory_envelope_coverage=[
-            dict(path=str(root), status="verified", envelope_count=2)
+            dict(
+                path=str(root),
+                status="verified",
+                envelope_count=2,
+                metadata_wal_refs=audited,
+            )
         ],
     )
+    if fault == "missing-evidence":
+        report["directory_envelope_coverage"][0]["metadata_wal_refs"].remove(
+            copies[target]["ref"]
+        )
     if fault:
         with pytest.raises(ValueError):
             evidence.match_inventory(entry, report, raw)

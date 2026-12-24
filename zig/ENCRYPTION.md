@@ -13287,7 +13287,14 @@ generations across the supplied trees. Strict retirement audits and fleet
 plans with version 1 key descriptors require both controls under the same
 owner, recovery profile and physical envelope. Rewrap preserves the
 authenticated marker. Collect fresh evidence after restart because the
-current WAL index can advance. Compare the candidate inventory with the
+current WAL index can advance.
+
+When present, `wal/checkpoint.index` and `wal/replay.index` also require
+native verification before and after rotation. The mounted audit matches
+the file set and hashes against the submitted inventory. Fleet verification
+replays the audited `metadata_wal_refs` per root and rejects additional
+controls during mounted verification. Protected stores reject plaintext
+replay seek lists. Compare the candidate inventory with the
 independent retention register before pinning it for fleet reconciliation.
 Neither step discovers an omitted volume or proves recovery of its payload.
 Record data-voter histories and external backups separately.

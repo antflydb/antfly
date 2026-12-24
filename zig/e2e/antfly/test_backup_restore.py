@@ -9544,7 +9544,17 @@ def _rotate_stopped_metadata(
         candidate = json.loads(subprocess.check_output(command, timeout=15))
         rows = candidate["copies"]
         envelopes = [row for row in rows if row["format"] == "directory_key"]
-        assert len(rows) == 3 * len(envelopes)
+        expected_paths = {Path(row["path"]) for row in envelopes}
+        for envelope in tuple(expected_paths):
+            expected_paths.update(
+                {envelope.parent / "wal.protection", envelope.parent / "wal/index"}
+            )
+            for name in ("checkpoint.index", "replay.index"):
+                path = envelope.parent / "wal" / name
+                if path.exists():
+                    expected_paths.add(path)
+        assert len(rows) == len(expected_paths)
+        assert {Path(row["path"]) for row in rows} == expected_paths
         assert {Path(row["path"]) for row in envelopes} == {
             path
             for path in receipts
@@ -9597,7 +9607,7 @@ def _rotate_stopped_metadata(
             manifest, [*roots.values(), retained], full, ["WAL", "METADATA"], expected
         )
         resources = dependencies["scopes"][0]["resources"]
-        assert len(resources) == 3 * len(receipts)
+        assert len(resources) == len(full["copies"])
         # Each catalog envelope occupies one resource even when a copy shares
         # its owner and store ID with a live voter.
         indexed = {}
@@ -9616,9 +9626,12 @@ def _rotate_stopped_metadata(
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
         } == {
-            retained_ref + role + suffix
-            for role in pending
-            for suffix in ("", "/wal.protection", "/wal/index")
+            ref
+            for ref in indexed
+            if any(
+                ref == retained_ref + role or ref.startswith(retained_ref + role + "/")
+                for role in pending
+            )
         }
         assert [
             (row["status"], row["envelope_count"])
