@@ -51278,9 +51278,12 @@ static int antfly_metal_decode_runtime_prepare_linear_storage(
     size_t bf16_bytes,
     void (*widen_bf16)(const uint8_t *, float *, size_t),
     void *fill_context,
-    int (*fill_f32)(void *, float *, size_t)
+    int (*fill_f32)(void *, float *, size_t),
+    id<MTLBuffer> mapped,
+    size_t mapped_offset
 ) {
     if (runtime == NULL || (bias == NULL && fill_f32 == NULL) || (weight == NULL && bf16_weight == NULL && fill_f32 == NULL)) return -1;
+    if (mapped != nil && (bf16_weight != NULL || fill_f32 != NULL || owned_shared_if_unified)) return -1;
     if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
     size_t weight_bytes = 0;
@@ -51297,7 +51300,11 @@ static int antfly_metal_decode_runtime_prepare_linear_storage(
         // storage avoids two upload command buffers for short-lived slots on
         // unified-memory devices; no source pointer escapes preparation.
         id<MTLBuffer> weight_buffer;
-        if (bf16_weight != NULL || fill_f32 != NULL) {
+        if (mapped != nil) {
+            // The slot reads the caller's file pages where they are.
+            if (mapped_offset > mapped.length || mapped.length - mapped_offset < weight_bytes) return -3;
+            weight_buffer = mapped;
+        } else if (bf16_weight != NULL || fill_f32 != NULL) {
             // The caller widens directly into the final owned snapshot. No
             // full-size libc F32 staging allocation or second copy is needed.
             weight_buffer = antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:weight_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED, use_shared ? ANTFLY_PURPOSE_MODEL_CACHE : ANTFLY_PURPOSE_COMMAND_WORKSPACE);
@@ -51332,7 +51339,7 @@ static int antfly_metal_decode_runtime_prepare_linear_storage(
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = weight_buffer;
-        runtime->linear_weight_offsets[slot] = 0;
+        runtime->linear_weight_offsets[slot] = mapped != nil ? mapped_offset : 0;
         antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = bias_buffer;
@@ -51360,7 +51367,7 @@ int antfly_metal_decode_runtime_prepare_linear(
     size_t in_dim,
     size_t out_dim
 ) {
-    return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot, weight, bias, in_dim, out_dim, false, NULL, 0, NULL, NULL, NULL);
+    return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot, weight, bias, in_dim, out_dim, false, NULL, 0, NULL, NULL, NULL, nil, 0);
 }
 
 int antfly_metal_decode_runtime_prepare_linear_owned_shared(
@@ -51371,7 +51378,7 @@ int antfly_metal_decode_runtime_prepare_linear_owned_shared(
     size_t in_dim,
     size_t out_dim
 ) {
-    return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot, weight, bias, in_dim, out_dim, true, NULL, 0, NULL, NULL, NULL);
+    return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot, weight, bias, in_dim, out_dim, true, NULL, 0, NULL, NULL, NULL, nil, 0);
 }
 
 // The callback is synchronous, nonallocating and cannot escape its writable
@@ -51384,7 +51391,7 @@ int antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(
 ) {
     if (weight == NULL || widen_bf16 == NULL) return -1;
     return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot,
-        NULL, bias, in_dim, out_dim, true, weight, weight_bytes, widen_bf16, NULL, NULL);
+        NULL, bias, in_dim, out_dim, true, weight, weight_bytes, widen_bf16, NULL, NULL, nil, 0);
 }
 
 // Populate a canonical mixed BF16/F32 projection directly into its final
@@ -51396,7 +51403,7 @@ int antfly_metal_decode_runtime_prepare_linear_generated_f32(
 ) {
     if (fill == NULL) return -1;
     return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot,
-        NULL, bias, in_dim, out_dim, shared_if_unified != 0, NULL, 0, NULL, context, fill);
+        NULL, bias, in_dim, out_dim, shared_if_unified != 0, NULL, 0, NULL, context, fill, nil, 0);
 }
 
 // Read the actual retained F32 roots under the provider's slot-index
@@ -51408,7 +51415,11 @@ size_t antfly_metal_dense_f32_slot_allocated_bytes(antfly_metal_decode_runtime *
     id<MTLBuffer> bias = runtime->linear_bias_buffers[slot];
     if (!weight || !bias) return 0;
     size_t bytes;
-    return antfly_metal_size_add(weight.allocatedSize, bias.allocatedSize, &bytes) ? bytes : 0;
+    // A mapped weight is charged its own bytes, not the pages around it.
+    const size_t weight_bytes = runtime->linear_weight_offsets[slot] != 0
+        ? runtime->linear_in_dims[slot] * runtime->linear_out_dims[slot] * sizeof(float)
+        : (size_t)weight.allocatedSize;
+    return antfly_metal_size_add(weight_bytes, bias.allocatedSize, &bytes) ? bytes : 0;
 }
 
 // Device bytes a prepared dense slot holds, whatever its weight format.
@@ -51657,6 +51668,44 @@ int antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
 // both mappings share the file's pages, and the slot stays valid when the
 // caller closes its own. Fails, leaving the slot untouched, when the pages
 // cannot be shared; the caller then takes a device copy.
+// The pages that hold `bytes` of a read-only file mapping, mapped a second
+// time and wrapped as a no-copy buffer; `offset` is where the bytes begin in
+// it. Nil when the start is not a multiple of `alignment` or the pages cannot
+// be shared.
+static id<MTLBuffer> antfly_metal_remap_file_pages(
+    antfly_metal_decode_runtime *runtime, const void *bytes, size_t length, size_t alignment, size_t *offset_out
+) {
+    const uintptr_t page = (uintptr_t)vm_page_size;
+    const uintptr_t first = (uintptr_t)bytes & ~(page - 1);
+    const size_t offset = (size_t)((uintptr_t)bytes - first);
+    size_t span;
+    if (length == 0 || offset % alignment != 0 || !antfly_metal_size_add(offset, length, &span) ||
+        span > SIZE_MAX - (page - 1)) return nil;
+    span = (span + page - 1) & ~(size_t)(page - 1);
+    if (span > runtime->device.maxBufferLength) return nil;
+    mach_vm_address_t shared = 0;
+    vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
+    if (mach_vm_remap(mach_task_self(), &shared, span, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+            (mach_vm_address_t)first, FALSE, &current, &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) return nil;
+    if ((current & VM_PROT_READ) == 0 || (current & VM_PROT_WRITE) != 0) {
+        mach_vm_deallocate(mach_task_self(), shared, span);
+        return nil;
+    }
+    id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device
+        newBufferWithBytesNoCopy:(void *)(uintptr_t)shared
+                          length:span
+                         options:MTLResourceStorageModeShared
+                     deallocator:^(void *pointer, NSUInteger mapped_length) {
+                         mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)pointer, mapped_length);
+                     }], ANTFLY_BUFFER_ALIAS);
+    if (buffer == nil) {
+        mach_vm_deallocate(mach_task_self(), shared, span);
+        return nil;
+    }
+    *offset_out = offset;
+    return buffer;
+}
+
 int antfly_metal_decode_runtime_prepare_linear_bf16_mapped(
     antfly_metal_decode_runtime *runtime, size_t slot, const uint8_t *weight,
     size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
@@ -51665,37 +51714,31 @@ int antfly_metal_decode_runtime_prepare_linear_bf16_mapped(
     size_t expected_weight_bytes;
     if (!antfly_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &expected_weight_bytes) ||
         expected_weight_bytes == 0 || weight_bytes < expected_weight_bytes) return -4;
-    const uintptr_t page = (uintptr_t)vm_page_size;
-    const uintptr_t first = (uintptr_t)weight & ~(page - 1);
-    const size_t offset = (size_t)((uintptr_t)weight - first);
-    size_t span;
-    // Kernels load weights as vectors of up to four elements.
-    if (offset % 16u != 0 || !antfly_metal_size_add(offset, expected_weight_bytes, &span) ||
-        span > SIZE_MAX - (page - 1)) return -4;
-    span = (span + page - 1) & ~(size_t)(page - 1);
-    if (span > runtime->device.maxBufferLength) return -4;
-    mach_vm_address_t shared = 0;
-    vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
-    if (mach_vm_remap(mach_task_self(), &shared, span, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-            (mach_vm_address_t)first, FALSE, &current, &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) return -5;
-    if ((current & VM_PROT_READ) == 0 || (current & VM_PROT_WRITE) != 0) {
-        mach_vm_deallocate(mach_task_self(), shared, span);
-        return -5;
-    }
     @autoreleasepool {
-        id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device
-            newBufferWithBytesNoCopy:(void *)(uintptr_t)shared
-                              length:span
-                             options:MTLResourceStorageModeShared
-                         deallocator:^(void *pointer, NSUInteger length) {
-                             mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)pointer, length);
-                         }], ANTFLY_BUFFER_ALIAS);
-        if (buffer == nil) {
-            mach_vm_deallocate(mach_task_self(), shared, span);
-            return -5;
-        }
+        size_t offset = 0;
+        // BF16 kernels load weights as vectors of up to four elements.
+        id<MTLBuffer> buffer = antfly_metal_remap_file_pages(runtime, weight, expected_weight_bytes, 16u, &offset);
+        if (buffer == nil) return -5;
         return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, buffer, offset,
-            (const uint8_t *)(uintptr_t)shared + offset, expected_weight_bytes, bias, in_dim, out_dim);
+            (const uint8_t *)buffer.contents + offset, expected_weight_bytes, bias, in_dim, out_dim);
+    }
+}
+
+// The F32 form of the same: every F32 dense kernel and MPSMatrix reads the
+// weight as scalar floats, so the matrix needs only its element alignment
+// (a safetensors file puts its tensors 8 bytes past a multiple of 16).
+int antfly_metal_decode_runtime_prepare_linear_f32_mapped(
+    antfly_metal_decode_runtime *runtime, size_t slot, const float *weight,
+    const float *bias, size_t in_dim, size_t out_dim
+) {
+    if (runtime == NULL || runtime->device == nil || weight == NULL || bias == NULL) return -1;
+    size_t weight_bytes;
+    if (!antfly_metal_size_mul3(in_dim, out_dim, sizeof(float), &weight_bytes) || weight_bytes == 0) return -4;
+    @autoreleasepool {
+        size_t offset = 0;
+        id<MTLBuffer> buffer = antfly_metal_remap_file_pages(runtime, weight, weight_bytes, sizeof(float), &offset);
+        if (buffer == nil) return -5;
+        return antfly_metal_decode_runtime_prepare_linear_storage(runtime, slot, weight, bias, in_dim, out_dim, false, NULL, 0, NULL, NULL, NULL, buffer, offset);
     }
 }
 

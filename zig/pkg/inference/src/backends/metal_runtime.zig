@@ -4856,7 +4856,7 @@ pub fn decoderRuntimePrepareLayerNorm(self: anytype, request: anytype) !bool {
     defer if (!published) bias_copy.deinit();
     const storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "owned_f32_slot_storage")) request.owned_f32_slot_storage else .private;
     const rc = switch (storage) {
-        .private => antfly_metal_decode_runtime_prepare_layer_norm(runtime, request.slot, weight_values, bias_values, request.hidden_size),
+        .private, .file_mapped_or_private => antfly_metal_decode_runtime_prepare_layer_norm(runtime, request.slot, weight_values, bias_values, request.hidden_size),
         .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, request.slot, weight_values, bias_values, request.hidden_size),
     };
     if (rc != 0) return false;
@@ -4921,7 +4921,7 @@ pub fn decoderRuntimePrepareRmsNorm(self: anytype, request: anytype) !bool {
     defer if (!published) weight_copy.deinit();
     const storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "owned_f32_slot_storage")) request.owned_f32_slot_storage else .private;
     const rc = switch (storage) {
-        .private => antfly_metal_decode_runtime_prepare_rms_norm(runtime, request.slot, weight_values, request.hidden_size),
+        .private, .file_mapped_or_private => antfly_metal_decode_runtime_prepare_rms_norm(runtime, request.slot, weight_values, request.hidden_size),
         .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, request.slot, weight_values, request.hidden_size),
     };
     if (rc != 0) return false;
@@ -12055,7 +12055,10 @@ fn widenBf16OwnedSnapshot(bytes: [*c]const u8, output: [*c]f32, elements: usize)
 
 pub extern fn antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime: ?*RawMetalDecodeRuntime, slot: usize, bias: [*c]const f32, in_dim: usize, out_dim: usize, shared_if_unified: c_int, context: ?*anyopaque, fill: *const fn (?*anyopaque, [*c]f32, usize) callconv(.c) c_int) c_int;
 
-pub const OwnedF32SlotStorage = enum { private, owned_shared_if_unified };
+/// `file_mapped_or_private`: the weight lies in a read-only file mapping and
+/// the slot reads the file's pages; a slot that cannot share them takes a
+/// private copy.
+pub const OwnedF32SlotStorage = enum { private, owned_shared_if_unified, file_mapped_or_private };
 
 pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anytype) !bool {
     if (preparedBindingRetired(self, .linear, request.slot)) return false;
@@ -12467,7 +12470,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             defer std.heap.c_allocator.free(dense);
             @import("tensor.zig").widenBf16LittleEndian(bytes[0..expected_bf16_bytes], dense);
             const prepared = switch (storage) {
-                .private => antfly_metal_decode_runtime_prepare_linear(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
+                .private, .file_mapped_or_private => antfly_metal_decode_runtime_prepare_linear(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
                 .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_linear_owned_shared(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
             };
             if (prepared != 0 or
@@ -12679,8 +12682,12 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
 
     stats.decoder_runtime_prepare_linear_calls += 1;
     const f32_slot_storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "dense_f32_slot_storage")) request.dense_f32_slot_storage else .private;
-    const rc = switch (f32_slot_storage) {
-        .private => antfly_metal_decode_runtime_prepare_linear(
+    const mapped_rc: c_int = if (f32_slot_storage == .file_mapped_or_private and weight_is_row_major_out_in)
+        antfly_metal_decode_runtime_prepare_linear_f32_mapped(runtime, request.slot, prepared_weight, bias_base, request.in_dim, request.out_dim)
+    else
+        -1;
+    const rc = if (mapped_rc == 0) 0 else switch (f32_slot_storage) {
+        .private, .file_mapped_or_private => antfly_metal_decode_runtime_prepare_linear(
             runtime,
             request.slot,
             prepared_weight,
@@ -22198,6 +22205,7 @@ pub extern fn antfly_metal_dense_f32_slot_allocated_bytes(runtime: *RawMetalDeco
 pub extern fn antfly_metal_linear_slot_mark_model_lifetime(runtime: *RawMetalDecodeRuntime, slot: usize) c_int;
 /// Whether a pack of these slots made outside a frame can be their only copy;
 /// its weight root is then allocated host-visible.
+pub extern fn antfly_metal_decode_runtime_prepare_linear_f32_mapped(runtime: *RawMetalDecodeRuntime, slot: usize, weight: [*c]const f32, bias: [*c]const f32, in_dim: usize, out_dim: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime: *RawMetalDecodeRuntime, q_slot: usize, k_slot: usize, v_slot: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) c_int;
 pub extern fn antfly_metal_pack_member_views_available(runtime: *RawMetalDecodeRuntime, count: usize, slots: [*]const usize, width: usize, widths: [*]const usize, element_bytes: usize) c_int;
 /// Whether the slot's weight is a no-copy view into a pack it was packed in.
@@ -49185,6 +49193,107 @@ test "metal packed QKV becomes the only device copy of model-lifetime member wei
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.first), try tensorHostSlice(&again.first));
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.second), try tensorHostSlice(&again.second));
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.third), try tensorHostSlice(&again.third));
+}
+
+test "metal F32 linear slot reads a file-mapped matrix at its element alignment" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // What a safetensors file gives: a read-only shared mapping with the
+    // matrix 8 bytes past a multiple of 16, inside a later page. Every other
+    // byte of the file would change the outputs if the slot read it.
+    const in_dim: usize = 96;
+    const out_dim: usize = 64;
+    const matrix_bytes = in_dim * out_dim * @sizeOf(f32);
+    const offset = std.heap.page_size_max + 40;
+    try std.testing.expectEqual(@as(usize, 8), offset % 16);
+    const file_bytes = try allocator.alloc(u8, offset + matrix_bytes + 12);
+    defer allocator.free(file_bytes);
+    @memset(file_bytes, 0xA5);
+    const values = try allocator.alloc(f32, in_dim * out_dim);
+    defer allocator.free(values);
+    for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 37) % 101)) - 50)) * 0.03125;
+    @memcpy(file_bytes[offset..][0..matrix_bytes], std.mem.sliceAsBytes(values));
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "matrix", .data = file_bytes });
+    const file = try tmp.dir.openFile(io, "matrix", .{});
+    defer file.close(io);
+    const mapping = try std.posix.mmap(null, file_bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    var mapped = true;
+    defer if (mapped) std.posix.munmap(mapping);
+    const mapped_values: [*]const f32 = @ptrCast(@alignCast(mapping.ptr + offset));
+
+    const bias_values = try allocator.alloc(f32, out_dim);
+    defer allocator.free(bias_values);
+    for (bias_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index)) * 0.125 - 3;
+    var bias = try MetalTensor.ownedCloneFrom(bias_values, &[_]i32{@intCast(out_dim)});
+    defer bias.deinit();
+    const shape = [_]i32{ @intCast(out_dim), @intCast(in_dim) };
+    var stats: ops.NativeQuantTimingStats = .{};
+
+    // Slots 0 and 2 read the mapping (2 through MPS); 1 and 3 hold private
+    // copies of the same values; 4 is asked for the mapping with heap bytes.
+    const before = runtimeMemorySnapshot(runtime);
+    for ([_]usize{ 0, 2 }) |slot| {
+        try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+            .slot = slot,
+            .weight = MetalTensor.borrowed(@constCast(mapped_values), in_dim * out_dim, &shape),
+            .bias = bias,
+            .quantized_storage = null,
+            .retain_dense_fallback = false,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+            .prefer_f32_mps_fallback = slot == 2,
+            .dense_f32_slot_storage = OwnedF32SlotStorage.file_mapped_or_private,
+        }, &stats));
+        try std.testing.expectEqual(@as(usize, 40), antfly_metal_decode_runtime_linear_slot_weight_offset(runtime, slot) % std.heap.page_size_min);
+    }
+    const mapped_state = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(mapped_state.private_bytes -| before.private_bytes < matrix_bytes);
+    for ([_]usize{ 1, 3, 4 }) |slot| {
+        try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+            .slot = slot,
+            .weight = MetalTensor.borrowed(values.ptr, values.len, &shape),
+            .bias = bias,
+            .quantized_storage = null,
+            .retain_dense_fallback = false,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+            .prefer_f32_mps_fallback = slot == 3,
+            .dense_f32_slot_storage = if (slot == 4) OwnedF32SlotStorage.file_mapped_or_private else OwnedF32SlotStorage.private,
+        }, &stats));
+        try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_linear_slot_weight_offset(runtime, slot));
+    }
+    // The slots keep their own mapping of the file's pages.
+    std.posix.munmap(mapping);
+    mapped = false;
+
+    for ([_]usize{ 1, 5 }) |rows| {
+        const input_values = try allocator.alloc(f32, rows * in_dim);
+        defer allocator.free(input_values);
+        for (input_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 23)) - 11)) * 0.0625;
+        var input = try testDeviceTensorFromSlice(runtime, input_values, &[_]i32{ @intCast(rows), @intCast(in_dim) });
+        defer input.deinit();
+        for ([_][2]usize{ .{ 0, 1 }, .{ 2, 3 } }) |pair| {
+            var from_file = (try tryApplyDenseRuntimeLinear(&provider, pair[0], input, rows, in_dim, out_dim)) orelse return error.UnexpectedNull;
+            defer from_file.deinit();
+            var from_copy = (try tryApplyDenseRuntimeLinear(&provider, pair[1], input, rows, in_dim, out_dim)) orelse return error.UnexpectedNull;
+            defer from_copy.deinit();
+            const got = try tensorHostSlice(&from_file);
+            try std.testing.expectEqual(rows * out_dim, got.len);
+            try std.testing.expect(got[0] != 0 and got[1] != got[0]);
+            try std.testing.expectEqualSlices(f32, try tensorHostSlice(&from_copy), got);
+        }
+    }
 }
 
 test "metal QKV pack made before the first frame leaves no second copy of model-lifetime weights" {

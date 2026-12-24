@@ -1458,6 +1458,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // BEFORE closing these canonical checkpoint maps. No temporary map pin.
         return if (store.ownsMappedStorageSpan(mapped)) mapped else null;
     }
+    /// Whether `bytes` lie inside one of the checkpoint's file mappings. The
+    /// caller holds the prefetch lock.
+    fn inMappedCheckpointLocked(self: *MetalCompute, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        const store = self.data.tensor_store orelse return false;
+        const Containing = struct {
+            bytes: []const u8,
+            found: bool = false,
+            fn visit(ctx: *anyopaque, span: []const u8, class: @import("../execution/storage_inventory.zig").Class) !void {
+                const state: *@This() = @ptrCast(@alignCast(ctx));
+                if (class != .mapped_file or span.len < state.bytes.len) return;
+                const base = @intFromPtr(span.ptr);
+                const start = @intFromPtr(state.bytes.ptr);
+                if (start >= base and start - base <= span.len - state.bytes.len) state.found = true;
+            }
+        };
+        var containing = Containing{ .bytes = bytes };
+        _ = store.visitStorageSpans(.{ .ptr = &containing, .visit_fn = Containing.visit }) catch return false;
+        return containing.found;
+    }
     /// The checkpoint file mapping that holds an immutable F32 model table,
     /// under the lifetime rule of `modelEmbeddingMap`. Null for a table that
     /// was converted, copied or belongs to another provider.
@@ -8147,7 +8167,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             defer if (!committed) allocator.free(owned_name);
             try provider.embeddinggemma2_linear_cache.ensureUnusedCapacity(allocator, 1);
             defer if (!committed) metal_runtime.clearRawLinearSlot(provider, next);
-            if (!try self.prepareLinearWithF32Storage(&.{ .slot = next, .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_dim, .retain_dense_fallback = false }, .private)) return null;
+            // An F32 weight that stays F32 is read from the checkpoint's
+            // mapping when it lies in one; the prefetch lock is already held.
+            const storage: metal_runtime.OwnedF32SlotStorage = if (self.inMappedCheckpointLocked(std.mem.sliceAsBytes(weight_buf.data)) and
+                !getenvBool("ANTFLY_METAL_DISABLE_MAPPED_F32_LINEARS")) .file_mapped_or_private else .private;
+            if (!try self.prepareLinearWithF32Storage(&.{ .slot = next, .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_dim, .retain_dense_fallback = false }, storage)) return null;
             const f32_bytes = metal_runtime.antfly_metal_dense_f32_slot_allocated_bytes(raw, next);
             const bytes = if (f32_bytes != 0) f32_bytes else metal_runtime.antfly_metal_dense_slot_allocated_bytes(raw, next);
             if (bytes == 0 or bytes > reserved) return null;
