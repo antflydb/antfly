@@ -17190,10 +17190,17 @@ The stripped CLI qualified migration of the complete data voter roster
 in a plaintext QuePaxa group through full-history and compacted handoff.
 Rolling migration of existing QuePaxa catalog and agent replicas is qualified
 on encrypted APFS.
-Antfly also owns general SQL
-over protected values and inherited authorization across graph, search,
-snippet, and embedding paths. Engine
-acceptance also requires release-build measurements for large backups and
+The stripped Debug CLI `0ab34c906454` passed 29 focused cases in
+[test_context_sources_auth.py](e2e/antfly/test_context_sources_auth.py).
+The selection covered source grants for artifact vector search, generated
+graphs, ranked indexes and graph targets, plus revocation during model
+calls, retries, fallback and lineage waits. It included directory,
+encrypted Raft and encrypted-volume fixtures. The remaining 57 cases
+in that file were outside this run.
+
+Antfly also owns general SQL over protected values and verification of
+inherited authorization across the remaining query and derivative paths.
+Engine acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The stripped ReleaseFast package `8f292bb2cca3` passed the
 encrypted same-generation quorum recovery drill and eight 768-document
