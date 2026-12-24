@@ -2023,6 +2023,7 @@ def match_voter_recovery(
             progress=progress,
             record_steps=record_steps,
         )
+        owners.check_catalog_membership(recovery["rolling"])
         if progress or record_steps:
             result["rolling"]["voter_key_index"] = voter_key_index(
                 recovery["rolling"], planned, indexes

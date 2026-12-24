@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import verify_key_retirement_evidence as evidence
 from recovery import retained_dependencies as retained_model
+from recovery.evidence import canonical_json_sha256
 
 
 @pytest.fixture
@@ -5995,6 +5996,12 @@ def make_rolling_plan(voter_plan, cloud=None):
         local_reads=list(ids),
     )
     document = dict(version=2, voters=voters, final={"cluster-1": final})
+    bind_rolling_processes(plan, document)
+    pin["keyrings"] = {v: ["new"] for v in ids}
+    final["live_inputs"] = {
+        row["voter"]: dict(stores=deepcopy(row["stores"]), available_keys=["new"])
+        for row in voters
+    }
 
     def reconcile(**options):
         return evidence.reconcile(publish(document), lambda: now, **options)
@@ -6535,8 +6542,11 @@ def test_global_majority_cannot_hide_lost_shard_quorum(rolling_plan):
     pins = plan["voter_recovery"]["rolling"]
     voters = ["1", "2", "3", "4", "5"]
     pins[cluster]["order"] = voters
+    pins[cluster]["initial_processes"] = {v: f"old-{v}" for v in voters}
+    pins[cluster]["keyrings"] = {v: ["new"] for v in voters}
     pins[cluster]["groups"]["group-2"] = dict(voters=voters[2:], quorum=2)
     first = document["voters"][0]
+    bind_process_observations(document, pins[cluster]["initial_processes"].copy())
     first["restart"].update(
         ready_before=voters, ready_during=["3", "4", "5"], ready_after=voters
     )
@@ -6545,11 +6555,15 @@ def test_global_majority_cannot_hide_lost_shard_quorum(rolling_plan):
         evidence.check_rolling_recovery(
             pins,
             document["final"],
-            {(cluster, v): {"stores": {"primary": "new"}} for v in voters},
+            {
+                (cluster, v): {"scope_id": "local", "stores": {"primary": "new"}}
+                for v in voters
+            },
             {(cluster, "1"): first},
             {"local": (None, reports["local"])},
             {"old"},
             evidence.timestamp(document["final"][cluster]["verified_at"]),
+            audited_stores={(cluster, v): {"primary": "new"} for v in voters},
         )
 
 
@@ -7449,7 +7463,11 @@ def test_rotation_resume_rejects_rewritten_history(rolling_plan, tmp_path, chang
     if change == "rollback":
         document["voters"].pop()
     elif change == "receipt":
-        document["voters"][0]["restart"]["available_keys"].append("another")
+        document["voters"][0]["restart"]["after_process"] = "another"
+        bind_process_observations(
+            document,
+            plan["voter_recovery"]["rolling"]["cluster-1"]["initial_processes"].copy(),
+        )
     elif change == "plan":
         plan["voter_recovery"]["rolling"]["cluster-1"]["groups"]["group-2"] = {
             "voters": ["1", "2", "3"],
@@ -7689,6 +7707,7 @@ def test_rotation_progress_tracks_each_cluster_independently(rolling_plan):
         {"local": (None, reports["local"])},
         set(plan["fleet_retiring_keys"]),
         evidence.timestamp(document["final"]["cluster-1"]["verified_at"]),
+        audited_stores={key: row["stores"] for key, row in planned.items()},
         progress=True,
     )
     assert result["cluster_count"] == result["group_count"] == 2
@@ -9726,6 +9745,9 @@ def test_exact_keyring_reconciles_observed_and_planned_stores(rolling_plan, tmp_
     assert reconcile()["status"] == evidence.UNVERIFIED
     for row in document["voters"]:
         row["restart"]["available_keys"].append("shared")
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    for live in document["final"]["cluster-1"]["live_inputs"].values():
+        live["available_keys"].append("shared")
     checkpoint = tmp_path / "progress.json"
     checkpoint.write_text(json.dumps(previous))
     assert (
@@ -12482,12 +12504,24 @@ def test_scope_recomputes_archive_kms_family_without_fleet_index(retirement, pro
 def bind_rolling_processes(plan, document):
     pin = plan["voter_recovery"]["rolling"]["cluster-1"]
     initial = pin["initial_processes"] = {v: f"old-{v}" for v in pin["order"]}
-    final = document["final"]["cluster-1"]["processes"] = {}
+    processes = initial.copy()
     for row in document["voters"]:
         voter = row["voter"]
-        final[voter] = f"new-{voter}"
-        row["restart"].update(before_process=initial[voter], after_process=final[voter])
+        row["restart"].update(
+            before_process=initial[voter], after_process=f"new-{voter}"
+        )
+    bind_process_observations(document, processes)
     return pin
+
+
+def bind_process_observations(document, processes):
+    for row in document["voters"]:
+        restart = row["restart"]
+        restart["processes_before_sha256"] = canonical_json_sha256(processes)
+        processes[row["voter"]] = restart["after_process"]
+        restart["processes_after_sha256"] = canonical_json_sha256(processes)
+    if document["final"]:
+        document["final"]["cluster-1"]["processes"] = processes
 
 
 @pytest.mark.parametrize(
@@ -12550,6 +12584,30 @@ def test_rolling_process_continuity(rolling_plan, fault):
     progress = reconcile(rotation_progress=True)
     assert progress["status"] == evidence.UNVERIFIED
     assert "clusters" not in progress
+
+
+@pytest.mark.parametrize("missing", ["initial_processes", "keyrings", "both"])
+@pytest.mark.parametrize("complete", [False, True])
+def test_rolling_rejects_reduced_plan_even_with_matching_receipts(
+    rolling_plan, missing, complete
+):
+    plan, _, document, reconcile = rolling_plan
+    pin = plan["voter_recovery"]["rolling"]["cluster-1"]
+    final = document["final"]["cluster-1"]
+    del final["live_inputs"]
+    if missing != "keyrings":
+        del pin["initial_processes"]
+        del final["processes"]
+        for row in document["voters"]:
+            del row["restart"]["before_process"]
+            del row["restart"]["after_process"]
+    if missing != "initial_processes":
+        del pin["keyrings"]
+    if not complete:
+        document.update(voters=[], final={})
+    result = reconcile(rotation_progress=not complete, dependency_manifest=complete)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "clusters" not in result and "dependency_manifest" not in result
 
 
 def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
@@ -13012,6 +13070,50 @@ def _bind_live_owners(voter_plan, owners):
     scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
     for row in receipts:
         row["inventory_sha256"] = digest
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault", ["none", "wrong_group", "missing_owner", "extra_group"]
+)
+def test_catalog_membership_reconciles_audited_groups(
+    voter_plan, rolling_plan, backend, fault
+):
+    plan, _, document, reconcile = rolling_plan
+    cluster = "cluster-1"
+    pin = plan["voter_recovery"]["rolling"][cluster]
+    pin["membership_format"] = "catalog-groups-v1"
+    group = pin["groups"].pop("group-1")
+    pin["groups"]["17"] = group
+    if fault == "extra_group":
+        pin["groups"]["18"] = deepcopy(group)
+    membership = canonical_json_sha256([cluster, pin["groups"]])
+    pin["membership_sha256"] = membership
+    document["final"][cluster]["membership_sha256"] = membership
+    owners = {}
+    for row in document["voters"]:
+        row["restart"]["membership_sha256"] = membership
+        voter = row["voter"]
+        if voter == "3" and fault == "missing_owner":
+            continue
+        group_id = 18 if voter == "3" and fault == "wrong_group" else 17
+        owners[f"live-{voter}"] = (
+            f"antfly/data-raft/wal/v1/{int(voter):032x}/{group_id}/{voter}"
+            if backend == "raft"
+            else f"quepaxa-wal/{'61' * 32}/0/{group_id}/1/{voter}"
+        )
+    _bind_live_owners(voter_plan, owners)
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == (
+        evidence.CLEAR if fault == "none" else evidence.UNVERIFIED
+    )
+    assert ("dependency_manifest" in result) == (fault == "none")
+    document.update(voters=[], final={})
+    result = reconcile(rotation_progress=True)
+    assert result["status"] == (
+        evidence.PROGRESS if fault == "none" else evidence.UNVERIFIED
+    )
+    assert ("clusters" in result) == (fault == "none")
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog", "agent"])

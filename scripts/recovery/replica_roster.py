@@ -84,6 +84,7 @@ class LiveReplicaOwners:
         self.roots = set()
         self.replica_directories = set()
         self.backends = {}
+        self.group_voters = {}
         self._directories = {}
         self._indexed_scopes = set()
 
@@ -124,6 +125,29 @@ class LiveReplicaOwners:
     def _bind_backend(self, cluster, group, backend):
         if self.backends.setdefault((cluster, group), backend) != backend:
             raise ValueError("mixed consensus backends for live group")
+
+    def _record_group(self, member, group):
+        groups = self.group_voters.setdefault(member["cluster"], {})
+        groups.setdefault(str(group), set()).add(member["voter"])
+
+    def check_catalog_membership(self, pins):
+        """Compare native membership exports with independently audited owners."""
+        for cluster, pin in pins.items():
+            if pin.get("membership_format") != "catalog-groups-v1":
+                continue
+            expected = {}
+            # A planned transfer keeps both departing and incoming replicas
+            # in the audited inventory until the whole rotation completes.
+            for stage in (pin, *pin.get("membership_transitions", ())):
+                for name, group in stage["groups"].items():
+                    voters = expected.setdefault(name, set())
+                    voters.update(group["voters"])
+                    if "outgoing" in group:
+                        voters.update(group["outgoing"]["voters"])
+            if self.group_voters.get(cluster) != expected:
+                raise ValueError(
+                    "catalog membership differs from audited replica groups"
+                )
 
     def bind_member(self, member, paths, owners, inventory_dir=Path(".")):
         """Bind the active data directories independent of inventory order."""
@@ -251,6 +275,8 @@ class LiveReplicaOwners:
             if key in self.replica_directories:
                 raise ValueError("replica directory claimed by multiple voters")
             self.replica_directories.add(key)
+        for group in groups:
+            self._record_group(member, group)
         return bound
 
     def record(self, member, owner):
@@ -296,6 +322,7 @@ class LiveReplicaOwners:
         if identity in self.roles:
             raise ValueError("duplicate live consensus directory")
         self.roles.add(identity)
+        self._record_group(member, group)
         return node
 
 

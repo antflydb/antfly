@@ -12342,6 +12342,7 @@ def _roll_recovered_voters(
         before = scan()
         proc = cluster.data_procs[index]
         assert step["expected_before_process"] == str(proc.pid)
+        before_processes = processes()
         started = later(previous)
         proc.kill()
         proc.wait(timeout=10)
@@ -12375,6 +12376,8 @@ def _roll_recovered_voters(
                     membership_sha256=membership,
                     before_process=str(proc.pid),
                     after_process=str(cluster.data_procs[index].pid),
+                    processes_before_sha256=canonical_json_sha256(before_processes),
+                    processes_after_sha256=canonical_json_sha256(processes()),
                     ready_before=before,
                     ready_during=list(map(str, during)),
                     ready_after=after,

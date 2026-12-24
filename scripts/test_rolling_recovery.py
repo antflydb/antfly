@@ -37,6 +37,8 @@ RECOVERY = {
     "rolling": {
         "primary": {
             "order": ORDER,
+            "initial_processes": {v: "old-" + v for v in ORDER},
+            "keyrings": {v: ["successor"] for v in ORDER},
             "membership_sha256": digest(ORDER),
             "groups": {"data": {"voters": ORDER, "quorum": 2}},
         }
@@ -177,7 +179,13 @@ def test_joint_membership_requires_both_majorities_before_advancing():
     voters = list("abcde")
     outgoing = dict(voters=list("abc"), quorum=2)
     group = dict(voters=list("cde"), quorum=2, outgoing=outgoing)
-    pin = dict(order=voters, membership_sha256=digest(group), groups=dict(data=group))
+    pin = dict(
+        order=voters,
+        membership_sha256=digest(group),
+        groups=dict(data=group),
+        initial_processes={v: "old-" + v for v in voters},
+        keyrings={v: ["new"] for v in voters},
+    )
     planned = {
         ("primary", v): dict(rollout="upgrade", scope_id=v, stores={v: "new"})
         for v in voters
@@ -186,6 +194,10 @@ def test_joint_membership_requires_both_majorities_before_advancing():
         membership_sha256=pin["membership_sha256"],
         ready_before=voters,
         ready_after=voters,
+        before_process="old-a",
+        after_process="new-a",
+        processes_before_sha256=digest(pin["initial_processes"]),
+        processes_after_sha256=digest(dict(pin["initial_processes"], a="new-a")),
         ready_during=list("bcde"),
         started_at="2026-01-01T00:01:00Z",
         available_keys=["new"],
@@ -198,9 +210,10 @@ def test_joint_membership_requires_both_majorities_before_advancing():
             {},
             planned,
             {("primary", "a"): row},
-            {"a": ({}, dict(completed_at="2026-01-01T00:00:00Z"))},
+            {v: ({}, dict(completed_at="2026-01-01T00:00:00Z")) for v in voters},
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
+            audited_stores={key: row["stores"] for key, row in planned.items()},
             progress=True,
         )
 
@@ -296,7 +309,9 @@ def handoff():
                 processes=processes.copy(),
                 live_inputs=live_inputs(),
             )
+        restart["processes_before_sha256"] = digest(processes)
         processes[voter] = restart["after_process"]
+        restart["processes_after_sha256"] = digest(processes)
         observed["primary", voter] = dict(
             member, restart=restart, recovered_at=at(10 * i + 5)
         )
@@ -326,6 +341,52 @@ def handoff():
         )["steps"]["primary"]
 
     return recovery, observed, final, check, reports
+
+
+@pytest.mark.parametrize("boundary", ["before", "after"])
+@pytest.mark.parametrize("position", [0, 1, 2, 3])
+def test_rotation_rejects_unplanned_peer_restart(handoff, position, boundary):
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    processes = pin["initial_processes"].copy()
+    rows = list(observed.values())
+    for row in rows[: position + int(boundary == "after")]:
+        processes[row["voter"]] = row["restart"]["after_process"]
+    target = rows[position]
+    peer = next(v for v in pin["order"] if v != target["voter"])
+    processes[peer] = "unplanned-restart"
+    target["restart"][f"processes_{boundary}_sha256"] = digest(processes)
+    with pytest.raises(ValueError, match="process roster changed"):
+        check(position + 1)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_catalog_inventory_accounts_for_departing_and_incoming_voters(handoff, backend):
+    from recovery.replica_roster import LiveReplicaOwners
+
+    recovery, _, _, _, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    pin["membership_format"] = "catalog-groups-v1"
+    for stage in (pin, *pin["membership_transitions"]):
+        groups = stage["groups"]
+        stage["groups"] = {"17": groups["data"], "18": groups["catalog"]}
+    owners = LiveReplicaOwners()
+    for node, voter in enumerate(pin["order"], 1):
+        member = {"cluster": "primary", "voter": voter, "node_id": node}
+        for group in (17, 18):
+            owner = (
+                f"antfly/data-raft/wal/v1/{node:032x}/{group}/{node}"
+                if backend == "raft"
+                else f"quepaxa-wal/{'61' * 32}/10/{group}/1/{node}"
+            )
+            owners.record(member, owner)
+    owners.check_catalog_membership(recovery["rolling"])
+    data = owners.group_voters["primary"]["17"]
+    for missing in ("a", "d"):
+        data.remove(missing)
+        with pytest.raises(ValueError, match="audited replica groups"):
+            owners.check_catalog_membership(recovery["rolling"])
+        data.add(missing)
 
 
 def bind_catalog_groups(handoff):
@@ -523,7 +584,13 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
 
     voters = list("abc")
     group = dict(voters=voters, quorum=2)
-    pin = dict(order=voters, membership_sha256=digest(group), groups=dict(data=group))
+    pin = dict(
+        order=voters,
+        membership_sha256=digest(group),
+        groups=dict(data=group),
+        initial_processes={v: "old-" + v for v in voters},
+        keyrings={v: ["new"] for v in voters},
+    )
     pins = {"primary": pin}
     if pending == "other_cluster":
         pins["secondary"] = pin
@@ -543,6 +610,10 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
         membership_sha256=pin["membership_sha256"],
         ready_before=voters,
         ready_after=voters,
+        before_process="old-a",
+        after_process="new-a",
+        processes_before_sha256=digest(pin["initial_processes"]),
+        processes_after_sha256=digest(dict(pin["initial_processes"], a="new-a")),
         ready_during=["b", "c"],
         started_at="2026-01-01T00:01:00Z",
         available_keys=["new"],

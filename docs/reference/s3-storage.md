@@ -805,14 +805,15 @@ achievable with one voter offline. Use one rollout ID per cluster.
       "membership_format": "catalog-groups-v1",
       "membership_sha256": "<SHA-256 of the membership export>",
       "order": ["4", "5", "6"],
+      "initial_processes": {"4": "old-4", "5": "old-5", "6": "old-6"},
       "keyrings": {
         "4": ["table-next", "wal-4-next"],
         "5": ["table-next", "wal-5-next"],
         "6": ["table-next", "wal-6-next"]
       },
       "groups": {
-        "catalog": {"voters": ["4", "5", "6"], "quorum": 2},
-        "shard-7": {"voters": ["4", "5", "6"], "quorum": 2}
+        "9223372036854775809": {"voters": ["4", "5", "6"], "quorum": 2},
+        "7": {"voters": ["4", "5", "6"], "quorum": 2}
       }
     }
   }
@@ -825,7 +826,11 @@ key from the rolling plan as the first element. Sort object keys, preserve
 array order, escape non-ASCII characters and omit whitespace. The
 [canonical encoder](../../scripts/recovery/evidence.py) implements this
 format. The verifier checks the initial group map and every planned
-transition against its own digest before the first restart. The operator
+transition against its own digest before the first restart. Use decimal
+group IDs as keys. For each group, the union of its voters across all
+stages, including outgoing voters, must match the audited live directory
+owners. A store shared across groups, such as a session store, cannot
+establish a group assignment. The operator
 still has to obtain the roster independently from the cluster. For an
 external membership export with an independently pinned digest, omit
 `membership_format`. Unknown formats are rejected.
@@ -837,7 +842,7 @@ of voter 4 by voter 7 uses this group.
 
 ```json
 {
-  "shard-7": {
+  "7": {
     "voters": ["5", "6", "7"],
     "quorum": 2,
     "outgoing": {"voters": ["4", "5", "6"], "quorum": 2}
@@ -903,6 +908,10 @@ look like this.
   "restart": {
     "membership_sha256": "<same membership digest>",
     "started_at": "2026-12-14T13:10:00Z",
+    "before_process": "old-4",
+    "after_process": "new-4",
+    "processes_before_sha256": "a0060b1404a49c1b393e0f81d73cdb2d64de62fd521c821657b25dd1d8fc0dce",
+    "processes_after_sha256": "4f43fdebf4abe80c08d8cf1d046e61d2bb668bcfa945ffc55bd4a948ef8b1529",
     "ready_before": ["4", "5", "6"],
     "ready_during": ["5", "6"],
     "ready_after": ["4", "5", "6"],
@@ -911,33 +920,39 @@ look like this.
 }
 ```
 
-For exact keyring verification, add a `keyrings` map beside `groups`
-in each rolling cluster plan. Use every voter ID exactly once.
+Each cluster requires a `keyrings` map beside `groups`. Use every voter ID
+exactly once.
 Before recommending the first restart, the verifier checks every pinned
 ring for all required store keys and rejects retiring or unresolved keys.
 The next step lists the exact `expected_available_keys`. Each restart
 receipt must report that set, including any approved shared keys.
-Omitting `keyrings` allows extra keys that pass the retirement checks.
 
-To verify process continuity, pin `initial_processes` beside `groups`.
+Each cluster must also pin `initial_processes` beside `groups`.
 Map every voter ID to its unique running instance before the first
 restart. For example, use a Kubernetes pod UID together with the
 container ID. Use a fresh identity even when a container restarts in
 the same pod. A host-local PID alone can repeat across machines.
 
-With this pin, each restart receipt must include `before_process` and
+Each restart receipt must include `before_process` and
 `after_process` inside `restart`. Compare the running identity with the
 checkpoint's `expected_before_process` before stopping that voter.
 The successor must differ from every initial process and every earlier
-successor in the cluster. During the final reads, collect a fresh
+successor in the cluster.
+
+Read the complete voter-to-process map just before stopping the voter
+and again after it recovers. Hash each observed map with the
+[canonical JSON encoder](../../scripts/recovery/evidence.py) and record
+the two digests in `processes_before_sha256` and `processes_after_sha256`.
+The example uses the three initial identities above and changes only
+voter 4. Include pending voters and voters that have already restarted.
+Stop if any other process changed, even if that peer is ready again.
+
+During the final reads, collect a fresh
 `processes` map in the cluster's `final` entry. It must match the
 successors exactly. If any voter restarted again, collect new evidence.
 The dependency manifest records the process pair for each live store.
-Without this pin the verifier checks the operator's cold reopen and
-readiness observations but cannot establish process continuity.
 
-When the plan pins both `initial_processes` and `keyrings`, collect
-`live_inputs` with each transition and the final local reads. The
+Collect `live_inputs` with each transition and the final local reads. The
 checkpoint lists every required voter under `required_live_inputs`.
 For each voter, reopen the live envelopes and read the available key
 identifiers again. Use the same store references and receipt fields as
@@ -976,7 +991,8 @@ strictly later than the preceding `recovered_at` in that cluster.
 After the last recovery, test a direct read on each voter again. Add a
 top-level `final` map to the report keyed by cluster. Each value must
 include the matching `membership_sha256` and `rollout`, a later UTC
-`verified_at`, and the full voter ID lists `ready` and `local_reads`.
+`verified_at`, the full voter ID lists `ready` and `local_reads`, and the
+fresh `processes` and `live_inputs` maps described above.
 Check `fleet.voter_recovery.rolling` for cluster and group counts. The
 verifier checks operator evidence. The operator performs the restarts
 and health checks. Verification never changes or destroys keys.

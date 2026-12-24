@@ -113,10 +113,11 @@ On resume it derives
 the earlier restart decision from the pinned roster and the corresponding
 prefix of verified receipts. The saved checkpoint must match that decision,
 including its next voter, scope, required keys and readiness set.
-Pin `initial_processes` and `keyrings` in each cluster for exact restart
-evidence. The verifier checks that each successor is new to the cluster,
-that the final reads use those successors and that every observed key
-set equals the approved set. With both pins, the operator reopens every
+Rolling plans require `initial_processes` and `keyrings` for each cluster. Each restart must carry the canonical SHA-256 digests of the
+full process roster observed before and after the restart. The verifier
+checks that only the planned voter changed, that its successor is new
+to the cluster, that the final reads use those successors and that every
+observed key set equals the approved set. The operator reopens every
 voter envelope and collects the full keyring ID list at each membership
 handoff and at the final local reads. The verifier compares those
 observations with the audited store IDs, envelope digests, wrapping
@@ -125,13 +126,21 @@ and collects readiness and read evidence.
 The offline verifier also accepts planned joint membership changes
 between restarts within a fixed audited fleet. It checks both majorities,
 requires all-voter reads and process continuity at each change, and keeps
-departing shard voters in the key inventory. A four-voter fixture covers
+departing shard voters in the key inventory. For native catalog exports,
+the union of incoming and outgoing voters across all stages must match the
+physical groups from the audited Raft or QuePaxa directories.
+A four-voter fixture covers
 checkpoint resume and final reconciliation. Live membership changes
 during rotation still require operational qualification.
 The checkpoint's `voter_key_index` maps successor keys to audited live
 stores and restart positions, including voters still awaiting recovery. Progress output
 always withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
+
+The local QuePaxa document and relational rotation drills passed with
+the full process roster checks and catalog reconciliation enabled. They
+used the existing local CLI and disposable test directories. This run
+did not check encrypted volume provisioning or live membership changes.
 
 Stripped Debug CLI `8e0f23c14403` passed the document and relational
 QuePaxa rotation drills on disposable encrypted APFS volumes. Each

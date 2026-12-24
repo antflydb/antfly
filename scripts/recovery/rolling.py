@@ -284,19 +284,13 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
         }
         if joint:
             step["joint_groups"] = joint
-        if "initial_processes" in pin:
-            step["expected_before_process"] = pin["initial_processes"][voter]
-        if "keyrings" in pin:
-            step["expected_available_keys"] = sorted(pin["keyrings"][voter])
+        step["expected_before_process"] = pin["initial_processes"][voter]
+        step["expected_available_keys"] = sorted(pin["keyrings"][voter])
     elif final_sha256 is None:
         step.update(next_check="final_local_reads", required_ready=sorted(order))
     else:
         step["next_check"] = "verify_retirement"
-    if (
-        step["next_check"] in {"membership_transition", "final_local_reads"}
-        and "initial_processes" in pin
-        and "keyrings" in pin
-    ):
+    if step["next_check"] in {"membership_transition", "final_local_reads"}:
         step["required_live_inputs"] = sorted(order)
     return step
 
@@ -416,7 +410,7 @@ def check_rolling_recovery(
     targets,
     now,
     *,
-    audited_stores=None,
+    audited_stores,
     progress=False,
     record_steps=False,
 ):
@@ -437,15 +431,16 @@ def check_rolling_recovery(
     # Fleet reconciliation supplies the audited store index for the entire
     # rollout. The first restart must follow every voter audit, even for a
     # fixed membership or a cluster whose restart sequence has not yet begun.
-    audited = None
-    if audited_stores is not None:
-        scopes = {member["scope_id"] for member in planned.values()}
-        if audited_stores.keys() != planned.keys() or not scopes <= reports.keys():
-            raise ValueError("incomplete fleet audit")
-        audited = max(timestamp(reports[scope][1]["completed_at"]) for scope in scopes)
-        if audited > now:
-            raise ValueError("future fleet audit")
-
+    scopes = {member["scope_id"] for member in planned.values()}
+    if (
+        not isinstance(audited_stores, dict)
+        or audited_stores.keys() != planned.keys()
+        or not scopes <= reports.keys()
+    ):
+        raise ValueError("incomplete fleet audit")
+    audited = max(timestamp(reports[scope][1]["completed_at"]) for scope in scopes)
+    if audited > now:
+        raise ValueError("future fleet audit")
     retiring = RetirementTargets(targets)
     group_count = 0
     steps = {}
@@ -455,12 +450,10 @@ def check_rolling_recovery(
             not isinstance(pin, dict)
             or pin.keys()
             - {
-                "keyrings",
-                "initial_processes",
                 "membership_transitions",
                 "membership_format",
             }
-            != {"membership_sha256", "order", "groups"}
+            != {"membership_sha256", "order", "groups", "initial_processes", "keyrings"}
             or not isinstance(pin["membership_sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
             or string_set(pin["order"]) != voters
@@ -470,26 +463,24 @@ def check_rolling_recovery(
             raise ValueError("invalid rolling cluster plan")
         # Bind the process seen before each restart to the trusted roster.
         # A successor must be fresh even relative to pending voters.
-        initial = pin.get("initial_processes")
-        processes = {}
-        seen = set()
-        if "initial_processes" in pin:
-            if not isinstance(initial, dict) or initial.keys() != voters:
-                raise ValueError("incomplete initial process inventory")
-            seen = string_set(list(initial.values()))
+        initial = pin["initial_processes"]
+        if not isinstance(initial, dict) or initial.keys() != voters:
+            raise ValueError("incomplete initial process inventory")
+        seen = string_set(list(initial.values()))
+        processes = initial.copy()
+        process_digest = digest(processes)
         # A pinned ring describes the entire approved set, including KMS
         # versions and any shared keys. Check pending voters before advising
         # the first restart, not only when their receipts eventually arrive.
-        if "keyrings" in pin:
-            rings = pin["keyrings"]
-            if not isinstance(rings, dict) or rings.keys() != voters:
-                raise ValueError("incomplete voter keyring coverage")
-            for voter, ring in rings.items():
-                approved = string_set(ring)
-                used, unknown = retiring.application(approved)
-                required = set(planned[cluster, voter]["stores"].values())
-                if used or unknown or not required <= approved:
-                    raise ValueError("invalid successor keyring for voter")
+        rings = pin["keyrings"]
+        if not isinstance(rings, dict) or rings.keys() != voters:
+            raise ValueError("incomplete voter keyring coverage")
+        for voter, ring in rings.items():
+            approved = string_set(ring)
+            used, unknown = retiring.application(approved)
+            required = set(planned[cluster, voter]["stores"].values())
+            if used or unknown or not required <= approved:
+                raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters)
         if "membership_format" in pin:
             if pin["membership_format"] != "catalog-groups-v1":
@@ -500,11 +491,7 @@ def check_rolling_recovery(
             for stage, _ in stages.values():
                 if stage["membership_sha256"] != digest([cluster, stage["groups"]]):
                     raise ValueError("membership export differs from rolling plan")
-        live = None
-        if initial and "keyrings" in pin:
-            if audited_stores is None:
-                raise ValueError("missing audited voter stores")
-            live = {v: audited_stores[cluster, v] for v in voters}
+        live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0]
         group_count += len(pin["groups"])
 
@@ -525,9 +512,12 @@ def check_rolling_recovery(
             if (
                 not isinstance(restart, dict)
                 or restart.keys()
-                != ({"before_process", "after_process"} if initial else set())
-                | ({"transition"} if handoff else set())
+                != ({"transition"} if handoff else set())
                 | {
+                    "before_process",
+                    "after_process",
+                    "processes_before_sha256",
+                    "processes_after_sha256",
                     "membership_sha256",
                     "started_at",
                     "ready_before",
@@ -544,25 +534,31 @@ def check_rolling_recovery(
                     restart["transition"],
                     prior,
                     stage["membership_sha256"],
-                    initial | processes,
+                    processes,
                     previous,
                     started,
                 )
                 check_live_inputs(restart["transition"]["live_inputs"], live, rings)
-            if initial:
-                successor = restart["after_process"]
-                if (
-                    restart["before_process"] != initial[voter]
-                    or not isinstance(successor, str)
-                    or not successor.strip()
-                    or successor in seen
-                ):
-                    raise ValueError("unexpected predecessor or reused voter process")
-                seen.add(successor)
-                processes[voter] = successor
+            successor = restart["after_process"]
+            if (
+                restart["before_process"] != initial[voter]
+                or not isinstance(successor, str)
+                or not successor.strip()
+                or successor in seen
+            ):
+                raise ValueError("unexpected predecessor or reused voter process")
+            seen.add(successor)
+            # Readiness can recover after an unplanned peer restart. Require
+            # the entire roster at both boundaries before advancing the cut.
+            if restart["processes_before_sha256"] != process_digest:
+                raise ValueError("process roster changed before voter restart")
+            processes[voter] = successor
+            process_digest = digest(processes)
+            if restart["processes_after_sha256"] != process_digest:
+                raise ValueError("process roster changed during voter restart")
             recovered = timestamp(row["recovered_at"])
             completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
-            if audited is not None and started < audited:
+            if started < audited:
                 raise ValueError("restart predates the fleet audit")
             if not completed <= started < recovered <= now or (
                 previous is not None and started <= previous
@@ -570,7 +566,7 @@ def check_rolling_recovery(
                 raise ValueError("stale, overlapping or out-of-order voter restart")
             previous = recovered
             available = string_set(restart["available_keys"])
-            if "keyrings" in pin and available != set(pin["keyrings"][voter]):
+            if available != set(rings[voter]):
                 raise ValueError("observed voter keyring differs from approved keys")
             used, unknown = retiring.application(available)
             if (
@@ -611,16 +607,16 @@ def check_rolling_recovery(
         if (
             not isinstance(result, dict)
             or result.keys()
-            != ({"processes"} if initial else set())
-            | ({"live_inputs"} if live is not None else set())
-            | {
+            != {
+                "processes",
+                "live_inputs",
                 "membership_sha256",
                 "rollout",
                 "verified_at",
                 "ready",
                 "local_reads",
             }
-            or (initial and result["processes"] != processes)
+            or result["processes"] != processes
             or result["membership_sha256"] != stage["membership_sha256"]
             or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
             or not previous < timestamp(result["verified_at"]) <= now
@@ -628,8 +624,7 @@ def check_rolling_recovery(
             or string_set(result["local_reads"]) != voters
         ):
             raise ValueError("incomplete or stale final cluster verification")
-        if live is not None:
-            check_live_inputs(result["live_inputs"], live, rings)
+        check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:
         summary["steps"] = steps
