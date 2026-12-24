@@ -3571,7 +3571,15 @@ test "three voter encrypted Raft quorum restores all voters after learner promot
     try encryptedHttpQuorum(.restored);
 }
 
-const EncryptedQuorumCut = enum { original, joint, stable, promoting, restored };
+test "three voter encrypted Raft quorum cold reopens during a voter swap" {
+    try encryptedHttpQuorum(.swapping);
+}
+
+test "three voter encrypted Raft quorum cold reopens after a voter swap" {
+    try encryptedHttpQuorum(.swapped);
+}
+
+const EncryptedQuorumCut = enum { original, joint, stable, promoting, restored, staged, swapping, swapped };
 
 fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
     const local = @import("antfly_local_sources");
@@ -3580,7 +3588,10 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const group: u64 = 3021;
+    const swapping = cut == .swapping or cut == .swapped;
     const voters = [_]u64{ 1, 2, 3 };
+    const all_nodes = [_]u64{ 1, 2, 3, 4 };
+    const initial_voters: []const u64 = if (swapping) &all_nodes else &voters;
     const marker = "private-quorum-row-88c037";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3642,10 +3653,14 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
         }
 
         fn matches(conf: raft_engine.core.ConfState, phase: EncryptedQuorumCut) bool {
-            const incoming: []const u64 = if (phase == .joint or phase == .stable) voters[0..2] else &voters;
-            const outgoing: []const u64 = if (phase == .joint) &voters else if (phase == .promoting) voters[0..2] else &.{};
-            const next: []const u64 = if (phase == .joint) &.{3} else &.{};
-            const learners: []const u64 = if (phase == .stable) &.{3} else &.{};
+            const incoming: []const u64 = switch (phase) {
+                .joint, .stable => voters[0..2],
+                .swapping, .swapped => &.{ 1, 2, 4 },
+                else => &voters,
+            };
+            const outgoing: []const u64 = if (phase == .joint or phase == .swapping) &voters else if (phase == .promoting) voters[0..2] else &.{};
+            const next: []const u64 = if (phase == .joint or phase == .swapping) &.{3} else &.{};
+            const learners: []const u64 = if (phase == .stable or phase == .swapped) &.{3} else if (phase == .staged) &.{4} else &.{};
             return !conf.auto_leave and std.mem.eql(u64, conf.voters, incoming) and
                 std.mem.eql(u64, conf.voters_outgoing, outgoing) and
                 std.mem.eql(u64, conf.learners_next, next) and std.mem.eql(u64, conf.learners, learners);
@@ -3664,19 +3679,63 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
 
         // With 2 paused, 1 and 3 have only the outgoing majority on
         // demotion and only the incoming majority on promotion.
-        fn checkJointWrite(peers: []@This(), phase: EncryptedQuorumCut, comptime key: []const u8) !void {
+        fn checkJointWrite(peers: []@This(), phase: EncryptedQuorumCut, follower: usize, comptime key: []const u8) !void {
             const value = marker ++ "-" ++ key;
             const prior = peers[0].sim.?.raftStatus(group).?.hard.commit_index;
             try peers[0].sim.?.propose(group, "put:" ++ key ++ "=" ++ value);
             for (0..64) |_| {
                 try peers[0].progress(false);
-                try peers[2].progress(false);
+                try peers[follower].progress(false);
                 try sleepForNanos(std.time.ns_per_ms);
             }
-            try std.testing.expect(peers[2].sim.?.raftStatus(group).?.last_index > prior);
+            try std.testing.expect(peers[follower].sim.?.raftStatus(group).?.last_index > prior);
             try std.testing.expectEqual(prior, peers[0].sim.?.raftStatus(group).?.hard.commit_index);
             for (peers) |*node| try std.testing.expect(!try node.contains(key, value));
             try waitForCut(peers, phase, key, value);
+        }
+
+        fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut) !void {
+            // Provision all encrypted stores first, then pre-position 4 as a
+            // learner. The swap itself keeps three voters on each side.
+            for (peers, 0..) |*peer, i| {
+                try peer.sim.?.start();
+                peer.started = true;
+                try peer.sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1 }, .peer_node_ids = &all_nodes } });
+            }
+            for (peers, 0..) |*peer, i| {
+                for (peers, 0..) |*other, j| {
+                    if (i == j) continue;
+                    try peer.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = j + 1, .endpoints = &.{.{ .protocol = .http, .address = try other.sim.?.baseUri(alloc), .metadata = "" }} } });
+                }
+                _ = try peer.sim.?.stepOnce();
+            }
+            const leader = &peers[0].sim.?;
+            try leader.campaignGroup(group);
+            for (0..256) |_| {
+                for (peers) |*peer| try peer.progress(false);
+                if (leader.raftStatus(group).?.soft.role == .leader) break;
+                try sleepForNanos(std.time.ns_per_ms);
+            } else return error.EncryptedQuorumDidNotConverge;
+            try leader.propose(group, "put:doc=" ++ marker);
+            var preposition = [_]raft_engine.core.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 4 }};
+            try leader.proposeConfChangeV2(group, .{ .transition = .joint_implicit, .changes = &preposition });
+            try waitForCut(peers, .staged, "doc", marker);
+            var changes = [_]raft_engine.core.ConfChangeSingle{
+                .{ .change_type = .add_node, .node_id = 4 },
+                .{ .change_type = .add_learner_node, .node_id = 3 },
+            };
+            try leader.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
+            try waitForCut(peers, .swapping, "doc", marker);
+            // Neither the outgoing-only pair (1,3) nor the incoming-only
+            // pair (1,4) can publish a row until the other voters resume.
+            try checkJointWrite(peers, .swapping, 2, "outgoing");
+            try checkJointWrite(peers, .swapping, 3, "incoming");
+            if (phase == .swapped) {
+                try leader.proposeConfChangeV2(group, .{});
+                try waitForCut(peers, .swapped, "incoming", marker ++ "-incoming");
+                try leader.propose(group, "put:successor=" ++ marker ++ "-successor");
+                try waitForCut(peers, .swapped, "successor", marker ++ "-successor");
+            }
         }
 
         fn waitForCut(peers: []@This(), phase: EncryptedQuorumCut, key: []const u8, value: []const u8) !void {
@@ -3694,13 +3753,14 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
         }
     };
 
-    var nodes: [3]Node = @splat(.{});
-    for (&nodes) |*node| node.descriptor_store = raft_engine.core.MemoryStorage.init(a);
-    defer for (&nodes) |*node| {
+    var storage_nodes: [4]Node = @splat(.{});
+    const nodes = storage_nodes[0..initial_voters.len];
+    for (nodes) |*node| node.descriptor_store = raft_engine.core.MemoryStorage.init(a);
+    defer for (nodes) |*node| {
         node.close();
         node.descriptor_store.deinit();
     };
-    for (&nodes, 0..) |*node, i| {
+    for (nodes, 0..) |*node, i| {
         const name = try std.fmt.allocPrint(paths, "node-{d}", .{i + 1});
         try tmp.dir.createDir(io, name, .default_dir);
         node.directory = try std.fs.path.join(paths, &.{ root, name });
@@ -3713,75 +3773,79 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
         node.keys = .{ .alloc = a, .io = io, .path = key_path };
         node.cfg = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "projection" }), .managed_keys = .{ .node_scope = @splat(@intCast(i + 1)), .provider = node.keys.provider(), .io = io } };
         node.projection = try physical.RaftApplyStore.init(a, node.cfg);
-        node.factory = .{ .alloc = a, .store = &node.descriptor_store, .peers = &voters };
+        node.factory = .{ .alloc = a, .store = &node.descriptor_store, .peers = initial_voters };
         node.sim = try ManagedHttpHostSimulation.init(a, .{ .async_transport = false, .host = .{
             .http = .{ .host = .{ .local_node_id = i + 1, .replica_root_dir = node.directory, .replica_state_backend = .wal }, .transport = .{ .snapshot = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "artifacts" }) } } },
             .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = node.owner, .keyring_path = key_path } }, .applied_watermark_persist_interval = 1 },
         } }, .{ .host = .{ .http = .{ .host = .{ .descriptor_factory = node.factory.iface() } }, .data_snapshot_builder = node.projection.?.snapshotBuilder() } });
     }
 
-    for (nodes[0..2], 0..) |*node, i| {
-        try node.sim.?.start();
-        node.started = true;
-        try node.sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1 }, .peer_node_ids = &voters } });
-    }
-    for (nodes[0..2], 0..) |*node, i| {
-        const other = 1 - i;
-        try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = other + 1, .endpoints = &.{.{ .protocol = .http, .address = try nodes[other].sim.?.baseUri(paths), .metadata = "" }} } });
-        _ = try node.sim.?.stepOnce();
-    }
-    try nodes[0].sim.?.campaignGroup(group);
-    try std.testing.expectEqual(@as(?u64, 1), try waitForLeader(&nodes[0].sim.?, &nodes[1].sim.?, group, 256));
-    try nodes[0].sim.?.propose(group, "put:doc=" ++ marker);
-    for (0..256) |_| {
-        try stepHttpPair(&nodes[0].sim.?, &nodes[1].sim.?);
-        if (try nodes[0].hasRow() and try nodes[1].hasRow()) break;
-        try sleepForNanos(std.time.ns_per_ms);
-    }
-    try std.testing.expect(try nodes[0].hasRow() and try nodes[1].hasRow());
-    try std.testing.expect(!try nodes[2].hasRow());
-    try nodes[2].sim.?.start();
-    nodes[2].started = true;
-    try nodes[2].sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = 3, .local_node_id = 3 }, .peer_node_ids = &voters } });
-    for (nodes[0..2], 0..) |*node, i| {
-        try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = 3, .endpoints = &.{.{ .protocol = .http, .address = try nodes[2].sim.?.baseUri(paths), .metadata = "" }} } });
-        try nodes[2].sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = i + 1, .endpoints = &.{.{ .protocol = .http, .address = try node.sim.?.baseUri(paths), .metadata = "" }} } });
-    }
-    for (0..512) |_| {
-        for (&nodes) |*node| _ = try node.sim.?.stepOnce();
-        if (try nodes[2].hasRow()) break;
-        try sleepForNanos(std.time.ns_per_ms);
-    }
-    if (cut != .original) {
-        try std.testing.expect(try nodes[2].hasRow());
-        var changes = [_]raft_engine.core.ConfChangeSingle{
-            .{ .change_type = .add_learner_node, .node_id = 3 },
-        };
-        try nodes[0].sim.?.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
-        try Node.waitForCut(&nodes, .joint, "doc", marker);
-
-        try Node.checkJointWrite(&nodes, .joint, "joint");
-
-        if (cut != .joint) {
-            try nodes[0].sim.?.proposeConfChangeV2(group, .{});
-            try Node.waitForCut(&nodes, .stable, "joint", marker ++ "-joint");
-            try nodes[0].sim.?.propose(group, "put:stable=" ++ marker ++ "-stable");
-            try Node.waitForCut(&nodes, .stable, "stable", marker ++ "-stable");
+    if (swapping) {
+        try Node.replaceVoter(nodes, paths, cut);
+    } else {
+        for (nodes[0..2], 0..) |*node, i| {
+            try node.sim.?.start();
+            node.started = true;
+            try node.sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1 }, .peer_node_ids = &voters } });
         }
-        if (cut == .promoting or cut == .restored) {
-            changes[0].change_type = .add_node;
+        for (nodes[0..2], 0..) |*node, i| {
+            const other = 1 - i;
+            try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = other + 1, .endpoints = &.{.{ .protocol = .http, .address = try nodes[other].sim.?.baseUri(paths), .metadata = "" }} } });
+            _ = try node.sim.?.stepOnce();
+        }
+        try nodes[0].sim.?.campaignGroup(group);
+        try std.testing.expectEqual(@as(?u64, 1), try waitForLeader(&nodes[0].sim.?, &nodes[1].sim.?, group, 256));
+        try nodes[0].sim.?.propose(group, "put:doc=" ++ marker);
+        for (0..256) |_| {
+            try stepHttpPair(&nodes[0].sim.?, &nodes[1].sim.?);
+            if (try nodes[0].hasRow() and try nodes[1].hasRow()) break;
+            try sleepForNanos(std.time.ns_per_ms);
+        }
+        try std.testing.expect(try nodes[0].hasRow() and try nodes[1].hasRow());
+        try std.testing.expect(!try nodes[2].hasRow());
+        try nodes[2].sim.?.start();
+        nodes[2].started = true;
+        try nodes[2].sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = 3, .local_node_id = 3 }, .peer_node_ids = &voters } });
+        for (nodes[0..2], 0..) |*node, i| {
+            try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = 3, .endpoints = &.{.{ .protocol = .http, .address = try nodes[2].sim.?.baseUri(paths), .metadata = "" }} } });
+            try nodes[2].sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = i + 1, .endpoints = &.{.{ .protocol = .http, .address = try node.sim.?.baseUri(paths), .metadata = "" }} } });
+        }
+        for (0..512) |_| {
+            for (nodes) |*node| _ = try node.sim.?.stepOnce();
+            if (try nodes[2].hasRow()) break;
+            try sleepForNanos(std.time.ns_per_ms);
+        }
+        if (cut != .original) {
+            try std.testing.expect(try nodes[2].hasRow());
+            var changes = [_]raft_engine.core.ConfChangeSingle{
+                .{ .change_type = .add_learner_node, .node_id = 3 },
+            };
             try nodes[0].sim.?.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
-            try Node.waitForCut(&nodes, .promoting, "stable", marker ++ "-stable");
-            try Node.checkJointWrite(&nodes, .promoting, "promote");
-        }
-        if (cut == .restored) {
-            try nodes[0].sim.?.proposeConfChangeV2(group, .{});
-            try Node.waitForCut(&nodes, .restored, "promote", marker ++ "-promote");
-            try nodes[0].sim.?.propose(group, "put:restored=" ++ marker ++ "-restored");
-            try Node.waitForCut(&nodes, .restored, "restored", marker ++ "-restored");
+            try Node.waitForCut(nodes, .joint, "doc", marker);
+
+            try Node.checkJointWrite(nodes, .joint, 2, "joint");
+
+            if (cut != .joint) {
+                try nodes[0].sim.?.proposeConfChangeV2(group, .{});
+                try Node.waitForCut(nodes, .stable, "joint", marker ++ "-joint");
+                try nodes[0].sim.?.propose(group, "put:stable=" ++ marker ++ "-stable");
+                try Node.waitForCut(nodes, .stable, "stable", marker ++ "-stable");
+            }
+            if (cut == .promoting or cut == .restored) {
+                changes[0].change_type = .add_node;
+                try nodes[0].sim.?.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
+                try Node.waitForCut(nodes, .promoting, "stable", marker ++ "-stable");
+                try Node.checkJointWrite(nodes, .promoting, 2, "promote");
+            }
+            if (cut == .restored) {
+                try nodes[0].sim.?.proposeConfChangeV2(group, .{});
+                try Node.waitForCut(nodes, .restored, "promote", marker ++ "-promote");
+                try nodes[0].sim.?.propose(group, "put:restored=" ++ marker ++ "-restored");
+                try Node.waitForCut(nodes, .restored, "restored", marker ++ "-restored");
+            }
         }
     }
-    for (&nodes, 0..) |*node, i| {
+    for (nodes, 0..) |*node, i| {
         try std.testing.expect(try node.hasRow());
         const status = node.sim.?.raftStatus(group).?;
         try std.testing.expect(Node.matches(status.conf_state, cut));
@@ -3801,6 +3865,12 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
         var initial = try wal.storage().initialState(a);
         defer initial.deinit(a);
         try std.testing.expect(Node.matches(initial.conf_state, cut));
+        if (swapping) {
+            try std.testing.expect(try node.contains("outgoing", marker ++ "-outgoing"));
+            try std.testing.expect(try node.contains("incoming", marker ++ "-incoming"));
+            if (cut == .swapped) try std.testing.expect(try node.contains("successor", marker ++ "-successor"));
+            continue;
+        }
         if (cut != .original) try std.testing.expect(try node.contains("joint", marker ++ "-joint"));
         if (cut != .original and cut != .joint) try std.testing.expect(try node.contains("stable", marker ++ "-stable"));
         if (cut == .promoting or cut == .restored) try std.testing.expect(try node.contains("promote", marker ++ "-promote"));

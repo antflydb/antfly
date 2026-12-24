@@ -15808,6 +15808,23 @@ leader's commit index stays unchanged and no projection exposes the row.
 Resuming voter 2 allows the write to commit. Each cold open checks both
 voter sets, current and pending learners, the applied watermark and the rows.
 
+Two more loopback cases provision four encrypted stores, move node 4
+to learner status and then promote it while demoting node 3. The old
+voters are 1, 2 and 3. The new voters are 1, 2 and 4. During joint
+consensus, nodes 1 and 3 alone cannot commit a write. Neither can nodes
+1 and 4. The isolated follower receives the entry in both cases. All
+four projections withhold it until the other peers resume. One case
+cold-opens every WAL and projection during joint consensus. The other
+leaves joint consensus, commits a new row and cold-opens all four stores,
+including the demoted learner. Both cases check the committed rows, exact
+voter and learner sets, durable positions and absence of the plaintext
+marker on disk.
+
+All seven encrypted quorum cases passed in a stripped Debug build on
+macOS arm64. Both swap cases passed three further runs. These tests
+qualify the local Raft storage behavior independently of the operator's
+collection of committed placement reports.
+
 The harness supplies replica placement and keyrings and explicitly controls
 joint exit to observe both phases before automatic reconciliation. These
 tests use loopback HTTP and do not exercise deployed TLS. The recovery suite runs
