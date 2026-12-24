@@ -280,11 +280,14 @@ pub const AzureLocation = struct {
     /// Set only by abfss:// authorities.
     account: ?[]u8,
     container: []u8,
+    /// `container`, or `container@host` for abfss://, which also pins the cloud.
+    bucket: []u8,
     key: []u8,
 
     pub fn deinit(self: *AzureLocation, alloc: Allocator) void {
         if (self.account) |value| alloc.free(value);
         alloc.free(self.container);
+        alloc.free(self.bucket);
         alloc.free(self.key);
         self.* = undefined;
     }
@@ -315,7 +318,9 @@ pub fn parseAzureLocationAlloc(alloc: Allocator, uri: []const u8) !AzureLocation
     errdefer alloc.free(key);
     const owned_account: ?[]u8 = if (account) |value| try alloc.dupe(u8, value) else null;
     errdefer if (owned_account) |value| alloc.free(value);
-    return .{ .account = owned_account, .container = try alloc.dupe(u8, container), .key = key };
+    const bucket = if (account != null) try std.fmt.allocPrint(alloc, "{s}@{s}", .{ container, host }) else try alloc.dupe(u8, container);
+    errdefer alloc.free(bucket);
+    return .{ .account = owned_account, .container = try alloc.dupe(u8, container), .bucket = bucket, .key = key };
 }
 
 /// Null when the key is empty, badly encoded, or contains control characters.
@@ -1517,7 +1522,8 @@ fn downloadAzureContentAllocInternal(
     const ceiling = try DownloadCeiling.init(context, security);
     try ceiling.check();
     var client = blk: {
-        var cfg = try objectstore.Azure.configAlloc(transport_alloc, connection.credentials, connection.account, connection.endpoint, null, context.io, context.io);
+        var cfg = objectstore.Azure.configAlloc(transport_alloc, connection.credentials, connection.account, connection.endpoint, location.bucket, context.io, context.io) catch |err|
+            return if (err == error.AzureAccountMismatch) error.AzureConnectionNotFoundOrOutOfScope else err;
         errdefer cfg.deinit(transport_alloc);
         try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
         cfg.http_client_config = downloadHttpConfig(security, alloc);
@@ -1529,7 +1535,7 @@ fn downloadAzureContentAllocInternal(
     defer client.deinit();
     var store = client.client();
     store.allocator = alloc;
-    return readStoreObjectAlloc(alloc, &store, location.container, location.key, .{ .cancellation = context.cancellation }, security, ceiling);
+    return readStoreObjectAlloc(alloc, &store, location.bucket, location.key, .{ .cancellation = context.cancellation }, security, ceiling);
 }
 
 fn downloadS3Alloc(
@@ -2989,6 +2995,11 @@ test "Azure locators and scopes stay within the connection account" {
     for ([_][]const u8{ "az://other/objects/approved/doc", "az://originals/objects/approved-elsewhere/doc", "abfss://originals@other.dfs.core.windows.net/objects/approved/doc" }) |uri|
         try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, downloadAzureContentAlloc(a, null, uri, null, &connection));
     try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, downloadContentAlloc(a, "az://originals/objects/approved/doc", null, null));
+
+    // The same account name in another cloud is a different account.
+    var public = connection;
+    public.endpoint = @constCast("https://acct.blob.core.windows.net");
+    try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, downloadAzureContentAlloc(a, null, "abfss://originals@acct.dfs.core.chinacloudapi.cn/objects/approved/doc", null, &public));
 }
 
 test "Azure transport sends the scoped credential and enforces byte bounds" {

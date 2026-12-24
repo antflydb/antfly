@@ -461,6 +461,9 @@ pub fn remoteContentErrorIsPermanent(err: anyerror) bool {
         error.InvalidGcsUrl,
         error.GcsConnectionNotFoundOrOutOfScope,
         error.AmbiguousGcsConnection,
+        error.InvalidAzureUrl,
+        error.AzureConnectionNotFoundOrOutOfScope,
+        error.AmbiguousAzureConnection,
         error.InvalidConnectionCredentials,
         error.InvalidRequest,
         error.Unauthorized,
@@ -535,6 +538,8 @@ test "remote fetch classification retries only transient failures" {
     try std.testing.expect(!remoteHttpStatusIsTransient(700));
 
     try std.testing.expect(remoteContentErrorIsPermanent(error.HostNotAllowed));
+    for ([_]anyerror{ error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection }) |err|
+        try std.testing.expect(remoteContentErrorIsPermanent(err));
     try std.testing.expect(remoteContentErrorIsPermanent(error.StreamTooLong));
     try std.testing.expect(remoteContentErrorIsPermanent(error.InvalidFormat));
     try std.testing.expect(remoteContentErrorIsPermanent(error.AccessDenied));

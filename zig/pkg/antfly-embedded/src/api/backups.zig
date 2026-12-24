@@ -359,7 +359,7 @@ pub const RemoteBackupStore = struct {
                 );
                 create_bucket_if_missing = external.bucket_provisioning == .create_if_missing;
                 resolved_credentials = try common_config.Config.resolveExternalIoCredentials(alloc, external, options.secret_store);
-                break :cfg try azureConfigForConnection(alloc, resolved_credentials.?.apply(external), network_io, options.filesystem_io);
+                break :cfg try azureConfigForConnection(alloc, resolved_credentials.?.apply(external), bucket, network_io, options.filesystem_io);
             } else try object_storage.Azure.configFromEnvAlloc(alloc, bucket, network_io, options.filesystem_io);
             errdefer cfg.deinit(alloc);
             break :blk try object_storage.Azure.Client.init(alloc, cfg);
@@ -1657,6 +1657,7 @@ pub fn gcsConfigForConnection(
 pub fn azureConfigForConnection(
     alloc: std.mem.Allocator,
     external: common_config.Config.ExternalIoConnectionConfig,
+    bucket: ?[]const u8,
     network_io: ?std.Io,
     filesystem_io: ?std.Io,
 ) !object_storage.Azure.Config {
@@ -1665,7 +1666,7 @@ pub fn azureConfigForConnection(
         external.azure_credentials,
         external.account,
         external.endpoint,
-        null,
+        bucket,
         network_io,
         filesystem_io,
     );

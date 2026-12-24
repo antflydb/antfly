@@ -159,7 +159,9 @@ For Azure Blob Storage, select `azure_blob` and name the storage account.
 `default` first uses `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_KEY`, or
 `AZURE_STORAGE_SAS_TOKEN` when they belong to the selected account. It then uses
 a client secret or workload identity token from the standard `AZURE_*`
-variables, and finally the managed identity endpoint. `workload_identity` reads
+variables, and finally the managed identity endpoint. If the variables hold a
+key, SAS token, or custom endpoint that does not name its account, set
+`AZURE_STORAGE_ACCOUNT`; Antfly refuses to guess. `workload_identity` reads
 any omitted field from the variables that AKS injects. Reference `account_key`,
 `sas_token`, and `client_secret` through `${secret:...}`.
 
@@ -174,7 +176,8 @@ lifecycle rule to expire them, because Antfly deletes only the current version.
 
 Azure locations are written `az://container/prefix`. The Hadoop form
 `abfss://container@account.dfs.core.windows.net/prefix` is also accepted and
-names the account explicitly.
+names the account and cloud explicitly. It is rejected when either differs from
+the connection's.
 
 Primary-storage credentials grant database write authority. Keep them separate
 from source-reading credentials. S3 template reads use `remote_content.s3`.

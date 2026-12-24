@@ -8130,7 +8130,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const tabular_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = tables_test_module,
-        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair", "partial PDF review", "partial generation grounds", "recovery model requires immutable reader pins" },
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair", "partial PDF review", "partial generation grounds", "recovery model requires immutable reader pins", "remote fetch classification" },
     });
     b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
         .dependOn(&b.addRunArtifact(tabular_tests).step);

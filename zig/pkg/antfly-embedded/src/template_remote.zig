@@ -579,13 +579,15 @@ fn formatRemoteFetchErrorDirective(alloc: Allocator, err: anyerror) ![]const u8 
         return template_mod.formatErrorDirective(alloc, 503, @errorName(err));
     return switch (err) {
         error.StreamTooLong => try template_mod.formatErrorDirective(alloc, 413, @errorName(err)),
-        error.InvalidGcsUrl => try template_mod.formatErrorDirective(alloc, 400, @errorName(err)),
+        error.InvalidGcsUrl, error.InvalidAzureUrl => try template_mod.formatErrorDirective(alloc, 400, @errorName(err)),
         error.PathNotAllowed => try template_mod.formatErrorDirective(alloc, 403, @errorName(err)),
         error.HttpCredentialNotFoundOrOutOfScope,
         error.UnsupportedRemoteContentCredential,
         error.CredentialDestinationNotAllowed,
         error.GcsConnectionNotFoundOrOutOfScope,
         error.AmbiguousGcsConnection,
+        error.AzureConnectionNotFoundOrOutOfScope,
+        error.AmbiguousAzureConnection,
         error.S3CredentialNotFoundOrOutOfScope,
         error.InvalidCredentialName,
         => try template_mod.formatErrorDirective(alloc, 403, @errorName(err)),
@@ -2518,7 +2520,7 @@ test "remote fetch transport failures retain retryability through template direc
         try std.testing.expect(std.mem.indexOf(u8, directive, @errorName(failure)) != null);
         try std.testing.expectError(error.TransientPromptFailure, validateRenderedTemplate(a, directive));
     }
-    for ([_]anyerror{ error.PathNotAllowed, error.HttpCredentialNotFoundOrOutOfScope, error.InvalidGcsUrl, error.StreamTooLong }) |failure| {
+    for ([_]anyerror{ error.PathNotAllowed, error.HttpCredentialNotFoundOrOutOfScope, error.InvalidGcsUrl, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection, error.StreamTooLong }) |failure| {
         const directive = try formatRemoteFetchErrorDirective(a, failure);
         defer a.free(directive);
         try std.testing.expectError(error.PermanentPromptFailure, validateRenderedTemplate(a, directive));

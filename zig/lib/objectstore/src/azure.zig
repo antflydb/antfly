@@ -179,12 +179,34 @@ pub const Location = struct {
     pub fn endpointAlloc(self: Location, alloc: Allocator) !?[]u8 {
         return try accountEndpointAlloc(alloc, self.account orelse return null, self.cloud_suffix.?);
     }
+
+    /// The same account name in another cloud is a different account. Custom
+    /// endpoints (emulators, private gateways) do not identify a cloud.
+    fn check(self: Location, account: []const u8, endpoint: []const u8) !void {
+        if (!std.mem.eql(u8, self.account orelse return, account)) return error.AzureAccountMismatch;
+        const actual = endpointAuthority(endpoint) orelse return;
+        if (!std.mem.eql(u8, actual.cloud_suffix, self.cloud_suffix.?)) return error.AzureAccountMismatch;
+    }
 };
 
 /// Container component used for allowlists; invalid buckets are returned
 /// unchanged and rejected later by the client.
 pub fn containerName(bucket: []const u8) []const u8 {
     return bucket[0 .. std.mem.indexOfScalar(u8, bucket, '@') orelse bucket.len];
+}
+
+/// Account and cloud named by a `https://<account>.blob.<suffix>` endpoint.
+fn endpointAuthority(endpoint: []const u8) ?struct { account: []const u8, cloud_suffix: []const u8 } {
+    const uri = std.Uri.parse(endpoint) catch return null;
+    const host = (uri.host orelse return null).percent_encoded;
+    const dot = std.mem.indexOfScalar(u8, host, '.') orelse return null;
+    validateAccount(host[0..dot]) catch return null;
+    for (cloud_suffixes) |suffix| {
+        const service = host[dot + 1 ..];
+        if (service.len == "blob.".len + suffix.len and std.mem.startsWith(u8, service, "blob.") and std.mem.endsWith(u8, service, suffix))
+            return .{ .account = host[0..dot], .cloud_suffix = suffix };
+    }
+    return null;
 }
 
 fn accountEndpointAlloc(alloc: Allocator, account: []const u8, suffix: []const u8) ![]u8 {
@@ -208,7 +230,8 @@ pub fn validateContainer(value: []const u8) !void {
 
 /// Shared authentication/transport construction for every Azure connection.
 /// `account` and `endpoint` override environment defaults. `bucket`, when it
-/// carries an account authority, supplies them for connectionless access.
+/// carries an account authority, supplies whichever of them is missing and must
+/// agree with the rest.
 pub fn configAlloc(
     alloc: Allocator,
     credentials: Credentials,
@@ -218,19 +241,34 @@ pub fn configAlloc(
     network_io: ?std.Io,
     filesystem_io: ?std.Io,
 ) !Config {
-    try credentials.validate();
-    const location: ?Location = if (bucket) |value| try Location.parse(value) else null;
-
     var env = if (credentials.source == .default) try Environment.load(alloc) else Environment{};
     defer env.deinit(alloc);
+    return configWithEnvironmentAlloc(alloc, credentials, account_override, endpoint_override, bucket, network_io, filesystem_io, &env);
+}
+
+fn configWithEnvironmentAlloc(
+    alloc: Allocator,
+    credentials: Credentials,
+    account_override: ?[]const u8,
+    endpoint_override: ?[]const u8,
+    bucket: ?[]const u8,
+    network_io: ?std.Io,
+    filesystem_io: ?std.Io,
+    env: *const Environment,
+) !Config {
+    try credentials.validate();
+    const location: ?Location = if (bucket) |value| try Location.parse(value) else null;
 
     const selected = account_override orelse
         (if (location) |value| value.account else null) orelse
         env.account orelse return error.MissingAzureAccount;
     try validateAccount(selected);
     // Static environment credentials belong to one account. Do not offer them
-    // to a different account named by the connection or URI.
-    const env_applies = env.account == null or std.mem.eql(u8, env.account.?, selected);
+    // to a different account named by the connection or URI, and refuse to
+    // guess when nothing says which account they belong to.
+    if (env.account == null and (env.account_key != null or env.sas_token != null or (env.endpoint != null and endpoint_override == null)))
+        return error.MissingAzureAccount;
+    const env_applies = if (env.account) |value| std.mem.eql(u8, value, selected) else false;
 
     const account = try alloc.dupe(u8, selected);
     errdefer alloc.free(account);
@@ -241,6 +279,7 @@ pub fn configAlloc(
     else
         try accountEndpointAlloc(alloc, selected, cloud_suffixes[0]);
     errdefer alloc.free(endpoint);
+    if (location) |value| try value.check(selected, endpoint);
 
     const resolved: Auth = switch (credentials.source) {
         .default => if (env_applies and env.account_key != null)
@@ -307,6 +346,7 @@ const Environment = struct {
     fn load(alloc: Allocator) !Environment {
         var self: Environment = if (envValue("AZURE_STORAGE_CONNECTION_STRING")) |value| try parseConnectionStringAlloc(alloc, value) else .{};
         errdefer self.deinit(alloc);
+        try self.deriveAccount(alloc);
         if (self.account == null) if (envValue("AZURE_STORAGE_ACCOUNT") orelse envValue("AZURE_STORAGE_ACCOUNT_NAME")) |value| {
             self.account = try alloc.dupe(u8, value);
         };
@@ -318,7 +358,15 @@ const Environment = struct {
         if (self.endpoint == null) if (envValue("AZURE_STORAGE_BLOB_ENDPOINT")) |value| {
             self.endpoint = try alloc.dupe(u8, value);
         };
+        try self.deriveAccount(alloc);
         return self;
+    }
+
+    /// SAS connection strings from the portal name the account only in BlobEndpoint.
+    fn deriveAccount(self: *Environment, alloc: Allocator) !void {
+        if (self.account != null) return;
+        const authority = endpointAuthority(self.endpoint orelse return) orelse return;
+        self.account = try alloc.dupe(u8, authority.account);
     }
 
     fn deinit(self: *Environment, alloc: Allocator) void {
@@ -560,7 +608,7 @@ pub const Client = struct {
 
     fn containerFor(self: *const Client, bucket: []const u8) ![]const u8 {
         const location = try Location.parse(bucket);
-        if (location.account) |account| if (!std.mem.eql(u8, account, self.cfg.account)) return error.AzureAccountMismatch;
+        try location.check(self.cfg.account, self.cfg.endpoint);
         return location.container;
     }
 
@@ -785,8 +833,23 @@ pub const Client = struct {
         });
         defer response.deinit(alloc);
         // Another commit to the same name discards this upload's blocks.
-        if (response.hasCode("InvalidBlockList")) return error.Conflict;
+        if (response.hasCode("InvalidBlockList")) {
+            if (try self.lostPrecondition(alloc, bucket, key, opts)) return error.PreconditionFailed;
+            return error.Conflict;
+        }
         return publishResult(alloc, &response, opts);
+    }
+
+    /// Whether the blob's current state already rules out a conditional publish.
+    fn lostPrecondition(self: *Client, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.PutOptions) !bool {
+        if (!opts.if_none_match and opts.if_match_etag == null) return false;
+        var current = self.statObject(alloc, bucket, key, .{ .cancellation = opts.cancellation }) catch |err| switch (err) {
+            error.FileNotFound => return !opts.if_none_match,
+            else => return err,
+        };
+        defer current.deinit(alloc);
+        const expected = opts.if_match_etag orelse return true;
+        return !std.mem.eql(u8, stripQuotes(expected), current.etag orelse return true);
     }
 
     fn getObject(self: *Client, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -903,11 +966,11 @@ pub const Client = struct {
         defer if (marker) |value| alloc.free(value);
         while (true) {
             var page = try self.listPage(alloc, bucket, opts, marker);
-            const start_after = opts.start_after orelse return page;
-            // `startFrom` is inclusive, and emulators ignore it. Filter every
-            // page, and hide pages that hold nothing past the cursor.
             errdefer page.deinit(alloc);
-            try dropThrough(alloc, &page, start_after);
+            // `startFrom` is inclusive, and emulators ignore it.
+            if (opts.start_after) |start_after| try dropThrough(alloc, &page, start_after);
+            // Azure may return an empty page with more to follow, and the
+            // filters here can empty one. Callers read an empty page as the end.
             const next = page.next_continuation_token orelse return page;
             if (page.entries.len != 0 or page.common_prefixes.len != 0) return page;
             if (marker) |previous| {
@@ -1446,6 +1509,72 @@ fn listBody(comptime names: []const []const u8, comptime next: []const u8) []con
     return "<EnumerationResults><Blobs>" ++ blobs ++ "</Blobs><NextMarker>" ++ next ++ "</NextMarker></EnumerationResults>";
 }
 
+test "azure listing follows markers past empty pages" {
+    const base = "https://acct.blob.core.windows.net/box?restype=container&comp=list&maxresults=2&prefix=p%2F";
+    const directory = "<EnumerationResults><Blobs><Blob><Name>p/dir</Name><Properties><Content-Length>0</Content-Length><ResourceType>directory</ResourceType></Properties></Blob></Blobs><NextMarker>m2</NextMarker></EnumerationResults>";
+    var fake = FakeTransport{ .steps = &.{
+        .{ .method = .GET, .url = base, .status = 200, .response_body = listBody(&.{}, "m1") },
+        .{ .method = .GET, .url = base ++ "&marker=m1", .status = 200, .response_body = directory },
+        .{ .method = .GET, .url = base ++ "&marker=m2", .status = 200, .response_body = listBody(&.{"p/a"}, "m3") },
+        .{ .method = .GET, .url = base ++ "&marker=m3", .status = 200, .response_body = listBody(&.{}, "") },
+        .{ .method = .GET, .url = base ++ "&marker=m4", .status = 200, .response_body = listBody(&.{}, "m4") },
+    } };
+    const a = std.testing.allocator;
+    var azure = try testClient(a, &fake);
+    defer azure.deinit();
+    var listing = azure.client();
+    var page = try listing.listObjects("box", .{ .prefix = "p/", .recursive = true, .max_keys = 2 });
+    defer page.deinit(a);
+    try std.testing.expectEqualStrings("p/a", page.entries[0].key);
+    try std.testing.expectEqualStrings("m3", page.next_continuation_token.?);
+    var last = try listing.listObjects("box", .{ .prefix = "p/", .recursive = true, .max_keys = 2, .continuation_token = "m3" });
+    defer last.deinit(a);
+    try std.testing.expect(last.entries.len == 0 and last.next_continuation_token == null);
+    try std.testing.expectError(error.InvalidContinuationToken, listing.listObjects("box", .{ .prefix = "p/", .recursive = true, .max_keys = 2, .continuation_token = "m4" }));
+    try std.testing.expectEqual(fake.steps.len, fake.next);
+}
+
+test "azure block uploads report a lost conditional race as a precondition failure" {
+    const Race = struct {
+        stat_status: u16,
+        list_code: []const u8 = "InvalidBlockList",
+
+        fn request(raw: ?*anyopaque, alloc: Allocator, req: TransportRequest) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var response = TransportResponse{ .status = 201, .body = try alloc.dupe(u8, "") };
+            errdefer response.deinit(alloc);
+            if (req.method == .HEAD) {
+                response.status = self.stat_status;
+                response.content_length = 6;
+                if (self.stat_status == 200) response.etag = try alloc.dupe(u8, "\"0x2\"");
+            } else if (std.mem.endsWith(u8, req.url, "comp=blocklist")) {
+                response.status = 400;
+                response.error_code = try alloc.dupe(u8, self.list_code);
+            }
+            return response;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blob", .data = "abcdef" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "blob", a);
+    defer a.free(path);
+    for ([_]struct { opts: types.PutOptions, stat: u16, expected: anyerror }{
+        .{ .opts = .{ .if_none_match = true }, .stat = 200, .expected = error.PreconditionFailed },
+        .{ .opts = .{ .if_none_match = true }, .stat = 404, .expected = error.Conflict },
+        .{ .opts = .{ .if_match_etag = "0x1" }, .stat = 200, .expected = error.PreconditionFailed },
+        .{ .opts = .{ .if_match_etag = "0x1" }, .stat = 404, .expected = error.PreconditionFailed },
+        .{ .opts = .{ .if_match_etag = "0x2" }, .stat = 200, .expected = error.Conflict },
+        .{ .opts = .{}, .stat = 200, .expected = error.Conflict },
+    }) |case| {
+        var race = Race{ .stat_status = case.stat };
+        var azure = Client.initWithRequestFn(a, try testConfig(a), &race, Race.request);
+        defer azure.deinit();
+        try std.testing.expectError(case.expected, azure.putFileWithThreshold(a, std.testing.io, "box", "k", path, case.opts, 4, 4));
+    }
+}
+
 test "azure start_after is exclusive and skips pages it empties" {
     const base = "https://acct.blob.core.windows.net/box?restype=container&comp=list&maxresults=";
     var fake = FakeTransport{ .steps = &.{
@@ -1494,6 +1623,55 @@ test "azure credentials reject ignored fields and never leave the named account"
     defer env.deinit(a);
     try std.testing.expectEqualStrings("a2V5==", env.account_key.?);
     try std.testing.expectEqualStrings("https://acct.blob.core.usgovcloudapi.net", env.endpoint.?);
+}
+
+test "azure environment credentials stay with the account they name" {
+    const a = std.testing.allocator;
+    // The portal's SAS connection string has no AccountName.
+    var env = try parseConnectionStringAlloc(a, "BlobEndpoint=https://accta.blob.core.windows.net/;QueueEndpoint=https://accta.queue.core.windows.net/;SharedAccessSignature=sv=1&sig=abc");
+    defer env.deinit(a);
+    try env.deriveAccount(a);
+    try std.testing.expectEqualStrings("accta", env.account.?);
+
+    var own = try configWithEnvironmentAlloc(a, .{}, null, null, "data", null, null, &env);
+    defer own.deinit(a);
+    try std.testing.expectEqualStrings("https://accta.blob.core.windows.net", own.endpoint);
+    try std.testing.expectEqualStrings("sv=1&sig=abc", own.auth.sas);
+    if (configWithEnvironmentAlloc(a, .{}, null, null, "data@acctb.dfs.core.windows.net", null, null, &env)) |value| {
+        var other = value;
+        defer other.deinit(a);
+        try std.testing.expectEqualStrings("https://acctb.blob.core.windows.net", other.endpoint);
+        try std.testing.expect(other.auth == .token_source);
+    } else |err| return err;
+
+    // Credentials or endpoints whose account is unknown are never guessed at.
+    var gateway = try parseConnectionStringAlloc(a, "BlobEndpoint=https://storage.internal.test/;SharedAccessSignature=sv=1&sig=abc");
+    defer gateway.deinit(a);
+    try gateway.deriveAccount(a);
+    try std.testing.expect(gateway.account == null);
+    try std.testing.expectError(error.MissingAzureAccount, configWithEnvironmentAlloc(a, .{}, null, null, "data@acctb.dfs.core.windows.net", null, null, &gateway));
+    try std.testing.expectError(error.MissingAzureAccount, configWithEnvironmentAlloc(a, .{}, "acctb", "https://acctb.blob.core.windows.net", null, null, null, &gateway));
+}
+
+test "azure locations must match the cloud of the account they use" {
+    const a = std.testing.allocator;
+    var key = "a2V5".*;
+    const credentials = Credentials{ .source = .shared_key, .account_key = &key };
+    const china = "box@acct.dfs.core.chinacloudapi.cn";
+    // A connection without an endpoint takes its cloud from the location.
+    var derived = try configAlloc(a, credentials, "acct", null, china, null, null);
+    defer derived.deinit(a);
+    try std.testing.expectEqualStrings("https://acct.blob.core.chinacloudapi.cn", derived.endpoint);
+    try std.testing.expectError(error.AzureAccountMismatch, configAlloc(a, credentials, "acct", "https://acct.blob.core.windows.net", china, null, null));
+    try std.testing.expectError(error.AzureAccountMismatch, configAlloc(a, credentials, "other", null, china, null, null));
+    var gateway = try configAlloc(a, credentials, "acct", "http://127.0.0.1:10000/acct", china, null, null);
+    defer gateway.deinit(a);
+
+    var fake = FakeTransport{ .steps = &.{} };
+    var client = try testClient(a, &fake);
+    defer client.deinit();
+    var view = client.client();
+    try std.testing.expectError(error.AzureAccountMismatch, view.getObject(china, "k", .{}));
 }
 
 fn exerciseCredentialOwnership(alloc: Allocator) !void {

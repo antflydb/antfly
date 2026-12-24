@@ -2036,7 +2036,7 @@ fn probeAzureContainers(
     network_io: ?std.Io,
     filesystem_io: ?std.Io,
 ) !void {
-    var azure_cfg = try backups_api.azureConfigForConnection(arena, cfg, network_io, filesystem_io);
+    var azure_cfg = try backups_api.azureConfigForConnection(arena, cfg, null, network_io, filesystem_io);
     azure_cfg.request_timeout_ms = timeout_ms;
     var azure = try objectstore.Azure.Client.init(arena, azure_cfg);
     var client = azure.client();
