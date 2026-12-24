@@ -515,7 +515,12 @@ def run(argv=None):
             ):
                 continue
             member.verify(expected, check_roster)
-        if kind != "retire" or phase == "complete" or phase == "confirming":
+        if phase == "complete" or (phase == "verified" and not args.reclaim):
+            # A lost reply can leave the requested receipt already durable.
+            # Revalidate the entire cold cut without replacing its pinned inode.
+            check_roster()
+            return dict(progress, count=len(members), kind=kind, step=None)
+        if kind != "retire" or phase == "confirming":
             return publish("complete", len(members))
         if not args.reclaim:
             return publish("verified", 0)

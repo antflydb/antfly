@@ -14329,6 +14329,9 @@ The coordinator checks that the state and member receipt directories
 remain private, owned by the effective user and bound to their original
 filesystem identities when resuming and around SDK operations. A changed
 directory stops progress. Inspect the last durable receipt before retrying.
+After a lost reply, repeating a completed operation or a verified retirement
+without reclaim rechecks every member and preserves the existing fleet
+receipt. Replacing the receipt during those checks invalidates the retry.
 
 Pending migration and rotation checkpoints require `pending_rows`.
 Migration also requires `pending_file_id` to identify the staged file.

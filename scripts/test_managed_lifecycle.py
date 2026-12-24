@@ -1037,6 +1037,18 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
 
         return step, state
 
+    def retry_receipt(step, state, phase="complete", *flags):
+        # A retry still cold-opens the roster, but must work without another
+        # publication and must preserve all previously pinned file identities.
+        paths = [state / "fleet.json", *(state / "members").glob("*.json")]
+        original = [path.stat() for path in paths]
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", Mock(side_effect=OSError("no space")))
+            receipt = step(*flags)
+        assert receipt["phase"] == phase and receipt["step"] is None
+        for path, info in zip(paths, original, strict=True):
+            assert os.path.samestat(info, path.stat())
+
     migrate, state = campaign("migrate")
     assert migrate("--dry-run")["count"] == 2 and not list(state.iterdir())
     later = source
@@ -1106,6 +1118,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             migrate()
     assert migrate()["phase"] == "verifying"
     assert migrate()["phase"] == "complete"
+    retry_receipt(migrate, state)
     for i in range(2):
         published = json.loads((state / "members" / f"{i}.json").read_bytes())
         for name in ("cancel", "rotate"):
@@ -1197,10 +1210,9 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     private(first, published)
     for _ in range(16):
         progress = rotate()
-        if progress["phase"] == "complete":
+        if progress["phase"] == "verifying":
             break
-    assert progress["phase"] == "complete"
-    assert rotate()["phase"] == "complete"
+    assert progress["phase"] == "verifying"
     # The last publication must still refer to the cursor read before the
     # cold roster checks. Replacing even identical bytes requires a retry.
     fleet_cursor = state / "fleet.json"
@@ -1217,6 +1229,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             rotate()
     assert fleet_cursor.read_bytes() == verified
     assert rotate()["phase"] == "complete"
+    retry_receipt(rotate, state)
     for i, row in enumerate(rows):
         current = json.loads((state / "members" / f"{i}.json").read_bytes())
         assert current["rows"] == (5 if i == 0 else staged["rows"])
@@ -1285,10 +1298,11 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
                 envelope_sha256=digest,
             )
             private(f"{kind}{i}", json.dumps(plan).encode())
-    recover, _ = campaign("recover")
+    recover, recover_state = campaign("recover")
     assert recover()["cursor"] == 1
     assert recover()["phase"] == "verifying"
     assert recover()["phase"] == "complete"
+    retry_receipt(recover, recover_state)
     retire, state = campaign("retire")
     assert retire()["cursor"] == 1
     with pytest.raises(ValueError, match="verify all"):
@@ -1312,6 +1326,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     generation = peer.stat()
     assert retire()["phase"] == "verified"
     assert os.path.samestat(generation, peer.stat())
+    retry_receipt(retire, state, "verified")
     # No earlier store can be reclaimed if another member loses its receipt.
     peer = state / "members" / "1.json"
     saved = peer.read_bytes()
@@ -1389,6 +1404,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert retire("--reclaim")["cursor"] == 1
     assert retire("--reclaim")["phase"] == "confirming"
     assert retire("--reclaim")["phase"] == "complete"
+    retry_receipt(retire, state, "complete", "--reclaim")
     assert retire()["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
         recover()
@@ -2372,8 +2388,9 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
     step.assert_not_called()
 
 
+@pytest.mark.parametrize("phase", ["verifying", "complete"])
 def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, phase
 ):
     import managed_fleet
     from recovery import lifecycle
@@ -2383,7 +2400,7 @@ def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
         version=1,
         operation="fleet",
         plan_sha256=call("--dry-run")["plan_sha256"],
-        phase="verifying",
+        phase=phase,
         cursor=2,
         pending=False,
     )
@@ -2418,6 +2435,21 @@ def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
     with pytest.raises(ValueError, match="fleet member checkpoint changed"):
         call()
     assert path.read_bytes() == original
+
+    # Even a read-only retry must check the coordinator after the final
+    # member returns, when there is no following publication to guard it.
+    def replace_control(member, **kwargs):
+        kwargs["check_current"]()
+        if member.checkpoint == later:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(original)
+            replacement.chmod(0o600)
+            replacement.replace(path)
+        return {"phase": "complete"}
+
+    monkeypatch.setattr(managed_fleet.Member, "step", replace_control)
+    with pytest.raises(ValueError, match="lifecycle checkpoint changed"):
+        call()
 
 
 @pytest.mark.parametrize("removed", [False, True, 1, None])
@@ -2761,6 +2793,8 @@ def test_managed_verify_rechecks_receipt_without_progress(
         ("retire", "reclaiming", 1, dict(phase="verified", cursor=0)),
         ("retire", "reclaiming", 1, dict(phase="confirming", cursor=3)),
         ("recover", "complete", 3, dict(phase="running", cursor=1)),
+        ("recover", "complete", 3, {}),
+        ("retire", "verified", 0, {}),
     ],
 )
 def test_fleet_publication_preserves_last_valid_cursor(

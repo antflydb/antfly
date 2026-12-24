@@ -232,10 +232,9 @@ _TRANSITIONS = {
         "planned": {"planned", "running", "verifying", "cancelled"},
         "running": {"running", "verifying", "cancelled"},
         "verifying": {"verified", "complete"},
-        "verified": {"verified", "reclaiming"},
+        "verified": {"reclaiming"},
         "reclaiming": {"reclaiming", "confirming"},
         "confirming": {"complete"},
-        "complete": {"complete"},
     },
     "migrate": {"planned": {"planned", "staged"}, "staged": {"complete"}},
     "rotate": {
