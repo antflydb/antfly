@@ -147,10 +147,11 @@ pub const batch_group_receiver_cut_protocol_version: u16 = 102;
 /// Ordered seed effects can include a bound origin, a mapped vote that
 /// outlives its mapping, a unit chunk seed or direct seed metadata.
 pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_protocol_version + 1;
+pub const batch_retained_literal_protocol_version: u16 = batch_seed_effects_protocol_version + 1;
 // Mounted baseline preparation must survive process downgrade. The ordered
 // barrier precedes the drain, so a predecessor cannot mount the projection
 // or replay the drain after losing the transient voter probe.
-pub const mounted_baseline_batch_floor: u16 = batch_seed_effects_protocol_version + 1;
+pub const mounted_baseline_batch_floor: u16 = batch_retained_literal_protocol_version + 1;
 // A work transfer after installation also advances the native statement
 // position. Fence older decoders before drain, while all voters are present.
 pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;

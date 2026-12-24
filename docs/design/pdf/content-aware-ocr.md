@@ -269,3 +269,149 @@ even after restart or retry. Legacy `ARP1` intents keep their existing
 meaning. Ordered deployments require the content-aware protocol floor
 before accepting repair. Wait for publication of the new generation,
 then verify page text and citations against the saved baseline.
+
+### Frozen literal evidence during a PDF migration
+
+An isolated grounded producer can set `ocr.preserve_from` to the physical
+name of a frozen plain OCR producer. This is a migration input. Pin a
+reader, enable `content_aware` and request `grounding`. The name is part
+of the recipe identity. The catalog protocol fences older replicas.
+Default recipes and existing producer fingerprints stay unchanged.
+
+Freeze the baseline and source window for the migration. A fresh extraction
+requires the same parent, physical producer, source URL, PDF digest, published
+generation, ordered descriptors and navigation summary. The collector reads
+one prior page at a time for generated OCR, checks the authenticated envelope,
+page ID, digest and geometry, then rechecks the manifest after the window.
+A missing baseline or a stale binding stops publication. If a page lacks a
+digest, use only fresh extraction. A manifest without a digest permits fresh
+extraction alone when the source URL pins an immutable GCS generation and
+its PDF filename matches the SHA-256 of the bytes just read. In this case
+check the manifest, parent, URL, producer and page count without consulting
+any prior page bodies. Qualification still compares the two transcripts.
+Incomplete-only backfills apply the same checks to newly generated pages.
+Already completed pages and digest repairs use their existing generation. This is a snapshot
+copy with no background dependency or automatic refresh on baseline changes.
+Use it for sealed migrations, not an open-ended ingest stream.
+
+On evidence loss, only a completed plain OCR transcript with usable quality
+can be retained. Never combine table cells across readers. Generated figures,
+failed reads, conflicting identifiers, visual producers and human fragments
+are ineligible. Keep reading order, text regions and reader attribution from
+the selected transcript. Recompute byte offsets, fingerprints and chunks
+after selection. Preserve the candidate's separate grounded descriptions,
+candidate geometry and recovery receipt. The `ocr_retained` method records
+the baseline name, generation, fingerprint and displaced reading under
+`ocr_output_quality.retained_literal`. No review decision is synthesized.
+
+For completed plain OCR only, a standalone legacy attachment placeholder
+such as `![image](image_1.png)` is excluded from the baseline. Preserve all
+other bytes, including line breaks and adjacent identifiers. Never rewrite
+native text or candidate markup. Decline retention if offsets would be
+invalid or any other image markup remains. A projected reading always
+requires review.
+
+If the prior text cannot account for the full new reading, mark the page
+partial with `literal_disagreement`. Retain outstanding detector omissions.
+The private reviewer can inspect the two readings against the source.
+A migration must still check all pages, including accepted ones, against
+the serving version immediately before promotion. Replay the optional
+`ANTFLY_TEST_LITERAL_MIGRATION` fixture with paired units, original digest
+and expected selection to test private regressions offline.
+
+### Recovery geometry and corrected transcripts
+
+The primary render defines the pixel coordinates for grounded evidence.
+An optional `ocr.recovery_render` sets a separate bounded PDF render policy
+for grounded alternate review. It requires content-aware extraction and
+a pinned alternate, and participates in the producer fingerprint. Keep the
+ordinary render when the field is absent. Admit one page at a time using
+the alternate policy, with an upper bound of 40 million pixels and 8,192
+pixels per side. Preserve the PDF rotation and reject incompatible aspect
+ratios. Round detector boxes outwards on the second raster, then store the
+review box in the primary frame. The detail records the reader input size,
+effective DPI, counterclockwise rotation and optional Code 128 evidence.
+
+A footer alone can trigger a search for localized strokes above the footer.
+Uncertain geometry keeps the full alternate view. Barcode orientation
+requires two distinct scanlines with matching checksums, payload and
+direction. Agreement with a reader requires a complete identifier token.
+Never splice an alternate suggestion or barcode into literal text.
+An interrupted alternate keeps its primary and continuation slot. When
+a terminal crop error would discard eligible frozen text, retain that
+reading and the failed recovery receipt and require review.
+
+Localized label reads use at most 1,024 output tokens, including a crop
+selected after routing a full-page retry. Keep the original prompt mode.
+Full-page retries retain the configured budget for dense text and tables.
+When a localized label yields only a figure description, empty text or
+the existing footer and the budget permits two reads, release its raster
+and try the original full page once. A transient failure on the second
+read resumes at the second slot. A conflicting identifier or provider
+failure on the first read never triggers this fallback. The full-page
+suggestion remains private and requires review.
+
+### Whole-page transcript repair
+
+Read the current PDF manifest, unit and source row version. For a pinned
+content-aware reader using `recovery_render` or `preserve_from`,
+submit a seed-only transform with the observed row
+version in the batch predicate or the transaction read set. Use the same
+transaction to append the authenticated decision to a private journal.
+The public unit carries only an opaque event digest. For example, the
+operation for a repair of the second page is
+
+```json
+{
+  "op": "$set",
+  "path": "_artifacts.pages_v3",
+  "value": {
+    "value": {
+      "repair": {"generation": 17, "source_fingerprint": "<manifest fingerprint>"},
+      "units": [{
+        "page_number": 2,
+        "transcript": {
+          "pdf_sha256": "<digest of the pinned PDF>",
+          "text_sha256": "<digest of the exact prior UTF-8 transcript>",
+          "event": "<digest of the authenticated journal event>",
+          "text": "<complete literal page>"
+        }
+      }]
+    }
+  }
+}
+```
+
+Submit one page per transaction with `sync_level: write`. The repair
+record and reprocess receipt share an acceptance sequence. The source
+row and its version stay unchanged. Wait for publication of the new
+generation and check the event, page digest, literal text and downstream
+index before verification. A pending refresh blocks cutover.
+
+The page is one-based within the source window. Use lowercase SHA-256
+hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot
+overwrite a later generation. A future command or mismatch fails closed.
+The owner reopens the exact source, verifies the previous page inventory,
+digest, order and geometry, and republishes through the regular ordered unit
+and chunk path without inference. Conflicting native page reviews, failed
+pages, structured table payloads and changed standalone stamps prevent
+replacement. Corrections apply to a complete published window. Resolve
+outstanding extraction failures first.
+
+A completed embedded text extraction can still contain errors in a scan's
+invisible text layer. The `unverified_text_layer` review reason identifies
+page-policy extractions with partial semantic coverage, non-text visuals,
+a majority of invisible runs and only fallback glyph mappings. This signal
+does not schedule another reader call. Check the visible page before
+verifying a transcript. A complete native literal page uses the same repair
+transaction and digest guards as a page with an OCR attempt.
+
+`reviewed_transcript` retires displaced text spans and reader attribution.
+It retains the opaque event, original generation and prior text digest in
+`ocr_output_quality.correction`. The original attempt count
+is preserved. The OCR task remains `partial` after an attempted read and
+`not_applicable` for a native-only page. Quality stays `needs_review`.
+The application must authenticate the event and separately verify the result against the original and frozen witnesses
+before promotion. Antfly cannot attest to a reviewer identity supplied by
+a source document. Keep the journal, reviewer authorization, comparison
+policy and serving alias in the application.
