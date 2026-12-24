@@ -453,6 +453,7 @@ jobs:
             scripts/collect_raft_snapshot_inventory.py \
             scripts/collect_vector_inventory.py \
             scripts/test_collect_vector_inventory.py \
+            scripts/test_repair_checkpoint_inventory.py \
             scripts/test_collect_raft_snapshot_inventory.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
@@ -3145,7 +3146,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: |
           test -f "$ANTFLY_LIBRARY"
-          uv run --project zig/e2e/antfly python -m pytest -q scripts/test_collect_vector_inventory.py
+          uv run --project zig/e2e/antfly python -m pytest -q scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

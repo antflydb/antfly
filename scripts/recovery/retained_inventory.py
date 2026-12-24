@@ -29,6 +29,8 @@ from recovery.evidence import (
     unique_fields,
 )
 from recovery.index_controls import (
+    REPAIR,
+    REPAIR_STAGING,
     SECONDARY_INDEX_VERSION,
     WAL_RECEIPTS,
     wal_store,
@@ -70,6 +72,7 @@ INDEX_ARTIFACT_KINDS = (
     "leann_graph",
     "active_index_root",
     "index_generation",
+    "index_repair",
     "exact_vector_block",
     "source_vector_block",
     "hbc_posting_segment",
@@ -483,7 +486,8 @@ def inventory(raw):
                 or type(copy.get("artifact_id")) is not int
                 or not 0 <= copy["artifact_id"] < 2**64
                 or (
-                    copy["kind"] in ("active_index_root", "index_generation")
+                    copy["kind"]
+                    in ("active_index_root", "index_generation", "index_repair")
                     and copy["artifact_id"] != 0
                 )
                 or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
@@ -491,7 +495,7 @@ def inventory(raw):
                 raise ValueError(
                     f"invalid index artifact identity or envelope digest at index {i}"
                 )
-            if copy["kind"] == "directory_run":
+            if copy["kind"] in ("directory_run", "index_repair"):
                 if "index_name" in copy or "shard" in copy:
                     raise ValueError(f"unexpected directory run selector at index {i}")
             elif copy["kind"] in ("exact_vector_block", "source_vector_block"):
@@ -598,6 +602,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     snapshot_entry
                     or track_payloads
                     or directory.name in INDEX_DIRECTORIES
+                    or item.name in (REPAIR, REPAIR_STAGING)
                     or item.name.endswith(VECTOR_SUFFIXES)
                     or "indexes" in directory.parts
                     or "change_journal" in directory.parts

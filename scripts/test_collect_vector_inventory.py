@@ -516,7 +516,7 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
     (journal / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(80))
     item = dict(
         ref="primary",
-        secondary_index_version=5,
+        secondary_index_version=6,
         path=str(envelope.relative_to(root)),
         format="directory_key",
         owner="primary",
@@ -1092,7 +1092,7 @@ def test_secondary_wal_requires_its_own_control(tmp_path, lane, store_path):
             path=str(key),
             owner="table",
             sha256="aa" * 32,
-            secondary_index_version=5,
+            secondary_index_version=6,
         )
     ]
     results = {}
@@ -1169,7 +1169,7 @@ def test_secondary_wal_cut_reconciles_closed_segments_and_committed_frames(
             path=str(key),
             owner="table",
             sha256="aa" * 32,
-            secondary_index_version=5,
+            secondary_index_version=6,
         ),
         {},
     )
@@ -1375,7 +1375,7 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         table.mkdir(parents=True, exist_ok=True)
         key = table / "directory.key"
         key.touch()
-        add(key, format="directory_key", secondary_index_version=5)
+        add(key, format="directory_key", secondary_index_version=6)
     add(
         pointer,
         {}
@@ -1536,7 +1536,7 @@ def test_published_index_needs_both_authenticated_stores(tmp_path, family, mode,
         copies.append(item)
         mounted.register(root, item, receipt)
 
-    register(key, "directory_key", secondary_index_version=5)
+    register(key, "directory_key", secondary_index_version=6)
     for path, kind in (
         (parent / ".antfly-active-index-root", "active_index_root"),
         (shadow / ".antfly-index-generation", "index_generation"),
@@ -1651,7 +1651,7 @@ def test_posting_current_bound_to_physical_primary(tmp_path, fault):
         path="table-db/directory.key",
         owner="table",
         sha256="aa" * 32,
-        secondary_index_version=5,
+        secondary_index_version=6,
         recovery_profile="local",
     )
     item = dict(
@@ -1688,3 +1688,62 @@ def test_posting_current_bound_to_physical_primary(tmp_path, fault):
     else:
         check_mounted()
         assert secondary_commitment(root, root, copies, results)
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_repair_checkpoint_only_primary(tmp_path, sealed):
+    from recovery.index_controls import SecondaryInventory, secondary_commitment
+    from recovery.retained_inventory import directory_envelope_members, inventory
+
+    root = tmp_path.resolve()
+    table = root / ("snapshot" if sealed else "table-db")
+    primary = table / "primary-lsm" if sealed else table
+    primary.mkdir(parents=True)
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"wrapped key")
+    repair = table / "index_repair.checkpoint"
+    repair.write_bytes(b"checkpoint fixture")
+    binary, ring = root / "cli", root / "ring"
+    binary.touch()
+    ring.touch()
+
+    def collect():
+        if sealed:
+            return collector.collect_sealed_indexes(
+                binary, primary, "owner", ring, "profile", ""
+            )
+        return collector.collect(binary, primary, "owner", ring, profile="profile")
+
+    manifest = collect()
+    key, item = manifest["copies"]
+    assert item["envelope"] == str(envelope)
+    assert item["kind"] == "index_repair" and item["artifact_id"] == 0
+    assert item["sha256"] == hashlib.sha256(repair.read_bytes()).hexdigest()
+    results = {
+        row["ref"]: dict(status="verified_other_key", index_cipher="aes256-gcm")
+        for row in (key, item)
+    }
+    generations = directory_envelope_members(table)[2]
+    scan = SecondaryInventory()
+    scan.register(root, key, results[key["ref"]])
+    with pytest.raises(ValueError, match="missing or duplicated"):
+        scan.verify(generations)
+    scan.register(root, item, results[item["ref"]])
+    scan.verify(generations)
+    assert secondary_commitment(
+        root, root, [key, item], results
+    ) != secondary_commitment(root, root, [key], results)
+    for changes in (
+        {"artifact_id": 1},
+        {"index_name": "wrong"},
+        {"shard": 0},
+        {"lsm_scope": "sparse"},
+    ):
+        with pytest.raises(ValueError):
+            inventory(json.dumps(dict(version=1, copies=[key, dict(item, **changes)])))
+    for changes in ({"path": str(table / "other")}, {"kind": "directory_run"}):
+        with pytest.raises(ValueError, match="invalid index repair receipt"):
+            secondary_commitment(root, root, [key, dict(item, **changes)], results)
+    (table / "index_repair.checkpoint.tmp-index-repair").touch()
+    with pytest.raises(ValueError, match="unfinished"):
+        collect()

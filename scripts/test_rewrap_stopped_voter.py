@@ -671,7 +671,7 @@ def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
     for journal in journals:
         key = by_path[journal / "directory.key"]
         table = by_path[journal.parent / "directory.key"]
-        assert table["secondary_index_version"] == 5
+        assert table["secondary_index_version"] == 6
         assert key["owner"] != table["owner"]
         assert "inherited_journal_marker_sha256" not in table
         for name, (data, kind) in files.items():
@@ -745,7 +745,7 @@ def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
     run = by_path[journals[0] / "runs/5.tbl"]
     table = by_path[journals[0].parent / "directory.key"]
     for original, altered in (
-        (key, dict(key, secondary_index_version=5)),
+        (key, dict(key, secondary_index_version=6)),
         (run, dict(run, artifact_id=7)),
         (run, dict(run, index_name="change_journal", lsm_scope="change_journal")),
         (table, {k: v for k, v in table.items() if k != "secondary_index_version"}),

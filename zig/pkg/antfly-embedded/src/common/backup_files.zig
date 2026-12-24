@@ -621,6 +621,7 @@ pub const DirectoryIndexArtifact = struct {
         leann_graph,
         active_index_root,
         index_generation,
+        index_repair,
         exact_vector_block,
         source_vector_block,
         hbc_posting_segment,
@@ -679,7 +680,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
-        .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation => unreachable,
+        .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation, .index_repair => unreachable,
     };
 }
 
@@ -687,6 +688,34 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
     const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
+    if (request.kind == .index_repair) {
+        const repair = @import("../storage/db/derived/index_repair_state.zig");
+        const frame = @import("../storage/lsm_backend/wal_checkpoint.zig");
+        if (request.artifact_id != 0 or request.index_name != null or request.shard != null or request.lsm_scope != null)
+            return error.InvalidArgument;
+        if (artifact.file_stat.size > repair.max_sealed_bytes) return error.BackupInputLimitExceeded;
+        const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+        defer alloc.free(wire);
+        if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+        // Live replicas can carry pending intents. Only native restore requires
+        // a quiescent checkpoint. Never emit candidate paths or replay keys.
+        var state = try repair.decodeCheckpoint(alloc, &artifact.protection, wire);
+        defer state.deinit(alloc);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+        try artifact.recheck(io, request);
+        return artifact.dependency.reportJson(alloc, .directory, .{
+            .format = "directory_index_artifact",
+            .kind = @tagName(request.kind),
+            .artifact_id = request.artifact_id,
+            .size_bytes = wire.len,
+            .logical_bytes = wire.len - frame.overhead,
+            .sha256 = std.fmt.bytesToHex(digest, .lower),
+            .envelope_sha256 = artifact.envelope_sha256,
+            .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+            .index_cipher = "aes256-gcm",
+        }, .{ .emit_null_optional_fields = false });
+    }
     if (request.kind == .active_index_root or request.kind == .index_generation) {
         const generation = @import("../storage/db/derived/index_generation_manifest.zig");
         const pointer = @import("../storage/lsm_backend/index_root_pointer.zig");

@@ -5320,11 +5320,19 @@ archives the verifier starts that worker with the remaining recovery time
 budget. It reopens the restored database read-only, checks the table list
 and reports key dependencies and any requested probe results.
 
-Each collected primary carries `secondary_index_version: 5`. Regenerate
+Each collected primary carries `secondary_index_version: 6`. Regenerate
 earlier PR inventories and audit pins. For each live secondary LSM store,
 the native verifier uses the same control decoders and authentication
 checks as the engine. Each receipt binds the physical envelope, index
 name, storage role and file digest.
+
+The `index_repair` receipt covers `index_repair.checkpoint` at a live
+table root or beside a native snapshot's `primary-lsm` directory. It
+uses artifact ID zero and no index selector. The CLI authenticates and
+decodes the entire checkpoint under the primary key without reporting
+intent contents. Live replicas may have pending repairs. A temporary
+checkpoint left by an interrupted publication prevents clearance until
+the operator reconciles it.
 
 | File relative to the store | Receipt kind | What it verifies |
 |---|---|---|
@@ -14028,6 +14036,15 @@ checks inspect repair checkpoint headers and require a checkpoint for
 durable repair shadows. Separate native tests authenticate the complete
 frame, reject modified or unsealed state, and check replica rebinding
 after primary-only and full-text restore.
+
+With stripped Debug CLI `cfa8d061b1a3`, the Raft and QuePaxa graph and
+vector backfill drills authenticated complete repair checkpoints on
+stopped voters and compared inventory membership to disk. The
+[packaged rewrap test](../scripts/test_repair_checkpoint_inventory.py)
+verified that changing the live envelope preserved checkpoint bytes,
+while a separate sealed copy still required the predecessor key.
+Recomputed inventory digests did not authorize modified ciphertext,
+a checkpoint from another store with the same owner, or plaintext.
 
 The [stopped-replica verifier](../scripts/recovery/encrypted_indexes.py)
 and inventory collector derive each posting file's index name from

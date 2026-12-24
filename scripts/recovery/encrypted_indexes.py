@@ -148,6 +148,17 @@ def _stable_index_scan(scan):
 
 
 @_stable_index_scan
+def verify_index_repair(binary, primary, owner, ring):
+    path = primary / "index_repair.checkpoint"
+    report = _verify_index_file(
+        binary, primary, owner, ring, None, "index-artifact", path, "index_repair", "0"
+    )
+    _require_fields(
+        report, path, kind="index_repair", artifact_id=0, index_cipher="aes256-gcm"
+    )
+
+
+@_stable_index_scan
 def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
     _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir)
 

@@ -412,7 +412,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             }
             if (verify_index) {
                 const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
-                const selector = if (artifact_kind == .directory_run) null else iterator.next() orelse return error.InvalidArguments;
+                const selector = if (artifact_kind == .directory_run or artifact_kind == .index_repair) null else iterator.next() orelse return error.InvalidArguments;
                 const shard = if (artifact_kind.usesShard())
                     std.fmt.parseInt(u32, selector.?, 10) catch return error.InvalidArguments
                 else

@@ -32,6 +32,7 @@ from recovery.encrypted_indexes import (
     native_vector_files,
 )
 from recovery.index_controls import (
+    REPAIR,
     SECONDARY_INDEX_VERSION,
     check_detached_indexes,
     checkpoint_members,
@@ -579,7 +580,7 @@ def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
     if (
         envelopes != {envelope}
         or not required <= envelopes
-        or root / "indexes" not in generations
+        or (root / "indexes" not in generations and root / REPAIR not in generations)
     ):
         raise ValueError("expected one sealed index owner")
     check_detached_indexes(root, generations)
@@ -606,6 +607,7 @@ def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
         )
         and item.get("kind")
         not in (
+            "index_repair",
             "text_segment",
             "leann_graph",
             "hbc_posting_segment",

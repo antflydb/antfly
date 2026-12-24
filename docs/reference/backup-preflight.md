@@ -1034,7 +1034,7 @@ For each retained manifest or WAL control, run
 `antfly storage verify-directory-manifest <file> <directory.key> <owner-id> <keyring> <kind> <id> <sequence-or-next-id>`.
 For secondary stores, append `--lsm-scope S --index-name N` with the
 enrolled role and index name. Regenerate secondary inventories and audit
-pins from earlier PR builds using `secondary_index_version: 5`.
+pins from earlier PR builds using `secondary_index_version: 6`.
 
 Use `0 0` for `sealed`, `wal_protection`, `wal_current`, `wal_checkpoint`
 and `wal_replay`. These controls authenticate without data frames, so
@@ -1057,6 +1057,15 @@ cipher. Use a `directory_manifest_artifact` entry with both verified
 digests and its enrolled `owner`, `envelope` path, `kind`, numeric
 `manifest_id` and numeric `sequence`. Include historical files that
 remain on the retained copy after a rollover.
+
+For a retained `index_repair.checkpoint`, run
+`antfly storage verify-directory-index-artifact <file> <directory.key> <owner> <keyring> index_repair 0`.
+Use the table's own envelope for a live checkpoint or the sibling
+`primary-lsm/directory.key` in a sealed snapshot. Record the file and
+envelope digests with kind `index_repair` and artifact ID zero. Omit
+the index name, shard and LSM scope. A single checkpoint can contain
+work for several indexes. An unfinished checkpoint requires reconciliation
+by the storage owner before retirement.
 
 For a retained full-text segment, LEANN graph, exact-vector block,
 source-vector block or HBC posting segment, run

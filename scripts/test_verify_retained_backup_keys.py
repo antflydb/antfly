@@ -490,7 +490,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         owner="table",
         sha256="ab" * 32,
         format="directory_key",
-        secondary_index_version=5,
+        secondary_index_version=6,
     )
     path = tmp_path / "inventory.json"
     path.write_text(json.dumps(dict(version=1, copies=[entry])))
@@ -499,7 +499,7 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
             retention.main([str(path), "--retiring-key", "old", *roots])
         assert error.value.code == 2
         assert "requires a covering directory root" in capsys.readouterr().err
-    for version in (True, None, 1, 2, 3, 4, 6, "5"):
+    for version in (True, None, 1, 2, 3, 4, 5, 7, "6"):
         entry["secondary_index_version"] = version
         with pytest.raises(ValueError, match="secondary index inventory version"):
             retention.inventory(json.dumps(dict(version=1, copies=[entry])))
@@ -633,7 +633,7 @@ def test_directory_envelope_coverage(
         (index_wal / "wal.protection").write_bytes(bytes(64))
     if scenario in ("omitted_secondary", "unmarked_secondary"):
         if scenario == "omitted_secondary":
-            entries[0]["secondary_index_version"] = 5
+            entries[0]["secondary_index_version"] = 6
         (index_wal / "wal").mkdir()
         (index_wal / "wal/00000000000000000001.log").write_bytes(b"omitted")
     if scenario == "nested_wal":
@@ -691,7 +691,7 @@ def test_directory_envelope_coverage(
         (alternate / "directory.key").write_bytes(second.read_bytes())
 
     if scenario not in ("empty", "unmarked_secondary", "symlink"):
-        entries[0]["secondary_index_version"] = 5
+        entries[0]["secondary_index_version"] = 6
         for marker in primary.glob("**/indexes/*/wal/wal.protection"):
             name = marker.parent.parent.name
             marker.write_bytes(hashlib.sha512(name.encode()).digest())

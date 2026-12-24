@@ -86,6 +86,7 @@ with pytest.MonkeyPatch.context() as patch:
         verify_dense_postings,
         verify_graph_files,
         verify_index_lsm,
+        verify_index_repair,
         verify_text_inventory,
         verify_text_segments,
     )
@@ -4600,8 +4601,15 @@ def _audit_index_inventory(
         assert len(paths) == (3 if raft else 6)
         assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
-        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 5
+        Path(row["path"]) for row in copies if row.get("secondary_index_version") == 6
     } == primaries
+    assert {
+        Path(row["path"]) for row in copies if row.get("kind") == "index_repair"
+    } == {
+        path
+        for envelope in primaries
+        if (path := envelope.with_name("index_repair.checkpoint")).exists()
+    }
     assert {
         Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
     } == snapshots
@@ -4811,16 +4819,13 @@ def _restart_index_voters(
         repair = primary / "index_repair.checkpoint"
         if any(primary.glob(".repair-shadow-*")):
             assert repair.is_file(), repair
-        for path in (repair, repair.with_name(repair.name + ".tmp-index-repair")):
-            if path.exists():
-                with path.open("rb") as stream:
-                    prefix = stream.read(8)
-                # A killed writer may have published only part of the header
-                # to staging. The final checkpoint must have the full frame.
-                if path == repair:
-                    assert prefix == b"AFDMCK04", path
-                else:
-                    assert b"AFDMCK04".startswith(prefix), path
+        if repair.exists():
+            verify_index_repair(cluster.cli_binary, primary, owner, ring)
+        staged_repair = repair.with_name(repair.name + ".tmp-index-repair")
+        if staged_repair.exists():
+            # A killed writer may have written only part of the staging header.
+            with staged_repair.open("rb") as stream:
+                assert b"AFDMCK04".startswith(stream.read(8)), staged_repair
         result = verify(cluster.cli_binary, primary, owner, ring, *additional_postings)
         if audit_vectors:
             unbound.update(result)

@@ -12884,7 +12884,7 @@ def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_pa
     inventory_path = tmp_path / scope["inventory"]
     doc = json.loads(inventory_path.read_bytes())
     (primary,) = doc["copies"]
-    primary.update(path="replica/table-db/directory.key", secondary_index_version=5)
+    primary.update(path="replica/table-db/directory.key", secondary_index_version=6)
     raw = json.dumps(doc).encode()
     inventory_path.write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -13199,7 +13199,7 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
         )
         coverage["envelope_count"] += 1
         if name == primary or name.endswith("table-db.restore-stage-a-b"):
-            documents["copies"][-1]["secondary_index_version"] = 5
+            documents["copies"][-1]["secondary_index_version"] = 6
         if name.endswith("/change_journal"):
             import struct
 

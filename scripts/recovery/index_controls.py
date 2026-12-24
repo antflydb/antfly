@@ -55,7 +55,9 @@ WAL_RECEIPTS = {spec[0]: (name, spec[1]) for name, spec in WAL_CONTROLS.items() 
 WAL_RECEIPTS["wal_protection"] = ("wal.protection", 64)
 
 
-SECONDARY_INDEX_VERSION = 5
+SECONDARY_INDEX_VERSION = 6
+REPAIR = "index_repair.checkpoint"
+REPAIR_STAGING = REPAIR + ".tmp-index-repair"
 ROOT_POINTER = ".antfly-active-index-root"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
@@ -72,7 +74,7 @@ def secondary_candidate(name):
     return (
         name in LEANN_FILES
         or name in WAL_CONTROLS
-        or name in (ROOT_POINTER, GENERATION)
+        or name in (ROOT_POINTER, GENERATION, REPAIR, REPAIR_STAGING)
         or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
@@ -83,6 +85,8 @@ def secondary_candidate(name):
 
 def secondary_envelopes(path):
     """A retained payload still needs its physical table even without a WAL."""
+    if path.name in (REPAIR, REPAIR_STAGING) and table_primary(path.parent):
+        return (path.parent / "directory.key",)
     if "indexes" not in path.parts:
         return ()
     for parent in path.parents:
@@ -328,6 +332,19 @@ def secondary_members(generations, primaries, independent=()):
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
+        if path.parent in primaries and path.name in (REPAIR, REPAIR_STAGING):
+            if path.name == REPAIR_STAGING or path.is_dir():
+                raise ValueError("unfinished or invalid index repair checkpoint")
+            yield (
+                path.parent,
+                path,
+                dict(
+                    format="directory_index_artifact",
+                    kind="index_repair",
+                    artifact_id=0,
+                ),
+            )
+            continue
         if "indexes" not in path.parts and not (
             (inherited or independent or unowned) and "change_journal" in path.parts
         ):
@@ -635,6 +652,19 @@ class PublishedRoots:
             "requires_key",
             "uses_retiring_archive_cipher",
         )
+        if kind == "index_repair" or parts in ((REPAIR,), (REPAIR_STAGING,)):
+            if (
+                parts != (REPAIR,)
+                or kind != "index_repair"
+                or item.get("format") != "directory_index_artifact"
+                or type(item.get("artifact_id")) is not int
+                or item["artifact_id"] != 0
+                or {"index_name", "shard", "lsm_scope"}.intersection(item)
+                or result.get("index_cipher") != "aes256-gcm"
+                or not verified
+            ):
+                raise ValueError("invalid index repair receipt")
+            return
         if kind in ("active_index_root", "index_generation") or path.name in (
             ROOT_POINTER,
             GENERATION,
@@ -813,6 +843,8 @@ def secondary_commitment(root, base, copies, results):
         if (
             not journal
             and "indexes" not in relative
+            and item.get("kind") != "index_repair"
+            and relative not in ((REPAIR,), (REPAIR_STAGING,))
             and relative[:1]
             not in (
                 ("source-vectors",),
@@ -998,7 +1030,10 @@ def check_detached_indexes(root, generations):
             continue  # secondary_members checks the manifest and numeric run ID.
         else:
             raise ValueError(f"unexpected sealed index member: {path}")
-    if not families or any(
+    # A native primary can have a repair identity before any secondary
+    # index exists. Keep rejecting empty or incomplete index directories.
+    repair_only = root / REPAIR in generations and indexes not in generations
+    if (not families and not repair_only) or any(
         lanes
         not in (
             {"lsm"},
