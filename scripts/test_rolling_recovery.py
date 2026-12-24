@@ -19,7 +19,13 @@ from copy import deepcopy
 
 import pytest
 
-from recovery.rolling import digest, require_continuation, rotation_step, voter_rows
+from recovery.rolling import (
+    digest,
+    require_continuation,
+    require_restart_ready,
+    rotation_step,
+    voter_rows,
+)
 
 
 ORDER = ["a", "b", "c"]
@@ -756,3 +762,47 @@ def test_staging_change_preserves_previous_checkpoint(
         assert not (original / "progress").exists()
     if fault == "replacement":
         assert len(list(original.glob(".*-*"))) == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "peer",
+        "ready",
+        "membership",
+        "voter",
+        "handoff",
+        "extra_key",
+        "missing_ring",
+        "duplicate",
+    ],
+)
+def test_live_restart_gate_rechecks_peers_before_stop(fault):
+    step = checkpoint(1)["clusters"]["primary"]
+    pin = RECOVERY["rolling"]["primary"]
+    live = dict(
+        voter="b",
+        membership_sha256=pin["membership_sha256"],
+        processes=step["expected_processes"].copy(),
+        ready=ORDER.copy(),
+        keyrings=deepcopy(pin["keyrings"]),
+    )
+    require_restart_ready(step, pin, **live)
+    if fault == "peer":
+        live["processes"]["a"] = "unexpected"
+    elif fault == "ready":
+        live["ready"].remove("c")
+    elif fault == "membership":
+        live["membership_sha256"] = digest(ORDER[:2])
+    elif fault == "voter":
+        live["voter"] = "c"
+    elif fault == "handoff":
+        step["next_check"] = "membership_transition"
+    elif fault == "extra_key":
+        live["keyrings"]["a"].append("retired")
+    elif fault == "missing_ring":
+        del live["keyrings"]["c"]
+    elif fault == "duplicate":
+        live["keyrings"]["c"].append("successor")
+    with pytest.raises(ValueError):
+        require_restart_ready(step, pin, **live)

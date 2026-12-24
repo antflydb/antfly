@@ -14100,6 +14100,20 @@ inventories. The QuePaxa document restore with data-key rotation also
 passed the exact segment inventory check on its source replicas.
 These drills used disposable encrypted APFS volumes on one host.
 
+All four replacement cases passed with stripped Debug CLI `2d6db291c15d`
+on disposable encrypted APFS volumes. The QuePaxa chunked case needed a
+rerun after a full-text read timed out. The probe now retries a timed-out
+read within the existing convergence window and still checks exact results.
+
+The replacement drill starts a fresh rolling checkpoint after the new
+three-voter roster is admitted. It compares placement on every metadata
+node, checks each peer's process and keyring, and verifies local rows and
+quorum reads while each successor restarts in turn. It rechecks derived
+results with inference disabled after each restart. The active inventory
+can clear the predecessor primary key while the missing disk still
+blocks fleet retirement. This drill does not attest the joint phase
+between the old and replacement rosters.
+
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
 [journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves

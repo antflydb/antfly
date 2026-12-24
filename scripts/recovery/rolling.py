@@ -296,6 +296,35 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256, *, processes):
     return step
 
 
+def require_restart_ready(
+    step, pin, *, voter, membership_sha256, processes, ready, keyrings
+):
+    """Check fresh observations against a verified step and its approved plan.
+
+    Call immediately before stopping a voter. A membership handoff needs
+    separate transition evidence and cannot use this ordinary restart gate.
+    """
+    if (
+        step["next_check"] != "before_restart"
+        or step["voter"] != voter
+        or step["membership_sha256"] != membership_sha256
+        or step["expected_processes"] != processes
+        or string_set(ready) != string_set(step["required_ready"])
+    ):
+        raise ValueError("restart decision no longer matches the live roster")
+    if (
+        not isinstance(keyrings, dict)
+        or keyrings.keys() != processes.keys()
+        or keyrings.keys() != pin["keyrings"].keys()
+        or any(
+            string_set(keys) != string_set(pin["keyrings"][node])
+            for node, keys in keyrings.items()
+        )
+        or sorted(keyrings[voter]) != step["expected_available_keys"]
+    ):
+        raise ValueError("live voter keyrings differ from restart plan")
+
+
 def require_continuation(previous, current, recovery):
     """The operator supplies its trusted previous output, never a voter claim."""
     if (

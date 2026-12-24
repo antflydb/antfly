@@ -941,6 +941,14 @@ stop and again before final reads. Stop the rollout if any peer changed.
 The successor must differ from every initial process and every earlier
 successor in the cluster.
 
+For a `before_restart` decision, call
+[`require_restart_ready`](../../scripts/recovery/rolling.py) with the verified
+cluster step, its approved rolling plan and fresh observations. Include
+the complete ready set and all available key IDs on each voter, including
+peers that have already restarted. The check rejects a missing keyring,
+an extra key or a changed voter. A `membership_transition` decision
+requires its own handoff checks before a restart.
+
 Read the complete voter-to-process map just before stopping the voter
 and again after it recovers. Hash each observed map with the
 [canonical JSON encoder](../../scripts/recovery/evidence.py) and record
