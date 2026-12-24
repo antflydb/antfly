@@ -17596,8 +17596,12 @@ An earlier run on the same binary timed out with two skips out of three.
 This remains a local timing risk during producer backfill. The same
 binary passed the three-shard vector authorization test with an empty
 output table and a separate experiment retaining the title-only rows.
-The experiment requested partial embedding coverage and waited for each
-index to become queryable before installing the next one.
+The corresponding populated graph and ranked-search experiment passed
+on a fresh cluster after an earlier run returned a retryable
+`metadata_mutation_not_applied` during sparse index creation.
+Both experiments requested partial embedding coverage and waited for
+each index to become queryable before installing the next one. They
+were separate from the standard derived-grant suite.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment
