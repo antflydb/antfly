@@ -7144,7 +7144,20 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
         return result.stdout
 
     plan.write_bytes(invoke())
-    before = json.loads(plan.read_bytes())["stores"]
+    approved = json.loads(plan.read_bytes())
+    assert approved["version"] == 2
+    before = approved["stores"]
+    assert approved["storage_modes"] == {
+        name: {
+            "kind": (
+                "wal_protection"
+                if (root / name / "wal/index").is_file()
+                else "unlogged_protection"
+            ),
+            "sha256": file_sha256(root / name / "wal.protection").hex(),
+        }
+        for name in before
+    }
     count = 1 + 2 * len(groups)
     assert len(before) == count
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])

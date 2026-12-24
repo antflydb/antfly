@@ -12316,8 +12316,13 @@ voter=(python3 scripts/rewrap_stopped_voter.py --antfly "$ANTFLY"
 "${voter[@]}" > "$PLAN"
 ```
 
-Review the plan's group list, store IDs, old envelope digests, and
-keyring fingerprints. Preserve the exact plan bytes. Pin their SHA-256
+Review the version 2 plan's group list, store IDs, old envelope digests,
+keyring fingerprints and `storage_modes`. Each mode binds the authenticated
+marker kind and SHA-256 digest to a store path. They must remain unchanged
+through every batch and inventory export. The current WAL position can
+advance during a separate recovery step and is authenticated again on
+each invocation. Generate a fresh plan before starting a rotation if the
+old plan predates these pins. Preserve the exact plan bytes. Pin their SHA-256
 in the operator's approved rollout before running the following commands.
 
 ```bash

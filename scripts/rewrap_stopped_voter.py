@@ -289,8 +289,20 @@ def reconcile(args, root, fd):
         marker = path / "wal.protection"
         pins[marker] = recovery_generation(marker)[1]
         require(pins[marker][2] == 64, "missing active WAL enrollment")
+    controls = {path: storage_controls(path, pins) for path in selected}
+    # The marker is stable across envelope replacement and WAL advancement.
+    # Pin its authenticated mode across separate bounded invocations.
+    storage_modes = {}
+    for name, path in paths.items():
+        marker = (
+            "wal_protection"
+            if "wal_current" in controls[path]
+            else "unlogged_protection"
+        )
+        storage_modes[name] = dict(kind=marker, sha256=controls[path][marker][1])
     spec = dict(
-        version=1,
+        version=2,
+        storage_modes=storage_modes,
         backend=args.backend,
         root_id=args.root_id,
         groups=sorted(args.group),
@@ -359,7 +371,6 @@ def reconcile(args, root, fd):
     entries = {}
     pending = []
     identities = set()
-    controls = {path: storage_controls(path, pins) for path in selected}
 
     def authenticate_controls(path, ring, envelope_digest):
         for kind, (source, digest) in controls[path].items():

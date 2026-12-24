@@ -698,8 +698,41 @@ def test_storage_mode_verified_before_first_write(voter, fault):
         if fault != "missing":
             (directory / "wal.protection").write_bytes(b"u" * 64)
     with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        rotate.run(voter.command[: voter.command.index("--plan")])
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
         rotate.run([*voter.command, "--max-envelopes", "5"])
     assert not voter.writes
+
+
+@pytest.mark.parametrize("completed", [0, 1, 3, 5])
+def test_approved_modes_survive_resume_and_inventory(voter, completed):
+    import sys
+
+    plan = json.loads(voter.plan.read_bytes())
+    assert plan["version"] == 2
+    assert plan["storage_modes"] == {
+        str(path.relative_to(voter.root)): {
+            "kind": "wal_protection",
+            "sha256": hashlib.sha256(
+                (path / "wal.protection").read_bytes()
+            ).hexdigest(),
+        }
+        for path in voter.paths
+    }
+    rotate.run([*voter.command, "--max-envelopes", str(completed)])
+    # Both new markers authenticate in isolation. The approved storage
+    # modes still have to match, even after the last envelope is rotated.
+    for store in voter.paths[1:3]:
+        (store / "wal/index").unlink()
+        (store / "wal.protection").write_bytes(b"u" * 64)
+    args = (
+        ["--antfly", sys.executable, "--inventory-profile", "new"]
+        if completed == 5
+        else ["--max-envelopes", "5"]
+    )
+    with pytest.raises(rotate.InvalidRotation, match="changed voter plan"):
+        rotate.run([*voter.command, *args])
+    assert voter.writes == voter.paths[:completed]
 
 
 def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
@@ -711,6 +744,9 @@ def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
     for store in (primary, journal):
         (store / "wal/index").unlink()
         (store / "wal.protection").write_bytes(b"u" * 64)
+    plan = rotate.run(voter.command[: voter.command.index("--plan")])
+    voter.plan.write_text(json.dumps(plan))
+    voter.command[-1] = hashlib.sha256(voter.plan.read_bytes()).hexdigest()
     rotate.run([*voter.command, "--max-envelopes", "5"])
     command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
     rows = rotate.run(command)["copies"]
@@ -740,7 +776,7 @@ def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
             secondary_commitment(voter.root, voter.root, partial, results)
         path = Path(marker["path"])
         path.write_bytes(b"x" * 64)
-        with pytest.raises(subprocess.CalledProcessError):
+        with pytest.raises(rotate.InvalidRotation, match="changed voter plan"):
             rotate.run(command)
         path.write_bytes(b"u" * 64)
         wal = path.parent / "wal/00000000000000000001.log"
