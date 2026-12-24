@@ -165,6 +165,7 @@ test("PDF quality is conservative, filters records and opens only the cited page
 });
 
 test("review controls bind a decision to its source and never send a reviewer identity", async () => {
+  let displaced = false;
   const record = hit("Source", [{page_number:2}], {page_start:5});
   record._source.version = "fixture:1";
   const f = fixture(async (url, options) => {
@@ -174,6 +175,8 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
+      comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
       comparison:{v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
         review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
@@ -227,6 +230,18 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Publish corrected transcript").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"correct",transcript:field.value,version:"fixture:1",row_version:"47",
     previous:"previous",verification:{generation:"5",change:"secondary_literal_regression"}});
+  displaced = true;
+  token.value = "secret";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("Prior <script> edit"));
+  const previewCalls = f.calls.length;
+  f.context.confirm = () => false;
+  await reviewButton("I verified the entire transcript").onclick();
+  assert.equal(f.calls.length, previewCalls);
+  f.context.confirm = () => true;
+  await reviewButton("I verified the entire transcript").onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"verify",acknowledge_displaced:true,version:"fixture:1",
+    row_version:"48",previous:"previous",verification:{generation:"6"}});
   assert.equal(token.value, "");
   token.value = "secret";
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];

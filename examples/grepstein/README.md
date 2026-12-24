@@ -1758,6 +1758,11 @@ replacement text and an opaque event digest. The source row and its version
 stay unchanged. Keep artifact writes restricted to the reviewer service
 and trusted operators. Do not put reviewer identity or notes in the transcript.
 A pending refresh, a missing event or changed evidence blocks qualification.
+If a newer generation has displaced a correction, the editor shows the
+previous transcript separately. Check it against the original and either
+submit a new correction or explicitly confirm the current reading with
+`acknowledge_displaced: true`. This does not waive the separate check
+against both frozen readings.
 When `verification.change` is present, a verify request must set
 `acknowledge_difference` to true. All verification requests bind the
 published generation and both readings. A new generation requires

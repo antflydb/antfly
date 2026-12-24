@@ -51,7 +51,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	task, reason := "partial", "partial_review"
 	var hidden bool
 	ledger := map[string]reviewEvent{}
-	var headKey, eventKey string
+	var headKey, eventKey, changedEvent string
 	var commits int
 	var pending *transcriptEdit
 	secondary := "A B C"
@@ -71,7 +71,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if !ok {
 				status = 404
 			}
-			if concurrent && key == headKey && r.URL.Query().Has("fields") {
+			if (concurrent && key == headKey || key == changedEvent) && r.URL.Query().Has("fields") {
 				rowVersion = "43"
 			}
 			out = event
@@ -143,8 +143,13 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					}
 				}
 			}
-			if json.NewDecoder(r.Body).Decode(&tx) != nil || len(tx.Tables) != 1 && len(tx.Tables) != 2 || len(tx.Tables["decisions"].Inserts) != 2 || len(tx.Read) != 4 || tx.Read[0].Version != "42" || tx.Read[2].Version != "0" || tx.Read[3].Version != "0" || !strings.Contains(tx.Read[3].Key, ":head:") {
+			if json.NewDecoder(r.Body).Decode(&tx) != nil || len(tx.Tables) != 1 && len(tx.Tables) != 2 || len(tx.Tables["decisions"].Inserts) != 2 || len(tx.Read) < 4 || tx.Read[0].Version != "42" || tx.Read[2].Version != "0" || tx.Read[3].Version != "0" || !strings.Contains(tx.Read[3].Key, ":head:") {
 				t.Fatal("missing CAS guards or rewrote the document")
+			}
+			if head, ok := ledger[headKey]; ok {
+				if len(tx.Read) < 5 || tx.Read[4].Table != "decisions" || tx.Read[4].Version != "42" || !strings.HasSuffix(tx.Read[4].Key, ":event:"+head.Event) {
+					t.Fatal("missing private decision read guard")
+				}
 			}
 			if len(tx.Tables) == 2 {
 				transforms := tx.Tables["source"].Transforms
@@ -184,6 +189,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
+		Pending    bool `json:"publication_pending"`
+		Displaced  bool `json:"correction_displaced"`
 		Comparison reviewComparison
 		Binding    *pageVerification `json:"verification"`
 		Verified   bool
@@ -253,8 +260,27 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("lost publication or transaction binding")
 			}
 			check("awaiting publication")
+			if state := request(route, nil, 200); !state.Pending || state.Displaced {
+				t.Fatal("lost pending correction")
+			}
 			request(route, &cmd, 409)
 			current++
+			// A later generation without this receipt must be reviewable, but
+			// old clients cannot silently attest to a displaced transcript.
+			originalEdit, originalHead, originalKey := pending, ledger[headKey], eventKey
+			pending = nil
+			newer := request(route, nil, 200)
+			if newer.Pending || !newer.Displaced || newer.Verified || newer.Decision.Transcript != originalEdit.Text {
+				t.Fatal("new generation trapped in pending state")
+			}
+			choose := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: newer.Binding, Previous: originalEdit.Event, Acknowledge: true}
+			request(route, &choose, 409)
+			choose.AcknowledgeDisplaced = true
+			request(route, &choose, 200)
+			request(route, &choose, 200)
+			check("")
+			delete(ledger, eventKey)
+			ledger[headKey], eventKey, pending = originalHead, originalKey, originalEdit
 			text = pending.Text
 			check("stale")
 			p = request(route, nil, 200)
@@ -263,6 +289,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: true}, 200)
 			check("")
+			changedEvent = originalKey
+			check("review state changed")
+			changedEvent = eventKey
+			check("review state changed")
+			changedEvent = ""
 			secondary = "A B C D"
 			check("stale")
 			secondary = "A B C"
@@ -272,6 +303,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				}
 			}
 			check("authenticated decision")
+			request(route, nil, 409)
 		})
 	}
 	check("incomplete literal")
@@ -337,6 +369,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	task = "partial"
 	delete(ledger, eventKey)
 	check("unverified journal event")
+	request(route, nil, 409)
 	ledger[eventKey] = head
 	cmd.Action, cmd.Previous = "revoke", head.Event
 	request(route, &cmd, 200)

@@ -232,7 +232,7 @@ function reviewControls(side, original, page, version, pipeline) {
       const info = document.createElement("p"), text = document.createElement("pre");
       const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
-        (data.verified ? " · Verified by " + head.reviewer : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
+        (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
@@ -276,6 +276,13 @@ function reviewControls(side, original, page, version, pipeline) {
           witness.append(summary, value);
           verification.append(witness);
         }
+        if (data.correction_displaced) {
+          const warning = document.createElement("p"), prior = document.createElement("pre");
+          warning.textContent = "The current generation does not contain the previous correction. Compare it with the original before editing or verifying.";
+          prior.style.whiteSpace = "pre-wrap";
+          prior.textContent = head.transcript;
+          verification.append(warning, prior);
+        }
         if (data.publication_pending) {
           message.textContent = "Correction queued for indexing. Reload after the generation changes.";
           return;
@@ -311,8 +318,9 @@ function reviewControls(side, original, page, version, pipeline) {
       const verify = button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
         if (id !== loadID) return;
         if (changed()) throw Error("Publish or discard your edits before verifying the indexed transcript.");
+        if (data.correction_displaced && !confirm("Verify the current transcript without the previous correction? Check every changed line against the original first.")) return;
         if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
-        const {pending, repair} = await request(suffix, {...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
+        const {pending, repair} = await request(suffix, {...(data.correction_displaced ? {acknowledge_displaced:true} : {}), ...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
         if (id !== loadID) return;
         verification.replaceChildren();
