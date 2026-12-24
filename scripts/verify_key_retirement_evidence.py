@@ -1794,8 +1794,11 @@ def match_tenant_backups(entry, report, sources, fleet):
             raise ValueError("tenant backup collides with local inventory")
         for component in components:
             binding = identity if component.role == "segment" else identity[:-1]
+            # Tenant streams have their own framing. A digest reported as
+            # a tenant base or segment cannot also identify a directory
+            # envelope or portable archive in another retained inventory.
             fleet.envelope_bindings.append(
-                (("tenant", component.member), (component, binding))
+                (component.member, (tenant_backups.TENANT_SNAPSHOT, component, binding))
             )
         fleet.components(
             RetainedDependencies(tuple(components), True),

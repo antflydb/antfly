@@ -175,52 +175,6 @@ def roster(path, state, observed, targets):
     return members
 
 
-def _validate_progress(progress, initial, kind, count):
-    """Validate the authenticated cursor before any indexing or native work."""
-    if progress == initial and type(progress.get("cursor")) is int:
-        return
-    phase = progress.get("phase")
-    cursor = progress.get("cursor")
-    pending = progress.get("pending")
-    if type(cursor) is not int or not 0 <= cursor <= count or type(pending) is not bool:
-        raise ValueError("invalid fleet checkpoint cursor")
-    fields = set(initial) | {"pending"}
-    if pending:
-        fields.add("pending_rows")
-        rows = progress.get("pending_rows")
-        if (
-            phase != "running"
-            or kind not in ("migrate", "rotate")
-            or type(rows) is not int
-            or not int(kind == "rotate") <= rows < 2**64
-        ):
-            raise ValueError("invalid pending fleet checkpoint")
-        if kind == "migrate":
-            fields.add("pending_file_id")
-            lifecycle._hex(progress.get("pending_file_id"), 32)
-    if phase == "cancelled":
-        fields.add("cancelled_member")
-        valid = (
-            kind == "rotate"
-            and cursor < count
-            and type(progress.get("cancelled_member")) is bool
-        )
-    elif phase == "running":
-        valid = cursor < count and (cursor > 0 or pending)
-    elif phase in ("verifying", "complete"):
-        valid = cursor == count
-    elif phase == "verified":
-        valid = kind == "retire" and cursor == 0
-    elif phase == "reclaiming":
-        valid = kind == "retire" and cursor < count
-    elif phase == "confirming":
-        valid = kind == "retire" and cursor == count
-    else:
-        valid = False
-    if not valid or set(progress) != fields:
-        raise ValueError("invalid fleet checkpoint phase")
-
-
 def _check_pending(progress, member):
     # A lost response can leave the member ahead of the last published
     # cursor. It cannot undo acknowledged rows or change a staged file.
@@ -358,10 +312,14 @@ def run(argv=None):
             version=1, operation="fleet", plan_sha256=binding, phase="planned", cursor=0
         )
         checkpoint = lifecycle.LockedCheckpoint(
-            control, fd, secret, initial, dry_run=args.dry_run
+            control,
+            fd,
+            secret,
+            initial,
+            dry_run=args.dry_run,
+            fleet=(kind, len(members)),
         )
         progress = checkpoint.state
-        _validate_progress(progress, initial, kind, len(members))
 
         def check_initial():
             check()
@@ -489,7 +447,6 @@ def run(argv=None):
                     updated["pending_file_id"] = step["file_id"]
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None
-            _validate_progress(updated, initial, kind, len(members))
             saved = checkpoint.save(updated, before_publish=check_inputs)
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)

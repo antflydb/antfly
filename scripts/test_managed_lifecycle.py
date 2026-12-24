@@ -2656,3 +2656,49 @@ def test_managed_verify_rechecks_receipt_without_progress(
     table.rekey_field.assert_not_called()
     db.migrate_plaintext_table.assert_not_called()
     table.reclaim_retired_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,phase,cursor,update",
+    [
+        ("recover", "running", 1, dict(cursor=3, phase="verifying")),
+        ("rotate", "running", 1, dict(cursor=1)),
+        ("rotate", "running", 1, dict(pending=True, pending_rows=3)),
+        ("rotate", "running", 1, dict(pending=True, pending_rows=4)),
+        ("retire", "verifying", 3, dict(phase="complete")),
+        ("retire", "verified", 0, dict(phase="reclaiming", cursor=1)),
+        ("retire", "reclaiming", 1, dict(phase="verified", cursor=0)),
+        ("retire", "reclaiming", 1, dict(phase="confirming", cursor=3)),
+        ("recover", "complete", 3, dict(phase="running", cursor=1)),
+    ],
+)
+def test_fleet_publication_preserves_last_valid_cursor(
+    tmp_path, kind, phase, cursor, update
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "control"
+    initial = dict(
+        version=1, operation="fleet", plan_sha256="ab" * 32, phase="planned", cursor=0
+    )
+    state = dict(initial, phase=phase, cursor=cursor, pending=False)
+    if update.get("pending"):
+        state.update(pending=True, pending_rows=4)
+    data = lifecycle._checkpoint_bytes(state, secret)
+    path.write_bytes(data)
+    path.chmod(0o600)
+    original = path.stat()
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checkpoint = lifecycle.LockedCheckpoint(
+            path, directory, secret, initial, fleet=(kind, 3)
+        )
+        with pytest.raises(ValueError):
+            checkpoint.save(dict(state, **update))
+        assert checkpoint.state == state
+        assert path.read_bytes() == data
+        assert os.path.samestat(path.stat(), original)
+    finally:
+        os.close(directory)

@@ -165,6 +165,52 @@ def _validate_member(state, initial):
         )
 
 
+def _validate_fleet(progress, initial, kind, count):
+    """Validate the authenticated cursor before any indexing or native work."""
+    if progress == initial and type(progress.get("cursor")) is int:
+        return
+    phase = progress.get("phase")
+    cursor = progress.get("cursor")
+    pending = progress.get("pending")
+    if type(cursor) is not int or not 0 <= cursor <= count or type(pending) is not bool:
+        raise ValueError("invalid fleet checkpoint cursor")
+    fields = set(initial) | {"pending"}
+    if pending:
+        fields.add("pending_rows")
+        rows = progress.get("pending_rows")
+        if (
+            phase != "running"
+            or kind not in ("migrate", "rotate")
+            or type(rows) is not int
+            or not int(kind == "rotate") <= rows < 2**64
+        ):
+            raise ValueError("invalid pending fleet checkpoint")
+        if kind == "migrate":
+            fields.add("pending_file_id")
+            _hex(progress.get("pending_file_id"), 32)
+    if phase == "cancelled":
+        fields.add("cancelled_member")
+        valid = (
+            kind == "rotate"
+            and cursor < count
+            and type(progress.get("cancelled_member")) is bool
+        )
+    elif phase == "running":
+        valid = cursor < count and (cursor > 0 or pending)
+    elif phase in ("verifying", "complete"):
+        valid = cursor == count
+    elif phase == "verified":
+        valid = kind == "retire" and cursor == 0
+    elif phase == "reclaiming":
+        valid = kind == "retire" and cursor < count
+    elif phase == "confirming":
+        valid = kind == "retire" and cursor == count
+    else:
+        valid = False
+    if not valid or set(progress) != fields:
+        raise ValueError("invalid fleet checkpoint phase")
+
+
 def _validate_checkpoint(state, initial):
     """Apply the same binding and shape checks before publication and on resume."""
     _require(
@@ -182,6 +228,15 @@ def _validate_checkpoint(state, initial):
 
 
 _TRANSITIONS = {
+    "fleet": {
+        "planned": {"planned", "running", "verifying", "cancelled"},
+        "running": {"running", "verifying", "cancelled"},
+        "verifying": {"verified", "complete"},
+        "verified": {"verified", "reclaiming"},
+        "reclaiming": {"reclaiming", "confirming"},
+        "confirming": {"complete"},
+        "complete": {"complete"},
+    },
     "migrate": {"planned": {"planned", "staged"}, "staged": {"complete"}},
     "rotate": {
         "planned": {"planned", "copying", "cancelling", "complete"},
@@ -202,6 +257,26 @@ def _validate_transition(previous, progress):
     phase, target = previous["phase"], progress["phase"]
     allowed = _TRANSITIONS[previous["operation"]].get(phase, ())
     _require(target in allowed, "invalid lifecycle checkpoint transition")
+    if previous["operation"] == "fleet":
+        # Only a completed verification can rewind for reclaim.
+        expected = previous["cursor"]
+        if target == "verified":
+            expected = 0
+        elif (
+            target in {"running", "verifying"} and not progress.get("pending")
+        ) or phase == "reclaiming":
+            expected += 1
+        _require(
+            type(progress.get("cursor")) is int and progress["cursor"] == expected,
+            "invalid fleet checkpoint advancement",
+        )
+        if previous.get("pending") and progress.get("pending"):
+            _require(
+                "pending_file_id" not in previous
+                and progress["pending_rows"] > previous["pending_rows"],
+                "fleet copy did not advance",
+            )
+        return
     if phase == "staged":
         _require(progress["file_id"] == previous["file_id"], "staged file changed")
     if phase == "copying" and target in {"copying", "complete"}:
@@ -307,16 +382,23 @@ class CheckpointPin:
 class LockedCheckpoint:
     """Bind one cursor to its loaded generation under a caller-held directory lock."""
 
-    def __init__(self, path, directory, secret, initial, *, dry_run=False):
+    def __init__(self, path, directory, secret, initial, *, dry_run=False, fleet=None):
         self.path = path
         self.directory = directory
         self.secret = secret
         self.initial = initial
         self.dry_run = dry_run
+        self.fleet = fleet
+        _require(
+            (initial["operation"] == "fleet") == (fleet is not None),
+            "missing or unexpected fleet context",
+        )
         self.generation = _generation(path, directory)
         self.state = _load(
             path, secret, initial, directory=None if dry_run else directory
         )
+        if fleet is not None:
+            _validate_fleet(self.state, initial, *fleet)
         self.check()
 
     def check(self):
@@ -372,8 +454,14 @@ class LockedCheckpoint:
         _require(not self.dry_run, "cannot publish dry-run checkpoint")
         self.check()
         _validate_checkpoint(progress, self.initial)
-        if self.initial["operation"] != "fleet":
-            _validate_transition(self.state, progress)
+        if self.fleet is not None:
+            _validate_fleet(progress, self.initial, *self.fleet)
+            if self.state["phase"] == "verifying" and self.fleet[0] == "retire":
+                _require(
+                    progress["phase"] == "verified",
+                    "fleet retirement requires verification",
+                )
+        _validate_transition(self.state, progress)
         self.generation = _save(
             self.path,
             self.directory,

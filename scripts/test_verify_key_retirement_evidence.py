@@ -12223,6 +12223,38 @@ def test_failed_tenant_check_preserves_verified_directory_blockers(
         ]
 
 
+@pytest.mark.parametrize("role", ["base", "segment"])
+@pytest.mark.parametrize("scope_id", ["local", "s3"])
+def test_tenant_chain_cannot_relabel_identical_retained_bytes(
+    inventories, tmp_path, role, scope_id
+):
+    plan, reports, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path, segment=role == "segment")
+    digest = hashlib.sha256((tmp_path / pin[role]).read_bytes()).hexdigest()
+    scope = next(entry for entry in plan["scopes"] if entry["id"] == scope_id)
+    path = tmp_path / scope["inventory"]
+    inventory = json.loads(path.read_bytes())
+    inventory["copies"][0]["sha256"] = digest
+    field = "expected_sha256" if scope_id == "local" else "sha256"
+    reports[scope_id]["copies"][0][field] = digest
+    raw = json.dumps(inventory).encode()
+    path.write_bytes(raw)
+    scope["inventory_sha256"] = reports[scope_id]["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", scope_id}
+    assert "dependency_manifest" not in result
+    assert "private-" not in json.dumps(result)
+    if role == "segment":
+        key = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert key["dependencies"] == [
+            {"scope_id": "local", "ref": "tenant", "format": "tenant_snapshot"}
+        ]
+
+
 def test_tenant_chain_blocks_fleet_key_and_indexes_each_version(inventories, tmp_path):
     plan, _, write, now = inventories
     pin = add_tenant_backup(plan, tmp_path)
