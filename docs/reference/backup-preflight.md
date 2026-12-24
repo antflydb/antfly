@@ -439,6 +439,16 @@ outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,
 numeric arrays `voters` and `outgoing`. Use the index of the committed
 configuration entry. Each voter must have applied that entry. For a stable
 stage omit the group's `outgoing` object and report an empty outgoing array.
+Remove outgoing-only voters from that group's generation map. Keep them
+in the separate inventory of retained stores.
+
+For a joint entry and stable exit between restarts, use the same command
+with two JSON arrays. The stage file contains `[jointStage, stableStage]`.
+The reports file contains `[jointReports, stableReports]`, where each item
+is a full array of voter observations. Pin each complete file. The verifier
+emits two ordered results only if exactly one group exits joint consensus,
+the surviving placements agree, and the exit follows the joint observations.
+Attach each result to its corresponding rolling transition.
 
 ```sh
 python3 scripts/verify_raft_placement.py \

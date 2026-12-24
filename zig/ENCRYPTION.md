@@ -11844,7 +11844,11 @@ retained links. The default check covers the outer envelope alone.
 Use [collect_raft_snapshot_inventory.py](../scripts/collect_raft_snapshot_inventory.py)
 with Python 3.11 or later on a stopped voter or immutable volume copy.
 Supply the physical `group-<group>/node-<node>` directory, independently
-recorded WAL owner and deployment transfer scope. Keep the inventory
+recorded WAL owner and deployment transfer scope. The ordinary data WAL
+owner must name the same group and local node as the directory, even
+during offline replay of an old disk inventory. An opaque label cannot
+waive the sibling snapshot scan. Retained snapshot references use exactly
+64 lowercase hexadecimal digits and must be nonzero. Keep the inventory
 outside these roots. The single-disk example establishes local coverage
 only. For a membership change, supply the independently recorded live
 roster with `--members`, one `--voter` per live voter and the removed
@@ -18892,9 +18896,18 @@ of both voting sets. It checks both majorities during each restart and
 retains the approved reports in the checkpoint history by digest.
 The [Raft placement verifier](../docs/reference/backup-preflight.md#verify-a-raft-handoff)
 compares direct reports to an independently approved stage. The local Raft
-fixture uses group 3021 with generation zero. It records the joint entry
-index at proposal and reads each voter set and apply position from the
-restarted hosts. Both indexes travel with each report into the checkpoint
+fixture uses group 3021 with generation zero. The
+[WAL provider](pkg/antfly/src/raft/storage/wal_provider.zig) obtains each
+membership index from the latest committed configuration entry retained
+after the snapshot. It checks the live voter sets against the mounted
+store and caps progress at the durable completed apply watermark. A
+snapshot cut or heartbeat cannot substitute for a missing configuration
+entry. The fixture compares the observed indexes with the proposals and
+passes both rounds to the [handoff check](e2e/antfly/test_managed_raft_upgrade.py).
+The stripped Debug run observed joint membership at entry 5 on all four
+voters and the stable exit at entry 9 on voters 1, 2 and 4. The CLI
+accepted the pair and rejected an independently pinned capture missing
+outgoing voter 3. Both indexes travel with each report into the checkpoint
 history digest. The restart and retirement checks require the exit index
 to exceed every joint voter's observed applied position, including the
 departing voter's. Production capture and identity verification remain

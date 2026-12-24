@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify direct Raft voter reports against a pinned rolling placement stage."""
+"""Verify direct Raft voter reports against a pinned stage or joint and stable stage pair."""
 
 import argparse
 import hashlib
@@ -21,7 +21,7 @@ import json
 
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import unique_fields
-from recovery.replica_roster import raft_committed_placements
+from recovery.replica_roster import raft_committed_placements, raft_handoff_placements
 
 
 def _read_pinned(path, digest):
@@ -41,10 +41,16 @@ def main(argv=None):
     try:
         stage = _read_pinned(args.stage, args.stage_sha256)
         reports = _read_pinned(args.reports, args.reports_sha256)
-        observed = raft_committed_placements(reports, stage)
+        if isinstance(stage, list):
+            result = [
+                {"committed_placements": observed}
+                for observed in raft_handoff_placements(reports, stage)
+            ]
+        else:
+            result = {"committed_placements": raft_committed_placements(reports, stage)}
     except (ValueError, OSError, RecursionError) as exc:
         parser.error(str(exc))
-    print(json.dumps({"committed_placements": observed}, sort_keys=True))
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

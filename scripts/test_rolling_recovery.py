@@ -1693,3 +1693,92 @@ def test_raft_placement_cli_pins_both_inputs(tmp_path, capsys, fault):
         main(args)
         result = json.loads(capsys.readouterr().out)
         assert result["committed_placements"]["17"]["4"]["generation"] == 9
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "reversed",
+        "reused",
+        "lagging",
+        "generation",
+        "disjoint",
+        "dropped",
+        "missing",
+        "unchanged",
+        "two_joint",
+        "different_exit",
+    ],
+)
+def test_raft_placement_cli_reconciles_joint_exit_atomically(tmp_path, capsys, fault):
+    from copy import deepcopy
+    import hashlib
+    import json
+    from verify_raft_placement import main
+
+    joint, before = _raft_placement_capture()
+    stable = deepcopy(joint)
+    del stable["groups"]["17"]["outgoing"]
+    del stable["placement"]["generations"]["17"]["1"]
+    after = deepcopy(before[1:])
+    for row in after:
+        if row["group_id"] == 17:
+            row.update(outgoing=[], membership_index=21, applied_index=22)
+    stages = [joint, stable]
+    reports = [before, after]
+    if fault == "reversed":
+        stages.reverse()
+        reports.reverse()
+    elif fault == "reused":
+        before[0]["applied_index"] = 21
+    elif fault == "lagging":
+        after[0]["applied_index"] = 20
+    elif fault == "generation":
+        stable["placement"]["generations"]["17"]["2"] = 12
+        after[0]["relocation_generation"] = 12
+    elif fault == "disjoint":
+        del stable["groups"]["23"]
+        del stable["placement"]["generations"]["23"]
+        del after[3:]
+    elif fault == "dropped":
+        del after[1]
+    elif fault == "missing":
+        reports.pop()
+    elif fault == "unchanged":
+        stages[0] = stable
+        reports[0] = after
+    elif fault == "two_joint":
+        joint["groups"]["23"]["outgoing"] = dict(voters=["1", "2"], quorum=2)
+        for row in before[4:]:
+            row["outgoing"] = [1, 2]
+        for row in after[3:]:
+            row.update(membership_index=30, applied_index=30)
+    elif fault == "different_exit":
+        stable["groups"]["17"]["voters"].reverse()
+        for row in after[:3]:
+            row["voters"].reverse()
+    args = []
+    for field, value in (("stage", stages), ("reports", reports)):
+        path = tmp_path / field
+        raw = json.dumps(value).encode()
+        path.write_bytes(raw)
+        args.extend(
+            [
+                f"--{field}",
+                str(path),
+                f"--{field}-sha256",
+                hashlib.sha256(raw).hexdigest(),
+            ]
+        )
+    if fault:
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 2
+        assert not capsys.readouterr().out
+    else:
+        main(args)
+        first, second = json.loads(capsys.readouterr().out)
+        assert first["committed_placements"]["17"]["1"]["membership_index"] == 17
+        assert second["committed_placements"]["17"]["2"]["membership_index"] == 21
+        assert "1" not in second["committed_placements"]["17"]

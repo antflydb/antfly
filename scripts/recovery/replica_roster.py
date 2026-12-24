@@ -427,6 +427,37 @@ def raft_committed_placements(reports, stage):
     return observed
 
 
+def raft_handoff_placements(captures, stages):
+    """Validate one joint entry and its stable exit as a single evidence unit."""
+    if not (
+        isinstance(stages, list)
+        and len(stages) == 2
+        and isinstance(captures, list)
+        and len(captures) == 2
+    ):
+        raise ValueError("expected joint and stable Raft stages and captures")
+    joint, stable = stages
+    before = raft_committed_placements(captures[0], joint)
+    after = raft_committed_placements(captures[1], stable)
+    if before.keys() != after.keys():
+        raise ValueError("group roster changed during Raft exit")
+    changed = 0
+    for group, config in joint["groups"].items():
+        if "outgoing" in config:
+            changed += 1
+        if stable["groups"][group] != {
+            k: v for k, v in config.items() if k != "outgoing"
+        }:
+            raise ValueError("Raft exit differs from incoming configuration")
+        for voter, report in after[group].items():
+            if report["generation"] != before[group][voter]["generation"]:
+                raise ValueError("placement changed during Raft exit")
+    if changed != 1:
+        raise ValueError("expected exactly one joint Raft group")
+    check_committed_placements(after, stable, before)
+    return before, after
+
+
 def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     """Bind a stable placement inventory to placement and voter reports.
 

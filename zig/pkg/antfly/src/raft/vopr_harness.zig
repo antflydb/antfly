@@ -3729,7 +3729,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 try peer.open(alloc, i + 1, &all_nodes, false);
                 try peer.sim.?.start();
                 peer.started = true;
-                _ = try peer.sim.?.runtime.svc.host.http_host.ensureReplica(.{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1, .bootstrap_mode = .persisted });
+                _ = try peer.sim.?.runtime.svc.host.http_host.ensureReplica(swapIntent(i + 1).record);
                 const state = peer.sim.?.raftStatus(group).?;
                 try std.testing.expect(matches(state.conf_state, .swapping));
                 try std.testing.expect(state.hard.commit_index >= membership_index and state.applied_index >= membership_index);
@@ -3758,22 +3758,36 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 if (ready) break;
                 try sleepForNanos(std.time.ns_per_ms);
             } else return error.EncryptedQuorumDidNotConverge;
-            var reports: [4]struct {
-                group_id: u64,
-                node_id: u64,
-                relocation_generation: u64 = 0,
-                voters: []const u64,
-                outgoing: []const u64,
-                membership_index: u64,
-                applied_index: u64,
-            } = undefined;
-            for (peers, &reports) |*peer, *report| {
+            try reportPlacement(peers, alloc, .swapping, membership_index);
+        }
+
+        fn swapIntent(id: u64) @import("reconciler.zig").PlacementIntent {
+            return .{ .record = .{ .group_id = group, .replica_id = id, .local_node_id = id }, .peer_node_ids = &all_nodes };
+        }
+
+        fn reportPlacement(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, expected_index: u64) !void {
+            var reports: [4]storage.WalReplicaProvider.CommittedPlacement = undefined;
+            var count: usize = 0;
+            for (peers, 0..) |*peer, i| {
                 const state = peer.sim.?.raftStatus(group).?;
-                try std.testing.expect(matches(state.conf_state, .swapping));
-                report.* = .{ .group_id = state.group_id, .node_id = state.id, .voters = state.conf_state.voters, .outgoing = state.conf_state.voters_outgoing, .membership_index = membership_index, .applied_index = state.applied_index };
+                try std.testing.expect(matches(state.conf_state, phase));
+                const provider = peer.sim.?.runtime.svc.host.owned_wal_replica_provider orelse return error.TestExpectedEqual;
+                const intent = swapIntent(i + 1);
+                try std.testing.expectError(error.PlacementIdentityMismatch, provider.committedPlacement(state, swapIntent(i + 2)));
+                if (phase == .swapped and state.id == 3) {
+                    try std.testing.expectError(error.PlacementNotVoter, provider.committedPlacement(state, intent));
+                    continue;
+                }
+                var lagging = state;
+                lagging.applied_index = expected_index - 1;
+                try std.testing.expectError(error.PlacementNotReady, provider.committedPlacement(lagging, intent));
+                reports[count] = try provider.committedPlacement(state, intent);
+                try std.testing.expectEqual(expected_index, reports[count].membership_index);
+                count += 1;
             }
-            const json = try std.json.Stringify.valueAlloc(alloc, &reports, .{});
-            std.debug.print("\nantfly-raft-joint-reports {s}\n", .{json});
+            try std.testing.expectEqual(@as(usize, if (phase == .swapping) 4 else 3), count);
+            const json = try std.json.Stringify.valueAlloc(alloc, reports[0..count], .{});
+            std.debug.print("\nantfly-raft-{s}-reports {s}\n", .{ if (phase == .swapping) "joint" else "stable", json });
         }
 
         fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, restart: bool) !void {
@@ -3782,7 +3796,8 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             for (peers, 0..) |*peer, i| {
                 try peer.sim.?.start();
                 peer.started = true;
-                try peer.sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1 }, .peer_node_ids = &all_nodes } });
+                const intent = swapIntent(i + 1);
+                try peer.sim.?.apply(.{ .upsert_replica_intent = .{ .record = intent.record, .peer_node_ids = intent.peer_node_ids } });
             }
             for (peers, 0..) |*peer, i| {
                 for (peers, 0..) |*other, j| {
@@ -3811,10 +3826,12 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             try checkJointWrite(peers, .swapping, 2, "outgoing");
             try checkJointWrite(peers, .swapping, 3, "incoming");
             if (phase == .swapped) {
+                const exit_index = leader.raftStatus(group).?.last_index + 1;
                 try leader.proposeConfChangeV2(group, .{});
                 try waitForCut(peers, .swapped, "incoming", marker ++ "-incoming");
                 try leader.propose(group, "put:successor=" ++ marker ++ "-successor");
                 try waitForCut(peers, .swapped, "successor", marker ++ "-successor");
+                if (restart) try reportPlacement(peers, alloc, .swapped, exit_index);
             }
         }
 

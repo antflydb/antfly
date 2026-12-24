@@ -76,13 +76,88 @@ def managed_raft_driver():
             "build",
             "install-managed-raft-recovery-tests",
             "-Dstrip=true",
-            "-j2",
+            "-j1",
         ],
         cwd=ZIG_ROOT,
         check=True,
         timeout=3600,
     )
     return str(ZIG_ROOT / "zig-out/bin/managed-raft-recovery-tests")
+
+
+def test_encrypted_raft_handoff_verifies_durable_placement_pair(
+    managed_raft_driver, tmp_path
+):
+    run = subprocess.run(
+        [
+            managed_raft_driver,
+            "--test-filter",
+            "three voter encrypted Raft quorum resumes committed joint voter swap",
+            "--require-no-skips",
+        ],
+        cwd=ZIG_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stdout
+    captured = re.findall(
+        r"^antfly-raft-(joint|stable)-reports (.+)$", run.stdout, re.MULTILINE
+    )
+    assert [name for name, _ in captured] == ["joint", "stable"], run.stdout
+
+    # The approved roster is independent of the observed WAL reports.
+    stages = []
+    for joint in (True, False):
+        group = dict(voters=["1", "2", "4"], quorum=2)
+        generations = {"1": 0, "2": 0, "4": 0}
+        if joint:
+            group["outgoing"] = dict(voters=["1", "2", "3"], quorum=2)
+            generations["3"] = 0
+        stages.append(
+            dict(
+                groups={"3021": group},
+                placement=dict(backend="raft", generations={"3021": generations}),
+            )
+        )
+
+    def verify(reports):
+        args = [
+            sys.executable,
+            str(ZIG_ROOT.parent / "scripts/verify_raft_placement.py"),
+        ]
+        for field, raw in (("stage", json.dumps(stages)), ("reports", reports)):
+            path = tmp_path / field
+            data = raw.encode()
+            path.write_bytes(data)
+            args.extend(
+                [
+                    f"--{field}",
+                    str(path),
+                    f"--{field}-sha256",
+                    hashlib.sha256(data).hexdigest(),
+                ]
+            )
+        return subprocess.run(args, capture_output=True, text=True, timeout=30)
+
+    # Preserve the exact reports, including any duplicate JSON fields.
+    result = verify("[" + ",".join(raw for _, raw in captured) + "]")
+    assert result.returncode == 0, result.stderr
+    joint, stable = [
+        stage["committed_placements"]["3021"] for stage in json.loads(result.stdout)
+    ]
+    assert set(joint) == {"1", "2", "3", "4"}
+    assert set(stable) == {"1", "2", "4"}
+    assert min(r["membership_index"] for r in stable.values()) > max(
+        r["applied_index"] for r in joint.values()
+    )
+    # Re-pin an incomplete capture so only the coverage check can reject it.
+    rows = [json.loads(raw) for _, raw in captured]
+    rows[0] = [r for r in rows[0] if r["node_id"] != 3]
+    rejected = verify(json.dumps(rows))
+    assert rejected.returncode == 2 and not rejected.stdout
+    assert "incomplete committed voter inventory" in rejected.stderr
 
 
 def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=False):

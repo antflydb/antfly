@@ -199,6 +199,63 @@ pub const WalReplicaProvider = struct {
         return self.states.get(group_id);
     }
 
+    pub const CommittedPlacement = struct {
+        group_id: u64,
+        node_id: u64,
+        relocation_generation: u64,
+        voters: []const u64,
+        outgoing: []const u64,
+        membership_index: u64,
+        applied_index: u64,
+    };
+
+    /// Capture under the Raft owner lock. Both voter slices borrow the
+    /// current configuration until the owner next advances. Placement
+    /// supplies only identity and generation, never the voting sets.
+    pub fn committedPlacement(
+        self: *WalReplicaProvider,
+        status: raft_engine.core.Status,
+        placement: @import("../reconciler.zig").PlacementIntent,
+    ) !CommittedPlacement {
+        if (status.id == 0 or status.group_id == 0 or status.id != placement.record.local_node_id or
+            status.group_id != placement.record.group_id) return error.PlacementIdentityMismatch;
+        const state = self.stateForGroup(status.group_id) orelse return error.UnknownGroup;
+        const conf = status.conf_state;
+        if (!state.managed_wal or state.append_in_progress or state.asynchronous_failure != null or
+            !state.store.conf_state.eql(conf) or status.applied_index > status.hard.commit_index or
+            state.store.hard_state.commit_index != status.hard.commit_index or
+            state.store.hard_state.current_term != status.hard.current_term)
+            return error.PlacementNotReady;
+        if (std.mem.indexOfScalar(u64, conf.voters, status.id) == null and
+            std.mem.indexOfScalar(u64, conf.voters_outgoing, status.id) == null)
+            return error.PlacementNotVoter;
+
+        // A commit-only Ready can leave the persisted HardState behind.
+        // Use the completed durable watermark, never the last log index.
+        const applied = @min(status.applied_index, state.durableCompletedAppliedIndex());
+        const entries = state.store.entries_state.items;
+        var cursor = entries.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const entry = entries[cursor];
+            if (entry.index > status.hard.commit_index) continue;
+            if (entry.index <= state.store.snapshot_state.metadata.index) break;
+            if (entry.entry_type != .conf_change and entry.entry_type != .conf_change_v2) continue;
+            if (entry.index > applied or entry.index > state.durable_last_index) return error.PlacementNotReady;
+            return .{
+                .group_id = status.group_id,
+                .node_id = status.id,
+                .relocation_generation = placement.relocation_generation,
+                .voters = conf.voters,
+                .outgoing = conf.voters_outgoing,
+                .membership_index = entry.index,
+                .applied_index = applied,
+            };
+        }
+        // Snapshot metadata records the cut, not the configuration entry.
+        return error.MembershipEntryUnavailable;
+    }
+
     pub fn diagnostics(self: *const WalReplicaProvider) Diagnostics {
         var out = Diagnostics{ .groups = self.states.count() };
         var it = self.states.valueIterator();
