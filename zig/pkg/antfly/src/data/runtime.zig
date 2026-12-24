@@ -22575,8 +22575,6 @@ pub const DataServer = struct {
             var result: execution.RaftSourceResult = .{ .root_generation = rooted.root_generation, .wire = wire };
             if (wire.value.header) |header| if (header.bytes[184] != @backingInt(@import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.State.failed)) {
                 self.signRaftIndexSource(alloc, group_id, &permission.value, lookup, &result, rooted, context) catch |err| {
-                    result.signed_source = null;
-                    result.source_mldsa87 = null;
                     result.signing_failure = switch (err) {
                         error.IndexOwnerReceiptChanged => .authority_changed,
                         error.FileNotFound, error.BackendRuntimeUnavailable => .identity_unavailable,
@@ -23028,17 +23026,20 @@ pub const DataServer = struct {
     fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, result: *antfly.public_api.relational_index_owner_execution.RaftSourceResult, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !void {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        defer std.crypto.secureZero(u8, &root.seed);
-        const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        result.signed_source = try decision.signRaftSource(request, result.wire.value, scope, root);
         const view = try decision.raftSigningView(request);
+        const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
+        const scope = try self.raftIndexLocalScope(group_id, rooted, context);
+        // Keep both signatures private until the enrolled countersigner succeeds.
+        var next = result.*;
         {
-            const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
-            var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
-            defer std.crypto.secureZero(u8, &pq.seed);
-            result.source_mldsa87 = try result.response().countersign(result.wire.arena.allocator(), &pq);
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            next.signed_source = try decision.signRaftSource(request, next.wire.value, scope, root);
         }
+        var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        next.source_mldsa87 = try next.response().countersign(next.wire.arena.allocator(), &pq);
+        result.* = next;
     }
 
     /// Bind a leased owner observation to actual local Raft leadership and the

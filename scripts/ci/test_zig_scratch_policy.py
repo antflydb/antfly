@@ -1696,6 +1696,25 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(store, ack),
         )
 
+    def test_raft_source_publishes_only_a_complete_signature_pair(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        flow = function_flow(runtime, "signRaftIndexSource")
+        # The failure path reports signing_failure on the original result.
+        # No partial proof may be observable there, including on allocation failure.
+        ordered = [
+            "view.ack_pq_key_idorelsereturnerror.IndexOwnerReceiptChanged",
+            "varnext=result.*;",
+            "deferstd.crypto.secureZero(u8,&root.seed)",
+            "next.signed_source=trydecision.signRaftSource(",
+            "tryself.loadIndexPqSigner(alloc,io,view.identity.root_incarnation,expected)",
+            "deferstd.crypto.secureZero(u8,&pq.seed)",
+            "next.source_mldsa87=trynext.response().countersign(",
+            "result.*=next;",
+        ]
+        positions = [flow.index(fragment) for fragment in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(flow.count("result."), 2)
+
     def test_fresh_replication_proofs_require_enrolled_countersignatures(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
@@ -3196,6 +3215,58 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ("table_reads/graph.zig", "consumerTests"): 2,
                 }
             ),
+        )
+
+    def test_derived_requests_inherit_grants_and_discard_cached_authority(self):
+        source = (ROOT / "antfly/src/api/query_authorization.zig").read_text()
+        # Exhaustive Zig switches require a decision for each new field, but
+        # cannot detect moving an existing grant into operator-controlled inputs.
+        policy = {
+            field: origin
+            for fields, origin in re.findall(
+                r"((?:\.\w+,)+)=>\.(\w+)", function_flow(source, "fieldSource")
+            )
+            for field in re.findall(r"\.(\w+)", fields)
+        }
+        for field in (
+            "authorization_filter_query_json",
+            "graph_table_read_authorizer",
+            "derived_release",
+            "recorded_context_audience",
+            "privacy_policy_version",
+            "index_alias_fences",
+            "prepared_read_table_id",
+            "identity_read_generation",
+            "remote_snapshot",
+            "native_query_cut",
+            "graph_owning_table",
+        ):
+            self.assertEqual(policy[field], "inherit", field)
+        for field in (
+            "document_authority_mode",
+            "document_authority_group",
+            "hierarchy_parent_admitted",
+            "resolved_doc_filter",
+            "resolved_text_doc_filter",
+            "resolved_doc_filter_wire_context",
+        ):
+            self.assertEqual(policy[field], "reset", field)
+
+        derive = function_flow(source, "derive")
+        self.assertIn(".inherit=>@field(child,name)=@field(parent,name)", derive)
+        self.assertIn(".predicate,.reset=>{}", derive)
+        # Identity scans must keep row policy even without a retrieval filter.
+        self.assertIn(
+            "child.filter_query_json=parent.authorization_filter_query_json;"
+            "if(scope==.retrieval){if(parent.filter_query_json.len!=0){",
+            derive,
+        )
+        graph = function_flow(source, "admitted")
+        self.assertIn(".table_authorizer=req.graph_table_read_authorizer,", graph)
+        self.assertIn(
+            ".filter_query_json=if(req.filter_query_json.len>0)"
+            "req.filter_query_jsonelsereq.authorization_filter_query_json,",
+            graph,
         )
 
     def test_graph_projection_requires_target_owner_admission(self):
