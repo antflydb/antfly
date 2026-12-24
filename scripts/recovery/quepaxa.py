@@ -69,14 +69,17 @@ class Shard:
         )
 
 
-def applied_checkpoint(raw, group):
+def applied_checkpoint(raw, group, *, allow_restored=True):
     """Read placement and progress from a running voter's settled checkpoint.
 
     The engine authenticates the log prefix and validates the BLAKE3 checksum
     on reopen. This observation doesn't replace a cold, local read.
     """
-    restored = raw[:4] == b"QPC3" and len(raw) == 132
-    if not restored and not (raw[:4] == b"QPC2" and len(raw) == 92):
+    # Legacy, compact and archived result journals share the cursor layout.
+    # Neither QPR1 nor QPR2 is settled, even when its snapshot claim is valid.
+    restored = raw[:4] in (b"QPC3", b"QPC5", b"QPC7") and len(raw) == 132
+    applied = raw[:4] in (b"QPC2", b"QPC4", b"QPC6") and len(raw) == 92
+    if not applied and not (allow_restored and restored):
         raise ValueError("expected a settled QuePaxa checkpoint")
     if int.from_bytes(raw[4:12], "little") != group:
         raise ValueError("wrong QuePaxa checkpoint group")

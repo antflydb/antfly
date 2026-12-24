@@ -98,6 +98,7 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.quepaxa_history import collect_archive
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
+        applied_checkpoint,
         reconcile_activation,
         reconcile_activation_chain,
         reconcile_pending,
@@ -167,16 +168,7 @@ def _frozen_read(db, query, expected, retries=None):
 def _quepaxa_application(wal, group):
     """Read an applied or restored cursor. Pending installation cannot qualify."""
     cursor = (wal.parent / "quepaxa-applied.v1").read_bytes()
-    assert (cursor[:4], len(cursor)) in ((b"QPC2", 92), (b"QPC3", 132)), wal
-    assert int.from_bytes(cursor[4:12], "little") == group, wal
-    if cursor[:4] == b"QPC3":
-        assert (
-            0
-            < int.from_bytes(cursor[60:68], "big")
-            <= int.from_bytes(cursor[20:28], "little")
-        )
-    application = int.from_bytes(cursor[12:20], "little")
-    assert application, wal
+    application, _ = applied_checkpoint(cursor, group)
     return application
 
 
@@ -13176,10 +13168,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
                 cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
-                assert len(cursor) == 92 and cursor[:4] == b"QPC2"
-                assert int.from_bytes(cursor[4:12], "little") == group
-                app = int.from_bytes(cursor[12:20], "little")
-                assert app
+                app, _ = applied_checkpoint(cursor, group, allow_restored=False)
                 applications.add(app)
                 inventory_args.extend(
                     [

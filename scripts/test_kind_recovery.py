@@ -449,15 +449,26 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
         drill.stores(4)
 
 
-@pytest.mark.parametrize(
-    "tag,base", [(b"QPC3", 5), (b"QPC3", 0), (b"QPC3", 6), (b"QPR1", 5)]
-)
+@pytest.mark.parametrize("tag", [b"QPC2", b"QPC4", b"QPC6"])
+def test_settled_checkpoint_accepts_applied_journals(tag):
+    from recovery.quepaxa import applied_checkpoint
+
+    raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5)) + bytes(64)
+    assert applied_checkpoint(raw, 12, allow_restored=False) == (7, 5)
+    with pytest.raises(ValueError):
+        applied_checkpoint(raw + bytes(40), 12)
+
+
+@pytest.mark.parametrize("tag", [b"QPC3", b"QPC5", b"QPC7", b"QPR1", b"QPR2"])
+@pytest.mark.parametrize("base", [0, 5, 6])
 def test_settled_checkpoint_requires_completed_snapshot(tag, base):
     from recovery.quepaxa import applied_checkpoint
 
     raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5))
     raw += bytes(32) + base.to_bytes(8, "big") + bytes(64)
-    if tag == b"QPC3" and base == 5:
+    if tag.startswith(b"QPC") and base == 5:
+        with pytest.raises(ValueError):
+            applied_checkpoint(raw, 12, allow_restored=False)
         assert applied_checkpoint(raw, 12) == (7, 5)
         with pytest.raises(ValueError):
             applied_checkpoint(raw, 13)
