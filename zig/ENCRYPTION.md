@@ -17554,8 +17554,13 @@ create the encrypted apply stores, then are deleted before admission.
 Two additional cold-restart tests passed with live rows during backfill.
 One holds generation open across a write and checks the restricted
 reader after restart. The other checks that title-only rows on each
-shard do not produce hits in a body-only dense vector index. These checks
-do not establish that several dependent indexes can backfill together
+shard do not produce hits in a body-only dense vector index. A later
+strict-coverage rerun reported degraded status for those skipped rows.
+The mixed-document test now explicitly requests partial coverage. CLI
+`50e25d145502` checked one produced vector, three skipped sources and no
+terminal failures both before and after cold restart. It also passed the
+three-shard vector grant test on an initially empty output table.
+These checks do not establish that several dependent indexes can backfill together
 while the catalog changes.
 
 A generated asset that publishes no value can now close an empty

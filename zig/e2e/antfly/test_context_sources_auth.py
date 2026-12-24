@@ -5203,7 +5203,13 @@ def test_vector_backfill_with_unrelated_rows(
     )
     api.post(
         "/tables/historical/indexes/semantic",
-        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+        {
+            "type": "embeddings",
+            # Title-only documents are intentional. Strict coverage would
+            # count their skipped outcomes as degraded even after replay.
+            "coverage_policy": "partial",
+            "sources": [{"artifact": "dense"}],
+        },
     )
     query = {
         "embeddings": {"semantic": [1.0, 0.0, 0.0]},
@@ -5220,6 +5226,17 @@ def test_vector_backfill_with_unrelated_rows(
         if not hits:
             return False
         assert [hit["_id"] for hit in hits] == ["eligible"]
+        index = api.request_raw("GET", "/tables/historical/indexes/semantic")
+        if index.status_code == 503:
+            return False
+        index.raise_for_status()
+        coverage = index.json()["status"]["coverage"]
+        if not coverage["healthy"]:
+            return False
+        assert coverage["source_total"] == NUM_SHARDS + 1
+        assert coverage["produced"] == 1
+        assert coverage["skipped"] == NUM_SHARDS
+        assert coverage["terminal_failed"] == 0
         return True
 
     for cold in (False, True):
