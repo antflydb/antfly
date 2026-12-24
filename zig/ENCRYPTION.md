@@ -12775,6 +12775,52 @@ digest, reject invalid pairs and preserve activation boundaries and physical
 root generations across promotion. They do not qualify a released backup
 or supply evidence of an encrypted volume.
 
+#### Upgrade from released root identities
+
+Use a trusted SHA-256 for the extracted release executable, supplied
+independently of the executable under test. The runner requires distinct
+release and candidate bytes and checks file generations through completion.
+Both commands require disposable encrypted volumes and loopback listeners.
+
+```sh
+for focus in released-standby-upgrade released-raft-verifiers; do
+  PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+    --focus "$focus" --binary zig/zig-out/bin/antfly \
+    --released "$RELEASED_ANTFLY" --released-sha256 "$RELEASED_SHA256" || exit 1
+done
+```
+
+The [standby drill](e2e/antfly/test_standby.py) captures a real plaintext
+seed, releases its slot and stops the release primary. A fresh candidate
+standby opens the original seed offline and reads the original row.
+Standalone v0.3.10 did not enroll a store verifier. The archive command
+must reject this empty set. An otherwise recoverable seed cannot authorize
+retirement. The drill then opens the original primary with the candidate
+under the standalone lease, checks its hybrid identity and writes a second
+row under HA. It strips only the public enrollment records from a copy of
+the successor checkpoint. The recovery archive resides on a separate
+encrypted volume. Recovery must fail while that volume is detached, then
+reconstruct the exact pinned bytes after remount. A live standby must serve
+both generations of data without acquiring the primary signing keys.
+
+The [Raft drill](e2e/antfly/test_backup_restore.py) starts three released
+metadata voters and three released data voters. It observes every original
+classical enrollment before the roll. After a rolling upgrade and cold
+restart, the candidate must still report each original identity. Each
+hybrid enrollment must retain the same physical root and Ed25519 verifier
+and add a distinct ML-DSA-87 pin. A second cold restart checks the rows,
+the enrolled pins and the keys actually loaded from disk. Replaying an
+original classical-only enrollment as a new request must fail without
+changing its upgraded pin. This checks one shard in document and indexed
+relational modes with both metadata-first and data-first rolls.
+
+The offline standby drill and all four Raft upgrades passed on encrypted
+APFS on macOS arm64 with released v0.3.10
+`158465942293243ffb8e78b093313173a743cef13df03c75cc919c3be7ae3276`
+and stripped Debug candidate `6abe72794353`. These checks cover released
+plaintext stores and retained seed files. They do not introduce readers
+for intermediate encrypted builds or qualify every signed proof family.
+
 #### Local encrypted replica recovery
 
 Run the 39-case recovery check from the repository root with the E2E

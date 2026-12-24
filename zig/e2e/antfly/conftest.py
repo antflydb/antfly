@@ -240,6 +240,25 @@ def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 
 
+@pytest.fixture
+def pinned_plaintext_writer():
+    """Require a distinct, independently pinned released CLI on both sides of the drill."""
+    from recovery_files import file_sha256
+
+    source = os.environ.get("ANTFLY_RELEASED_RAFT_BIN")
+    pin = os.environ.get("ANTFLY_RELEASED_RAFT_SHA256")
+    if not source or not pin:
+        pytest.skip("requires a digest-pinned released plaintext writer")
+    released = Path(resolve_binary_path(source))
+    candidate = Path(
+        resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    )
+    assert file_sha256(released).hex() == pin
+    assert file_sha256(candidate).hex() != pin
+    yield str(released)
+    assert file_sha256(released).hex() == pin
+
+
 def preserve_e2e_root() -> bool:
     value = os.environ.get("ANTFLY_E2E_PRESERVE_ROOT", "")
     return value != "" and value not in {"0", "false", "False"}

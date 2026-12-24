@@ -902,6 +902,7 @@ def standby_storage(request):
         "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
     ) != "1" or request.node.name not in (
         "test_standby_promotion_preserves_context_vectors",
+        "test_released_plaintext_standby_verifier_upgrade",
         "test_standby_promotion_preserves_artifact_source_access",
     ):
         yield None, None
@@ -2326,7 +2327,9 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
     assert missing_former_primary_copy.value.response.status_code == 404
 
 
-def _start_captured_standby(cluster: HACluster, capture, generation, binding):
+def _start_captured_standby(
+    cluster: HACluster, capture, generation, binding, *, offline=False
+):
     activated, target = cluster.materialize_captured_seed(
         capture, generation, "standby-a", binding
     )
@@ -2379,6 +2382,11 @@ def _start_captured_standby(cluster: HACluster, capture, generation, binding):
     cluster.standby.extra_runtime_args += cluster.cli_flags(
         {"hot_standby_startup_" + key: value for key, value in startup.items()}
     )
+    if offline:
+        # A retained release seed must be sufficient even when the
+        # original primary and replication slot no longer exist.
+        cluster.standby.start(enable_replication=False)
+        return
     cluster.primary.admin_post(
         "/base-backups/activate",
         {
@@ -2635,6 +2643,102 @@ def _recover_captured_verifiers(cluster, capture):
         _check_repaired_seed(cluster.primary.binary, output, archive, saved)
         record_volume_evidence(request, verifier_remount=True)
     return {**capture, "content_root": str(destination)}
+
+
+def test_released_plaintext_standby_verifier_upgrade(
+    pinned_plaintext_writer, ha_cluster, monkeypatch
+):
+    """Open an actual pre-enrollment seed, then recover its upgraded successor."""
+    cluster = ha_cluster
+    if not cluster.verifier_volume:
+        pytest.skip("requires two disposable encrypted volumes")
+    monkeypatch.setenv("TMPDIR", str(cluster.root))
+    primary = cluster.primary
+    current = primary.binary
+    primary.binary = pinned_plaintext_writer
+    primary.start()
+    table = "historical"
+    row = {"body": os.urandom(32).hex()}
+    primary.create_table(table)
+    primary.batch_write(table, {"old": row})
+    assert primary.lookup_key(table, "old") == row
+    binding = {
+        "topology_id": "released",
+        "topology_generation": 1,
+        "node_id": cluster.standby.node_id,
+        "target_pvc_name": "standby-data",
+        "target_pvc_uid": "standby-before-upgrade",
+    }
+
+    def capture(generation, target):
+        return primary.admin_post(
+            "/base-backups/capture",
+            {"slot_name": "standby-a", "generation": generation, **target},
+            timeout_s=60,
+            request_timeout_s=60,
+        )
+
+    old = capture("released-seed", binding)
+    # Release only this fixture's slot. A later capture cannot reuse a
+    # live reservation, and the retained seed must work without it.
+    primary._check(
+        primary._request(
+            "DELETE",
+            f"{primary.url}{HA_ADMIN_ROOT}/replication-slots/standby-a",
+            headers=primary.admin_headers(),
+            timeout=10,
+        )
+    )
+    primary.stop()
+    content = Path(old["content_root"])
+    artifact = json.loads((content / "TOPOLOGY.json").read_bytes())[
+        "standalone_metadata"
+    ]
+    assert artifact["path"] == "standalone-metadata.bin"
+    checkpoint = content / artifact["path"]
+    assert file_sha256(checkpoint).hex() == artifact["sha256"]
+    # The released standalone writer did not enroll store roots. Its
+    # checkpoint can be restored but cannot authorize key retirement.
+    rejected = cluster.root / "empty.afver"
+    result = subprocess.run(
+        [
+            current,
+            "storage",
+            "archive-checkpoint-verifiers",
+            checkpoint,
+            rejected,
+            artifact["sha256"],
+        ],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode > 0 and not rejected.exists(), result.stdout
+    assert b"InvalidVerifierArchive" in result.stderr, result.stderr
+    historical = HACluster(current, workspace=cluster.root)
+    try:
+        _start_captured_standby(historical, old, "released-seed", binding, offline=True)
+        assert _wait_for_standby_lookup(historical, table, "old") == row
+    finally:
+        historical.close()
+
+    primary.binary = current
+    primary.start(standalone_setup=True)
+    assert primary.lookup_key(table, "old") == row
+    primary.stop()
+    identity = _standby_verifier(primary)
+    assert identity["pq_key_id"]
+    primary.start()
+    assert primary.lookup_key(table, "old") == row
+    added = {"body": os.urandom(32).hex()}
+    primary.batch_write(table, {"new": added})
+    successor = dict(binding, target_pvc_uid="standby-after-upgrade")
+    upgraded = capture("upgraded-seed", successor)
+    repaired = _recover_captured_verifiers(cluster, upgraded)
+    _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
+    assert _wait_for_standby_lookup(cluster, table, "old") == row
+    assert _wait_for_standby_lookup(cluster, table, "new") == added
+    assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
 def _seed_context_standby(cluster, monkeypatch, api, projection):

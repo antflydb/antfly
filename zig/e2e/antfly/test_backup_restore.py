@@ -14309,9 +14309,128 @@ def test_released_plaintext_raft_rolling_upgrade(
             cluster.assert_processes_alive()
 
 
+def _cold_restart_raft_roster(cluster):
+    processes = [*cluster.data_procs, *cluster.metadata_procs]
+    for process in processes:
+        process.kill()
+    for process in processes:
+        process.wait(timeout=10)
+    cluster.restart_crashed_nodes(
+        metadata=True, indices=range(len(cluster.metadata_procs))
+    )
+    assert cluster.metadata_stable_leader_id(timeout_s=30) is not None
+    cluster.restart_crashed_nodes(
+        metadata=False, indices=range(len(cluster.data_procs))
+    )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize("order", ["metadata-first", "data-first"])
+def test_released_plaintext_raft_verifier_upgrade(
+    monkeypatch, request, pinned_plaintext_writer, storage_mode, order
+):
+    """Keep real release root identities through a hybrid upgrade and cold restart."""
+    from encrypted_volumes import encrypted_image, record_volume_evidence
+
+    released = pinned_plaintext_writer
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    prior = {}
+    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def status(url, identity):
+        return requests.post(
+            f"{url}/store-roots/enrollment-status", json=identity, auth=auth, timeout=10
+        )
+
+    def observe_release(cluster):
+        incarnation = cluster.last_metadata_snapshots[0]["status"][
+            "metadata_incarnation"
+        ]
+        url = cluster.metadata_leader_public_url(timeout_s=30)
+        for node in cluster.data_node_ids:
+            proof = _store_root_proof(
+                released, cluster._data_volume(node), node, incarnation
+            )
+            identity = proof["identity"]
+            assert "pq_key_id" not in identity and "mldsa87" not in proof
+            assert _check_response(status(url, identity)) == identity
+            prior[node] = proof
+
+    with encrypted_image("raft-verifier-upgrade") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        with _rolled_plaintext_raft(
+            work,
+            released,
+            current,
+            "root_upgrade",
+            storage_mode,
+            order,
+            1,
+            observe_release=observe_release,
+        ) as (cluster, retained, rejected):
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            assert set(prior) == set(cluster.data_node_ids)
+            url = cluster.metadata_leader_public_url(timeout_s=30)
+            upgraded = {}
+            for node, original in prior.items():
+                old = original["identity"]
+                assert _check_response(status(url, old)) == old
+                proof = _store_root_proof(
+                    current,
+                    cluster._data_volume(node),
+                    node,
+                    old["metadata_incarnation"],
+                )
+                identity = proof["identity"]
+                assert identity["pq_key_id"]
+                assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
+                _enroll_store_root_once(requests, url, proof)
+                upgraded[node] = identity
+            assert len({row["pq_key_id"] for row in upgraded.values()}) == len(prior)
+
+            # Lose every in-memory pin. The released proof cannot be
+            # resubmitted as a new enrollment after the upgrade.
+            topology = cluster.fully_replicated_topology("root_upgrade", shard_count=1)
+            assert topology
+            _cold_restart_raft_roster(cluster)
+            url = cluster.metadata_leader_public_url(timeout_s=30)
+            _assert_group_local_rows(
+                cluster,
+                topology,
+                {**retained, **dict.fromkeys(rejected)},
+                consistency="read_index",
+            )
+            for node, identity in upgraded.items():
+                assert _check_response(status(url, identity)) == identity
+                replay = requests.post(
+                    f"{url}/store-roots/enroll", json=prior[node], auth=auth, timeout=10
+                )
+                assert replay.status_code == 400, replay.text
+                assert _check_response(status(url, identity)) == identity
+                assert (
+                    _store_root_proof(
+                        current,
+                        cluster._data_volume(node),
+                        node,
+                        identity["metadata_incarnation"],
+                    )["identity"]
+                    == identity
+                )
+    record_volume_evidence(request)
+
+
 @contextmanager
 def _rolled_plaintext_raft(
-    work, released, current, table, storage_mode, roll_order, shard_count
+    work,
+    released,
+    current,
+    table,
+    storage_mode,
+    roll_order,
+    shard_count,
+    *,
+    observe_release=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
     with requests.Session() as session:
@@ -14357,6 +14476,8 @@ def _rolled_plaintext_raft(
             primaries = list(cluster.root.rglob("table-db"))
             assert len(primaries) == 3 * shard_count
             assert not any((path / "directory.key").exists() for path in primaries)
+            if observe_release is not None:
+                observe_release(cluster)
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
             retained = before.copy()
@@ -14512,13 +14633,7 @@ def _rolled_plaintext_raft(
             verify_roll()
             # Remove every in-memory copy at once. Only the original
             # plaintext roots and the upgraded binaries survive this cut.
-            for process in [*cluster.data_procs, *cluster.metadata_procs]:
-                process.kill()
-            for process in [*cluster.data_procs, *cluster.metadata_procs]:
-                process.wait(timeout=10)
-            cluster.restart_crashed_nodes(metadata=True, indices=range(3))
-            assert cluster.metadata_stable_leader_id(timeout_s=30) is not None
-            cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+            _cold_restart_raft_roster(cluster)
             assert wait_until(lambda: topology() == original, timeout_s=90), (
                 cluster.debug_logs()
             )

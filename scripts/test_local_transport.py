@@ -74,7 +74,10 @@ def results(path, names, *, volume=False):
             marker = "encrypted_checkpoint_volume"
             if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
                 marker = "encrypted_archive_destination_remount"
-            elif name in local.expected_cases(local.FOCUSED[local.STANDBY_FOCUS]):
+            elif any(
+                name in local.expected_cases(local.FOCUSED[f])
+                for f in (local.STANDBY_FOCUS, local.STANDBY_UPGRADE_FOCUS)
+            ):
                 marker = "encrypted_standby_verifier_remount"
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -566,6 +569,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         ["--released", "old"],
         ["--focus", "managed-grants", "--embedded-library", "sdk"],
         ["--focus", "managed-checkpoints", "--released", "old"],
+        ["--focus", local.STANDBY_UPGRADE_FOCUS],
+        ["--focus", local.STANDBY_UPGRADE_FOCUS, "--released", "old"],
     ],
 )
 def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
@@ -603,6 +608,7 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     "focus",
     [
         "managed-encrypted-checkpoints",
+        *local.RELEASE_FOCUSES,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
         local.NATIVE_FOCUS,
@@ -624,7 +630,9 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
     "change",
     ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
 )
-@pytest.mark.parametrize("focus", [local.NATIVE_FOCUS, local.STANDBY_FOCUS])
+@pytest.mark.parametrize(
+    "focus", [local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.STANDBY_UPGRADE_FOCUS]
+)
 def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[focus]
@@ -637,7 +645,7 @@ def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
         marker.set(
             "name",
             "encrypted_archive_destination_remount"
-            if focus == local.STANDBY_FOCUS
+            if focus != local.NATIVE_FOCUS
             else "encrypted_standby_verifier_remount",
         )
     elif change == "unverified":
@@ -849,3 +857,45 @@ def test_raft_derived_storage_evidence(tmp_path, change):
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="Raft storage evidence"):
         local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "missing", "wrong", "candidate", "replaced"]
+)
+@pytest.mark.parametrize("focus", local.RELEASE_FOCUSES)
+def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
+    binary, old, _, pin = tools
+    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+
+    def run(directory, matrix, env):
+        assert change in ("none", "replaced")
+        assert directory == local.E2E
+        assert env["ANTFLY_BIN"] == str(binary)
+        assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
+        assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
+        assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        if change == "replaced":
+            old.write_bytes(b"different")
+        return sorted(local.expected_cases(matrix)), {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if change == "candidate":
+        old.write_bytes(binary.read_bytes())
+        pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+    elif change == "wrong":
+        pin = "0" * 64
+    elif change == "missing":
+        pin = None
+    if change != "none":
+        with pytest.raises(ValueError, match="requires|pinned|copy|changed"):
+            local.qualify_focused(binary, focus, released=old, released_sha256=pin)
+        return
+    report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
+    assert report["sha256"]["released"] == pin
+    assert report["volume_recovery"]["verified_cases"] == (
+        1 if focus == local.STANDBY_UPGRADE_FOCUS else 4
+    )
+    assert report["volume_recovery"].get("verified_remounts", 0) == int(
+        focus == local.STANDBY_UPGRADE_FOCUS
+    )

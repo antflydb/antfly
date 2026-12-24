@@ -73,6 +73,9 @@ REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
 STANDBY_FOCUS = "encrypted-standby-recovery"
+STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
+RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
+RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 OWNER_FOCUS = "encrypted-sql-owners"
@@ -80,6 +83,7 @@ GO_TLS_FOCUS = "go-sdk-ingress"
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 VOLUME_FOCUSES = (
+    *RELEASE_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
     ROTATION_FOCUS,
@@ -198,6 +202,18 @@ FOCUSED = {
     DERIVED_FOCUS: derived_matrix("encrypted-volume"),
     RAFT_DERIVED_FOCUS: derived_matrix("encrypted-raft"),
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    RAFT_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            "test_released_plaintext_raft_verifier_upgrade": tuple(
+                f"{order}-{kind}"
+                for order in ("metadata-first", "data-first")
+                for kind in ("document", "relational")
+            )
+        },
+    },
+    STANDBY_UPGRADE_FOCUS: {
+        "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
+    },
     STANDBY_FOCUS: {
         "test_standby": {
             "test_standby_promotion_preserves_context_vectors": (None,),
@@ -625,9 +641,10 @@ def verify_results(path, matrix, *, require_volume=False):
     marker = None
     if matrix == FOCUSED[NATIVE_FOCUS]:
         marker = archive_marker
-    elif matrix == FOCUSED[STANDBY_FOCUS]:
+    elif matrix in (FOCUSED[STANDBY_FOCUS], FOCUSED[STANDBY_UPGRADE_FOCUS]):
         marker = standby_marker
     elif require_volume or matrix in (
+        FOCUSED[RAFT_UPGRADE_FOCUS],
         FOCUSED[DERIVED_FOCUS],
         FOCUSED[ROTATION_FOCUS],
         FOCUSED[REPLICA_FOCUS],
@@ -776,11 +793,24 @@ def report_run(scope, tools, builds, started, cases, timings):
     return report
 
 
-def qualify_focused(binary, focus):
+def check_released_writer(builds, released_sha256):
+    if builds["antfly"][1] == builds["released"][1]:
+        raise ValueError("released writer is a copy of the candidate")
+    if builds["released"][1] != released_sha256:
+        raise ValueError("released writer does not match the pinned SHA-256")
+
+
+def qualify_focused(binary, focus, *, released=None, released_sha256=None):
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
     tools = {target: binary.resolve(strict=True)}
+    if focus in RELEASE_FOCUSES:
+        if not released or not released_sha256:
+            raise ValueError("upgrade requires --released and --released-sha256")
+        tools["released"] = released.resolve(strict=True)
+    elif released is not None or released_sha256 is not None:
+        raise ValueError("unexpected released writer for this focus")
     tls = focus in (
         "managed-checkpoints",
         "managed-encrypted-checkpoints",
@@ -813,6 +843,12 @@ def qualify_focused(binary, focus):
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
+    if focus in RELEASE_FOCUSES:
+        check_released_writer(builds, released_sha256)
+        env.update(
+            ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
+            ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
+        )
     started = datetime.now(UTC)
     cases, timings = run_suite(E2E, matrix, env)
     report = report_run(
@@ -825,7 +861,7 @@ def qualify_focused(binary, focus):
             "architecture": platform.machine(),
             "verified_cases": len(cases),
         }
-        if focus in (NATIVE_FOCUS, STANDBY_FOCUS):
+        if focus in (NATIVE_FOCUS, STANDBY_FOCUS, STANDBY_UPGRADE_FOCUS):
             report["volume_recovery"]["verified_remounts"] = len(cases)
     return report
 
@@ -865,10 +901,7 @@ def qualify(
         tools["embedded"] = embedded_library.resolve(strict=True)
         embedded_matrix = SDK_RECOVERY
     builds = {name: fingerprint(path) for name, path in tools.items()}
-    if builds["antfly"][1] == builds["released"][1]:
-        raise ValueError("released writer is a copy of the candidate")
-    if builds["released"][1] != released_sha256:
-        raise ValueError("released writer does not match the pinned SHA-256")
+    check_released_writer(builds, released_sha256)
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases, timings = run_suite(E2E, server_matrix, env)
@@ -919,19 +952,19 @@ def main():
         args.binary = OUT / "bin" / name
     try:
         if args.focus:
-            if any(
-                (
-                    args.released,
-                    args.released_sha256 is not None,
-                    args.proxy,
-                    args.openssl_library,
-                    args.embedded_library,
-                )
-            ):
-                parser.error(
-                    "--focus accepts only --binary and cannot qualify full-suite inputs"
-                )
-            report = qualify_focused(args.binary, args.focus)
+            if any((args.proxy, args.openssl_library, args.embedded_library)):
+                parser.error("focused checks cannot qualify full-suite inputs")
+            writer = {}
+            if args.focus in RELEASE_FOCUSES:
+                if not args.released or not args.released_sha256:
+                    parser.error("upgrade requires --released and --released-sha256")
+                writer = {
+                    "released": args.released,
+                    "released_sha256": args.released_sha256,
+                }
+            elif args.released is not None or args.released_sha256 is not None:
+                parser.error("unexpected released writer for this focus")
+            report = qualify_focused(args.binary, args.focus, **writer)
         else:
             if not args.released or not args.released_sha256:
                 parser.error(
