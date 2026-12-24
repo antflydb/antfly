@@ -19,6 +19,7 @@ import (
 
 const RefreshLifetime = 8 * time.Hour
 const maxRecords = 65536
+const maxSnapshotBytes = 64 << 20
 
 // ErrInvalidGrant denotes an absent, expired or invalid credential.
 var ErrInvalidGrant = errors.New("invalid or expired grant")
@@ -73,6 +74,21 @@ func digest(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Reject oversized encodings before publication, including the final newline.
+type snapshotWriter struct {
+	io.Writer
+	remaining int
+}
+
+func (w *snapshotWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		return 0, ErrCapacity
+	}
+	n, err := w.Writer.Write(p)
+	w.remaining -= n
+	return n, err
+}
+
 // Publish only a complete, owner-readable snapshot and fsync the parent on
 // Unix. Callers must stop issuing credentials on any uncertain commit.
 func writePrivate(path string, value any) error {
@@ -82,15 +98,8 @@ func writePrivate(path string, value any) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err = json.NewEncoder(f).Encode(value); err == nil {
-		var info os.FileInfo
-		if info, err = f.Stat(); err == nil {
-			if info.Size() > 64<<20 {
-				err = ErrUnavailable
-			} else {
-				err = f.Sync()
-			}
-		}
+	if err = json.NewEncoder(&snapshotWriter{f, maxSnapshotBytes}).Encode(value); err == nil {
+		err = f.Sync()
 	}
 	closeErr := f.Close()
 	if err != nil {
@@ -118,7 +127,7 @@ func readPrivate(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) || info.Size() > 64<<20 {
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) || info.Size() > maxSnapshotBytes {
 		return ErrUnavailable
 	}
 	f, err := os.Open(path)
@@ -181,8 +190,8 @@ func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) e
 	if len(next.Refresh)+len(next.Replays) > maxRecords {
 		return ErrUnavailable
 	}
-	if writePrivate(s.path, next) != nil {
-		s.broken = true
+	if writeErr := writePrivate(s.path, next); writeErr != nil {
+		s.broken = !errors.Is(writeErr, ErrCapacity)
 		return ErrUnavailable
 	}
 	s.data = next

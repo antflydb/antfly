@@ -84,47 +84,54 @@ func TestGroupPatchOrderedResets(t *testing.T) {
 }
 
 func TestProjectedPatchSnapshot(t *testing.T) {
-	group, old, added := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	group, added, retained := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
 	for _, tc := range []struct {
-		name                      string
-		failure, status, attempts int
+		name             string
+		response, status int
 	}{
-		{"deactivated during patch", 409, 200, 2},
-		{"ambiguous failure", 503, 503, 1},
-		{"sustained contention", 409, 409, 4},
+		{"committed projection", 200, 200},
+		{"group changed", 409, 409},
+		{"ambiguous failure", 503, 503},
+		{"missing projection", 200, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads, writes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {
-					n := reads.Add(1)
-					row := nativeResource{ID: group, ExternalID: "eng", DisplayName: "Group"}
-					if n == 1 {
-						row.Members = []string{old}
+					reads.Add(1)
+					if r.URL.Query().Get("members") != "false" {
+						t.Error("fetched full roster before commit")
 					}
-					send(w, 200, nativePage{Revision: strconv.Itoa(int(n)), Total: 1, Items: []nativeResource{row}})
+					row := nativeResource{ID: group, ExternalID: "eng", DisplayName: "Group"}
+					send(w, 200, nativePage{Revision: "9", Total: 1, Items: []nativeResource{row}})
 					return
 				}
-				n := writes.Add(1)
-				var req map[string]json.RawMessage
-				if json.NewDecoder(r.Body).Decode(&req) != nil || string(req["expected_revision"]) != strconv.Quote(strconv.Itoa(int(n))) || req["resource_revision"] != nil {
-					t.Error("missing roster precondition")
+				writes.Add(1)
+				var req struct {
+					Expected *string `json:"expected_revision"`
+					Revision string  `json:"resource_revision"`
+					Change   struct {
+						ReturnGroup bool `json:"return_group"`
+					}
 				}
-				if n == 1 || tc.status == 409 {
-					w.WriteHeader(tc.failure)
-					return
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Expected != nil || req.Revision != "9" || !req.Change.ReturnGroup {
+					t.Error("missing scoped projection request")
 				}
-				send(w, 200, map[string]string{"revision": "3", "id": group})
+				result := provisionResult{ID: group, Revision: "42"}
+				if tc.status == 200 {
+					result.Group = &nativeResource{ID: group, ExternalID: "eng", DisplayName: "Group", Members: []string{retained, added}}
+				}
+				send(w, tc.response, result)
 			}))
 			defer server.Close()
 			s := &nativeStore{base: server.URL + "/", client: server.Client()}
 			w := patchGroup(t, s, group, "?attributes=members", fmt.Sprintf(`{"op":"add","path":"members","value":[{"value":%q}]}`, added))
-			if w.Code != tc.status || int(writes.Load()) != tc.attempts || reads.Load() != writes.Load() {
+			if w.Code != tc.status || writes.Load() != 1 || reads.Load() != 1 {
 				t.Fatal(w.Body.String(), w.Code, writes.Load(), reads.Load())
 			}
 			if tc.status == 200 {
 				var r Resource
-				if json.Unmarshal(w.Body.Bytes(), &r) != nil || !slices.Equal(r.Members, []Member{{added}}) {
+				if json.Unmarshal(w.Body.Bytes(), &r) != nil || !slices.Equal(r.Members, []Member{{retained}, {added}}) {
 					t.Fatal(w.Body.String())
 				}
 			}

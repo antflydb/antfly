@@ -475,13 +475,38 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
             display_name="Cleanup",
             members=retired,
         )["id"]
+        observed = revision
         for uid in retired:
             mutate(op="deactivate_user", id=uid)
+        # A deactivation changes the visible roster without writing the
+        # group. Project from the committing snapshot, then change it again.
+        projection = {
+            "resource_revision": observed,
+            "operation_id": secrets.token_hex(16),
+            "change": {
+                "op": "patch_members",
+                "id": group,
+                "add": members[:1],
+                "return_group": True,
+            },
+        }
+        projected = requests.post(
+            api + "/provision", headers=headers, json=projection, timeout=15
+        )
+        assert projected.ok, projected.text
+        assert projected.json()["group"]["members"] == members[:1]
+        revision = projected.json()["revision"]
+        mutate(op="patch_members", id=group, remove=members[:1])
+        enrolled = membership(api, 0)
         cluster.metadata_procs[leader - 1].kill()
         cluster.metadata_procs[leader - 1].wait(timeout=15)
         current = cluster.metadata_leader_id(timeout_s=45)
         assert current and current != leader
         new = endpoint(current)
+        replay = requests.post(
+            new + "/provision", headers=headers, json=projection, timeout=15
+        )
+        assert replay.content == projected.content
         bulk_revision(new, 3072, False)
         assert bulk_revision(new, len(members) - 1, True) == retained
         assert membership(new, 0) == enrolled
@@ -641,7 +666,8 @@ def test_directory_contributions_and_generation(tmp_path):
             }
         )
     config["services"][0]["actions"].append("identity.assign")
-    config["services"][0]["allowed_roles"] = [role]
+    allowed = [secrets.token_hex(16) for _ in range(3999)] + [role]
+    config["services"][0]["allowed_roles"] = allowed
     server = StandaloneAuthServer(
         _binary(),
         "127.0.0.1",
@@ -739,6 +765,17 @@ def test_directory_contributions_and_generation(tmp_path):
             source="sso",
             roles=[secrets.token_hex(16)],
         )
+        # The allowlist belongs to the credential. Set equality ignores order,
+        # while both malformed and unauthorized assignments leave it intact.
+        target = {"id": user, "subject_kind": "user", "source": "scim"}
+        apply(scim, "replace_roles", **target, roles=allowed)
+        assigned = resolve()
+        assert sorted(assigned["roles"]) == sorted(allowed)
+        apply(scim, "replace_roles", **target, roles=allowed[::-1])
+        apply(scim, "replace_roles", 400, **target, roles=[role, role])
+        apply(scim, "replace_roles", 403, **target, roles=[secrets.token_hex(16)])
+        assert resolve()["authorization_revision"] == assigned["authorization_revision"]
+        apply(scim, "replace_roles", **target, roles=[])
         for token, source in ((manual, "manual"), (scim, "scim"), (sso, "sso")):
             apply(
                 token,
@@ -1336,5 +1373,106 @@ def test_sparse_group_policy_resolution(tmp_path):
             churned, latency = measure()
             assert int(churned[0]) > int(cleared[0])
             print(f"Median resolve after policy removal {latency:.2f} ms")
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_projected_roster_receipts(tmp_path):
+    config, service = _config()
+    directory = config["directory"]
+    # A rotating credential can share the writer but lack read permission.
+    restricted = secrets.token_urlsafe(32)
+    config["services"].append(
+        {
+            **config["services"][0],
+            "actions": ["identity.provision"],
+            "token_sha256": hashlib.sha256(restricted.encode()).hexdigest(),
+        }
+    )
+    server = StandaloneAuthServer(
+        _binary(),
+        "127.0.0.1",
+        find_free_port(),
+        identity=config,
+        oauth=_verifier(directory, ISSUER, tmp_path),
+    )
+    try:
+        api = f"{server.url}/identity/v1/directories/{directory}"
+        headers = {"Authorization": "Bearer " + service}
+        rev = "0"
+
+        def apply(op, **fields):
+            nonlocal rev
+            result = _provision(api, headers, rev, {"op": op, **fields})
+            rev = result["revision"]
+            return result
+
+        members = []
+        for start in range(0, 2048, 256):
+            members.extend(
+                apply(
+                    "create_users",
+                    users=[_profile(i) for i in range(start, start + 256)],
+                )["ids"]
+            )
+        group = apply("put_group", external_id="eng", display_name="Eng", members=[])
+        with requests.Session() as client:
+            client.headers.update(headers)
+
+            def submit(body, status=200, token=service):
+                response = client.post(
+                    api + "/provision",
+                    headers={"Authorization": "Bearer " + token},
+                    json=body,
+                    timeout=30,
+                )
+                assert response.status_code == status, response.text
+                return response
+
+            def patch(**fields):
+                return {
+                    "operation_id": secrets.token_hex(16),
+                    "resource_revision": rev,
+                    "change": {
+                        "op": "patch_members",
+                        "id": group["id"],
+                        "return_group": True,
+                        **fields,
+                    },
+                }
+
+            first = patch(add=members, display_name="Engineering")
+            # Force the scoped precondition to span unrelated commits.
+            for i in range(8):
+                apply("put_user", id=members[i], **_profile(i), display_name="Changed")
+            submit(first, 403, restricted)
+            initial = submit(first)
+            assert initial.json()["group"]["display_name"] == "Engineering"
+            assert sorted(initial.json()["group"]["members"]) == sorted(members)
+            rev = initial.json()["revision"]
+            submit(first, 403, restricted)
+            submit({**first, "operation_id": secrets.token_hex(16)}, 409)
+
+            second = patch(remove=members[:1])
+            updated = submit(second)
+            assert sorted(updated.json()["group"]["members"]) == sorted(members[1:])
+            rev = updated.json()["revision"]
+            assert submit(first).content == initial.content
+
+            # Advance just far enough to evict the first receipt. All
+            # unchanged fragments must remain readable through the second.
+            for _ in range(1023):
+                change = {
+                    "operation_id": secrets.token_hex(16),
+                    "expected_revision": rev,
+                    "change": {"op": "put_user", "id": members[0], **_profile(0)},
+                }
+                rev = submit(change).json()["revision"]
+            submit(first, 409)
+            assert submit(second).content == updated.content
+            empty = submit(patch(remove=members[1:]))
+            assert empty.json()["group"]["members"] == []
+            submit(second, 409)
     finally:
         server.stop()

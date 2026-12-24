@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Antfly protected identity catalog
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     Protected native metadata API. Enable with antfly.identity.config and
     native authentication. Require verified TLS and an independently scoped
@@ -233,7 +233,10 @@ paths:
                     - $ref: '#/components/schemas/ReplaceRoles'
       responses:
         '200':
-          description: Resource ID or IDs in batch order and new directory revision
+          description: >-
+            Resource ID or IDs in batch order and new directory revision.
+            A patch_members request with return_group also returns the writer's
+            visible group at commit, including on an exact replay.
           content:
             application/json:
               schema:
@@ -245,6 +248,7 @@ paths:
                 properties:
                   ids: { $ref: '#/components/schemas/IdSet' }
                   id: { $ref: '#/components/schemas/Id' }
+                  group: { $ref: '#/components/schemas/Group' }
                   revision: { $ref: '#/components/schemas/Revision' }
         '409':
           description: |
@@ -427,6 +431,13 @@ components:
       required: [op, id]
       properties:
         op: { const: patch_members }
+        return_group:
+          type: boolean
+          default: false
+          description: >-
+            Include the committed group and this writer's visible members.
+            Requires identity.read in addition to identity.provision, even for
+            replay. A response over 4 MiB fails with 413 before publication.
         id: { $ref: '#/components/schemas/Id' }
         add: { $ref: '#/components/schemas/IdSet' }
         remove: { $ref: '#/components/schemas/IdSet' }

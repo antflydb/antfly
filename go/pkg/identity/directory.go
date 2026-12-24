@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -79,6 +81,9 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 func (d *Directory) Close() error { return d.lock.Unlock() }
 func (d *Directory) commit(next records) error {
 	if err := writePrivate(d.file, next); err != nil {
+		if errors.Is(err, ErrCapacity) {
+			return ErrCapacity
+		}
 		// The rename may be visible even if the following directory sync failed.
 		// Stop authorizing from an uncertain snapshot until it can be reopened.
 		d.broken = true
@@ -146,6 +151,22 @@ func invalidBody(w http.ResponseWriter, err error) {
 	} else {
 		scimError(w, 400)
 	}
+}
+
+// A JSON decoder accepts a stream of values. SCIM accepts one document.
+// Read through trailing whitespace so MaxBytesReader counts it as well.
+func decodeSCIMBody(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(struct{})); err != io.EOF {
+		if err == nil {
+			return ErrInvalid
+		}
+		return err
+	}
+	return nil
 }
 
 func scimFailure(w http.ResponseWriter, err error) {
@@ -329,7 +350,7 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "POST", "PUT":
 		var in Resource
-		if err := json.NewDecoder(r.Body).Decode(&in); (r.Method == "POST") != (id == "") || err != nil {
+		if err := decodeSCIMBody(r, &in); (r.Method == "POST") != (id == "") || err != nil {
 			invalidBody(w, err)
 			return
 		}
@@ -473,10 +494,13 @@ func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource
 	if d.broken || ctx.Err() != nil || d.data.Revision == ^uint64(0) {
 		return Resource{}, ErrUnavailable
 	}
-	var next records
-	data, err := json.Marshal(d.data)
-	if err != nil || json.Unmarshal(data, &next) != nil {
-		return Resource{}, ErrUnavailable
+	// Published records are immutable. Copy only the maps we edit and
+	// detach any nested slice before changing its backing array.
+	next := d.data
+	if change.Kind == Groups {
+		next.Groups = maps.Clone(next.Groups)
+	} else {
+		next.Users = maps.Clone(next.Users)
 	}
 	entries, err := next.entries(change.Kind)
 	if err != nil {
@@ -532,6 +556,7 @@ func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource
 		entries[id] = item
 	}
 	if !group && !*item.Active {
+		next.Versions = maps.Clone(next.Versions)
 		if next.Versions == nil {
 			next.Versions = map[string]uint64{}
 		}
@@ -539,13 +564,20 @@ func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource
 			return Resource{}, ErrUnavailable
 		}
 		next.Versions[id]++
+		next.Groups = maps.Clone(next.Groups)
 		for key, g := range next.Groups {
-			g.Members = slices.DeleteFunc(g.Members, func(m Member) bool { return m.Value == id })
+			if !slices.Contains(g.Members, Member{id}) {
+				continue
+			}
+			g.Members = slices.DeleteFunc(slices.Clone(g.Members), func(m Member) bool { return m.Value == id })
 			next.Groups[key] = g
 		}
 	}
 	next.Revision++
 	if err := d.commit(next); err != nil {
+		if errors.Is(err, ErrCapacity) {
+			return Resource{}, ErrCapacity
+		}
 		return Resource{}, ErrUnavailable
 	}
 	return item.clone(), nil
@@ -567,7 +599,7 @@ type operation struct {
 
 func decodePatch(r *http.Request) ([]operation, error) {
 	var body struct{ Operations []operation }
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeSCIMBody(r, &body); err != nil {
 		return nil, err
 	}
 	if len(body.Operations) == 0 {

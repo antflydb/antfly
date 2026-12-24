@@ -292,8 +292,8 @@ func TestSCIMGroupProjection(t *testing.T) {
 	}{
 		{"attributes=displayName", rename, 200, 0, 1, "Updated", nil},
 		{"attributes=displayName", edit, 200, 0, 1, "Old", nil},
-		{"attributes=members", edit, 200, 1, 1, "", []Member{{b}, {c}}},
-		{"attributes=members.value", edit, 200, 1, 1, "", []Member{{b}, {c}}},
+		{"attributes=members", edit, 200, 0, 1, "", []Member{{b}, {c}}},
+		{"attributes=members.value", edit, 200, 0, 1, "", []Member{{b}, {c}}},
 		{"attributes=members", `{"Operations":[{"op":"remove","path":"members"}]}`, 200, 0, 1, "", nil},
 		{"attributes=members&excludedAttributes=externalId", edit, 400, 0, 0, "", nil},
 		{"excludedAttributes=members", edit, 204, 0, 1, "", nil},
@@ -314,7 +314,19 @@ func TestSCIMGroupProjection(t *testing.T) {
 					return
 				}
 				writes.Add(1)
-				send(w, 200, map[string]string{"revision": "10", "id": group})
+				var req struct {
+					Change struct {
+						ReturnGroup bool `json:"return_group"`
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Change.ReturnGroup != (tc.members != nil) {
+					t.Error("wrong projection", err)
+				}
+				result := provisionResult{ID: group, Revision: "10"}
+				if req.Change.ReturnGroup {
+					result.Group = &nativeResource{ID: group, ExternalID: "foo", DisplayName: "Old", Members: []string{b, c}}
+				}
+				send(w, 200, result)
 			}))
 			defer d.Close()
 			h := scimHandler{store: &nativeStore{base: d.URL + "/", client: d.Client()}, token: sha256.Sum256([]byte("fixture")), audit: slog.Default()}

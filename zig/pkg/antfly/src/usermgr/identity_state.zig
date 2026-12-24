@@ -58,17 +58,38 @@ fn remove(slice: anytype, i: usize) void {
     slice.*[i] = slice.*[last];
     slice.* = slice.*[0..last];
 }
-fn distinct(a: A, values: Strings) !void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (values) |v| if (!id(v) or (try seen.getOrPut(a, v)).found_existing) return error.Invalid;
-}
+// Build the writer's index once in the configuration arena. A replacement
+// reuses its own validation set for the idempotence check.
+const RoleSet = struct {
+    index: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn init(a: A, values: Strings) !RoleSet {
+        var set: RoleSet = .{};
+        try set.index.ensureTotalCapacity(a, @intCast(values.len));
+        for (values) |v| {
+            if (!id(v) or set.index.getOrPutAssumeCapacity(v).found_existing) return error.Invalid;
+        }
+        return set;
+    }
+    pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !RoleSet {
+        const roles = try std.json.innerParse(Strings, a, source, options);
+        return init(a, roles) catch |err| switch (err) {
+            error.Invalid => error.UnexpectedToken,
+            else => |e| e,
+        };
+    }
+    fn containsAll(self: *const RoleSet, roles: Strings) bool {
+        for (roles) |role| if (!self.index.contains(role)) return false;
+        return true;
+    }
+};
 
 const Source = enum { manual, scim, sso };
 pub const Writer = struct {
     authority: S,
     source: Source,
     actions: Strings,
-    allowed_roles: Strings = &.{},
+    allowed_roles: RoleSet = .{},
     token_sha256: S,
     expires_unix: ?i64 = null,
     pub fn require(self: Writer, action: S) !void {
@@ -79,11 +100,10 @@ pub const Directory = struct {
     directory: S,
     issuer: S,
     services: []const Writer,
-    fn validate(cfg: Directory, a: A) !void {
+    fn validate(cfg: Directory) !void {
         if (!id(cfg.directory) or cfg.issuer.len == 0 or cfg.services.len == 0) return error.InvalidConfig;
         for (cfg.services, 0..) |w, i| {
             if (!id(w.authority) or !hex(w.token_sha256, 64) or w.actions.len == 0) return error.InvalidConfig;
-            try distinct(a, w.allowed_roles);
             for (cfg.services[0..i]) |other| if (eq(other.token_sha256, w.token_sha256) or (eq(other.authority, w.authority) and other.source != w.source)) return error.InvalidConfig;
         }
     }
@@ -209,7 +229,7 @@ pub const Config = struct {
         var ids: std.StringHashMapUnmanaged(void) = .empty;
         var tokens: std.StringHashMapUnmanaged(void) = .empty;
         for (dirs) |dir| {
-            try dir.validate(a);
+            try dir.validate();
             if ((try ids.getOrPut(a, dir.directory)).found_existing) return error.InvalidConfig;
             for (dir.services) |w| if ((try tokens.getOrPut(a, w.token_sha256)).found_existing) return error.InvalidConfig;
         }
@@ -260,6 +280,7 @@ pub const RosterPlan = struct {
 const Record = struct { user: User, staged: ?Staged = null, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
 const View = struct { id: S, external_id: S, display_name: S, members: Strings };
+const max_projection_bytes = 4 * 1024 * 1024;
 const Kind = enum { user, group };
 const Op = enum { put_user, create_users, put_group, patch_members, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
 const Receipt = struct {
@@ -271,6 +292,7 @@ const Receipt = struct {
     revision: S,
     at: i64,
     ids: ?Strings = null,
+    projection: ?Strings = null,
     fn result(r: Receipt, a: A) !S {
         if (r.ids) |items| return encode(a, .{ .ids = items, .revision = r.revision });
         return encode(a, .{ .id = r.id, .revision = r.revision });
@@ -761,7 +783,7 @@ pub fn Catalog(comptime Tx: type) type {
                     const item = T{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = if (q.omit_members) &.{} else try self.visibleRoster(uid, writer.authority) };
                     try std.json.Stringify.value(item, .{}, stream);
                 }
-                if (stream.end + 2 > 4 * 1024 * 1024) {
+                if (stream.end + 2 > max_projection_bytes) {
                     if (i == 0) return error.TooLarge;
                     stream.end = before;
                     break;
@@ -1187,6 +1209,86 @@ pub fn Catalog(comptime Tx: type) type {
             try self.put("user", uid, rec);
         }
 
+        // Receipts expire in revision order. Share unchanged response fragments
+        // across patches and reclaim each one when its newest receipt expires.
+        // Keep the small last-reference record separate so extending retention
+        // doesn't copy the fragment into the Raft read/write set.
+        fn retainFragment(self: Self, bytes: S) !S {
+            const key_hash = try digest(self.a, bytes);
+            if (try self.raw(try self.key("projection-last", key_hash)) == null)
+                try self.tx.put(try self.key("projection-data", key_hash), bytes);
+            try self.put("projection-last", key_hash, self.meta.revision);
+            return key_hash;
+        }
+
+        fn expireReceipt(self: Self, rid: S) !void {
+            const old = try self.get(Receipt, "receipt", rid) orelse return error.Corrupt;
+            if (old.projection) |parts| {
+                const revision = try std.fmt.parseInt(u64, old.revision, 10);
+                for (parts) |part| {
+                    const last = try self.get(u64, "projection-last", part) orelse return error.Corrupt;
+                    if (last == revision) {
+                        try self.del("projection-data", part);
+                        try self.del("projection-last", part);
+                    }
+                }
+            }
+            try self.del("receipt", rid);
+        }
+
+        fn replay(self: Self, receipt: Receipt) !S {
+            const parts = receipt.projection orelse return receipt.result(self.a);
+            var out: std.Io.Writer.Allocating = .init(self.a);
+            for (parts) |part| {
+                const bytes = try self.raw(try self.key("projection-data", part)) orelse return error.Corrupt;
+                try out.writer.writeAll(bytes);
+            }
+            return out.written();
+        }
+
+        // Read our own roster edits, including pending account retirements,
+        // before committing. Split at stable partition boundaries so inserting
+        // one member doesn't shift the rest of a large serialized response.
+        fn projectGroup(self: Self, receipt: *Receipt, group: Group) !S {
+            const members = try self.visibleRoster(group.id, receipt.writer);
+            if (members.len > max_projection_bytes / 35) return error.TooLarge;
+            var out: std.Io.Writer.Allocating = .init(self.a);
+            var json: std.json.Stringify = .{ .writer = &out.writer };
+            try json.beginObject();
+            try json.objectField("id");
+            try json.write(group.id);
+            try json.objectField("revision");
+            try json.write(receipt.revision);
+            try json.objectField("group");
+            try json.beginObject();
+            try json.objectField("id");
+            try json.write(group.id);
+            try json.objectField("external_id");
+            try json.write(group.external_id);
+            try json.objectField("display_name");
+            try json.write(group.display_name);
+            try json.objectField("members");
+            try json.beginArray();
+            var parts: std.ArrayList(S) = .empty;
+            const prefix: usize = if (members.len > 16384) 2 else if (members.len > 512) 1 else 0;
+            var start: usize = 0;
+            for (members, 0..) |uid, i| {
+                if (!id(uid)) return error.Corrupt;
+                if (i != 0 and !eq(members[i - 1][0..prefix], uid[0..prefix])) {
+                    try parts.append(self.a, try self.retainFragment(out.written()[start..]));
+                    start = out.writer.end;
+                }
+                try json.write(uid);
+            }
+            try json.endArray();
+            try json.endObject();
+            try json.endObject();
+            if (out.writer.end > max_projection_bytes) return error.TooLarge;
+            try parts.append(self.a, try self.retainFragment(out.written()[start..]));
+            receipt.projection = parts.items;
+            return out.written();
+        }
+
         pub const Result = struct { body: S, changed: bool };
         pub fn apply(self: *Self, w: Writer, raw_body: S, now: i64, parseDate: *const fn (S) ?i64) !Result {
             const a = self.a;
@@ -1200,11 +1302,14 @@ pub fn Catalog(comptime Tx: type) type {
                 .revoke_credentials => "identity.revoke",
                 else => "identity.provision",
             });
+            const Patch = struct { op: Op, id: S, add: Strings = &.{}, remove: Strings = &.{}, display_name: ?S = null, return_group: bool = false };
+            const membership = if (op == .patch_members) try change(Patch, a, req.change) else null;
+            if (membership) |patch| if (patch.return_group) try w.require("identity.read");
             const hash = try digest(a, raw_body);
             const rid = try std.mem.concat(a, u8, &.{ w.authority, req.operation_id });
             if (try self.get(Receipt, "receipt", rid)) |prior| {
                 if (!eq(prior.digest, hash)) return error.Conflict;
-                return .{ .body = try prior.result(a), .changed = false };
+                return .{ .body = try self.replay(prior), .changed = false };
             }
             // Directory CAS remains exact. A scoped operation instead names
             // the snapshot that supplied this resource. Fence even no-op
@@ -1226,6 +1331,7 @@ pub fn Catalog(comptime Tx: type) type {
             }
             self.meta.revision = try std.math.add(u64, self.meta.revision, 1);
             const v = req.change;
+            var projected: ?S = null;
             var receipt = Receipt{ .writer = w.authority, .operation_id = req.operation_id, .digest = hash, .op = op, .id = hash[0..32], .revision = try decimal(a, self.meta.revision), .at = now };
             switch (op) {
                 .put_user => {
@@ -1274,7 +1380,7 @@ pub fn Catalog(comptime Tx: type) type {
                     try self.storeGroup(entry);
                 },
                 .patch_members => {
-                    const patch = try change(struct { op: Op, id: S, add: Strings = &.{}, remove: Strings = &.{}, display_name: ?S = null }, a, v);
+                    const patch = membership.?;
                     var entry = try self.loadGroup(patch.id);
                     receipt.id = entry.id;
                     if (patch.display_name) |name_| {
@@ -1288,12 +1394,13 @@ pub fn Catalog(comptime Tx: type) type {
                     }
                     try self.patchRoster(&entry, w.authority, patch.add, patch.remove, observed, null);
                     try self.storeGroup(entry);
+                    if (patch.return_group) projected = try self.projectGroup(&receipt, entry);
                 },
                 .replace_roles => assign: {
                     const g = try change(struct { op: Op, id: S, subject_kind: Kind, source: Source, roles: Strings, expires_at: ?S = null }, a, v);
                     if (g.source != w.source) return error.Forbidden;
-                    try distinct(a, g.roles);
-                    for (g.roles) |role| if (!has(w.allowed_roles, role)) return error.Forbidden;
+                    const requested = try RoleSet.init(a, g.roles);
+                    if (!w.allowed_roles.containsAll(g.roles)) return error.Forbidden;
                     const deadline = if (g.expires_at) |date| parseDate(date) orelse return error.Invalid else null;
                     if (deadline != null and deadline.? <= now) return error.Invalid;
                     receipt.id = g.id;
@@ -1308,13 +1415,7 @@ pub fn Catalog(comptime Tx: type) type {
                     };
                     for (grants.*, 0..) |prev, i| {
                         if (prev.source != g.source or !eq(prev.writer, w.authority)) continue;
-                        if (prev.deadline == deadline and prev.roles.len == g.roles.len) {
-                            var existing: std.StringHashMapUnmanaged(void) = .empty;
-                            for (prev.roles) |role| try existing.put(a, role, {});
-                            for (g.roles) |role| {
-                                if (!existing.contains(role)) break;
-                            } else break :assign;
-                        }
+                        if (prev.deadline == deadline and prev.roles.len == g.roles.len and requested.containsAll(prev.roles)) break :assign;
                         remove(grants, i);
                         break;
                     } else if (g.roles.len == 0) break :assign;
@@ -1365,11 +1466,11 @@ pub fn Catalog(comptime Tx: type) type {
                 try self.put("resource-rev", receipt.id, self.meta.revision);
             }
             const slot = try decimal(a, self.meta.revision % 1024);
-            if (try self.get(S, "audit", slot)) |old| try self.del("receipt", old);
+            if (try self.get(S, "audit", slot)) |old| try self.expireReceipt(old);
             try self.put("receipt", rid, receipt);
             try self.put("audit", slot, rid);
             try self.put("meta", "", self.meta);
-            return .{ .body = try receipt.result(a), .changed = true };
+            return .{ .body = projected orelse try receipt.result(a), .changed = true };
         }
     };
 }

@@ -391,41 +391,46 @@ func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, d
 
 const rosterTimeout = 25 * time.Second
 
-// A deactivation can hide a member without modifying the group's own
-// revision. Only a response containing the roster needs an exact snapshot.
-// Retry a rejected precondition with a fresh read, never an ambiguous write.
+// Fetch only the group fence. The native transaction projects visible
+// members at commit, including retirements since this metadata read.
 func (s *nativeStore) PatchMembersAndRead(ctx context.Context, id string, delta MembershipChange) (Resource, error) {
 	ctx, cancel := context.WithTimeout(ctx, rosterTimeout)
 	defer cancel()
-	change := delta.nativePatch(id)
-	var rejected uint64
-	for attempt := 0; attempt < 4; attempt++ {
-		group, rev, err := s.Read(ctx, Groups, id)
-		if err != nil {
-			return Resource{}, err
-		}
-		if rev == rejected {
-			return Resource{}, ErrConflict
-		}
-		_, err = s.provisionAt(ctx, id, rev, change, "expected_revision")
-		if err == ErrConflict {
-			rejected = rev
-			continue
-		}
-		if err != nil {
-			return Resource{}, err
-		}
-		delta.applyTo(&group)
-		return group, nil
+	_, rev, err := s.ReadGroupMetadata(ctx, id)
+	if err != nil {
+		return Resource{}, err
 	}
-	return Resource{}, ErrConflict
+	change := delta.nativePatch(id)
+	change["return_group"] = true
+	result, err := s.applyChange(ctx, id, rev, change)
+	if err != nil {
+		return Resource{}, err
+	}
+	g := result.Group
+	if g == nil || g.ID != id || g.ExternalID == "" || g.DisplayName == "" || g.Members == nil {
+		return Resource{}, ErrUnavailable
+	}
+	out := Resource{ID: id, External: g.ExternalID, Display: g.DisplayName, Members: make([]Member, len(g.Members))}
+	for i, uid := range g.Members {
+		if !nativeID(uid) {
+			return Resource{}, ErrUnavailable
+		}
+		out.Members[i] = Member{uid}
+	}
+	return out, nil
+}
+
+type provisionResult struct {
+	ID, Revision string
+	Group        *nativeResource
 }
 
 func (s *nativeStore) provision(ctx context.Context, id string, rev uint64, change map[string]any) (string, error) {
-	return s.provisionAt(ctx, id, rev, change, "resource_revision")
+	result, err := s.applyChange(ctx, id, rev, change)
+	return result.ID, err
 }
 
-func (s *nativeStore) provisionAt(ctx context.Context, id string, rev uint64, change map[string]any, precondition string) (string, error) {
+func (s *nativeStore) applyChange(ctx context.Context, id string, rev uint64, change map[string]any) (provisionResult, error) {
 	timeout := nativeRequestTimeout
 	switch change["op"] {
 	case "put_group", "patch_members":
@@ -435,11 +440,11 @@ func (s *nativeStore) provisionAt(ctx context.Context, id string, rev uint64, ch
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var result struct{ ID, Revision string }
+	var result provisionResult
 	request := map[string]any{
-		"operation_id": digest(RandomID())[:32],
-		precondition:   strconv.FormatUint(rev, 10),
-		"change":       change,
+		"operation_id":      digest(RandomID())[:32],
+		"resource_revision": strconv.FormatUint(rev, 10),
+		"change":            change,
 	}
 	// Only the replicated store's definite CAS rejection is retryable.
 	// Keep the original precondition and operation ID throughout.
@@ -449,17 +454,17 @@ func (s *nativeStore) provisionAt(ctx context.Context, id string, rev uint64, ch
 			break
 		}
 		if err != errCatalogContention || attempt >= 5 {
-			return "", err
+			return provisionResult{}, err
 		}
 		select {
 		case <-ctx.Done():
-			return "", ErrUnavailable
+			return provisionResult{}, ErrUnavailable
 		case <-time.After(time.Millisecond + rand.N(time.Millisecond<<(attempt+1))):
 		}
 	}
 	committed, err := strconv.ParseUint(result.Revision, 10, 64)
 	if !nativeID(result.ID) || (id != "" && id != result.ID) || err != nil || committed <= rev {
-		return "", ErrUnavailable
+		return provisionResult{}, ErrUnavailable
 	}
-	return result.ID, nil
+	return result, nil
 }
