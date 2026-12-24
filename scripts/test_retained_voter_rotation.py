@@ -46,6 +46,9 @@ voter = test_rewrap_stopped_voter.voter
         "alias",
         "missing_journal",
         "missing_primary",
+        "missing_controls",
+        "changed_control",
+        "removed_control",
         "extra_journal",
         "live",
         "owner",
@@ -76,6 +79,7 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         if fault != "mixed_conflict":
             plan["retained_keyring"]["sha256"] = "a" * 64
     retained = plan["retained_stores"] = {}
+    pins = plan["retained_wal_controls"] = {}
     group = "group-51"
     frozen = group + "/table-db.frozen-import-" + "a" * 64
     image = frozen + ".generation-images/" + "b" * 64
@@ -122,6 +126,38 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
                 recovery_profile="history",
             )
         )
+        if name in (frozen, frozen + "/change_journal"):
+            pins[name] = {}
+            for suffix, kind in (
+                ("wal.protection", "wal_protection"),
+                ("wal/index", "wal_current"),
+            ):
+                source_path = voter.root / source / suffix
+                member = next(
+                    item for item in copies if item["path"] == str(source_path)
+                )
+                pins[name][kind] = member["sha256"]
+                if (
+                    fault == "removed_control"
+                    and name == frozen
+                    and kind == "wal_current"
+                ):
+                    continue
+                copies.append(
+                    dict(
+                        member,
+                        ref=name + "/" + suffix,
+                        path=str(voter.root / name / suffix),
+                        owner=owner,
+                        envelope=str(voter.root / name / "directory.key"),
+                        envelope_sha256=row["sha256"],
+                        recovery_profile="history",
+                    )
+                )
+    if fault == "missing_controls":
+        del plan["retained_wal_controls"]
+    elif fault == "changed_control":
+        pins[frozen]["wal_current"] = "f" * 64
     roots.append(str(voter.root / frozen))
     if fault != "missing_root":
         roots.append(str(voter.root / image))

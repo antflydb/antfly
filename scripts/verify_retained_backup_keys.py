@@ -104,7 +104,11 @@ from recovery.key_dependency import (
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
 from recovery.replica_directories import live_table_root
-from recovery.envelope_rotation import check_voter_controls, require_voter_roots
+from recovery.envelope_rotation import (
+    VOTER_CONTROL_FAMILIES,
+    check_voter_controls,
+    require_voter_roots,
+)
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
@@ -1752,7 +1756,7 @@ def reconcile_directory_envelopes(
         if report.get("status") == "unverified":
             continue
         if require_voter_controls:
-            for family in ("metadata", "primary"):
+            for family in VOTER_CONTROL_FAMILIES:
                 try:
                     refs = check_voter_controls(
                         inventory_dir,

@@ -30,8 +30,10 @@ from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.envelope_rotation import (
     InvalidRotation,
+    authenticate_controls,
+    replica_table_store,
     inspect_rotation,
-    primary_control_inventory,
+    standalone_control_inventory,
     storage_controls,
     read_ring,
     require,
@@ -236,8 +238,7 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
         )
         copies.append(row)
         rows[directory] = row
-        if directory.name == "api-transaction-sessions":
-            copies.extend(primary_control_inventory(row, controls))
+        copies.extend(standalone_control_inventory(row, controls))
 
     for directory, owner in selected.items():
         receipt = entries[str(directory.relative_to(root))]
@@ -350,13 +351,30 @@ def reconcile(args, root, fd):
     retained = {}
     if history is not None:
         require(history, "no retained voter stores")
+        retained_controls = {}
         for path, owner in history.items():
             envelope = path / "directory.key"
             _, digest = pin_inventory_file(envelope, history_pins[envelope], {})
             row = verify(args.antfly, path, owner, args.retained_keyring, retained_ids)
             require(row["sha256"] == digest, "retained receipt differs from disk")
             retained[path] = row
+            if replica_table_store(path) or path.name == "change_journal":
+                # Frozen imports still own a primary WAL and separate journal.
+                # Unlike active heads, these must stay fixed between batches.
+                controls[path] = storage_controls(path, pins)
+                authenticate_controls(
+                    args.antfly,
+                    path,
+                    owner,
+                    args.retained_keyring,
+                    digest,
+                    controls[path],
+                )
+                retained_controls[str(path.relative_to(root))] = {
+                    kind: pin for kind, (_, pin) in controls[path].items()
+                }
         spec.update(
+            retained_wal_controls=retained_controls,
             retained_keyring=retained_ring,
             retained_stores={
                 str(path.relative_to(root)): row for path, row in retained.items()

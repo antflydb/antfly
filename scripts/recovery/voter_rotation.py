@@ -493,6 +493,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         # Sealed copies can share a store ID with their source. Verify
         # their exact bytes and owner separately, never as live recovery.
         history_keys = set()
+        retained_controls = {}
         for name, owner in _retained_owners(plan):
             store = root / name
             path = store / "directory.key"
@@ -506,11 +507,23 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             _audit_envelope(
                 key, receipts[key["ref"]], owner, receipt, dependency.key_reference
             )
+            if mutable_table_primary(store) or store.name == "change_journal":
+                mode = members[store / "wal.protection"]["kind"]
+                pins = {}
+                check_store_controls(store, mode, key, members, receipts, pins=pins)
+                if (
+                    store.name == "change_journal"
+                    and mode != members[store.parent / "wal.protection"]["kind"]
+                ):
+                    raise ValueError("inconsistent frozen table and journal modes")
+                retained_controls[name] = pins
             history_keys.add(dependency.key_reference)
             keys.add(path)
             # Installed archives already fall under the live primary walk.
             if store.name != "change_journal" and store.parent.name != "table-db":
                 roots.add(str(store))
+        if retained_controls != plan.get("retained_wal_controls", {}):
+            raise ValueError("frozen WAL controls differ from approved voter plan")
         rotations[plan["root_id"]] = RotatedVoter(
             plan["current"]["id"],
             plan["successor"]["id"],

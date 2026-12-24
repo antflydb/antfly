@@ -57,6 +57,7 @@ snapshot scopes with mounted verification. Versions 6 through 8 can opt in.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from bisect import bisect_left, bisect_right
@@ -121,7 +122,11 @@ from recovery.native import match_signed_publications, native_probes, replay_nat
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
 from recovery.replica_directories import live_table_root
-from recovery.envelope_rotation import check_voter_controls, require_voter_roots
+from recovery.envelope_rotation import (
+    VOTER_CONTROL_FAMILIES,
+    check_voter_controls,
+    require_voter_roots,
+)
 from recovery.retained_dependencies import (
     local_components,
     local_dependencies,
@@ -1710,7 +1715,25 @@ def match_local_inventory(
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
             if require_voter_controls:
-                for family in ("metadata", "primary"):
+                # A detached retirement plan may have no voter recovery section.
+                # Replay the mounted count before accepting its control sets.
+                envelopes = [
+                    Path(os.path.abspath(inventory_dir / item["path"]))
+                    for item in members_in_root
+                    if item["format"] == "directory_key"
+                ]
+                count = coverage.get("envelope_count")
+                if (
+                    type(count) is not int
+                    or count <= 0
+                    or count != len(envelopes)
+                    or count != len(set(envelopes))
+                    or any(path.name != "directory.key" for path in envelopes)
+                ):
+                    raise ValueError(
+                        "directory envelope coverage differs from inventory"
+                    )
+                for family in VOTER_CONTROL_FAMILIES:
                     refs = check_voter_controls(
                         inventory_dir, members_in_root, copies, family=family
                     )

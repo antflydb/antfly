@@ -25,12 +25,17 @@ import subprocess
 
 from .authority import read_bytes
 from .drills import verify_denial_diagnostic
-from .evidence import file_generation, unique_fields, pin_inventory_file
+from .evidence import (
+    file_generation,
+    mutable_table_primary,
+    unique_fields,
+    pin_inventory_file,
+)
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .native import verify_directory_control
 from .quepaxa import metadata_role
-from .replica_directories import live_table_root
+from .replica_directories import replica_wal_path
 from .key_dependency import EnvelopeDependency, valid_name
 
 
@@ -246,37 +251,40 @@ def control_inventory(envelope, controls):
     """Keep each authenticated control linked to its physical wrapping envelope."""
     directory = Path(envelope["path"]).parent
     for kind, (source, digest) in controls.items():
-        yield dict(
+        row = dict(
             ref=envelope["ref"] + "/" + str(source.relative_to(directory)),
             format="directory_manifest_artifact",
             path=str(source),
             sha256=digest,
             owner=envelope["owner"],
-            recovery_profile=envelope["recovery_profile"],
             envelope=envelope["path"],
             envelope_sha256=envelope["sha256"],
             kind=kind,
             manifest_id=0,
             sequence=0,
         )
+        if "recovery_profile" in envelope:
+            row["recovery_profile"] = envelope["recovery_profile"]
+        yield row
 
 
-def live_primary(directory):
-    return directory.name == "api-transaction-sessions" or live_table_root(directory)
+def replica_table_store(directory):
+    """Mutable imports and staged stores have WALs. Sealed images do not."""
+    return (
+        mutable_table_primary(directory)
+        and re.fullmatch(r"group-[1-9][0-9]*", directory.parent.name) is not None
+    )
 
 
-def primary_control_inventory(envelope, authenticated_controls=None):
-    """Discover live controls independently of consensus or rotation history."""
+def table_control_inventory(envelope, authenticated_controls=None):
+    """Discover mutable table controls independently of consensus or rotation history."""
     directory = Path(envelope["path"]).parent
-    if not live_primary(directory):
+    if not replica_table_store(directory):
         return
     if authenticated_controls is not None:
         controls = authenticated_controls[directory]
     else:
-        controls = storage_controls(
-            directory, {}, require_logged=directory.name == "api-transaction-sessions"
-        )
-    if authenticated_controls is None and directory.name == "table-db":
+        controls = storage_controls(directory, {})
         try:
             recovery_generation(directory / "change_journal/wal/index")
         except FileNotFoundError:
@@ -292,7 +300,7 @@ def primary_control_inventory(envelope, authenticated_controls=None):
         yield from control_inventory(envelope, controls)
 
 
-def check_store_controls(store, kind, key, members, receipts):
+def check_store_controls(store, kind, key, members, receipts, *, pins=None):
     if kind not in ("wal_protection", "unlogged_protection"):
         raise ValueError("invalid voter storage mode")
     expected = {store / "wal.protection": kind}
@@ -325,7 +333,31 @@ def check_store_controls(store, kind, key, members, receipts):
             or item.get("recovery_profile") != key.get("recovery_profile")
         ):
             raise ValueError("voter control differs from approved store")
+        if pins is not None:
+            pins[control] = item["sha256"]
     return members[store / "wal.protection"]["sha256"]
+
+
+VOTER_CONTROL_FAMILIES = ("metadata", "primary", "replica")
+
+
+def standalone_control_inventory(envelope, authenticated_controls=None):
+    """Inherit the same family rules during collection and independent replay.
+
+    Table controls join their index inventory, including the paired UNLOGGED
+    journals. Sessions and all consensus, catalog and apply stores are logged.
+    """
+    family = voter_control_family(Path(), envelope)
+    directory = Path(envelope["path"]).parent
+    if family is None or replica_table_store(directory):
+        return
+    controls = (
+        authenticated_controls[directory]
+        if authenticated_controls is not None
+        else storage_controls(directory, {}, require_logged=True)
+    )
+    require("wal_current" in controls, "missing required WAL")
+    yield from control_inventory(envelope, controls)
 
 
 def voter_control_family(base, item):
@@ -334,10 +366,25 @@ def voter_control_family(base, item):
     owner = item["owner"]
     if metadata_role(owner) is not None:
         return "metadata"
-    if owner.startswith("antfly/data-sessions/") or live_primary(
-        Path(os.path.abspath(base / item["path"])).parent
+    store = Path(os.path.abspath(base / item["path"])).parent
+    if (
+        owner.startswith("antfly/data-sessions/")
+        or store.name == "api-transaction-sessions"
+        or replica_table_store(store)
     ):
         return "primary"
+    if (
+        owner.startswith(
+            ("antfly/data-raft/apply/v1/", "antfly/data-raft/wal/v1/", "quepaxa-wal/")
+        )
+        or replica_wal_path(store)
+        or store.name == "data-apply-store"
+        or (
+            store.parent.name == "data-apply-groups"
+            and re.fullmatch(r"group-[1-9][0-9]*", store.name)
+        )
+    ):
+        return "replica"
     return None
 
 
@@ -354,7 +401,7 @@ def require_voter_roots(items, base, roots):
 
 def check_voter_controls(base, items, receipts, *, family, generations=None):
     """Bind each live control to its physical store, key and audited generation."""
-    require(family in ("metadata", "primary"), "invalid voter control family")
+    require(family in VOTER_CONTROL_FAMILIES, "invalid voter control family")
     keys = [item for item in items if voter_control_family(base, item) == family]
     if not keys:
         return []
@@ -378,7 +425,7 @@ def check_voter_controls(base, items, receipts, *, family, generations=None):
         kind = "wal_protection"
         if (
             family == "primary"
-            and store.name == "table-db"
+            and replica_table_store(store)
             and not key["owner"].startswith("antfly/data-sessions/")
         ):
             kind = controls.get(store / "wal.protection", {}).get("kind", kind)

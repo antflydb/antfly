@@ -20,12 +20,7 @@ from pathlib import Path
 import re
 
 from recovery.evidence import pin_inventory_file
-from recovery.envelope_rotation import (
-    control_inventory,
-    primary_control_inventory,
-    storage_controls,
-)
-from recovery.quepaxa import CATALOG_STORES, metadata_role
+from recovery.envelope_rotation import standalone_control_inventory
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_roster import ReplicaRoster
@@ -135,13 +130,7 @@ def collect_replicas(
                     primaries[envelope.parent] = copies[-1]
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
-                if CATALOG_STORES.get(metadata_role(target.owner)) == target.path:
-                    controls = storage_controls(
-                        envelope.parent, {}, require_logged=True
-                    )
-                    copies.extend(control_inventory(copies[-1], controls))
-                elif target.path == "api-transaction-sessions":
-                    copies.extend(primary_control_inventory(copies[-1]))
+                copies.extend(standalone_control_inventory(copies[-1]))
             if indexes is not None:
                 indexes.extend(copies, generations, primaries, envelopes=copies[start:])
     roster.finish()

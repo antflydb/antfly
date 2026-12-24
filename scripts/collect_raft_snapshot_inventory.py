@@ -23,7 +23,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
-from recovery.envelope_rotation import primary_control_inventory
+from recovery.envelope_rotation import standalone_control_inventory
 from recovery.evidence import (
     pin_inventory_file as _pin,
     validate_data_root,
@@ -117,7 +117,7 @@ def _projections(root, owner, data, primary, position, cache, layouts, copies):
             )
         )
 
-        copies.extend(primary_control_inventory(copies[-1]))
+        copies.extend(standalone_control_inventory(copies[-1]))
 
 
 def _profiles(entries, roots, label):
@@ -246,6 +246,7 @@ def collect(
         if set(declared) != files:
             raise ValueError("unaccounted snapshot files")
         copies.extend(rows)
+        copies.extend(standalone_control_inventory(rows[0]))
         if profiles:
             _table(
                 root,

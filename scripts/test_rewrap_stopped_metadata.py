@@ -490,6 +490,8 @@ def test_both_metadata_controls_required_before_any_write(
         "duplicate",
         "different-profile",
         "missing-evidence",
+        "wrong-envelope-count",
+        "uncovered-root",
         "other-envelope",
         "different-store",
     ],
@@ -541,7 +543,11 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
             )
         ],
     )
-    if fault == "missing-evidence":
+    if fault == "wrong-envelope-count":
+        report["directory_envelope_coverage"][0]["envelope_count"] = 1
+    elif fault == "uncovered-root":
+        report["directory_envelope_coverage"] = []
+    elif fault == "missing-evidence":
         report["directory_envelope_coverage"][0]["metadata_wal_refs"].remove(
             copies[target]["ref"]
         )

@@ -98,7 +98,11 @@ def voter(tmp_path, monkeypatch, request):
         if op == "verify-directory-manifest":
             envelope = Path(owner)
             _, ring, kind, mid, seq = rest
-            assert ring == rings[envelope.read_bytes()[1]]
+            if ring.name == "historical":
+                assert ring == tmp_path / "historical"
+                assert envelope.read_bytes()[1] == 0
+            else:
+                assert ring == rings[envelope.read_bytes()[1]]
             assert mid == seq == "0"
             if kind not in ("wal_current", "wal_checkpoint", "wal_replay"):
                 expected = bytes(64) if kind == "wal_protection" else b"u" * 64
@@ -431,6 +435,44 @@ def test_mixed_history_rejects_ambiguous_inactive_entries(mixed_history, fault):
     assert not voter.writes
 
 
+@pytest.mark.parametrize("paired", [False, True])
+def test_retained_unlogged_requires_two_authenticated_markers(frozen_voter, paired):
+    voter = frozen_voter
+    frozen, _, _, journal = voter.history
+    stores = (frozen, journal) if paired else (frozen,)
+    for path in stores:
+        (path / "wal/index").unlink()
+        (path / "wal.protection").write_bytes(b"u" * 64)
+    if not paired:
+        with pytest.raises(ValueError, match="inconsistent table and journal"):
+            approve_history(voter)
+        assert not voter.writes
+        return
+    plan = approve_history(voter)
+    expected = {
+        str(path.relative_to(voter.root)): {
+            "unlogged_protection": hashlib.sha256(b"u" * 64).hexdigest()
+        }
+        for path in stores
+    }
+    assert plan["retained_wal_controls"] == expected
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    copies = rotate.run(
+        [
+            *voter.command,
+            "--inventory-profile",
+            "current",
+            "--retained-profile",
+            "history",
+        ]
+    )["copies"]
+    markers = [row for row in copies if row.get("kind") == "unlogged_protection"]
+    assert len(markers) == 2
+    assert {row["envelope"] for row in markers} == {
+        str(path / "directory.key") for path in stores
+    }
+
+
 def test_retained_cuts_stay_read_only_and_export_under_their_own_profile(frozen_voter):
     import sys
     from recovery.evidence import table_owners
@@ -442,6 +484,17 @@ def test_retained_cuts_stay_read_only_and_export_under_their_own_profile(frozen_
         rotate.run([*voter.prepare, "--retained-keyring", str(voter.rings[1])])
     plan = approve_history(voter)
     pinned = plan["retained_stores"]
+    frozen, _, _, journal = voter.history
+    assert plan["retained_wal_controls"] == {
+        str(path.relative_to(voter.root)): {
+            kind: hashlib.sha256((path / suffix).read_bytes()).hexdigest()
+            for kind, suffix in (
+                ("wal_protection", "wal.protection"),
+                ("wal_current", "wal/index"),
+            )
+        }
+        for path in (frozen, journal)
+    }
     assert set(pinned) == {str(p.relative_to(voter.root)) for p in voter.history}
     assert set(plan["stores"]) == {str(p.relative_to(voter.root)) for p in voter.paths}
     owners = table_owners(plan["backend"], plan["root_id"], 51, frozen=True)
@@ -477,6 +530,8 @@ def test_retained_cuts_stay_read_only_and_export_under_their_own_profile(frozen_
         assert key["sha256"] == row["sha256"]
         assert key["owner"] == row["key_dependency"]["member"]
         assert key["recovery_profile"] == "frozen"
+        if directory == frozen:
+            assert by_path[directory / "wal/index"]["envelope"] == key["path"]
         payload = (
             "wal/index"
             if directory.name == "change_journal"
@@ -489,7 +544,18 @@ def test_retained_cuts_stay_read_only_and_export_under_their_own_profile(frozen_
 
 
 @pytest.mark.parametrize(
-    "fault", ["stage", "frozen_stage", "added", "missing", "changed", "unsealed"]
+    "fault",
+    [
+        "stage",
+        "frozen_stage",
+        "added",
+        "missing",
+        "changed",
+        "unsealed",
+        "wal",
+        "journal_wal",
+        "checkpoint",
+    ],
 )
 def test_resume_rechecks_retained_history_before_more_writes(frozen_voter, fault):
     import shutil
@@ -507,6 +573,11 @@ def test_resume_rechecks_retained_history_before_more_writes(frozen_voter, fault
         (journal / "directory.key").unlink()
     elif fault == "changed":
         (archive / "directory.key").write_bytes(b"\x07\x00")
+    elif fault in ("wal", "journal_wal"):
+        store = frozen if fault == "wal" else journal
+        (store / "wal/index").write_bytes(b"z" * 68)
+    elif fault == "checkpoint":
+        (frozen / "wal/checkpoint.index").write_bytes(b"x" * 68)
     elif fault == "unsealed":
         (image / "generation-image.json").unlink()
     with pytest.raises(ValueError):

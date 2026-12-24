@@ -86,10 +86,25 @@ def test_history_inherits_physical_owner_and_profile(voter):
         assert row["sha256"] == hashlib.sha256(envelope.read_bytes()).hexdigest()
         assert ("secondary_index_version" in row) == (path.name != "change_journal")
     assert by_path[frozen / "change_journal" / "wal/index"]["owner"] == journal
+    for path in ("wal.protection", "wal/index"):
+        assert by_path[frozen / path]["owner"] == expected
+        assert by_path[frozen / path]["envelope"] == str(frozen / "directory.key")
+        assert image / path not in by_path and archive / path not in by_path
 
 
 @pytest.mark.parametrize(
-    "missing", ["marker", "journal", "image", "seal", "archive", "manifest", "wal"]
+    "missing",
+    [
+        "marker",
+        "journal",
+        "image",
+        "seal",
+        "archive",
+        "manifest",
+        "wal",
+        "row_wal",
+        "row_marker",
+    ],
 )
 def test_incomplete_frozen_cut_blocks_collection(voter, missing):
     _, group, collect = voter
@@ -102,6 +117,8 @@ def test_incomplete_frozen_cut_blocks_collection(voter, missing):
         "archive": archive / "directory.key",
         "manifest": archive / "manifest.bin",
         "wal": frozen / "change_journal/wal.protection",
+        "row_wal": frozen / "wal/index",
+        "row_marker": frozen / "wal.protection",
     }[missing]
     path.unlink()
     with pytest.raises(ValueError):
@@ -142,17 +159,64 @@ def test_staged_pair_keeps_its_physical_journal(voter, frozen):
     rows = {Path(row["path"]): row for row in collect()["copies"]}
     for relative in (
         "directory.key",
+        "wal.protection",
+        "wal/index",
         "change_journal/directory.key",
         "change_journal/wal/index",
     ):
         assert rows[staged / relative]["owner"] == rows[source / relative]["owner"]
         assert rows[staged / relative]["ref"] != rows[source / relative]["ref"]
+    assert rows[staged / "wal/index"]["envelope"] == str(staged / "directory.key")
     assert rows[staged / "change_journal/wal/index"]["envelope"] == str(
         staged / "change_journal/directory.key"
     )
     (staged / "change_journal/directory.key").unlink()
     with pytest.raises(ValueError):
         collect()
+
+
+@pytest.mark.parametrize("stage", [False, True])
+def test_retirement_requires_mutable_history_wal_under_its_own_envelope(voter, stage):
+    from recovery.envelope_rotation import check_voter_controls
+    from recovery.retained_inventory import directory_envelope_members
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    primary = (
+        shutil.copytree(frozen, frozen.with_name(frozen.name + ".restore-stage-1-a"))
+        if stage
+        else frozen
+    )
+    (primary / "wal/checkpoint.index").write_bytes(b"c" * 68)
+    copies = collect()["copies"]
+    receipts = {
+        row["ref"]: dict(object_id="ab" * 16, wrapping_key_id="held") for row in copies
+    }
+    generations = directory_envelope_members(group.parent)[2]
+
+    def audit(mounted):
+        return check_voter_controls(
+            group, copies, receipts, family="primary", generations=mounted
+        )
+
+    refs = audit(None)
+    assert refs == audit(generations)
+    rows = {Path(row["path"]): row for row in copies if row["ref"] in refs}
+    assert not any(
+        path.is_relative_to(root) for root in (archive, image) for path in rows
+    )
+    checkpoint = rows[primary / "wal/checkpoint.index"]
+    copies.remove(checkpoint)
+    with pytest.raises(ValueError, match="controls differ from disk"):
+        audit(generations)
+    copies.append(checkpoint)
+    head = rows[primary / "wal/index"]
+    head["envelope"] = str(group / "table-db/directory.key")
+    with pytest.raises(ValueError, match="differs from approved store"):
+        audit(None)
+    copies.remove(head)
+    with pytest.raises(ValueError, match="missing voter WAL control"):
+        audit(None)
 
 
 def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):

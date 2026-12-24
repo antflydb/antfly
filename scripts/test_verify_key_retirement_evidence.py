@@ -6968,13 +6968,18 @@ def test_compute_family_cannot_clear_an_exact_version_selected_in_another_scope(
 
 @pytest.mark.parametrize("fmt", ["directory_key", "managed_afe"])
 def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
-    inventories, fmt
+    inventories, fmt, tmp_path
 ):
     plan, reports, write, now = inventories
     scope = "local" if fmt == "directory_key" else "s3"
     entry = next(s for s in plan["scopes"] if s["id"] == scope)
     entry["key_dependency_version"] = 1
     row = reports[scope]["copies"][0]
+    if scope == "local":
+        entry["scope"]["directory_envelope_roots"] = [str(tmp_path)]
+        reports[scope]["directory_envelope_coverage"][0].update(
+            path=str(tmp_path), envelope_count=1
+        )
 
     def verdict():
         return evidence.reconcile(write(), lambda: now)["status"]

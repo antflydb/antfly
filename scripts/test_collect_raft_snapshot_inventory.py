@@ -29,7 +29,7 @@ def voter(tmp_path, node):
     wal = root / "raft-log/state-wal"
     wal.mkdir(parents=True)
     (wal / "directory.key").write_bytes(b"fixture")
-    (wal / "wal.protection").touch()
+    logged_store(wal)
     snapshots = root / "snapshots"
     (snapshots / "retained").mkdir(parents=True)
     header = b"AFRSPAY\x00" + (3).to_bytes(4, "little") + bytes(4)
@@ -43,8 +43,15 @@ def voter(tmp_path, node):
 def test_links_and_voters_are_separate_dependencies(tmp_path):
     voters = [voter(tmp_path, node) for node in (4, 5)]
     rows = inventory(json.dumps(collector.collect(voters)))
-    assert len({row["ref"] for row in rows}) == len(rows) == 6
+    assert len({row["ref"] for row in rows}) == len(rows) == 10
     for root, owner, scope in voters:
+        controls = [
+            row
+            for row in rows
+            if row["owner"] == owner and row["format"] == "directory_manifest_artifact"
+        ]
+        assert {row["kind"] for row in controls} == {"wal_protection", "wal_current"}
+        assert all("recovery_profile" not in row for row in controls)
         links = [
             r for r in rows if r["owner"] == owner and r["format"] == "raft_snapshot"
         ]
@@ -69,7 +76,7 @@ def test_hard_link_hashing_is_bounded(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", track)
         rows = collector.collect([target])["copies"]
-    assert len(rows) == 3
+    assert len(rows) == 5
     assert len([path for path in opened if path.suffix == ".snap"]) == 1
 
 
@@ -77,7 +84,7 @@ def test_retained_volume_with_same_owner_is_counted_separately(tmp_path):
     current = voter(tmp_path / "current", 4)
     archived = voter(tmp_path / "retained", 4)
     copies = collector.collect([current, archived])["copies"]
-    assert len({copy["ref"] for copy in copies}) == 6
+    assert len({copy["ref"] for copy in copies}) == 10
     assert {copy["owner"] for copy in copies} == {current[1]}
 
 
@@ -121,13 +128,14 @@ def test_reject_inconsistent_layout(tmp_path, fault):
         collector.collect([(root, owner, scope)] * (2 if fault == "duplicate" else 1))
 
 
-def test_recheck_earlier_voter_after_pinning_last(tmp_path, monkeypatch):
+@pytest.mark.parametrize("member", ["directory.key", "wal.protection", "wal/index"])
+def test_recheck_earlier_voter_after_pinning_last(tmp_path, monkeypatch, member):
     first, last = (voter(tmp_path, node) for node in (4, 5))
     pin = collector._pin
 
     def mutate(path, generation, cache):
         if last[0] in path.parents:
-            (first[0] / "raft-log/state-wal/directory.key").write_bytes(b"replacement")
+            (first[0] / "raft-log/state-wal" / member).write_bytes(b"replacement")
         return pin(path, generation, cache)
 
     monkeypatch.setattr(collector, "_pin", mutate)
@@ -166,7 +174,7 @@ def test_raft_table_recovery_scope(tmp_path):
     previous = enrolled_voter(tmp_path / "previous")
     tables = [(live[0], "current"), (previous[0], "old")]
     rows = collector.collect([live, previous], tables=tables)["copies"]
-    assert len(rows) == 20
+    assert len(rows) == 24
     rows = [r for r in rows if r["format"] == "directory_key"]
     primary = hashlib.sha256(
         b"antfly/embedded/directory-table-owner/v1\0antfly/raft/table-root/v1/"
@@ -185,7 +193,7 @@ def test_raft_table_recovery_scope(tmp_path):
     (live[0].parent / "table-db/change_journal/directory.key").unlink()
     with pytest.raises(ValueError, match="change journal"):
         collector.collect([live, previous], tables=tables)
-    assert len(collector.collect([live])["copies"]) == 3
+    assert len(collector.collect([live])["copies"]) == 5
 
 
 def projected_voter(disk):
@@ -198,8 +206,7 @@ def projected_voter(disk):
         directory = disk / path
         directory.mkdir(parents=True)
         (directory / "directory.key").write_bytes(path.encode())
-        if path == "api-transaction-sessions":
-            logged_store(directory)
+        logged_store(directory)
     return voter
 
 
@@ -291,13 +298,17 @@ def test_retained_voter_profiles_are_disk_scoped(tmp_path):
     rows = collector.collect(voters, voter_profiles=profiles[::-1])["copies"]
     for root, wal, transfer in profiles:
         disk = [row for row in rows if row["path"].startswith(str(root) + "/")]
-        assert len(disk) == 3
+        assert len(disk) == 5
         assert all(row["recovery_profile"] == wal for row in disk)
-        assert [row.get("transfer_recovery_profile") for row in disk] == [
-            None,
-            transfer,
-            transfer,
-        ]
+        for row in disk:
+            if row["format"] == "raft_snapshot":
+                assert row["transfer_recovery_profile"] == transfer
+            else:
+                assert "transfer_recovery_profile" not in row
+        assert {row["kind"] for row in disk if "kind" in row} == {
+            "wal_protection",
+            "wal_current",
+        }
     with pytest.raises(ValueError, match="every voter"):
         collector.collect(voters, voter_profiles=profiles[:1])
     with pytest.raises(ValueError, match="duplicate"):
@@ -321,8 +332,8 @@ def test_replacement_roster_requires_live_and_retained_disks(
     monkeypatch.setattr("sys.argv", argv)
     collector.main()
     rows = inventory(capsys.readouterr().out)
-    assert len({r["ref"] for r in rows}) == 9
-    assert sum(r["owner"] == retired[1] for r in rows) == 3
+    assert len({r["ref"] for r in rows}) == 15
+    assert sum(r["owner"] == retired[1] for r in rows) == 5
 
 
 @pytest.mark.parametrize(
@@ -391,7 +402,7 @@ def test_live_raft_disks_have_independent_roots_and_common_transfer_scope(tmp_pa
     first = voter(tmp_path, 4)
     root, owner, scope = voter(tmp_path, 5)
     second = root, owner.replace("af" * 16, "ef" * 16), scope
-    assert len(collector.collect([first, second], members=[4, 5])["copies"]) == 6
+    assert len(collector.collect([first, second], members=[4, 5])["copies"]) == 10
     with pytest.raises(ValueError, match="transfer scopes"):
         collector.collect([first, (root, second[1], "ef" * 16)], members=[4, 5])
 
@@ -411,9 +422,18 @@ def test_raft_enrollment_must_match_directory_contract(tmp_path, monkeypatch):
         collector.collect([live], tables=[(live[0], "current")])
 
 
-@pytest.mark.parametrize("store", ["group-17/table-db", "api-transaction-sessions"])
+@pytest.mark.parametrize(
+    ("store", "profile"),
+    [
+        ("group-17/table-db", "primary"),
+        ("api-transaction-sessions", "primary"),
+        ("data-apply-store", "data"),
+        ("data-apply-groups/group-17", "data"),
+        ("group-17/node-4/raft-log/state-wal", "wal"),
+    ],
+)
 @pytest.mark.parametrize("remove", [None, "wal.protection", "wal/index"])
-def test_raft_primary_controls_follow_physical_envelope(tmp_path, store, remove):
+def test_raft_controls_follow_physical_envelope(tmp_path, store, profile, remove):
     live = projected_voter(tmp_path)
     options = dict(
         members=[4],
@@ -448,7 +468,7 @@ def test_raft_primary_controls_follow_physical_envelope(tmp_path, store, remove)
         assert path == directory / suffix
         assert row["format"] == "directory_manifest_artifact"
         assert row["ref"] == key["ref"] + "/" + suffix
-        assert row["recovery_profile"] == "primary"
+        assert row["recovery_profile"] == profile
         assert row["owner"] == key["owner"]
         assert row["envelope_sha256"] == key["sha256"]
         assert row["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -481,4 +501,6 @@ def test_unlogged_raft_table_has_one_marker_per_store(tmp_path, monkeypatch):
         str(primary / "wal.protection"),
         str(primary / "change_journal/wal.protection"),
     }
-    assert not any(row.get("kind") == "wal_current" for row in copies)
+    assert {row["path"] for row in copies if row.get("kind") == "wal_current"} == {
+        str(live[0] / "raft-log/state-wal/wal/index")
+    }
