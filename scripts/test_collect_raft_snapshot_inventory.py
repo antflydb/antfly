@@ -367,6 +367,19 @@ def test_reject_incomplete_replacement_roster(tmp_path, fault):
         )
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_raft_roster_rejects_same_incarnation_on_another_node(tmp_path, retained):
+    current = voter(tmp_path / "live", 4)
+    another = voter(tmp_path / "other", 5)
+    with pytest.raises(ValueError, match="same data root"):
+        if retained:
+            collector.collect(
+                [current], members=[4], retired_members=[5], retained=[another]
+            )
+        else:
+            collector.collect([current, another], members=[4, 5])
+
+
 def test_live_raft_disks_have_independent_roots_and_common_transfer_scope(tmp_path):
     first = voter(tmp_path, 4)
     root, owner, scope = voter(tmp_path, 5)

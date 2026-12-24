@@ -59,6 +59,13 @@ def replica(tmp_path, node, root_id=ROOT):
     return str(node), disk, root_id, "journal", "apply", "table"
 
 
+def test_retained_data_root_cannot_move_to_a_different_voter(tmp_path):
+    live = replica(tmp_path, 4)
+    old = replica(tmp_path, 7)
+    with pytest.raises(ValueError, match="same data root"):
+        collector.collect(SCOPE, [4], SHARDS, [live], [old], retired_members=[7])
+
+
 def test_data_inventory_cli_retained_and_active(tmp_path, monkeypatch, capsys):
     voter = replica(tmp_path, 4)
     old = shutil.copytree(voter[1], tmp_path.resolve() / "old")

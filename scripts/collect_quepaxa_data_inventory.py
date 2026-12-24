@@ -69,11 +69,8 @@ def collect(
             raise ValueError("history references an undeclared disk")
         archives.setdefault(root, []).append((application, profile, pin))
     retained_roots = {Path(entry[1]).absolute() for entry in retained}
-    root_nodes = {}
 
     def targets(node, scope, root, root_id, wal, data, primary):
-        if root_nodes.setdefault(root_id, node) != node:
-            raise ValueError("same data root claimed by multiple voters")
         profiles = {"wal": wal, "data": data, "primary": primary}
         history = list(history_targets(node, scope, archives.get(root, ())))
         # A drained voter replaces its original WAL with a sealed archive.

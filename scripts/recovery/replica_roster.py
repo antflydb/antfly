@@ -336,6 +336,7 @@ class ReplicaRoster:
             )
         self.live = set()
         self.retained = set()
+        self.root_nodes = {}
 
     @staticmethod
     def _nodes(nodes):
@@ -345,7 +346,11 @@ class ReplicaRoster:
             raise ValueError("duplicate roster member")
         return set(nodes)
 
-    def record(self, node, *, retained):
+    def record(self, node, *, retained, root_id=None):
+        # A historical image may share its own voter's incarnation. It
+        # cannot establish the physical identity of a different voter.
+        if root_id is not None and self.root_nodes.setdefault(root_id, node) != node:
+            raise ValueError("same data root claimed by multiple voters")
         if retained:
             if node not in self.members and node not in self.retired:
                 raise ValueError("unexpected retained replica")

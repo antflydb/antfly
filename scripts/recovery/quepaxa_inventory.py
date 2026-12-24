@@ -48,7 +48,11 @@ def collect_replicas(
         for position, (node, path, *options) in enumerate(entries):
             if not re.fullmatch(r"[1-9][0-9]{0,19}", node):
                 raise ValueError("unexpected QuePaxa voter")
-            roster.record(int(node), retained=kind == "retained")
+            roster.record(
+                int(node),
+                retained=kind == "retained",
+                root_id=options[0] if validate_root is not None else None,
+            )
             root = Path(path).absolute()
             if any(root.is_relative_to(r) or r.is_relative_to(root) for r in roots):
                 raise ValueError("overlapping QuePaxa roots")

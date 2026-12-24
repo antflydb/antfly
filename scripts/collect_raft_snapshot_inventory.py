@@ -163,7 +163,7 @@ def collect(
                         live_scope = scope
                     if live_scope != scope:
                         raise ValueError("live Raft transfer scopes disagree")
-                roster.record(int(parts[3]), retained=archived)
+                roster.record(int(parts[3]), retained=archived, root_id=parts[1])
             if root in roots:
                 raise ValueError("duplicate voter root")
             roots[root] = (owner, scope, directory_envelope_members(root))
