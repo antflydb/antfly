@@ -306,6 +306,7 @@ fn metalPagedAttentionKvFormatSupported(format: u32) bool {
 }
 
 test "device token table admits only immutable 16-bit model rows of the requested width" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     const words: [8]u16 = @splat(0x3c00);
     var shape = [_]i64{ 2, 4 };
