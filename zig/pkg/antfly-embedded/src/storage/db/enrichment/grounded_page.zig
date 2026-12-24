@@ -319,7 +319,15 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
 }
 
 const recovery = @import("ocr_region_recovery.zig");
-pub const Candidate = struct { box: PixelBox, text: []const u8 };
+pub const Detail = struct {
+    width: u32,
+    height: u32,
+    dpi: u16,
+    rotation_ccw: u16,
+    code128: ?[]const u8 = null,
+    corroborated: bool = false,
+};
+pub const Candidate = struct { box: PixelBox, text: []const u8, detail: ?Detail = null };
 pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8) !?recovery.Plan {
     return planForRecovery(a, unit, w, h, limit, null, 0);
 }
@@ -438,13 +446,16 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
 }
 
 pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8) !void {
+    return addDetail(a, work, unit, box, line, model, null);
+}
+pub fn addDetail(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8, detail: ?Detail) !void {
     var decoded = try std.json.parseFromSlice(Page, work, unit.grounded_page_json.?, .{});
     defer decoded.deinit();
     var page = decoded.value;
     var entries: [recovery.max_regions]Candidate = undefined;
     if (page.candidates.len >= entries.len or line.len > 8192) return error.InvalidDetection;
     @memcpy(entries[0..page.candidates.len], page.candidates);
-    entries[page.candidates.len] = .{ .box = box, .text = line };
+    entries[page.candidates.len] = .{ .box = box, .text = line, .detail = detail };
     page.candidates = entries[0 .. page.candidates.len + 1];
     page.recovery_reader = model;
     try save(a, unit, page);

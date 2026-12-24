@@ -58,6 +58,8 @@ KEYWORD_ONLY_FIELDS = {
         "content_aware",
         "detector",
         "preserve_from",
+        "recovery_render",
+        "corrections_field",
     ),
     "aggregation_request": ("from_",),
     "extraction_object": ("extraction_provenance",),

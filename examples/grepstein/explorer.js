@@ -193,6 +193,11 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
             const [x, y, right, bottom] = candidate.box;
             const full = x === 0 && y === 0 && right === evidence.width && bottom === evidence.height;
             more.append(element("small", full ? "Full-page transcription" : "Crop [" + candidate.box.join(", ") + "]"));
+            if (candidate.detail) {
+              const d = candidate.detail;
+              more.append(element("small", "Read at " + d.dpi + " dpi · " + d.width + " × " + d.height + " · " + d.rotation_ccw + "° CCW"));
+              if (d.code128) more.append(element("p", "Code 128 " + d.code128 + (d.corroborated ? " · matches reading" : " · check against original")));
+            }
             more.append(element("pre", candidate.text));
           }
         }

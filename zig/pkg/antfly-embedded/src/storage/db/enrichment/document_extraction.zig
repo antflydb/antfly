@@ -1826,7 +1826,7 @@ fn disputedLiteral(u: Unit) bool {
 }
 
 fn incompleteTranscript(u: Unit) bool {
-    if (disputedLiteral(u)) return true;
+    if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u)) return true;
     if (u.grounded_page_json != null and u.ocr_attempted) {
         if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
             .footer_only, .garbled_text, .table_fragment => return true,
@@ -1875,6 +1875,8 @@ pub fn hasReviewCrop(u: Unit) bool {
 }
 
 pub fn pageQuality(u: Unit) PageQuality {
+    // A source-supplied edit is not a verification or a new OCR result.
+    if (std.mem.eql(u8, u.method, "reviewed_transcript")) return .{ .status = .needs_review, .reasons = &.{"reviewed_transcript"} };
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
         if (u.page_review != null) return .{ .status = .needs_review, .partial_review = true, .reasons = &.{"partial_review"} };
@@ -2211,6 +2213,8 @@ pub const Config = struct {
     detector_model: []const u8 = "",
     content_aware: bool = false,
     preserve_from: []const u8 = "",
+    corrections_field: []const u8 = "",
+    recovery_render: ?struct { dpi: u16, pixels: u64, dimension: u32, sampling: pdf.ImageSamplingPolicy, resolution: pdf.RenderResolutionPolicy } = null,
     max_ocr_recovery_regions: ?u8 = null,
     pinned_ocr_reader: bool = false,
     ocr_recovery_model: []const u8 = "",
@@ -2260,6 +2264,7 @@ pub const Config = struct {
         if (self.ocr_config_json.len > 0) alloc.free(@constCast(self.ocr_config_json));
         if (self.ocr_prompt.len > 0) alloc.free(@constCast(self.ocr_prompt));
         if (self.ocr_recovery_generator_json.len > 0) alloc.free(self.ocr_recovery_generator_json);
+        if (self.corrections_field.len != 0) alloc.free(self.corrections_field);
         if (self.preserve_from.len != 0) alloc.free(self.preserve_from);
         if (self.ocr_recovery_model.len > 0) alloc.free(self.ocr_recovery_model);
         if (self.ocr_model.len > 0) alloc.free(@constCast(self.ocr_model));
@@ -3267,7 +3272,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "detector", "content_aware", "preserve_from", "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "detector", "content_aware", "preserve_from", "corrections_field", "recovery_render", "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
     config.content_aware = (try boolField(ocr, "content_aware")) orelse false;
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
@@ -3332,6 +3337,18 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (name.len == 0 or name.len > 128 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidDocumentExtractionConfig;
         for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return error.InvalidDocumentExtractionConfig;
         config.preserve_from = try alloc.dupe(u8, name);
+    }
+    if (ocr.get("recovery_render")) |value_render| {
+        if (value_render != .object or !config.content_aware or config.ocr_recovery_model.len == 0 or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
+        var detail = config.*;
+        try parseOcrRenderOptions(value_render.object, &detail);
+        if (detail.ocr_max_rendered_pixels > 40_000_000 or detail.ocr_max_rendered_dimension > 8192) return error.InvalidDocumentExtractionConfig;
+        config.recovery_render = .{ .dpi = detail.ocr_render_dpi, .pixels = detail.ocr_max_rendered_pixels, .dimension = detail.ocr_max_rendered_dimension, .sampling = detail.ocr_render_sampling, .resolution = detail.ocr_render_resolution };
+    }
+    if (ocr.get("corrections_field")) |field| {
+        if (field != .string or !config.content_aware or !config.pinned_ocr_reader or field.string.len == 0 or field.string.len > 128) return error.InvalidDocumentExtractionConfig;
+        for (field.string) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.InvalidDocumentExtractionConfig;
+        config.corrections_field = try alloc.dupe(u8, field.string);
     }
     if (ocr.get("quality")) |quality| {
         if (quality != .object) return error.InvalidDocumentExtractionConfig;
@@ -3897,6 +3914,14 @@ pub fn renderPolicy(config: Config) pdf.RenderPolicy {
 
 pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) void {
     if (config.detector_json.len != 0) hashField(hasher, "text_detector_v1", config.detector_json);
+    if (config.recovery_render) |detail| {
+        hashU64Field(hasher, "detail_dpi", detail.dpi);
+        hashU64Field(hasher, "detail_pixels", detail.pixels);
+        hashU64Field(hasher, "detail_dimension", detail.dimension);
+        hashField(hasher, "detail_sampling", @tagName(detail.sampling));
+        hashField(hasher, "detail_resolution", @tagName(detail.resolution));
+    }
+    if (config.corrections_field.len != 0) hashField(hasher, "page_corrections_v1", config.corrections_field);
     if (config.preserve_from.len != 0) hashField(hasher, "preserve_literal_v1", config.preserve_from);
     if (config.content_aware) hashField(hasher, "ocr_routing", "ink-v1");
     if (!config.ocr_enabled) return;
@@ -8589,4 +8614,21 @@ test "content aware OCR literal preservation requires a pinned grounded reader a
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a,
         \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"},"content_aware":true,"prompt":"grounding","preserve_from":"units"}}
     ));
+}
+
+test "content aware OCR review policy is pinned bounded and distinct from the primary render" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"ocr":{"reader":{"provider":"antfly","model":"org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"content_aware":true,"prompt":"grounding","recovery_model":"org/big@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","render":{"dpi":150,"max_dimension":1600,"max_pixels":2000000},
+    ;
+    const detail =
+        \\"recovery_render":{"dpi":240,"max_pixels":6000000,"max_dimension":2880},"corrections_field":"edits"}}
+    ;
+    var cfg = try parseConfig(a, prefix ++ detail);
+    defer cfg.deinit(a);
+    try std.testing.expectEqualStrings("edits", cfg.corrections_field);
+    try std.testing.expect(cfg.recovery_render.?.dpi == 240 and cfg.recovery_render.?.pixels == 6000000 and cfg.ocr_render_dpi == 150 and cfg.ocr_max_rendered_pixels == 2000000);
+    inline for (.{ "\"corrections_field\":\"a.b\"", "\"recovery_render\":{\"max_pixels\":40000001}", "\"recovery_render\":{\"max_dimension\":8193}" }) |bad| {
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+    }
 }

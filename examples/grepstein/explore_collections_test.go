@@ -392,6 +392,18 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	if full.reviewCandidates() != nil {
 		t.Fatal("full-page suggestion accepted crop geometry")
 	}
+	crop := full
+	crop.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, `"text":"OPEN","detail":{"width":90,"height":60,"dpi":240,"rotation_ccw":90,"code128":"OPEN","corroborated":true}`, 1)
+	if got := crop.reviewCandidates(); got == nil || got.Items[0].Detail.Rotation != 90 {
+		t.Fatal("missing rotated evidence")
+	}
+	for _, bad := range []string{strings.Replace(crop.Grounding, `"rotation_ccw":90`, `"rotation_ccw":45`, 1), strings.Replace(crop.Grounding, `"code128":"OPEN"`, `"code128":"OTHER"`, 1)} {
+		v := crop
+		v.Grounding = bad
+		if v.reviewCandidates() != nil {
+			t.Fatal("invalid recovery evidence")
+		}
+	}
 	full.Grounding = strings.ReplaceAll(full.Grounding, "1,2,30,50", "0,0,500,900")
 	if full.reviewCandidates() == nil {
 		t.Fatal("missing valid full-page review")

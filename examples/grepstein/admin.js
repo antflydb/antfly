@@ -69,7 +69,12 @@
           cursor[key]=data.cursor;
           node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
         }
-        if (action==="discover") {
+        if (action==="review-page") {
+          const original = "/original?"+new URLSearchParams({id:data.id,collection:data.collection});
+          node(result,"p",data.id + " · " + cmd.pipeline + " · page " + data.page);
+          pageReview(result,{pipeline:cmd.pipeline,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
+            original,0,"Load the full transcript and check the original.",data.version);
+        } else if (action==="discover") {
           const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
@@ -146,6 +151,10 @@
   button(corpus,"Index coverage","overview");
   button(corpus,"Compare document","compare");
   button(corpus,"Find flagged pages","discover");
+  const page = input(corpus,"Original page");
+  page.type = "number";
+  page.min = "1";
+  button(corpus,"Open review page","review-page",false,()=>({id:id.value,page:page.value}));
   if (selection) button(corpus,"Retry selected document","retry",true);
   else node(corpus,"p","Single-document retry is disabled until the server supports exact document selection.");
   button(corpus,"Import progress","imports");
@@ -155,9 +164,10 @@
   button(backfill,"Create paused job","start",true,()=>({from:from.value,to:to.value,selection:"incomplete"}));
   for(const action of ["status","advance","cancel"]) button(backfill,action,action,action!=="status",()=>({job:job.value}));
   const jobs=group("Publication and rollback");
-  node(jobs,"p","These jobs always target the sealed v2 publication. Restore returns the alias to v1.");
+  const publication=globalThis.grepsteinPublication || "v2";
+  node(jobs,"p","These jobs target the sealed " + publication + " publication. Restore returns the alias from " + publication + " to v1.");
   for(const action of ["attach","validate","promote","restore"]) {
-    button(jobs,action,action,true,()=>({pipeline:action==="restore"?"v1":"v2"}));
+    button(jobs,action,action,true,()=>action==="restore"?{pipeline:"v1",from:publication}:{pipeline:publication});
     button(jobs,action+" history","executions",false,()=>({job:action}));
   }
   const audit=group("Inference and audit");

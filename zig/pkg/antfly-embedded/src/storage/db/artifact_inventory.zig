@@ -110,7 +110,7 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
-        if (ocr.object.contains("preserve_from")) return retained_literal_protocol;
+        if (ocr.object.contains("preserve_from") or ocr.object.contains("corrections_field") or ocr.object.contains("recovery_render")) return retained_literal_protocol;
         if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;
         if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;

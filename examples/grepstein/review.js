@@ -142,15 +142,56 @@ function reviewControls(side, original, page, version, pipeline) {
       const info = document.createElement("p"), text = document.createElement("pre");
       const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
-        (data.verified ? " · Verified by " + head.reviewer : head.event ? " · Previous verification revoked or stale" : " · Unverified");
+        (data.verified ? " · Verified by " + head.reviewer : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
       const help = document.createElement("p");
-      help.textContent = "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
+      help.textContent = data.comparison ?
+        "Check the entire page against the original and both frozen readings. Correct missing text before verifying. Keep redactions intact." :
+        "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
       verification.append(help);
+      message.textContent = "";
+      if (data.comparison) {
+        for (const generation of ["v1", "v2"]) {
+          const witness = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
+          summary.textContent = "Compare with " + generation;
+          value.style.whiteSpace = "pre-wrap";
+          value.textContent = data.comparison[generation];
+          witness.open = !!receipt.change;
+          witness.append(summary, value);
+          verification.append(witness);
+        }
+        if (data.publication_pending) {
+          message.textContent = "Correction queued for indexing. Reload after the generation changes.";
+          return;
+        }
+        if (!data.verified) {
+          const edit = document.createElement("textarea");
+          edit.setAttribute("aria-label", "Complete literal page correction");
+          edit.value = data.text;
+          edit.rows = 12;
+          verification.append(edit);
+          button(verification, "Publish corrected transcript", async () => {
+            if (edit.value === data.text) throw Error("Edit the transcript before publishing.");
+            if (!confirm("Replace this entire page in the candidate search index? Keep the page stamp and redactions. Verify the indexed result separately.")) return;
+            const {repair} = await request(suffix, {action:"correct", transcript:edit.value, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            verification.replaceChildren();
+            token.value = "";
+            message.textContent = repair ? "Correction committed. Contact the operator for repair." :
+              "Correction saved. Reload after indexing and verify the new transcript against the original.";
+          });
+          if (data.comparison.missing_fragment) {
+            message.textContent = "Include all published fragments before verifying.";
+            return;
+          }
+        }
+      }
       button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
-        const {pending, repair} = await request(suffix, {action:data.verified ? "revoke" : "verify",
+        if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
+        const {pending, repair} = await request(suffix, {...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
         if (id !== loadID) return;
         verification.replaceChildren();

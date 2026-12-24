@@ -667,3 +667,60 @@ func TestBuildCandidateRequiresSeparateBindingsAndNeverPromotes(t *testing.T) {
 		})
 	}
 }
+
+func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	rev := "@" + strings.Repeat("b", 40)
+	reader := filepath.Join(t.TempDir(), "reader.json")
+	if err := atomicCorpusJSON(reader, map[string]string{"provider": "antfly", "model": "test/fast" + rev}); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	var ready atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			names := []map[string]string{{"name": corpusUnits, "kind": "asset"}}
+			if ready.Load() {
+				names = append(names, map[string]string{"name": secondaryUnits, "kind": "asset"})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"artifacts": names})
+			return
+		}
+		if r.Method != "PUT" || r.Header.Get("If-None-Match") != "*" {
+			t.Error("unconditional producer write")
+		}
+		n := writes.Add(1)
+		if n == 1 {
+			var b struct {
+				Producer struct {
+					Config struct {
+						OCR struct {
+							Field  string `json:"corrections_field"`
+							Detail struct {
+								DPI    int
+								Pixels int `json:"max_pixels"`
+							} `json:"recovery_render"`
+						} `json:"ocr"`
+					}
+				}
+			}
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				t.Error(err)
+			}
+			o := b.Producer.Config.OCR
+			if o.Field != correctionField || o.Detail.DPI != 240 || o.Detail.Pixels != 6000000 {
+				t.Error("missing review recipe")
+			}
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer server.Close()
+	args := []string{"--url", server.URL, "--table", "grepstein_corpus", "--pipeline", "v3_preserved", "--action", "stage", "--grounding", "--reader-config", reader, "--recovery-model", "test/accurate" + rev, "--preserve-from", "v1"}
+	if migrateCmd(args) == nil || writes.Load() != 0 {
+		t.Fatal("staged without v2")
+	}
+	ready.Store(true)
+	if err := migrateCmd(args); err != nil || writes.Load() != 2 {
+		t.Fatal(err, writes.Load())
+	}
+}

@@ -318,3 +318,61 @@ A migration must still check all pages, including accepted ones, against
 the serving version immediately before promotion. Replay the optional
 `ANTFLY_TEST_LITERAL_MIGRATION` fixture with paired units, original digest
 and expected selection to test private regressions offline.
+
+### Recovery geometry and corrected transcripts
+
+The primary render defines the pixel coordinates for grounded evidence.
+An optional `ocr.recovery_render` sets a separate bounded PDF render policy
+for grounded alternate review. It requires content-aware extraction and
+a pinned alternate, and participates in the producer fingerprint. Keep the
+ordinary render when the field is absent. Admit one page at a time using
+the alternate policy, with an upper bound of 40 million pixels and 8,192
+pixels per side. Preserve the PDF rotation and reject incompatible aspect
+ratios. Round detector boxes outwards on the second raster, then store the
+review box in the primary frame. The detail records the reader input size,
+effective DPI, counterclockwise rotation and optional Code 128 evidence.
+
+A footer alone can trigger a search for localized strokes above the footer.
+Uncertain geometry keeps the full alternate view. Barcode orientation
+requires two distinct scanlines with matching checksums, payload and
+direction. Agreement with a reader requires a complete identifier token.
+Never splice an alternate suggestion or barcode into literal text.
+An interrupted alternate keeps its primary and continuation slot. When
+a terminal crop error would discard eligible frozen text, retain that
+reading and the failed recovery receipt and require review.
+
+A pinned content-aware producer can opt in to a trusted source field with
+`ocr.corrections_field`. Choose an application-owned, non-indexed, top-level
+field, restricted to trusted writers. The database accepts a single command
+for the current generation of the physical artifact. For example,
+
+```json
+{
+  "artifact": "pages_v3",
+  "generation": "17",
+  "page": 2,
+  "pdf_sha256": "<digest of the pinned PDF>",
+  "text_sha256": "<digest of the exact prior UTF-8 transcript>",
+  "event": "<digest of the authenticated journal event>",
+  "text": "<complete literal page>"
+}
+```
+
+The page is one-based within the source window. Use lowercase SHA-256
+hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot
+overwrite a later generation. A future command or mismatch fails closed.
+The owner reopens the exact source, verifies the previous page inventory,
+digest, order and geometry, and republishes through the regular ordered unit
+and chunk path without inference. Conflicting native page reviews, failed
+pages, structured table payloads and changed standalone stamps prevent
+replacement. Corrections apply to a complete published window. Resolve
+outstanding extraction failures first.
+
+`reviewed_transcript` retires displaced text spans and reader attribution.
+It retains the opaque event, original generation and prior text digest in
+`ocr_output_quality.correction`. The OCR task remains partial and quality
+remains `needs_review`. The application must authenticate the event and
+separately verify the result against the original and frozen witnesses
+before promotion. Antfly cannot attest to a reviewer identity supplied by
+a source document. Keep the journal, reviewer authorization, comparison
+policy and serving alias in the application.

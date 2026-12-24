@@ -59,9 +59,18 @@ func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
 
 // Only the selected page crosses the admin boundary. The stored evidence
 // includes descriptions and raw detector metadata. Neither is a proposed edit.
+type reviewDetail struct {
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	DPI          int    `json:"dpi"`
+	Rotation     int    `json:"rotation_ccw"`
+	Code         string `json:"code128,omitempty"`
+	Corroborated bool   `json:"corroborated"`
+}
 type reviewCandidate struct {
-	Box  []int  `json:"box"`
-	Text string `json:"text"`
+	Detail *reviewDetail `json:"detail,omitempty"`
+	Box    []int         `json:"box"`
+	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
 	Width  int               `json:"width"`
@@ -88,7 +97,10 @@ func (g pageGeometry) reviewCandidates() *reviewCandidates {
 	}
 	for _, item := range page.Items {
 		b := item.Box
-		if plain && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
+		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && (d.Code == "" || !strings.Contains(item.Text, d.Code))) {
+			return nil
+		}
+		if plain && item.Detail == nil && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
 			return nil
 		}
 		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height || len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {

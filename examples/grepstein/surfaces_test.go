@@ -897,3 +897,49 @@ func TestCaptionTraversalLocation(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+func TestSealedPublicationJobsBindBothDirections(t *testing.T) {
+	for _, action := range publicationActions {
+		job := "grepstein-v3-preserved-" + action
+		dest, expected, err := publicationTarget(action, "v3_preserved", job)
+		if err != nil || action == "restore" && (dest != "v1" || expected != "document_text_v3_preserved") || action != "restore" && (dest != "v3_preserved" || expected != "document_text") {
+			t.Fatal(action, dest, expected, err)
+		}
+		if _, _, err := publicationTarget(action, "v3_preserved", "grepstein-"+action); err == nil {
+			t.Fatal("legacy job dispatched")
+		}
+		if _, _, err := publicationTarget(action, "", job); err == nil {
+			t.Fatal("unconfigured v3 job dispatched")
+		}
+		if _, _, err := publicationTarget(action, "", "grepstein-"+action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"v1", "v3", "captions_v1", "unapproved"} {
+		if _, err := publicationPipelineName(name); err == nil {
+			t.Fatal(name)
+		}
+	}
+}
+
+func TestOpenQualifiedReviewPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/tables/docs/documents/example" {
+			t.Error(r.Method, r.URL)
+		}
+		sendJSON(w, map[string]any{"version": strings.Repeat("a", 64) + ":1", "mime_type": "application/pdf", "metadata": map[string]any{"page_start": 4, "page_end": 6, "original_pages": 10}})
+	}))
+	defer srv.Close()
+	o := adminOps{collection: explorerCollection{ID: "pdf", tableURL: srv.URL + "/tables/docs"}, client: srv.Client()}
+	cmd := operation{Action: "review-page", Pipeline: "v3_preserved", ID: "example", Page: "5"}
+	out, err := o.execute(t.Context(), cmd, false)
+	if err != nil || out.(map[string]any)["page"] != 5 {
+		t.Fatal(out, err)
+	}
+	for _, n := range []string{"0", "-1", "3", "7", "05", ""} {
+		cmd.Page = n
+		if _, err := o.execute(t.Context(), cmd, false); err == nil {
+			t.Fatal("accepted original page", n)
+		}
+	}
+}
